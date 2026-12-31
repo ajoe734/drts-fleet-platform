@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, it, expect, beforeAll, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type {
   VoiceAgentToolCall,
@@ -14528,6 +14528,8 @@ describe("paired carrier media start phase", () => {
     handleRequest?: (method: string, url: URL) => Promise<Response> | undefined;
     sessionOf?: (carrierChannelId: string) => string;
     beforeAdmit?: (carrierChannelId: string) => Promise<void> | undefined;
+    /** Instead of the synthetic admission below. */
+    admitCall?: PbxAdmissionPort["admitCall"];
     onDeleteEmAfterCall2Post?: (info: {
       deleteCount: number;
       em2Time: string;
@@ -14746,6 +14748,7 @@ describe("paired carrier media start phase", () => {
       async admitCall(input) {
         const isFirst = input.providerCallId === "chan-1";
         await options.beforeAdmit?.(input.providerCallId);
+        if (options.admitCall) return options.admitCall(input);
         return {
           sessionId:
             options.sessionOf?.(input.providerCallId) ??
@@ -36380,13 +36383,7 @@ describe("paired carrier media start phase", () => {
       await inEitherMode(async (paired, type) => {
         const pbx = scriptedPbx();
         const gate = deferred<void>();
-        const admitted = deferred<void>();
-        const c = callersInTurn(pbx, {
-          paired,
-          isTimed: false,
-          whileAdmitting: () =>
-            c.getAdmissions() === 2 ? admitted.promise : undefined,
-        });
+        const c = callersInTurn(pbx, { paired, isTimed: false });
         const { f } = c;
         const [before, between, last] = [
           c.callers[0]!,
@@ -36406,11 +36403,10 @@ describe("paired carrier media start phase", () => {
           await c.tell(0);
           await f.waitForCondition(() => f.bridgeMembers.size === 0);
           await f.fireAri(between.inbound);
-          await f.waitForCondition(() => c.getAdmissions() === 2);
-          gate.resolve();
           await pause();
-          admitted.resolve();
-          await f.waitForCondition(() => c.getAdmissions() === 3);
+          expect(c.getAdmissions()).toBe(1);
+          gate.resolve();
+          await f.waitForCondition(() => c.getAdmissions() === 2);
           await c.connect();
           expect({
             paired,
@@ -36958,18 +36954,15 @@ describe("paired carrier media start phase", () => {
     return { ...c, gate, lateStart };
   };
 
-  /** PBX tells this StasisStart. Returns what goes on with his admission, and
-   * how often callers were admitted by then: he can begin nothing, too. */
-  const admitLate = async (
+  /** PBX tells the StasisStart of one who had the id before both. The API must
+   * not be asked to admit him: it would keep his number for the next one. */
+  const tellLate = async (
     c: Awaited<ReturnType<typeof untilAsked>>,
     start: Inbound,
   ) => {
-    const goOn = c.stopAt("he is admitted");
     await c.f.fireAri(start);
     await pause();
-    const admissions = c.getAdmissions();
-    if (admissions === 1) goOn();
-    return { goOn, admissions };
+    expect(c.getAdmissions()).toBe(1);
   };
   /** With both creation times nothing has to be asked before he is admitted. */
   const askedTimes = (wait: (typeof waits)[number]) =>
@@ -37029,17 +37022,14 @@ describe("paired carrier media start phase", () => {
         const { f, pbx, next } = c;
         try {
           const start = c.lateStart(isLateTimed, isNamesake);
-          const { goOn, admissions } = await admitLate(c, start);
-          if (late === "is refused before PBX answers") {
-            goOn();
+          await tellLate(c, start);
+          if (late === "is refused before PBX answers")
             await until(f, () => c.done().active === 0);
-          }
           if (late === "ends before PBX answers") await f.fireAri(endOf(start));
           c.gate.resolve();
           await pause();
           if (late === "ends afterwards") await f.fireAri(endOf(start));
-          goOn();
-          await until(f, () => c.getAdmissions() > admissions);
+          await until(f, () => c.getAdmissions() === 2);
           await c.connect();
           await pause();
           expect({
@@ -37052,12 +37042,9 @@ describe("paired carrier media start phase", () => {
             paired,
             isLateTimed,
             ...doneTimes(2, 1),
-            admissions: admissions + 1,
             hangups: 0,
             isHis: true,
           });
-          // One of another name is told from both.
-          if (!isNamesake) expect(admissions).toBe(2);
         } finally {
           f.cleanup();
         }
@@ -37097,13 +37084,11 @@ describe("paired carrier media start phase", () => {
         const isLate = before === "takes his place";
         pbx.script.rest = isBusy;
         try {
-          const late = isLate && (await admitLate(c, c.lateStart(isLateTimed)));
-          const admissions = isLate ? 3 : 2;
+          if (isLate) await tellLate(c, c.lateStart(isLateTimed));
           const goOn = c.stopAt("he is admitted");
           c.gate.resolve();
-          await until(f, () => c.getAdmissions() === admissions);
+          await until(f, () => c.getAdmissions() === 2);
           pbx.script.rest = asHeld;
-          if (late) late.goOn();
           await pause();
           goOn();
           await c.connect();
@@ -37118,7 +37103,6 @@ describe("paired carrier media start phase", () => {
             paired,
             isLateTimed,
             ...doneTimes(2, 1),
-            admissions,
             hangups: 0,
             isHis: true,
           });
@@ -37150,12 +37134,10 @@ describe("paired carrier media start phase", () => {
         });
         const { f, pbx, next } = c;
         try {
-          const { goOn, admissions } = await admitLate(c, c.lateStart(true));
+          await tellLate(c, c.lateStart(true));
           if (!isStillThere) pbx.held.delete("chan-1");
           await c.tell(1, type);
           c.gate.resolve();
-          await pause();
-          goOn();
           await untilOver(f);
           expect({
             paired,
@@ -37167,7 +37149,6 @@ describe("paired carrier media start phase", () => {
             paired,
             isStillThere,
             ...doneTimes(1),
-            admissions,
             hangups: isStillThere ? 1 : 0,
             isThere: false,
           });
@@ -37206,10 +37187,12 @@ describe("paired carrier media start phase", () => {
           );
           if (!isNamesake) last.channel.name = `${next.held.name}9`;
           pbx.held.set("chan-1", last.channel);
-          const { goOn } = await admitLate(c, {
+          const goOn = c.stopAt("he is admitted");
+          await f.fireAri({
             ...last,
             channel: timedOrNot(last.channel, isNextTimed),
           });
+          await pause();
           c.gate.resolve();
           await pause();
           goOn();
@@ -37307,24 +37290,18 @@ describe("paired carrier media start phase", () => {
     async ({ why, isLateTimed }) => {
       const run = async (paired: boolean, isTimed: boolean) => {
         const pbx = scriptedPbx();
-        const [denied, late, cleanup] = [
-          deferred<void>(),
-          deferred<void>(),
-          deferred<void>(),
-        ];
+        const [denied, cleanup] = [deferred<void>(), deferred<void>()];
         const hasOneBefore = why.startsWith("he has no DNIS");
         const c = callersInTurn(pbx, {
           paired,
           recordingEligible: true,
           isTimed: false,
           whileAdmitting: () =>
-            c.getAdmissions() === 2
-              ? late.promise
-              : why === "his admission is denied"
-                ? denied.promise.then(() => {
-                    throw new Error("denied");
-                  })
-                : undefined,
+            why === "his admission is denied"
+              ? denied.promise.then(() => {
+                  throw new Error("denied");
+                })
+              : undefined,
           handleRequest: (method, { pathname }) =>
             why === "no media is created for him" &&
             method === "POST" &&
@@ -37362,9 +37339,8 @@ describe("paired carrier media start phase", () => {
           }
           expect(before.endedAt < he.inbound.timestamp).toBe(true);
           await f.fireAri(older.inbound);
-          // The creation time tells that he was gone before the destroyed one.
-          if (hasOneBefore && isLateTimed) await pause();
-          else await until(f, () => c.getAdmissions() === 2);
+          await pause();
+          expect(c.getAdmissions()).toBe(1);
           gate.resolve();
           cleanup.resolve();
           await pause();
@@ -37374,7 +37350,6 @@ describe("paired carrier media start phase", () => {
             hangups: deletesOf(f, "chan-1"),
             isThere: pbx.held.has("chan-1"),
           }).toEqual({ paired, isTimed, hangups: 1, isThere: false });
-          late.resolve();
           await untilOver(f);
           expect(f.gateway.status).toMatchObject({
             activeCarrierCalls: 0,
@@ -37444,10 +37419,7 @@ describe("paired carrier media start phase", () => {
         });
         const { f, pbx } = c;
         try {
-          const late =
-            inHisPlace !== "nobody" &&
-            (await admitLate(c, c.lateStart(true, false)));
-          const admissions = c.getAdmissions();
+          if (inHisPlace !== "nobody") await tellLate(c, c.lateStart(true));
           if (answer === "he left, but is still there") await c.tell(1);
           const other = {
             ...callerUnder(f, "chan-1").channel,
@@ -37460,10 +37432,6 @@ describe("paired carrier media start phase", () => {
           const down = shutDown(f);
           await pause();
           c.gate.resolve();
-          if (late) {
-            await pause();
-            late.goOn();
-          }
           const { timedOut } = await down;
           const isThere = answer.includes("there");
           expect({
@@ -37485,7 +37453,6 @@ describe("paired carrier media start phase", () => {
             held:
               answer === "PBX gave the id to another one" ? other : undefined,
             ...doneTimes(1),
-            admissions,
           });
         } finally {
           f.cleanup();
@@ -37879,8 +37846,10 @@ describe("paired carrier media start phase", () => {
             timestamp: next.held.creationtime!,
             channel: timedOrNot(next.held, isFirstTimed),
           });
-          await until(f, () => c.getAdmissions() === 2);
+          await pause();
+          expect(c.getAdmissions()).toBe(1);
           c.gate.resolve();
+          await until(f, () => c.getAdmissions() === 2);
           await c.connect();
           await pause();
           expect({
@@ -38003,4 +37972,597 @@ describe("paired carrier media start phase", () => {
     };
     await Promise.all(eitherTime.map(run));
   });
+
+  // Codex reopen on dd1f9acada: the API keeps the caller number of whom it admits first under an id
+  const numbers = {
+    earlier: "+12025550121",
+    own: "+12025550122",
+    another: "+12025550123",
+  } as const;
+  const recordingPolicyOf = (lineBindingId: string) => ({
+    enabled: true,
+    consentEvidenceRef: "uv-pbx-002-approval",
+    disclosureTextVersion: "uv-pbx-002-v1",
+    scope: {
+      brandIds: [LINE_BINDING.brandId],
+      providerAccountIds: [LINE_BINDING.providerAccountId],
+      lineBindingIds: [lineBindingId],
+    },
+    effectiveFrom: "2020-01-01T00:00:00.000Z",
+    expiresAt: null,
+  });
+  interface AdmissionStore {
+    service: VoicePbxAdmissionService;
+    sessions: Pick<VoiceSessionRepository, "findAssertedCallerPhone">;
+    identity: BootstrapRequestIdentity;
+  }
+  const stores: Record<
+    "tables in memory" | "PostgreSQL",
+    () => Promise<{ open: () => AdmissionStore; close: () => Promise<void> }>
+  > = {
+    "tables in memory": async () => {
+      vi.stubEnv(
+        "JWT_SECRET",
+        "uv-pbx-002-unit-test-secret-at-least-32-chars!",
+      );
+      return {
+        open: () => {
+          const db = createFakeVoiceDb();
+          for (const profile of db.routeProfiles.values())
+            profile.recordingPolicy = recordingPolicyOf(
+              LINE_BINDING.lineBindingId,
+            );
+          const repo = fakeRepository({
+            db,
+            bindings: [LINE_BINDING],
+            resourceScope: RESOURCE_SCOPE,
+          }) as unknown as VoiceBookingRepository;
+          repo.findEnabledLineBindings = async (account, dnis) =>
+            [LINE_BINDING].filter(
+              (line) =>
+                line.providerAccountId === account && line.dnis === dnis,
+            );
+          return {
+            service: new VoicePbxAdmissionService(
+              new VoiceLineScopeService(repo),
+              repo,
+              capabilityIssuer,
+            ),
+            sessions: new VoiceSessionRepository({
+              isEnabled: () => true,
+              query: db.query,
+            } as never),
+            identity: systemIdentity("ari-controller-1"),
+          };
+        },
+        close: async () => vi.unstubAllEnvs(),
+      };
+    },
+    PostgreSQL: async () => {
+      const [{ createW7PgHarness, WORKLOAD_IDENTITY }, { VoicePolicyService }] =
+        await Promise.all([
+          import("../../integration/voice-customer-service/w7-handoff-recovery/harness"),
+          import("../../../apps/api/src/modules/voice-booking/voice-policy.service"),
+        ]);
+      const pg = await createW7PgHarness(
+        process.env.UV_BOOKING_TEST_DATABASE_URL!,
+      );
+      const profileId = randomUUID();
+      vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_ID", profileId);
+      vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_VERSION", "1");
+      const { brandId, dnis, providerAccountId } = LINE_BINDING;
+      await pg.pool.query(
+        "INSERT INTO voice.resource_scope (brand_id, granted_by) VALUES ($1, 'fixture')",
+        [brandId],
+      );
+      const policy = new VoicePolicyService(pg.bookingRepo, pg.database);
+      const { lineBindingId } = await policy.upsertLineBindingDurable(
+        undefined,
+        { providerAccountId, dnis, brandId, operatingProfileId: "fixture" },
+      );
+      await policy.publishRouteProfileDurable(undefined, {
+        profileId,
+        version: 1,
+        languages: ["zh-TW"],
+        models: {},
+        capabilities: {},
+        retryPolicy: {},
+        humanFallback: {},
+        recordingPolicy: recordingPolicyOf(lineBindingId),
+      });
+      return {
+        open: () => ({
+          service: new VoicePbxAdmissionService(
+            new VoiceLineScopeService(pg.bookingRepo),
+            pg.bookingRepo,
+            pg.capabilityService,
+            policy,
+          ),
+          sessions: pg.sessionRepo,
+          identity: WORKLOAD_IDENTITY,
+        }),
+        close: async () => {
+          vi.unstubAllEnvs();
+          await pg.close();
+        },
+      };
+    },
+  };
+  /** The Worker's own client against the API's own admission. `asked`: whom the
+   * API was asked to admit. `phoneOf`: the number that a booking would use. */
+  const admissionApi = ({ service, sessions, identity }: AdmissionStore) => {
+    const api = new VoiceBookingController(
+      {} as never,
+      {} as never,
+      ...(Array.from({ length: 15 }) as undefined[] as []),
+      service,
+    );
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://voice.invalid",
+        fetchImpl: async (_url, init) => {
+          try {
+            return Response.json(
+              await api.admitPbxCall(
+                identity,
+                JSON.parse(String(init?.body)),
+                undefined,
+                new Headers(init?.headers).get("idempotency-key") ?? undefined,
+              ),
+            );
+          } catch (error) {
+            if (!(error instanceof ApiRequestError)) throw error;
+            return Response.json(error.getResponse(), {
+              status: error.getStatus(),
+            });
+          }
+        },
+      },
+      { getToken: async () => "fixture-workload" },
+    );
+    // The fixture calls every caller's channel chan-1.
+    const own = randomUUID();
+    const asked: { phone: string | null; sessionId?: string }[] = [];
+    return {
+      asked,
+      admitCall: async (
+        input: Parameters<PbxAdmissionPort["admitCall"]>[0],
+      ) => {
+        const one: (typeof asked)[number] = {
+          phone: input.assertedCallerPhone ?? null,
+        };
+        asked.push(one);
+        const admitted = await client.admitPbxCall({
+          ...input,
+          providerCallId: `${own}-${input.providerCallId}`,
+        });
+        one.sessionId = admitted.sessionId;
+        return admitted;
+      },
+      phoneOf: (sessionId: string) =>
+        sessions.findAssertedCallerPhone(sessionId),
+    };
+  };
+  for (const store of ["tables in memory", "PostgreSQL"] as const)
+    describe.skipIf(
+      store === "PostgreSQL" && !process.env.UV_BOOKING_TEST_DATABASE_URL,
+    )(`the caller number that the API keeps (${store})`, () => {
+      let opened: Awaited<ReturnType<(typeof stores)[typeof store]>>;
+      beforeAll(async () => {
+        opened = await stores[store]();
+      }, 60_000);
+      afterAll(() => opened?.close(), 60_000);
+
+      /** `callersInTurn`, each with a channel name and a number of his own. */
+      const inTurn = (
+        paired: boolean,
+        phones: (string | null)[],
+        options: Partial<Parameters<typeof callersInTurn>[1]> = {},
+      ) => {
+        const api = admissionApi(opened.open());
+        const pbx = scriptedPbx();
+        const held = new Map<string | undefined, Promise<void>>();
+        const c = callersInTurn(pbx, {
+          paired,
+          isTimed: true,
+          admitCall: async (input) => {
+            try {
+              return await api.admitCall(input);
+            } finally {
+              await held.get(input.assertedCallerPhone);
+            }
+          },
+          ...options,
+        });
+        for (const [n, { held: channel, inbound }] of c.callers.entries()) {
+          channel.name = `PJSIP/carrier-trunk-0000000${n + 1}`;
+          inbound.args = [LINE_BINDING.dnis, phones[n] ?? ""];
+        }
+        return {
+          ...c,
+          api,
+          pbx,
+          /** Holds up what the API answers about the one with this number. */
+          holdAnswer: (phone: string) => {
+            const goOn = deferred<void>();
+            held.set(phone, goOn.promise);
+            return goOn.resolve;
+          },
+          /** PBX tells the `StasisStart` of one who no longer has the id. */
+          enterLate: async (n: number, isTimed: boolean) => {
+            const { inbound, held: channel } = c.callers[n]!;
+            const before = api.asked.length;
+            await c.f.fireAri({
+              ...inbound,
+              channel: timedOrNot(channel, isTimed),
+            });
+            await pause();
+            // The API can take longer, if it is asked at all.
+            const [one] = api.asked.slice(before);
+            if (one) await until(c.f, () => one.sessionId !== undefined);
+          },
+          /** PBX is asked who has the id, and does not answer yet. */
+          askedOnStart: async (n: number, then = asHeld) => {
+            const gate = deferred<void>();
+            const asked = pbx.script.reads + 1;
+            pbx.script.next.push(once(gate.promise, then));
+            await c.start(n);
+            await until(c.f, () => pbx.script.reads === asked);
+            return gate.resolve;
+          },
+          /** Connects the only one who is served. */
+          connect: async () => {
+            await until(c.f, () => c.f.getCreateSeq() === 1);
+            const { sessionId } = api.asked.at(-1)!;
+            await connect(c.f, pbx, 1, sessionId!);
+            await pause();
+            return {
+              asked: api.asked.map(({ phone }) => phone),
+              kept: await api.phoneOf(sessionId!),
+              answers: answersOf(c.f),
+              media: c.f.getCreateSeq(),
+              active: c.f.gateway.controller.activeCarrierCalls,
+            };
+          },
+        };
+      };
+      const isServedOnce = { answers: 1, media: 1, active: 1 };
+
+      it.each(
+        (["is denied meanwhile", "had no DNIS"] as const).flatMap((before) =>
+          (["nobody", "that one", "both before him"] as const).flatMap((ends) =>
+            eitherTime.map((isHidden) => ({ before, ends, isHidden })),
+          ),
+        ),
+      )(
+        "is that of the caller whom it serves although PBX tells the StasisStart of one who had the id before both while it is asked (the one before him $before; it tells the StasisEnd of $ends; he hides his number: $isHidden)",
+        async ({ before, ends, isHidden }) => {
+          const run = async (paired: boolean, isAnsweredFirst: boolean) => {
+            const own = isHidden ? null : numbers.own;
+            const isDenied = before === "is denied meanwhile";
+            const c = inTurn(paired, [numbers.earlier, numbers.another, own]);
+            const { f, pbx, api } = c;
+            const [earlier, prior, he] = [
+              c.callers[0]!,
+              c.callers[1]!,
+              c.callers[2]!,
+            ];
+            try {
+              let answer: () => void;
+              if (isDenied) {
+                prior.inbound.args[0] = "0288009999";
+                const deny = c.holdAnswer(numbers.another);
+                await c.start(1);
+                await until(f, () => api.asked.length === 1);
+                answer = await c.askedOnStart(2);
+                deny();
+                await until(f, () => pbx.script.reads === 2);
+              } else {
+                // His end can be that of the next one, of whom PBX is asked.
+                prior.held.name = he.held.name;
+                prior.inbound.channel = timedOrNot(prior.held, false);
+                prior.endedAt = he.held.creationtime = he.inbound.timestamp;
+                await c.start(1, true);
+                await until(f, () => !pbx.held.has("chan-1"));
+                await c.tell(1);
+                answer = await c.askedOnStart(2);
+              }
+              expect(f.gateway.controller.activeCarrierCalls).toBe(0);
+              const goOn = c.holdAnswer(numbers.earlier);
+              await c.enterLate(0, true);
+              if (ends !== "nobody") await f.fireAri(endOf(earlier.inbound));
+              if (ends === "both before him") await c.tell(1);
+              if (isAnsweredFirst) goOn();
+              await pause();
+              answer();
+              await until(f, () => f.getCreateSeq() === 1);
+              goOn();
+              expect({
+                paired,
+                isAnsweredFirst,
+                ...(await c.connect()),
+                isHis: pbx.held.get("chan-1") === he.held,
+              }).toEqual({
+                paired,
+                isAnsweredFirst,
+                ...isServedOnce,
+                asked: [...(isDenied ? [numbers.another] : []), own],
+                kept: own,
+                isHis: true,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (
+          [
+            "has no DNIS",
+            "has no DNIS and is not hung up yet",
+            "is denied",
+            "has left",
+            "has left and is still cleaned up after",
+          ] as const
+        ).map((later) => ({ later })),
+      )(
+        "is not that of one whose StasisStart PBX tells after that of a later one who $later",
+        async ({ later: how }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const hangup = deferred<void>();
+            const isLeft = how.startsWith("has left");
+            const c = inTurn(
+              paired,
+              [numbers.earlier, numbers.another, numbers.own],
+              {
+                beforeRemoveChannel: () =>
+                  how.endsWith("cleaned up after") ? hangup.promise : undefined,
+                handleDeleteChannel: async (id) => {
+                  if (how.endsWith("not hung up yet")) await hangup.promise;
+                  c.pbx.held.delete(id);
+                  return new Response(null, { status: 204 });
+                },
+              },
+            );
+            const { f, pbx, api } = c;
+            const [, prior, he] = c.callers;
+            try {
+              if (how === "is denied") prior!.inbound.args[0] = "0288009999";
+              await c.start(1, how.startsWith("has no DNIS"));
+              if (isLeft) {
+                await until(f, () => f.getCreateSeq() === 1);
+                await connect(f, pbx, 1, api.asked[0]!.sessionId!);
+                pbx.held.delete("chan-1");
+                await c.tell(1);
+              } else if (how === "is denied")
+                await until(f, () => !pbx.held.has("chan-1"));
+              await c.enterLate(0, isTimed);
+              const asked = api.asked.map(({ phone }) => phone);
+              hangup.resolve();
+              await pause();
+              // The API keeps the number of the later one if it admitted him.
+              if (!isLeft) {
+                await c.start(2);
+                expect({
+                  paired,
+                  isTimed,
+                  ...(await c.connect()),
+                  isHis: pbx.held.get("chan-1") === he!.held,
+                }).toEqual({
+                  paired,
+                  isTimed,
+                  ...isServedOnce,
+                  asked: [...asked, numbers.own],
+                  kept: numbers.own,
+                  isHis: true,
+                });
+              }
+              expect(asked).toEqual(
+                how.startsWith("has no DNIS") ? [] : [numbers.another],
+              );
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it("is not that of one whose StasisStart PBX tells after it named the next one when it was asked about the one before", async () => {
+        const run = async (paired: boolean, isTimed: boolean) => {
+          const c = inTurn(paired, [
+            numbers.another,
+            numbers.earlier,
+            numbers.own,
+          ]);
+          const { f, pbx, api } = c;
+          const [first, , he] = c.callers;
+          try {
+            first!.inbound.args[0] = "0288009999";
+            const deny = c.holdAnswer(numbers.another);
+            await c.start(0);
+            pbx.held.set("chan-1", he!.held);
+            deny();
+            await until(f, () => pbx.script.reads === 1);
+            await pause();
+            await c.enterLate(1, isTimed);
+            expect(api.asked).toHaveLength(1);
+            await c.start(2);
+            expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+              paired,
+              isTimed,
+              ...isServedOnce,
+              asked: [numbers.another, numbers.own],
+              kept: numbers.own,
+            });
+          } finally {
+            f.cleanup();
+          }
+        };
+        await eachWay(run);
+      });
+
+      it("is not that of one whom PBX still has when it is asked if it names the next one before he is admitted, however closely that follows", async () => {
+        const run = async (paired: boolean, between: number) => {
+          const c = inTurn(paired, [null, numbers.earlier, numbers.own]);
+          const { f, pbx } = c;
+          const [first, second, he] = c.callers;
+          try {
+            // Its end can be that of the next one, of whom PBX is asked.
+            first!.held.name = second!.held.name;
+            first!.inbound.channel = timedOrNot(first!.held, false);
+            first!.endedAt = second!.held.creationtime =
+              second!.inbound.timestamp;
+            await c.start(0, true);
+            await until(f, () => !pbx.held.has("chan-1"));
+            await c.tell(0);
+            const answer = await c.askedOnStart(1);
+            answer();
+            for (let n = 0; n < between; n++) await Promise.resolve();
+            // Nothing told of the next one before.
+            const isAdmitted = c.getAdmissions() > 0;
+            f.ariSockets.at(-1)!.fire("message", {
+              data: JSON.stringify({
+                type: "ChannelVarset",
+                application: "drts-voice",
+                channel: he!.held,
+                variable: "fixture",
+                value: "1",
+                asterisk_id: "node-1",
+                timestamp: he!.held.creationtime,
+              }),
+            });
+            pbx.held.set("chan-1", he!.held);
+            await pause();
+            await c.start(2);
+            const { asked } = await c.connect();
+            expect({ paired, between, asked }).toEqual({
+              paired,
+              between,
+              asked: [...(isAdmitted ? [numbers.earlier] : []), numbers.own],
+            });
+            return isAdmitted;
+          } finally {
+            f.cleanup();
+          }
+        };
+        for (const paired of eitherTime)
+          expect(
+            new Set(
+              await Promise.all(closeGaps.map((gap) => run(paired, gap))),
+            ),
+          ).toContain(false);
+      });
+
+      it.each(
+        eitherTime.flatMap((isRefused) =>
+          eitherTime.map((isTimed) => ({ isRefused, isTimed })),
+        ),
+      )(
+        "is not that of one whose StasisStart PBX tells late while it cannot tell who has the id, and nobody is hung up for him (he has no DNIS: $isRefused, creation time: $isTimed)",
+        async ({ isRefused, isTimed }) => {
+          const run = async (paired: boolean, isLaterTimed: boolean) => {
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+            const { f, pbx, api } = c;
+            const [late, later, he] = c.callers;
+            try {
+              later!.inbound.channel = timedOrNot(later!.held, isLaterTimed);
+              await c.start(1, true);
+              await until(f, () => !pbx.held.has("chan-1"));
+              pbx.held.set("chan-1", he!.held);
+              pbx.script.rest = isBusy;
+              if (isRefused) late!.inbound.args = ["", ""];
+              await c.enterLate(0, isTimed);
+              expect({
+                asked: api.asked,
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({ asked: [], hangups: 1 });
+              pbx.script.rest = asHeld;
+              await c.start(2);
+              expect({ paired, isLaterTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isLaterTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        eitherTime.flatMap((isUnreadable) =>
+          eitherTime.map((isTimed) => ({ isUnreadable, isTimed })),
+        ),
+      )(
+        "is not asked for one who waits for the cleanup of the one before him when the next one enters (PBX cannot tell who has the id: $isUnreadable, creation time of the one who waits: $isTimed)",
+        async ({ isUnreadable, isTimed }) => {
+          const run = async (paired: boolean, isNextTimed: boolean) => {
+            const cleanup = deferred<void>();
+            const c = inTurn(
+              paired,
+              [numbers.another, numbers.earlier, numbers.own],
+              {
+                beforeRemoveChannel: (_bridgeId, id) =>
+                  id === "chan-1" ? cleanup.promise : undefined,
+              },
+            );
+            const { f, pbx, api } = c;
+            const [, second, he] = c.callers;
+            second!.inbound.channel = timedOrNot(second!.held, isTimed);
+            he!.inbound.channel = timedOrNot(he!.held, isNextTimed);
+            try {
+              await c.start(0);
+              await until(f, () => f.getCreateSeq() === 1);
+              await connect(f, pbx, 1, api.asked[0]!.sessionId!);
+              pbx.held.delete("chan-1");
+              await c.tell(0, "ChannelDestroyed");
+              await c.start(1);
+              await pause();
+              const answer = await c.askedOnStart(
+                2,
+                isUnreadable ? isBusy : asHeld,
+              );
+              cleanup.resolve();
+              await pause();
+              const asked = api.asked.length;
+              answer();
+              await until(f, () => f.getCreateSeq() === 2);
+              await connect(f, pbx, 2, api.asked.at(-1)!.sessionId!);
+              await pause();
+              expect({
+                paired,
+                isNextTimed,
+                asked,
+                phones: api.asked.map(({ phone }) => phone),
+                answers: answersOf(f),
+                active: f.gateway.controller.activeCarrierCalls,
+                hangups: deletesOf(f, "chan-1"),
+                isHis: pbx.held.get("chan-1") === he!.held,
+              }).toEqual({
+                paired,
+                isNextTimed,
+                asked: 1,
+                phones: [numbers.another, numbers.own],
+                answers: 2,
+                active: 1,
+                hangups: 0,
+                isHis: true,
+              });
+            } finally {
+              cleanup.resolve();
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+    });
 });
