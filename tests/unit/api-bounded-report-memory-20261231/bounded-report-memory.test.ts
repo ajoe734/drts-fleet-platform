@@ -1147,7 +1147,7 @@ describe("API image start command", () => {
     // Docker runs the last CMD of the last stage; an ENTRYPOINT would wrap it.
     const lastStage = dockerfile.split(/^FROM /m).at(-1)!;
     expect(lastStage).toMatch(/ AS runtime\n/);
-    expect(lastStage.match(/^\s*(CMD|ENTRYPOINT)\b.*$/gim)).toEqual([
+    expect(lastStage.match(/^[ \t]*(CMD|ENTRYPOINT)\b.*$/gim)).toEqual([
       'CMD ["node", "--max-old-space-size=256", "dist/main.js"]',
     ]);
     expect(dockerfile).not.toContain("NODE_OPTIONS");
