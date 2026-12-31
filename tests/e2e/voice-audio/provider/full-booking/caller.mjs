@@ -553,79 +553,23 @@ export function createOtpSynthesizer(python = interpreter) {
   };
 }
 
-// Synthesize optional alternate verified takes of phrases.confirm so a reask
-// never replays the exact same homophone take three times in a row. Does not
-// alter summary.caller (keeping collect.py's 17 required checks intact).
-export async function synthesizeConfirmAlternates(cut, { say, hear }) {
-  const specs = [
-    ["confirm_reask_1", callerVoices.A, 0.85],
-    ["confirm_reask_2", callerVoices.A, 0.92],
-  ];
-  const alternates = new Map();
-  const text = phrases.confirm;
-  for (const [key, speaker, speed] of specs) {
-    for (let take = 0; take < maxTakes; take++) {
-      const bytes = Buffer.from(
-        await say({ text, speaker, speed, edges: true }),
-        "base64",
-      );
-      if (
-        bytes.length < 320 ||
-        bytes.length > 160000 ||
-        computeUlawRms(bytes) < 0.01
-      )
-        continue;
-      const frames = packetizeUlaw20ms(bytes);
-      const sent = await cut(frames, text);
-      if (
-        !sent ||
-        !(sent.length > 0 && sent.length < MAX_CONFIRMATION_PCM16_BYTES)
-      )
-        continue;
-      const pcm = Buffer.from(sent).toString("base64");
-      const heard = await hear({ pcm, rate: 16000 });
-      if (intelligible("confirm", heard)) {
-        alternates.set(key, {
-          frames,
-          sentSha256: sha256Hex(sent),
-          wireSha256: sha256Hex(Buffer.concat(frames)),
-        });
-        break;
-      }
-    }
-  }
-  return alternates;
-}
-
 export async function corpus(
   summary,
   plan,
   cut,
   python = interpreter,
   signal = null,
-  { alternateConfirms = false, fixedClipsDir = DEFAULT_FIXED_CLIPS_DIR } = {},
+  { fixedClipsDir = DEFAULT_FIXED_CLIPS_DIR } = {},
 ) {
   const caller = callerProcess(python, signal);
   const clarity = lineProcess(python, "clarity.py", [], 120_000, signal);
   try {
-    const clips = await checkClips(summary, plan, {
+    return await checkClips(summary, plan, {
       say: caller.ask,
       hear: clarity.ask,
       cut,
       fixedClipsDir,
     });
-    if (alternateConfirms && clips.A) {
-      try {
-        const alternates = await synthesizeConfirmAlternates(cut, {
-          say: caller.ask,
-          hear: clarity.ask,
-        });
-        for (const [key, value] of alternates) clips.A.set(key, value);
-      } catch {
-        // Optional alternates fall back cleanly to the primary confirm clip.
-      }
-    }
-    return clips;
   } finally {
     caller.stop();
     clarity.stop();

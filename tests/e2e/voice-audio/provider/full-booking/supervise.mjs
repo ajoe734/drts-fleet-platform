@@ -264,6 +264,7 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
     out.usage_upper_micros = rawCall.usage_upper_micros;
   if (rawCall.budget_stop === true) out.budget_stop = true;
   if (rawCall.unauthorized_mutation === true) out.unauthorized_mutation = true;
+  if (rawCall.preview_violation === true) out.preview_violation = true;
   if (rawCall.dispatch_state_changed === true)
     out.dispatch_state_changed = true;
   if (
@@ -396,6 +397,8 @@ function mergeCallSnapshot(prev, next) {
     next.unauthorized_mutation === true
   )
     merged.unauthorized_mutation = true;
+  if (prev.preview_violation === true || next.preview_violation === true)
+    merged.preview_violation = true;
   if (
     prev.dispatch_state_changed === true ||
     next.dispatch_state_changed === true
@@ -443,6 +446,7 @@ export function createReceiptWriter({
   let caller = null;
   const calls = [];
   let unauthorizedMutationObserved = false;
+  let previewViolationObserved = false;
   let dispatchStateChangedObserved = false;
 
   const isTerminal = () => terminal;
@@ -491,6 +495,7 @@ export function createReceiptWriter({
       if (cleanCaller) caller = cleanCaller;
     }
     if (msg.unauthorized_mutation === true) unauthorizedMutationObserved = true;
+    if (msg.preview_violation === true) previewViolationObserved = true;
     if (msg.dispatch_state_changed === true)
       dispatchStateChangedObserved = true;
     if (
@@ -504,6 +509,7 @@ export function createReceiptWriter({
         calls[msg.call_index] = merged;
         if (merged.unauthorized_mutation === true)
           unauthorizedMutationObserved = true;
+        if (merged.preview_violation === true) previewViolationObserved = true;
         if (merged.dispatch_state_changed === true)
           dispatchStateChangedObserved = true;
       }
@@ -541,6 +547,7 @@ export function createReceiptWriter({
       calls_complete: false,
       mutation_status: mutationStatus,
       unauthorized_mutation_observed: unauthorizedMutationObserved,
+      ...(previewViolationObserved ? { preview_violation_observed: true } : {}),
       ...(dispatchStateChangedObserved
         ? { dispatch_state_changed_observed: true }
         : {}),
@@ -641,6 +648,7 @@ export function createReceiptWriter({
           (call, index) =>
             call?.scenario !== cases[index] ||
             call.passed !== true ||
+            call.preview_violation === true ||
             call.recovered === true ||
             call.first_readback_correct === false ||
             (Array.isArray(call.diagnostics?.unclosed) &&

@@ -788,11 +788,21 @@ export async function exercise({
         onProgress?.();
         throw Error("unauthorized_mutation");
       }
+      const dispatchBaselineDrift =
+        !!lifecycle.dispatchResources &&
+        (baseline.dispatchLinked !== true ||
+          baseline.jobId !== lifecycle.dispatchResources.jobId ||
+          baseline.jobStatus !== "assigned" ||
+          baseline.assignmentId !== lifecycle.dispatchResources.assignmentId ||
+          baseline.activeAssignmentStatus !== "accepted" ||
+          baseline.taskId !== lifecycle.dispatchResources.taskId ||
+          baseline.activeTaskStatus !== "accepted");
       if (
         (lifecycle.orderVersion != null &&
           baseline.orderVersion !== lifecycle.orderVersion) ||
         (lifecycle.orderStatus != null &&
-          baseline.orderStatus !== lifecycle.orderStatus)
+          baseline.orderStatus !== lifecycle.orderStatus) ||
+        dispatchBaselineDrift
       ) {
         report.dispatch_state_changed = true;
         report.stall_code = "dispatch_state_changed";
@@ -803,6 +813,9 @@ export async function exercise({
         ...lifecycle,
         orderVersion: baseline.orderVersion,
         orderStatus: baseline.orderStatus,
+        dispatchResources: lifecycle.dispatchResources ?? null,
+        dispatchExpectation:
+          lifecycle.dispatchExpectation ?? scheduledDispatchExpectation,
         pickupAt: baseline.pickupAt,
         passengerHash: baseline.passengerHash,
         holdId: baseline.holdId,
@@ -987,6 +1000,13 @@ export async function exercise({
         },
       );
       if (
+        !lifecycleDelta?.dispatchResources ||
+        acceptedBaseline.dispatchLinked !== true ||
+        acceptedBaseline.jobId !== lifecycleDelta.dispatchResources.jobId ||
+        acceptedBaseline.jobStatus !== "assigned" ||
+        acceptedBaseline.assignmentId !==
+          lifecycleDelta.dispatchResources.assignmentId ||
+        acceptedBaseline.taskId !== lifecycleDelta.dispatchResources.taskId ||
         acceptedBaseline.orderStatus !== "driver_accepted" ||
         acceptedBaseline.orderVersion !== lifecycleDelta.orderVersion + 1 ||
         acceptedBaseline.activeAssignmentStatus !== "accepted" ||

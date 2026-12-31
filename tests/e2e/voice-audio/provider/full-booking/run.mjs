@@ -218,6 +218,7 @@ async function main() {
             call_index: callIndex,
             call: report,
             unauthorized_mutation: report.unauthorized_mutation === true,
+            preview_violation: report.preview_violation === true,
             dispatch_state_changed: report.dispatch_state_changed === true,
           });
         };
@@ -327,7 +328,8 @@ async function main() {
       (call) =>
         call.passed &&
         call.recovered !== true &&
-        call.unauthorized_mutation !== true,
+        call.unauthorized_mutation !== true &&
+        call.preview_violation !== true,
     );
   setStage("finished");
 }
@@ -341,7 +343,6 @@ async function clearSpeech(plan) {
     (frames, said) => cutAnswer(frames, said, wav),
     undefined,
     runAbort.signal,
-    { alternateConfirms: runMode === "full_booking" },
   );
   return { clips, wav };
 }

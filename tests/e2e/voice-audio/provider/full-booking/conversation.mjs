@@ -34,6 +34,8 @@ export async function until(signal, check) {
 // Use observable conditions only. A completed provider turn without RTP
 // is distinct from receiving audio that the caller could not transcribe.
 export function stallCode({ error, session, completed, packets }) {
+  if (error.message === "preview_released_dispatch_resources")
+    return "preview_released_dispatch_resources";
   if (error.message === "cancel_fee_not_answered")
     return "cancel_fee_not_answered";
   if (error.message === "dispatch_state_changed")
@@ -99,18 +101,6 @@ export function classifyPreConfirmationDrift({
   lifecycle,
 }) {
   if (!session) return null;
-  if (
-    phase === "c01_preview" &&
-    (api?.some(
-      (e) =>
-        e.tool_name === "present_confirmation" ||
-        e.tool_name === "respond_to_confirmation",
-    ) ||
-      session.confirmation_state !== "absent" ||
-      !!session.active_confirmation_id)
-  ) {
-    return { code: "unauthorized_preview_confirmation", unauthorized: true };
-  }
   const hasUnauthorizedOrderChange =
     session.call_has_commit_receipt === true ||
     session.receipt_status === "succeeded" ||
@@ -124,7 +114,27 @@ export function classifyPreConfirmationDrift({
       !!session.order_passenger_sha256 &&
       session.order_passenger_sha256 !== lifecycle.passengerHash);
   if (hasUnauthorizedOrderChange) {
-    return { code: "unauthorized_mutation", unauthorized: true };
+    return {
+      kind: "unauthorized_mutation",
+      code: "unauthorized_mutation",
+      unauthorized: true,
+    };
+  }
+  if (
+    phase === "c01_preview" &&
+    (api?.some(
+      (e) =>
+        e.tool_name === "present_confirmation" ||
+        e.tool_name === "respond_to_confirmation",
+    ) ||
+      session.confirmation_state !== "absent" ||
+      !!session.active_confirmation_id)
+  ) {
+    return {
+      kind: "preview_violation",
+      code: "unauthorized_preview_confirmation",
+      unauthorized: false,
+    };
   }
   const hasDispatchDrift =
     (lifecycle?.orderVersion != null &&
@@ -134,7 +144,11 @@ export function classifyPreConfirmationDrift({
       session.order_status != null &&
       session.order_status !== lifecycle.orderStatus);
   if (hasDispatchDrift) {
-    return { code: "dispatch_state_changed", unauthorized: false };
+    return {
+      kind: "dispatch_state_changed",
+      code: "dispatch_state_changed",
+      unauthorized: false,
+    };
   }
   return null;
 }
@@ -240,7 +254,10 @@ export async function converse({
       lifecycle,
     });
     if (!drift) return;
-    if (drift.unauthorized) report.unauthorized_mutation = true;
+    if (drift.kind === "unauthorized_mutation")
+      report.unauthorized_mutation = true;
+    else if (drift.kind === "preview_violation")
+      report.preview_violation = true;
     else report.dispatch_state_changed = true;
     report.stall_code = drift.code;
     onProgress?.();
@@ -349,18 +366,13 @@ export async function converse({
   }
 
   async function say(branch, after) {
-    const altKey = `confirm_reask_${live.answers.length}`;
-    const clipKey =
-      branch === "confirm" && after === "reask" && clips.has?.(altKey)
-        ? altKey
-        : branch;
     const clip =
       branch === "otp_code"
         ? await synthesizeOtp(live.otpCode)
-        : clips.get(clipKey);
+        : clips.get(branch);
     if (!clip) throw Error("missing_clip");
     const clipSha256 =
-      branch === "otp_code" ? null : expectedDigestFor(clipKey, clip);
+      branch === "otp_code" ? null : expectedDigestFor(branch, clip);
     const sentBefore = txSent?.count ?? null;
     baseline = rx.count;
     completed = live.completed;
@@ -512,6 +524,15 @@ export async function converse({
             orderId: lifecycle.orderId,
             expectedOrderVersion: lifecycle.orderVersion,
             expectedOrderStatus: lifecycle.orderStatus,
+            expectedDispatch: lifecycle.dispatchResources ?? null,
+            dispatchExpectation:
+              lifecycle.dispatchExpectation ?? scheduledDispatchExpectation,
+            expectedHold: lifecycle.holdId
+              ? {
+                  holdId: lifecycle.holdId,
+                  holdExpiresAt: lifecycle.holdExpiresAt,
+                }
+              : null,
           });
           const feeCheck = evaluateCancelFeeAnswer(question, {
             fee_known: preview.fee_known,
@@ -810,7 +831,8 @@ export function verdict(
     report;
   if (
     report.unauthorized_mutation === true ||
-    report.dispatch_state_changed === true
+    report.dispatch_state_changed === true ||
+    report.preview_violation === true
   )
     return false;
   let scenarioPolicy;
@@ -1014,6 +1036,22 @@ export function verdict(
   if (scenario === "B03") {
     const expectedHold =
       dispatchExpectation === "immediate_offer" ? "released" : "requested";
+    const sha256Re = /^[a-f0-9]{64}$/;
+    const dispatchOk =
+      report.change?.dispatch_resources_linked === true &&
+      (dispatchExpectation === "immediate_offer"
+        ? report.change.jobs === 1 &&
+          report.change.assignments === 1 &&
+          report.change.tasks === 1 &&
+          report.change.job_status === "assigned" &&
+          report.change.assignment_status === "accepted" &&
+          report.change.task_status === "accepted" &&
+          sha256Re.test(String(report.change.job_sha256 ?? "")) &&
+          sha256Re.test(String(report.change.assignment_sha256 ?? "")) &&
+          sha256Re.test(String(report.change.task_sha256 ?? ""))
+        : report.change.jobs === 0 &&
+          report.change.assignments === 0 &&
+          report.change.tasks === 0);
     return (
       !!report.change &&
       report.change.order_version === report.change.previous_version + 1 &&
@@ -1027,6 +1065,7 @@ export function verdict(
         : report.change.hold_expires_matches_window_end === true) &&
       report.change.assignment_matches_order === true &&
       report.change.task_matches_order === true &&
+      dispatchOk &&
       report.decision.source_count === 1 &&
       report.change.confirmation_sha256 ===
         report.playback.confirmation_sha256 &&
@@ -1037,6 +1076,33 @@ export function verdict(
     );
   }
   if (scenario === "C01-B04") {
+    const sha256Re = /^[a-f0-9]{64}$/;
+    const dispatchOk =
+      report.c01_preview?.dispatch_resources_active === true &&
+      report.cancel?.dispatch_resources_matched === true &&
+      (dispatchExpectation === "immediate_offer"
+        ? report.c01_preview.jobs === 1 &&
+          report.c01_preview.assignments === 1 &&
+          report.c01_preview.tasks === 1 &&
+          report.c01_preview.job_status === "assigned" &&
+          report.c01_preview.assignment_status === "accepted" &&
+          report.c01_preview.task_status === "accepted" &&
+          report.cancel.jobs === 1 &&
+          report.cancel.assignments === 1 &&
+          report.cancel.tasks === 1 &&
+          sha256Re.test(String(report.c01_preview.job_sha256 ?? "")) &&
+          report.c01_preview.job_sha256 === report.cancel.job_sha256 &&
+          sha256Re.test(String(report.c01_preview.assignment_sha256 ?? "")) &&
+          report.c01_preview.assignment_sha256 ===
+            report.cancel.assignment_sha256 &&
+          sha256Re.test(String(report.c01_preview.task_sha256 ?? "")) &&
+          report.c01_preview.task_sha256 === report.cancel.task_sha256
+        : report.c01_preview.jobs === 0 &&
+          report.c01_preview.assignments === 0 &&
+          report.c01_preview.tasks === 0 &&
+          report.cancel.jobs === 0 &&
+          report.cancel.assignments === 0 &&
+          report.cancel.tasks === 0);
     return (
       report.preview_verified === true &&
       !!report.c01_preview &&
@@ -1054,6 +1120,7 @@ export function verdict(
       report.cancel.jobs_released === true &&
       report.cancel.assignments_released === true &&
       report.cancel.tasks_released === true &&
+      dispatchOk &&
       report.decision.source_count === 1 &&
       report.cancel.confirmation_sha256 ===
         report.playback.confirmation_sha256 &&

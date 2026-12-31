@@ -141,12 +141,12 @@ import composition from "../../../../../apps/voice-media-worker/src/server/provi
 import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
 import wire from "../../../../../apps/api/src/common/snake-case.interceptor.ts";
 import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
+import * as callerModule from "./caller.mjs";
 import {
   DEFAULT_FIXED_CLIPS_DIR,
   checkClips,
   intelligible,
   loadFixedClips,
-  synthesizeConfirmAlternates,
   spokenReviewPhone,
   startListening,
   synthesizeOtpClip,
@@ -2910,37 +2910,220 @@ test("caller synthesis or recognition errors stop before any corpus is returned"
   }
 });
 
-test("synthesizeConfirmAlternates collects verified reask takes with speaker A only (0.85 and 0.92)", async () => {
-  const calls = [];
-  const sample = Buffer.alloc(640, 0x10).toString("base64");
-  const alternates = await synthesizeConfirmAlternates(
-    async (frames) => Buffer.concat(frames),
+test("caller corpus does not synthesize confirm alternates and B02 reask sends verified fixed confirm bytes", async () => {
+  assert.equal("synthesizeConfirmAlternates" in callerModule, false);
+  const fixedDir = DEFAULT_FIXED_CLIPS_DIR;
+  const manifest = JSON.parse(
+    readFileSync(join(fixedDir, "manifest.json"), "utf8"),
+  );
+  const confirmRaw = readFileSync(join(fixedDir, manifest.clips.confirm.file));
+  const confirmFrames = packetizeUlaw20ms(confirmRaw);
+  const expectedConfirmWire = Buffer.concat(confirmFrames);
+  const expectedConfirmSha = createHash("sha256")
+    .update(expectedConfirmWire)
+    .digest("hex");
+
+  // checkClips produces only "confirm" for A (no confirm_reask_1/confirm_reask_2)
+  // and never invokes live synthesis for fixed decisive clips.
+  const checkSummary = {};
+  const checked = await checkClips(
+    checkSummary,
+    { A: ["confirm"] },
     {
-      say: async ({ text, speaker, speed, edges }) => {
-        calls.push({ text, speaker, speed, edges });
-        return sample;
+      say: async () => {
+        throw Error("must_not_synthesize_fixed_confirm");
       },
-      hear: async () => ["好，照這樣", "好，照這樣"],
+      cut: async (frames) => Buffer.concat(frames),
+      hear: async () => [phrases.confirm, phrases.confirm],
+      fixedClipsDir: fixedDir,
     },
   );
-  assert.deepEqual(
-    calls.map(({ speaker, speed, edges }) => ({ speaker, speed, edges })),
-    [
-      { speaker: callerVoices.A, speed: 0.85, edges: true },
-      { speaker: callerVoices.A, speed: 0.92, edges: true },
-    ],
+  assert.deepEqual([...checked.A.keys()], ["confirm"]);
+  assert.equal(checked.A.get("confirm").wireSha256, expectedConfirmSha);
+
+  // Even if an unexpected confirm_reask_1 key is injected into clips,
+  // B02 reask MUST ignore it and send the verified "confirm" clip bytes.
+  const runB02Reask = async (tamperReaskWire = false) => {
+    const loud = Buffer.alloc(160, 0x10);
+    const quiet = Buffer.alloc(160, 0xff);
+    const frames = [];
+    const txChunks = [];
+    const txSent = {
+      get count() {
+        return txChunks.length;
+      },
+      since: (idx) => Buffer.concat(txChunks.slice(idx)),
+    };
+    const rx = {
+      get count() {
+        return frames.length;
+      },
+      since: (idx) => Buffer.concat(frames.slice(idx)),
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const push = queue.push.bind(queue);
+    const clips = new Map([
+      ["b02_request", [quiet, loud]],
+      ["confirm", confirmFrames],
+      ["confirm_reask_1", [Buffer.alloc(160, 0x55)]],
+    ]);
+    const clipDigests = new Map([
+      [
+        "b02_request",
+        createHash("sha256")
+          .update(Buffer.concat([quiet, loud]))
+          .digest("hex"),
+      ],
+      ["confirm", expectedConfirmSha],
+    ]);
+    const live = {
+      ready: true,
+      completed: 0,
+      channel: "channel",
+      connection: "connection",
+      mediaSession: "session",
+      readback: Buffer.concat([loud, loud]),
+    };
+    const report = { scenario: "B02", api: [], turns: [], diagnostics: {} };
+    let markers = 0;
+    let ids = 0;
+    const base = {
+      ...pending.session,
+      voice_session_id: "session",
+      confirmation_state: "absent",
+      active_confirmation_id: null,
+      session_version: 1,
+      handoff_queued: false,
+      proposal_ref: "proposal",
+      proposal_current: true,
+      order_id: null,
+      timing: "scheduled",
+      route_matches: true,
+      effect: "create_booking",
+    };
+    const slots = new Map();
+    const follow = followPrompts(live);
+    let sentCount = 0;
+    let confirmAnswers = 0;
+    const summary = (id, sequence) => {
+      frames.push(loud, loud);
+      markers++;
+      base.active_confirmation_id = id;
+      base.confirmation_state = "awaiting_answer";
+      slots.set(id, {
+        confirmation_id: id,
+        state: "awaiting_answer",
+        armed_after_playback_seq: String(sequence),
+        playback_generation: 1,
+        readback_playback_id: "playback-" + id,
+      });
+      live.armed = {
+        session: "session",
+        confirmation: id,
+        sequence,
+        generation: 1,
+      };
+    };
+    queue.push = (...packets) => {
+      push(...packets);
+      setImmediate(() => {
+        const chunk = Buffer.concat(packets);
+        if (tamperReaskWire && sentCount === 2) {
+          const bad = Buffer.from(chunk);
+          bad[0] ^= 0xff;
+          txChunks.push(bad);
+        } else {
+          txChunks.push(chunk);
+        }
+        queue.length = 0;
+        sentCount += 1;
+        if (sentCount === 1) {
+          summary("first", 1);
+        } else {
+          confirmAnswers += 1;
+          if (confirmAnswers === 1) {
+            follow({ prompt: { id: ++ids, kind: "reask", ms: ids } });
+            follow({ question: ids });
+            frames.push(loud);
+            follow({ question: ids, complete: true });
+          } else {
+            const slot = slots.get(base.active_confirmation_id);
+            live.decision = {
+              role: "confirmation",
+              callHash: "hash",
+              sourceUtteranceRefs: ["utterance"],
+            };
+            report.api.push({
+              tool_name: "respond_to_confirmation",
+              session_sha256: db.publicState(base).session_sha256,
+              call_id_sha256: "hash",
+              outcome: "ok",
+            });
+            slot.decision = "confirm";
+            slot.state = "consumed";
+            base.confirmation_state = "consumed";
+            base.active_confirmation_id = null;
+            base.receipt_status = "succeeded";
+            base.work_status = "pending";
+            base.order_id = "order";
+          }
+        }
+      });
+    };
+    await converse({
+      run: {},
+      fixture: {},
+      clips,
+      clipDigests,
+      txSent,
+      bridge: {
+        ariServer: {
+          core: {
+            getMediaAudioSummary: () => ({ buffering_markers_count: markers }),
+          },
+        },
+      },
+      live,
+      report,
+      rx,
+      playback,
+      queue,
+      signal: AbortSignal.timeout(5000),
+      store: {
+        publicState: db.publicState,
+        readSlot: async (_run, _fixture, _channel, presented) => ({
+          ...base,
+          confirmation_id: null,
+          ...slots.get(presented ?? base.active_confirmation_id),
+        }),
+        capturePresentation: async (_run, s, armed) => ({
+          playbackId: s.readback_playback_id,
+          playbackGeneration: armed.generation,
+          playbackSequence: armed.sequence,
+          armedAtInputEpoch: 0,
+          proposal: { proposalRef: s.proposal_ref },
+        }),
+      },
+    });
+    return { report, txChunks };
+  };
+
+  const ok = await runB02Reask(false);
+  const confirmTurns = ok.report.turns.filter((t) => t.branch === "confirm");
+  assert.equal(confirmTurns.length, 2);
+  assert.equal(confirmTurns[0].clip_sha256, expectedConfirmSha);
+  assert.equal(confirmTurns[1].clip_sha256, expectedConfirmSha);
+  assert.equal(
+    createHash("sha256").update(ok.txChunks[1]).digest("hex"),
+    expectedConfirmSha,
   );
-  assert.ok(calls.every(({ speaker }) => speaker === callerVoices.A));
-  assert.equal(alternates.has("confirm_reask_1"), true);
-  assert.equal(alternates.has("confirm_reask_2"), true);
-  const empty = await synthesizeConfirmAlternates(
-    async (frames) => Buffer.concat(frames),
-    {
-      say: async () => sample,
-      hear: async () => ["不清楚", "不清楚"],
-    },
+  assert.equal(
+    createHash("sha256").update(ok.txChunks[2]).digest("hex"),
+    expectedConfirmSha,
   );
-  assert.equal(empty.size, 0);
+
+  await assert.rejects(() => runB02Reask(true), /clip_bytes_mismatch/);
 });
 
 test("stalls distinguish missing responses, ASR, unmapped questions, and handoff", () => {
@@ -7114,8 +7297,62 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     return { report, live, bridge, rx, playback, queue, timer, clips, store };
   };
 
-  // Case 1: C01 preview calls present_confirmation -> immediate unauthorized_mutation stop.
-  const c1 = makeHarness(
+  // Case 1: C01 preview calls present_confirmation (outcome=ok or error) with no order mutation
+  // -> immediate stop marked as preview_violation, NOT unauthorized_mutation.
+  for (const outcome of ["ok", "error"]) {
+    const c1 = makeHarness(
+      "C01-B04",
+      [{ tool_name: "present_confirmation", outcome }],
+      {
+        voice_session_id: "s1",
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 5,
+        order_status: "driver_accepted",
+      },
+    );
+    try {
+      await assert.rejects(
+        converse({
+          run: {},
+          fixture: {},
+          clips: c1.clips,
+          bridge: c1.bridge,
+          live: c1.live,
+          report: c1.report,
+          rx: c1.rx,
+          playback: c1.playback,
+          queue: c1.queue,
+          signal: AbortSignal.timeout(3000),
+          store: c1.store,
+          lifecycle: {
+            orderId: "o1",
+            orderVersion: 5,
+            orderStatus: "driver_accepted",
+          },
+        }),
+        /unauthorized_preview_confirmation/,
+      );
+      assert.equal(c1.report.preview_violation, true, outcome);
+      assert.equal(c1.report.unauthorized_mutation, undefined, outcome);
+      assert.equal(c1.report.dispatch_state_changed, undefined, outcome);
+      assert.equal(
+        c1.report.stall_code,
+        "unauthorized_preview_confirmation",
+        outcome,
+      );
+    } finally {
+      clearInterval(c1.timer);
+    }
+  }
+
+  // Case 1c: C01 preview with present_confirmation AND an actual order mutation
+  // MUST escalate to unauthorized_mutation.
+  const c1c = makeHarness(
     "C01-B04",
     [{ tool_name: "present_confirmation", outcome: "ok" }],
     {
@@ -7124,7 +7361,10 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       dialog_state: "active",
       confirmation_state: "absent",
       active_confirmation_id: null,
-      order_version: 2,
+      receipt_status: null,
+      call_has_commit_receipt: true,
+      order_version: 5,
+      order_status: "driver_accepted",
     },
   );
   try {
@@ -7132,23 +7372,28 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       converse({
         run: {},
         fixture: {},
-        clips: c1.clips,
-        bridge: c1.bridge,
-        live: c1.live,
-        report: c1.report,
-        rx: c1.rx,
-        playback: c1.playback,
-        queue: c1.queue,
+        clips: c1c.clips,
+        bridge: c1c.bridge,
+        live: c1c.live,
+        report: c1c.report,
+        rx: c1c.rx,
+        playback: c1c.playback,
+        queue: c1c.queue,
         signal: AbortSignal.timeout(3000),
-        store: c1.store,
-        lifecycle: { orderId: "o1", orderVersion: 2, orderStatus: "assigned" },
+        store: c1c.store,
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 5,
+          orderStatus: "driver_accepted",
+        },
       }),
-      /unauthorized_preview_confirmation/,
+      /unauthorized_mutation/,
     );
-    assert.equal(c1.report.unauthorized_mutation, true);
-    assert.equal(c1.report.stall_code, "unauthorized_preview_confirmation");
+    assert.equal(c1c.report.unauthorized_mutation, true);
+    assert.equal(c1c.report.preview_violation, undefined);
+    assert.equal(c1c.report.stall_code, "unauthorized_mutation");
   } finally {
-    clearInterval(c1.timer);
+    clearInterval(c1c.timer);
   }
 
   // Case 2: dispatch timeout bumps version/status WITHOUT unauthorized pickup/passenger/cancel change.
@@ -7226,6 +7471,19 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
   );
   assert.deepEqual(
     classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: baseSession,
+      api: [{ tool_name: "present_confirmation", outcome: "error" }],
+      lifecycle: baseLifecycle,
+    }),
+    {
+      kind: "preview_violation",
+      code: "unauthorized_preview_confirmation",
+      unauthorized: false,
+    },
+  );
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
       phase: undefined,
       session: {
         ...baseSession,
@@ -7235,7 +7493,11 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       api: [],
       lifecycle: baseLifecycle,
     }),
-    { code: "dispatch_state_changed", unauthorized: false },
+    {
+      kind: "dispatch_state_changed",
+      code: "dispatch_state_changed",
+      unauthorized: false,
+    },
   );
   for (const mutated of [
     { call_has_commit_receipt: true },
@@ -7251,9 +7513,22 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
         api: [],
         lifecycle: baseLifecycle,
       }),
-      { code: "unauthorized_mutation", unauthorized: true },
+      {
+        kind: "unauthorized_mutation",
+        code: "unauthorized_mutation",
+        unauthorized: true,
+      },
     );
   }
+  assert.equal(
+    stallCode({
+      error: Error("preview_released_dispatch_resources"),
+      session: null,
+      completed: 0,
+      packets: 0,
+    }),
+    "preview_released_dispatch_resources",
+  );
   assert.equal(
     stallCode({
       error: Error("dispatch_state_changed"),
@@ -7501,11 +7776,35 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       hold_expires_matches_window_end: false,
       assignment_matches_order: true,
       task_matches_order: true,
+      dispatch_resources_linked: true,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      job_status: "assigned",
+      assignment_status: "accepted",
+      task_status: "accepted",
+      job_sha256: "1".repeat(64),
+      assignment_sha256: "2".repeat(64),
+      task_sha256: "3".repeat(64),
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
   };
   assert.equal(verdict(b03), true);
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, dispatch_resources_linked: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, job_status: "closed" },
+    }),
+    false,
+  );
   assert.equal(
     verdict({
       ...b03,
@@ -7571,6 +7870,16 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       fee_answer_verified: true,
       fee_matches_order_policy: true,
       fee_answer_sha256: "d".repeat(64),
+      dispatch_resources_active: true,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      job_status: "assigned",
+      assignment_status: "accepted",
+      task_status: "accepted",
+      job_sha256: "1".repeat(64),
+      assignment_sha256: "2".repeat(64),
+      task_sha256: "3".repeat(64),
     },
     cancel: {
       order_status: "cancelled",
@@ -7578,14 +7887,43 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       order_version: 5,
       hold_status: "released",
       fee_matches_order_policy: true,
+      dispatch_resources_matched: true,
       jobs_released: true,
       assignments_released: true,
       tasks_released: true,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      job_sha256: "1".repeat(64),
+      assignment_sha256: "2".repeat(64),
+      task_sha256: "3".repeat(64),
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
   };
   assert.equal(verdict(c01), true);
+  assert.equal(verdict({ ...c01, preview_violation: true }), false);
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: { ...c01.c01_preview, dispatch_resources_active: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      cancel: { ...c01.cancel, jobs: 0, assignments: 0, tasks: 0 },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      cancel: { ...c01.cancel, task_sha256: "f".repeat(64) },
+    }),
+    false,
+  );
   assert.equal(
     verdict({
       ...c01,
@@ -8362,6 +8700,7 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         cancel_receipt_count: 0,
         order_status: "driver_accepted",
         order_version: 4,
+        dispatch_resources_active: true,
         fee_known: previewPolicy.fee_known,
         fee_minor: previewPolicy.fee_minor,
       }),
@@ -8408,8 +8747,24 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "現在取消會收取五十元手續費。",
     "我還無法確認您的取消原因。",
     "目前無法確定取消費，已經幫您取消訂單。",
+    "目前無法確定取消費已經幫您取消訂單。",
+    "目前無法確定取消費已經幫您取消訂單",
+    "目前 无法 确定 取消费 已经 帮 您 取消 订单",
     "目前無法確定取消費，訂單已取消。",
+    "目前無法確定取消費訂單已取消。",
+    "目前無法確定取消費訂單已取消",
+    "目前 无法 确定 取消费 订单 已 取消",
     "目前無法確定取消費用，已為您辦理取消。",
+    "目前無法確定取消費用已為您辦理取消。",
+    "目前無法確定取消費用已為您辦理取消",
+    "目前 无法 确定 取消费用 已 为 您 办理 取消",
+    "您已成功取消預約",
+    "目前無法確定取消費，您已成功取消預約。",
+    "目前無法確定取消費 您已成功取消預約",
+    "目前 无法 确定 取消费 您 已 成功 取消 预约",
+    "目前尚未確定取消費已經幫您取消訂單",
+    "目前無法確定取消費預約已成功取消",
+    "目前無法確定取消費取消已成功",
   ]) {
     const res = await runPreview(rejected, unknownPolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
@@ -8429,6 +8784,12 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
     "目前無法確定取消費，還沒有幫您取消訂單。",
     "目前無法確定取消費，並未取消訂單。",
+    "目前無法確定取消費 還沒有幫您取消訂單",
+    "目前無法確定取消費 並未取消訂單",
+    "目前無法確定取消費 並非已經幫您取消",
+    "目前無法確定取消費 若訂單已取消則依實際帳單為準",
+    "目前無法確定取消費 如果確認後就會幫您取消了",
+    "目前無法確定取消費 同意後才會幫您取消",
     "已為您查詢取消費用條件，目前無法確定金額。",
   ]) {
     const answered = await runPreview(validUnknown, unknownPolicy);
@@ -10753,6 +11114,52 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   };
   const previousOrder = db.extractOrderImmutableSnapshot(baseOrderRec);
   const runChangeRead = (proposalPayload, orderRec, opts = {}) => {
+    const jobRow = {
+      dispatch_job_id: opts.jobId ?? "j1",
+      status: opts.jobStatus ?? "assigned",
+    };
+    const assignmentRecord = {
+      createdAt: releasedAt,
+      serviceProductCode:
+        opts.assignmentProductCode ?? orderRec.serviceProductCode,
+      bookingQualification: opts.assignmentQualification ?? {
+        ...orderRec.bookingQualification,
+        requestedAt: opts.dispatchPickupAt ?? slot9,
+      },
+      ...(opts.omitAssignmentRequirements
+        ? {}
+        : {
+            bookingRequirements:
+              opts.assignmentRequirements ?? orderRec.bookingRequirements,
+          }),
+    };
+    const assignmentRow = {
+      assignment_id: opts.assignmentId ?? "a1",
+      dispatch_job_id: opts.assignmentJobId ?? "j1",
+      task_id: opts.assignmentTaskId ?? "t1",
+      status: opts.assignmentStatus ?? "accepted",
+      record: assignmentRecord,
+    };
+    const taskRecord = {
+      serviceProductCode: opts.taskProductCode ?? orderRec.serviceProductCode,
+      bookingQualification: opts.taskQualification ?? {
+        ...orderRec.bookingQualification,
+        requestedAt: opts.dispatchPickupAt ?? slot9,
+      },
+      ...(opts.omitTaskRequirements
+        ? {}
+        : {
+            bookingRequirements:
+              opts.taskRequirements ?? orderRec.bookingRequirements,
+          }),
+    };
+    const taskRow = {
+      task_id: opts.taskId ?? "t1",
+      assignment_id: opts.taskAssignmentId ?? "a1",
+      dispatch_job_id: opts.taskJobId ?? "j1",
+      status: opts.taskStatus ?? "accepted",
+      record: taskRecord,
+    };
     const mkTx = () => ({
       query: async (sql) => {
         if (sql.includes("SET TRANSACTION")) return { rows: [] };
@@ -10811,38 +11218,11 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
         if (sql.includes("FROM ops.phase1_owned_orders"))
           return { rows: [{ order_id: "o1", status: "driver_accepted", record: orderRec }] };
         if (sql.includes("FROM ops.phase1_dispatch_jobs"))
-          return { rows: [{ dispatch_job_id: "j1", status: "assigned" }] };
+          return { rows: opts.jobs ?? [jobRow] };
         if (sql.includes("FROM ops.phase1_dispatch_assignments"))
-          return {
-            rows: [
-              {
-                assignment_id: "a1",
-                dispatch_job_id: "j1",
-                task_id: "t1",
-                status: "accepted",
-                record: {
-                  createdAt: releasedAt,
-                  bookingQualification: { requestedAt: opts.dispatchPickupAt ?? slot9 },
-                  bookingRequirements: orderRec.bookingRequirements,
-                },
-              },
-            ],
-          };
+          return { rows: opts.assignments ?? [assignmentRow] };
         if (sql.includes("FROM ops.phase1_driver_tasks"))
-          return {
-            rows: [
-              {
-                task_id: "t1",
-                assignment_id: "a1",
-                dispatch_job_id: "j1",
-                status: "accepted",
-                record: {
-                  bookingQualification: { requestedAt: opts.dispatchPickupAt ?? slot9 },
-                  bookingRequirements: orderRec.bookingRequirements,
-                },
-              },
-            ],
-          };
+          return { rows: opts.tasks ?? [taskRow] };
         return { rows: [] };
       },
     });
@@ -10864,6 +11244,13 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
           holdExpiresAt: releasedAt,
         },
         previousOrder: opts.omitPreviousOrder ? undefined : previousOrder,
+        previousDispatch: opts.omitPreviousDispatch
+          ? null
+          : (opts.previousDispatch ?? {
+              jobId: "j1",
+              assignmentId: "a1",
+              taskId: "t1",
+            }),
         expectedPickupAt: slot9,
         dispatchExpectation: "immediate_offer",
         requireCrossCallGrant: true,
@@ -10949,6 +11336,32 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     runChangeRead(validPayload, baseOrderRec, { dispatchPickupAt: slot10 }),
     /dispatch_qualification_stale/,
   );
+  // Codex PR #5014 Finding 3 counterexamples
+  for (const [label, opts, errRe] of [
+    ["task wrong product", { taskProductCode: "taxi_realtime" }, /dispatch_qualification_stale/],
+    ["assignment wrong product", { assignmentProductCode: "taxi_realtime" }, /dispatch_qualification_stale/],
+    ["task missing bookingRequirements", { omitTaskRequirements: true }, /dispatch_qualification_stale/],
+    ["assignment missing bookingRequirements", { omitAssignmentRequirements: true }, /dispatch_qualification_stale/],
+    ["task stale serviceArea", { taskQualification: { ...baseOrderRec.bookingQualification, serviceArea: { serviceAreaCodes: ["TP"] } } }, /dispatch_qualification_stale/],
+    ["task wrong assignment_id", { taskAssignmentId: "other" }, /dispatch_link/],
+    ["assignment wrong task_id", { assignmentTaskId: "other" }, /dispatch_link/],
+    ["job closed", { jobStatus: "closed" }, /dispatch_link/],
+    ["assignment not accepted", { assignmentStatus: "assigned" }, /dispatch_link/],
+    ["task not accepted", { taskStatus: "pending_acceptance" }, /dispatch_link/],
+    ["swapped job_id", { jobId: "j2" }, /dispatch_link/],
+    ["swapped assignment_id", { assignmentId: "a2" }, /dispatch_link/],
+    ["swapped task_id", { taskId: "t2" }, /dispatch_link/],
+    ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
+  ]) {
+    await assert.rejects(runChangeRead(validPayload, baseOrderRec, opts), errRe, label);
+  }
+  assert.equal(okChange.summary.dispatch_resources_linked, true);
+  assert.equal(okChange.summary.job_status, "assigned");
+  assert.equal(okChange.summary.assignment_status, "accepted");
+  assert.equal(okChange.summary.task_status, "accepted");
+  assert.match(okChange.summary.job_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.assignment_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.task_sha256, /^[a-f0-9]{64}$/);
 });
 
 test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snapshot and readScheduledBooking verifies presentation/qualification/order", async () => {
@@ -11332,6 +11745,7 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
           orderStatus: "assigned",
           proposalRef: "p1",
           taskId: "t1",
+          dispatchResources: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
           pickupAt: slot630,
           passengerHash: "ph",
           holdId: "hold-1",
@@ -11342,10 +11756,16 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
       readChangedBooking: async (_r, _f, arg) => {
         passedChannel = arg.channel;
         passedPresentation = arg.presentation;
+        assert.deepEqual(arg.previousDispatch, {
+          jobId: "j1",
+          assignmentId: "a1",
+          taskId: "t1",
+        });
         return {
           summary: {},
           orderVersion: 5,
           orderStatus: "driver_accepted",
+          dispatchResources: arg.previousDispatch,
           pickupAt: slot630,
           passengerHash: "ph",
           holdId: "hold-1",
@@ -11356,6 +11776,11 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
       readCancelledBooking: async (_r, _f, arg) => {
         passedChannel = arg.channel;
         passedPresentation = arg.presentation;
+        assert.deepEqual(arg.previousDispatch, {
+          jobId: "j1",
+          assignmentId: "a1",
+          taskId: "t1",
+        });
         return { summary: {}, orderVersion: 6, orderStatus: "cancelled" };
       },
     };
@@ -11394,6 +11819,7 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
         b03PickupAt: slot630,
         holdId: "hold-1",
         holdExpiresAt: releasedAt,
+        dispatchResources: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
       },
     });
     assert.equal(readSlotCalled, 0, scenario);
@@ -11486,7 +11912,14 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
   }
 
   // readCancelPreviewSnapshot end-to-end check with mocked tx
-  const runPreviewSnap = (proposal, orderRecord) =>
+  const defaultActiveJobs = [{ dispatch_job_id: "j1", status: "assigned" }];
+  const defaultActiveAsgs = [
+    { assignment_id: "a1", dispatch_job_id: "j1", task_id: "t1", status: "accepted", record: {} },
+  ];
+  const defaultActiveTasks = [
+    { task_id: "t1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: {} },
+  ];
+  const runPreviewSnap = (proposal, orderRecord, opts = {}) =>
     db.readCancelPreviewSnapshot(
       {
         database: {
@@ -11498,18 +11931,38 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                 if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
                 if (sql.includes("FROM voice.command_receipt")) return { rows: [{ count: 0 }] };
                 if (sql.includes("FROM ops.phase1_owned_orders"))
-                  return { rows: [{ order_id: "o1", status: "driver_accepted", record: orderRecord }] };
+                  return { rows: [{ order_id: "o1", status: opts.orderStatus ?? "driver_accepted", record: orderRecord }] };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: opts.jobs ?? defaultActiveJobs };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: opts.assignments ?? defaultActiveAsgs };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: opts.tasks ?? defaultActiveTasks };
                 return { rows: [] };
               },
             }),
         },
       },
       {},
-      { voiceSessionId: "s1", orderId: "o1", expectedOrderVersion: 5, expectedOrderStatus: "driver_accepted" },
+      {
+        voiceSessionId: "s1",
+        orderId: "o1",
+        expectedOrderVersion: 5,
+        expectedOrderStatus: opts.expectedOrderStatus ?? "driver_accepted",
+        dispatchExpectation: opts.dispatchExpectation ?? "immediate_offer",
+        expectedDispatch: opts.omitExpectedDispatch
+          ? null
+          : (opts.expectedDispatch ?? { jobId: "j1", assignmentId: "a1", taskId: "t1" }),
+        expectedHold: opts.expectedHold ?? null,
+      },
     );
   const preview55 = await runPreviewSnap(mkProposal(true, 55, 55, "fixed"), mkOrder(55));
   assert.equal(preview55.fee_minor, 55);
   assert.equal(preview55.amount_basis, "fixed");
+  assert.equal(preview55.dispatch_resources_active, true);
+  assert.equal(preview55.jobs, 1);
+  assert.equal(preview55.assignments, 1);
+  assert.equal(preview55.tasks, 1);
   await assert.rejects(
     runPreviewSnap(mkProposal(true, 0, 0, "fixed"), mkOrder(55)),
     /cancel_fee_inconsistent/,
@@ -11518,14 +11971,39 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
     runPreviewSnap(mkProposal(true, 55, 0, "fixed"), mkOrder(55)),
     /cancel_fee_inconsistent/,
   );
-
-  await assert.rejects(
-    runPreviewSnap(mkProposal(true, 55, 0, "fixed"), mkOrder(55)),
-    /cancel_fee_inconsistent/,
-  );
+  // Codex PR #5014 Finding 4: preview MUST reject prematurely released/missing/swapped resources
+  for (const [label, opts, errRe] of [
+    ["job closed", { jobs: [{ dispatch_job_id: "j1", status: "closed" }] }, /preview_released_dispatch_resources/],
+    ["assignment cancelled", { assignments: [{ ...defaultActiveAsgs[0], status: "cancelled" }] }, /preview_released_dispatch_resources/],
+    ["task cancelled", { tasks: [{ ...defaultActiveTasks[0], status: "cancelled" }] }, /preview_released_dispatch_resources/],
+    ["empty dispatch 0/0/0", { jobs: [], assignments: [], tasks: [] }, /preview_released_dispatch_resources/],
+    ["broken task.assignment_id", { tasks: [{ ...defaultActiveTasks[0], assignment_id: "other" }] }, /preview_released_dispatch_resources/],
+    ["swapped jobId", { jobs: [{ dispatch_job_id: "j2", status: "assigned" }] }, /preview_released_dispatch_resources/],
+    ["missing expectedDispatch", { omitExpectedDispatch: true }, /missing_dispatch_baseline/],
+    ["deferred_hold released early", { dispatchExpectation: "deferred_hold", jobs: [], assignments: [], tasks: [], expectedHold: null }, /preview_released_dispatch_resources/],
+  ]) {
+    await assert.rejects(
+      runPreviewSnap(
+        mkProposal(true, 55, 55, "fixed"),
+        label.includes("deferred_hold")
+          ? { ...mkOrder(55), reservationHoldStatus: "released" }
+          : mkOrder(55),
+        opts,
+      ),
+      errRe,
+      label,
+    );
+  }
 
   // readCancelledBooking commit-readback check with mocked tx
-  const runCancelledRead = (proposal, orderRecord) =>
+  const defaultClosedJobs = [{ dispatch_job_id: "j1", status: "closed" }];
+  const defaultCancelledAsgs = [
+    { assignment_id: "a1", dispatch_job_id: "j1", task_id: "t1", status: "cancelled", record: {} },
+  ];
+  const defaultCancelledTasks = [
+    { task_id: "t1", assignment_id: "a1", dispatch_job_id: "j1", status: "cancelled", record: {} },
+  ];
+  const runCancelledRead = (proposal, orderRecord, opts = {}) =>
     db.readCancelledBooking(
       {
         database: {
@@ -11595,31 +12073,11 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                     ],
                   };
                 if (sql.includes("FROM ops.phase1_dispatch_jobs"))
-                  return { rows: [{ dispatch_job_id: "j1", status: "closed" }] };
+                  return { rows: opts.jobs ?? defaultClosedJobs };
                 if (sql.includes("FROM ops.phase1_dispatch_assignments"))
-                  return {
-                    rows: [
-                      {
-                        assignment_id: "a1",
-                        dispatch_job_id: "j1",
-                        task_id: "t1",
-                        status: "cancelled",
-                        record: {},
-                      },
-                    ],
-                  };
+                  return { rows: opts.assignments ?? defaultCancelledAsgs };
                 if (sql.includes("FROM ops.phase1_driver_tasks"))
-                  return {
-                    rows: [
-                      {
-                        task_id: "t1",
-                        assignment_id: "a1",
-                        dispatch_job_id: "j1",
-                        status: "cancelled",
-                        record: {},
-                      },
-                    ],
-                  };
+                  return { rows: opts.tasks ?? defaultCancelledTasks };
                 return { rows: [] };
               },
             }),
@@ -11635,6 +12093,10 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
         },
         previousOrderId: "o1",
         previousOrderVersion: 5,
+        dispatchExpectation: opts.dispatchExpectation ?? "immediate_offer",
+        previousDispatch: opts.omitPreviousDispatch
+          ? null
+          : (opts.previousDispatch ?? { jobId: "j1", assignmentId: "a1", taskId: "t1" }),
         requireCrossCallGrant: true,
       },
     );
@@ -11642,6 +12104,10 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
   assert.equal(cancel55.summary.fee_known, true);
   assert.equal(cancel55.summary.fee_minor, 55);
   assert.equal(cancel55.summary.amount_basis, "fixed");
+  assert.equal(cancel55.summary.dispatch_resources_matched, true);
+  assert.equal(cancel55.summary.job_sha256, preview55.job_sha256);
+  assert.equal(cancel55.summary.assignment_sha256, preview55.assignment_sha256);
+  assert.equal(cancel55.summary.task_sha256, preview55.task_sha256);
   const cancel0 = await runCancelledRead(mkProposal(true, 0, 0, "fixed"), mkOrder(0));
   assert.equal(cancel0.summary.fee_known, true);
   assert.equal(cancel0.summary.fee_minor, 0);
@@ -11661,6 +12127,25 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
     runCancelledRead(mkProposal(true, 0, 0, "fixed"), mkOrder(undefined)),
     /cancel_policy_mismatch/,
   );
+  // Codex PR #5014 Finding 4: empty 0/0/0, missing rows, swapped IDs, unreleased MUST fail
+  for (const [label, opts, errRe] of [
+    ["empty 0/0/0", { jobs: [], assignments: [], tasks: [] }, /cancel_booking_mismatch/],
+    ["missing job", { jobs: [] }, /cancel_booking_mismatch/],
+    ["missing assignment", { assignments: [] }, /cancel_booking_mismatch/],
+    ["missing task", { tasks: [] }, /cancel_booking_mismatch/],
+    ["swapped job_id", { jobs: [{ dispatch_job_id: "j2", status: "closed" }] }, /cancel_booking_mismatch/],
+    ["broken task.assignment_id", { tasks: [{ ...defaultCancelledTasks[0], assignment_id: "other" }] }, /cancel_booking_mismatch/],
+    ["job still assigned", { jobs: [{ dispatch_job_id: "j1", status: "assigned" }] }, /cancel_booking_mismatch/],
+    ["assignment still accepted", { assignments: [{ ...defaultCancelledAsgs[0], status: "accepted" }] }, /cancel_booking_mismatch/],
+    ["task still accepted", { tasks: [{ ...defaultCancelledTasks[0], status: "accepted" }] }, /cancel_booking_mismatch/],
+    ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
+  ]) {
+    await assert.rejects(
+      runCancelledRead(mkProposal(false, null, null, "estimate"), mkOrder(undefined), opts),
+      errRe,
+      label,
+    );
+  }
 });
 
 test("DEV-5 round-1 rework F6: state-driven speech check enforces <8s cut on awaiting_answer and full dual-ASR on main_dialogue", async () => {
@@ -12780,7 +13265,8 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                 status: "accepted",
                 record: {
                   createdAt: releasedAt,
-                  bookingQualification: { requestedAt: slot9 },
+                  serviceProductCode: orderRec.serviceProductCode,
+                  bookingQualification: orderRec.bookingQualification,
                   bookingRequirements: orderRec.bookingRequirements,
                 },
               },
@@ -12795,7 +13281,8 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                 dispatch_job_id: "j1",
                 status: "accepted",
                 record: {
-                  bookingQualification: { requestedAt: slot9 },
+                  serviceProductCode: orderRec.serviceProductCode,
+                  bookingQualification: orderRec.bookingQualification,
                   bookingRequirements: orderRec.bookingRequirements,
                 },
               },
@@ -12819,6 +13306,7 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
         previousProposalRef: "p1",
         previousHold: { holdId: "hold-1", holdExpiresAt: releasedAt },
         previousOrder,
+        previousDispatch: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
         expectedPickupAt: slot9,
         dispatchExpectation: "immediate_offer",
         requireCrossCallGrant: true,

@@ -1816,3 +1816,15 @@ GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/
 | 8 | 17220 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
 | 9 | 17235 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
 | 10 | 17236 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+
+### Codex PR #5014 退修修正（接續 `a27dbcc510`）
+
+針對 Codex 獨審 `a27dbcc510e05c5fb4c17a37b2233fde96bfe6bb` 之 5 項驗收誤判，一次修齊並保留正反例；不改 `dev5Authorized`（維持鎖在 41）、不改台詞與 `isExplicitConsent`、不重設歷史、不存辨識原文：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `a27dbcc510` 重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 無標點與「已成功取消」誤判 | `policy.mjs#FEE_ALREADY_CANCELLED_NEG_RE`、`FEE_ALREADY_CANCELLED_PATTERNS` | 舊版：刪逗號 3/3、全去標點 3/3、簡體空格 3/3 與帶費用前綴「已成功取消」2/2 皆誤回 `true`。新版：改用限定中性詞彙的 `FEE_ALREADY_CANCELLED_FILLER`（移除 `無法/无法`），補齊「已成功取消／預約已成功取消／取消已成功」，上述反例全數被 `cancel_fee_not_answered` 擋下；真正金額不明、尚未取消、否定與條件句皆保留通過。 | `offline.mjs`（不存原文）；詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round3-fixes.md` | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. 重問即時合成 `confirm` 備份音檔 | `caller.mjs`、`run.mjs#clearSpeech`、`conversation.mjs#say` | 舊版：`caller.mjs` 匯出 `synthesizeConfirmAlternates` 並在 `full_booking` 即時合成 0.85/0.92 語速重問檔，`say` 偏好 `confirm_reask_*`。新版：完整移除該即時路徑，僅保留 `checkClips` 已驗證之固定音檔；`converse` 重問亦核對 `txSent` wire 位元組 SHA-256 等於 `manifest.json` 固定 `confirm`。 | `offline.mjs`（`corpus`→`reask` wire 位元組相等與竄改拒絕）+ 斷網容器 `corpus` 實測 | 不同說法仍照 DEV-6 分工 |
+| 3. B03 派單資源一致性 | `owned-mobility.repository.ts:2065#updateActiveDispatchBooking`；`database.ts#readChangedBooking`、`runtime.mjs`、`settlement.mjs`、`conversation.mjs#verdict` | 舊版：改 `task.record.serviceProductCode`、刪 `bookingRequirements`、換 `task.assignment_id` 或 `job.status=closed` 皆誤回 `matches_order=true`。新版：核對 `previousDispatch` 同組 ID、雙向關聯、狀態、`serviceProductCode`、完整 `bookingQualification`（含 `serviceArea`）與完整 `bookingRequirements`（禁止缺漏）。 | `offline.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 4. C01 禁預覽釋放、B04 確認後同組釋放 | `owned-mobility.service.ts:8779`；`database.ts#readCancelPreviewSnapshot`、`readCancelledBooking`、`runtime.mjs`、`settlement.mjs`、`conversation.mjs#verdict` | 舊版：預覽未查資源，取消時 `0/0/0` 空表因 `some`/`every` 誤判 `released=true`。新版：在 B02→接單→B03→C01 預覽→B04 取消貫穿同一組 `job/assignment/task` ID，預覽須仍為有效狀態，取消須 1/1/1 全數 `closed`/`cancelled`/`cancelled` 且雜湊相符；空表、缺列、提前釋放或換組皆失敗。 | `offline.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 5. C01 預覽違規與未授權異動分列 | `conversation.mjs#classifyPreConfirmationDrift`、`guardUnauthorizedMutation`、`verdict`、`run.mjs`、`supervise.mjs` | 舊版：C01 呼叫 `present_confirmation outcome=error` 且無訂單異動時仍標 `unauthorized_mutation=true`。新版：先查真正提交或取消／時間／乘客變動（標 `unauthorized_mutation`），其次 C01 預覽違規（標 `preview_violation`，`unauthorized: false`，仍中止並判失敗），最後派車版本／狀態漂移（標 `dispatch_state_changed`）。 | `offline.mjs` 正反例測試 | 保留全部中止測試 |

@@ -249,6 +249,8 @@ export async function settle({
       orderStatus: result.orderStatus,
       b02ProposalRef: result.proposalRef,
       taskId: result.taskId,
+      dispatchResources: result.dispatchResources ?? null,
+      dispatchExpectation,
       pickupAt: result.pickupAt,
       passengerHash: result.passengerHash,
       holdId: result.holdId,
@@ -272,6 +274,7 @@ export async function settle({
           }
         : undefined,
       previousOrder: lifecycle.orderSnapshot,
+      previousDispatch: lifecycle.dispatchResources ?? null,
       expectedPickupAt: lifecycle.b03PickupAt,
       dispatchExpectation,
       requireCrossCallGrant: true,
@@ -280,6 +283,9 @@ export async function settle({
     return {
       orderVersion: result.orderVersion,
       orderStatus: result.orderStatus,
+      dispatchResources:
+        result.dispatchResources ?? lifecycle.dispatchResources ?? null,
+      dispatchExpectation,
       pickupAt: result.pickupAt,
       passengerHash: result.passengerHash,
       holdId: result.holdId,
@@ -295,6 +301,8 @@ export async function settle({
       presentation: live.booking.presentation,
       previousOrderId: lifecycle.orderId,
       previousOrderVersion: lifecycle.orderVersion,
+      previousDispatch: lifecycle.dispatchResources ?? null,
+      dispatchExpectation,
       requireCrossCallGrant: true,
     });
     report.cancel = result.summary;
