@@ -1513,3 +1513,71 @@
   2. 是否在 `23:00Z` 前於 `684f24d8` 以新工具分支重派一次續期 A，或改等 `#5032` 合併且下一版整筆部署成功後再統一從 A 重收。
 - **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round10-stage-a-52956880846-failure-audit.json`（`11,666` bytes，SHA-256 `234688a9d562e69c07e3c5e75ac06819d676a5b1f9eb7e3438dc441e07a04657`，已登錄於同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）。
 - **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.13 2026-12-31 續期 A Run `52956880846` 日報逾時唯讀根因查證（確認 `drts-dev-api` `512 MiB` OOM 重啟，48 小時 3 次重現，以 blocker 交回）
+
+本小節接續 §10.12，依 2026-12-31 12:35Z 裁定完成續期 A Run **`52956880846`**（成品 `18326582443`、`runtimeSha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`）四筆 15 秒日報逾時之唯讀根因查證。舊節（第一至九節與 10.1–10.12）零改動。本輪**未修改任何產品、測試或工作流程檔案**、**未延長 15 秒或加入重試**、**未部署或重跑任何 CI**、**未讀取憑證連線資料庫**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**、亦**未將成品 zip 或 raw log 複製進 `.local/`**。
+
+#### 10.13.1 成品 `18326582443` 四筆逾時明細、並行判定與先前成功日報請求耗時
+
+> 註：`journey-evidence.json` 的 `events[]` 結構僅記錄 `requestMethod`、`requestDurationMs`、`nativeFailureClass`、`nativeCauseCode`、`result`，未記錄單筆 UTC 時間戳、完整 URL 或 trace ID；下表之精確開始／接收時間係以 `finalization.startedAtMs = 1798717161197`（`2026-12-31T11:39:21.197Z`）對齊 `drts-dev-ops-console-web-00272-ssv` 與 `drts-dev-api-00436-hd4` 唯讀請求紀錄及 Cloud Trace ID 取得。`events[102]` 與 `events[103]` 皆為同刻併發之 `GET /control-plane-proxy/health`（間隔 `0.412 ms`、逾時間隔 `4 ms`），故成對對應兩筆 `health` trace（`e622c9c901a1`／`29f88b2962a5`）。
+
+| `events[]` | Stage | 方法／路由類別 | 對應 OPS 路徑／Trace | OPS 開始時間（UTC） | 用戶端耗時／推估逾時時刻 | OPS 終態／耗時（`recv`） | API 終態／耗時（`recv`，實例） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `[99]` | `daily-report-ops-get-other-fetch-native` | `GET` / `other` | `/control-plane-proxy/incidents`（`d54b03490d02`） | `11:39:03.583959Z` | `15,003 ms`（~`11:39:18.587Z`，`TimeoutError`/`UNKNOWN`） | `200` / `21.875s`（`11:39:25.646Z`） | `200` / `21.158s`（`11:39:25.464Z`，`00589257eb52`，觸發冷啟動） |
+| `[100]` | `daily-report-empty-preview-get:timeout` | `GET` / `waitForOpsExchange` | （計時器：`daily-report-downloads.ts:2620`） | — | `15,000 ms`（`finalization` 始於 `11:39:21.197Z`） | — | — |
+| `[101]` | `daily-report-ops-get-daily-dispatch-records-fetch-native` | `GET` / `daily-dispatch-records` | `/control-plane-proxy/reports/daily-dispatch-records?serviceDateFrom=2027-01-04&serviceDateTo=2027-01-04&orderSource=tenant_portal&tenantId=tenant-demo-001&partnerId=partner_ead6bf3d-e858-47cc-bfe1-5a3742524118&serviceProductCode=enterprise_dispatch&finalStatus=cancelled`（`31401ca9c213`） | `11:39:06.246196Z` | `15,001 ms`（~`11:39:21.247Z`，`TimeoutError`/`UNKNOWN`） | `200` / `20.077s`（`11:39:26.644Z`） | `200` / `1.031s`（`11:39:26.461Z`，`00589257eb52`，`539` B） |
+| `[102]` | `daily-report-ops-get-other-fetch-native` | `GET` / `other` | `/control-plane-proxy/health`（`e622c9c901a1` / `29f88b2962a5`） | `11:39:08.586720Z` | `15,003 ms`（~`11:39:23.590Z`，`TimeoutError`/`UNKNOWN`） | `200` / `17.038s`（`11:39:25.646Z`） | `200` / `0.333s`（`11:39:25.793Z`，`00589257eb52`） |
+| `[103]` | `daily-report-ops-get-other-fetch-native` | `GET` / `other` | `/control-plane-proxy/health`（`29f88b2962a5` / `e622c9c901a1`） | `11:39:08.587132Z` | `15,007 ms`（~`11:39:23.594Z`，`TimeoutError`/`UNKNOWN`） | `200` / `16.906s`（`11:39:25.646Z`） | `200` / `0.201s`（`11:39:25.793Z`，`00589257eb52`） |
+
+- **發生順序判定**：**同時在途交疊發生（overlapping concurrent）**，非依序（若依序需 `4 × 15s = 60s`）。四筆請求全數在 `11:39:03.584Z`–`11:39:08.587Z` 的 **`5.003` 秒內**發出（均早於第一筆 `~11:39:18.587Z` 逾時），並同時卡在同一次單實例 API 冷啟動（`11:39:03.656Z → 11:39:25.197Z`）佇列中。另 Playwright 在 `11:39:21.247Z` 與 `11:39:23.590Z` 逾時後拆除注入標頭的 route handler，隨即於 OPS 留下未驗證 `403`（`11:39:21.252Z–11:39:21.338Z` 與 `11:39:23.592Z–11:39:23.605Z`），從毫秒級證實用戶端逾時時刻。
+- **同次執行中先前成功的日報相關請求耗時**（`journey-evidence.json` 對成功事件未記錄 `requestDurationMs`，以下均取自 Cloud Run 請求日誌）：
+  - 第 1 次 `GET daily-dispatch-records`（`2026-12-31`，trace `ec06b720a455`）：OPS `11:38:39.577Z` `200` **`1.509s`**；API `11:38:39.633Z` `200` **`1.444s`**（`8,703` B）。
+  - `POST daily-dispatch-records/rebuild`（trace `62ff1220b8f8`）：OPS `11:38:41.176Z` `201` **`2.215s`**；API `11:38:41.264Z` `201` **`2.141s`**（`8,696` B）。
+  - 第 2 次 `GET daily-dispatch-records`（`2026-12-31`，trace `a0ef0c6f5472`）：OPS `11:38:43.453Z` `200` **`1.971s`**；API `11:38:43.488Z` `200` **`1.929s`**（`8,703` B）。
+  - 3× `POST /api/reports/jobs`（CSV／XLSX／PDF）：API `11:38:45.553Z` `0.048s`、`11:38:45.736Z` `1.703s`、`11:38:47.581Z` `0.224s`。
+  - 2× `GET /api/reports/jobs`：API `11:38:48.545Z` `0.763s`、`11:38:53.672Z` `1.211s`（**`10,363,091` B ≈ 10.36 MB** JSON）。
+  - PDF 成品（`JOB-da9eb188-1bd2-4fa0-b65e-bd2fa4c64466`）：API `11:38:58.441Z` `1.973s`（`76,129` B）。
+  - `GET /api/orders`（空日預覽前之全量訂單讀取，trace `214cf30095b8`）：OPS `11:39:01.057Z` `200` `4.298s`；API `11:39:01.091Z` `200` `2.525s`（**`19,103,265` B ≈ 19.10 MB** JSON）。
+
+#### 10.13.2 Cloud Run（`api-00436-hd4`／`ops-00272-ssv`）與 Cloud SQL 唯讀日誌查證
+
+- **`drts-dev-api-00436-hd4`**（規格：`minScale=1`、`maxScale=1`、`cpu=1000m`、`memory=512Mi`〔`.github/workflows/deploy-dev.yml:2232`〕、`concurrency=80`、`timeoutSeconds=300`）：
+  - 該時段共 **`2`** 個實例：
+    1. 舊實例 `00589257eb31` 於 **`2026-12-31T11:39:03.250798Z`**（`GET /api/orders` 回傳 `19.10 MB` 後 **`2.16s`**）觸發 `run.googleapis.com/varlog/system` `ERROR`：**`Memory limit of 512 MiB exceeded with 513 MiB used.`**，於 `11:39:03.658747Z` 關閉 Postgres 連線池。
+    2. 新實例 `00589257eb52` 於 `11:39:03.656354Z` 啟動（`Starting new instance. Reason: AUTOSCALING`），`11:39:12.606147Z` 開始 Nest 啟動，啟動期於 `11:39:21.480941Z` 執行 `ops.phase1_dispatch_trace_logs` 全表查詢（產生 `3,727,360` B temp file），`11:39:25.186743Z` 完成啟動，`11:39:25.197310Z` 通過 TCP 啟動探測，冷重啟總耗時 **`21.54s`**（大於用戶端 `15s` 上限）。
+- **`drts-dev-ops-console-web-00272-ssv`**（規格：`maxScale=1`、`cpu=1`、`memory=512Mi`、`concurrency=80`、`timeoutSeconds=300`）：
+  - 僅 **`1`** 個實例（`00589257eb31`，啟動於 `11:33:40.392Z`），**`0` 次 OOM、`0` 次重啟、`0` 筆代理錯誤**。
+- **Cloud SQL（`drts-dev-db`，`11:31Z–11:41Z`）**：
+  - `WARNING`／`ERROR`／`CRITICAL`：**`0` 筆**（無連線中斷、鎖等待或崩潰紀錄）。
+  - `INFO` temp-file 溢出：`11:38:40Z–11:39:25Z` 共 **`8` 次**，全部來自 `SELECT record FROM ops.phase1_dispatch_trace_logs ORDER BY created_at DESC`（大小 **`3,727,360`–`5,251,072` B**；其中 6 次來自日報預覽／重建／匯出工作，1 次為 `00589257eb52` 冷啟動載入 `11:39:21.481Z`，1 次為重啟後空日預覽 `11:39:25.709Z`）。
+  - **資料筆數說明**：**未知**（遵守規則不讀取憑證連線資料庫）；改以實測 HTTP 回應體積（`GET /api/reports/jobs` **`10.36 MB`**、`GET /api/orders` **`19.10 MB`**）與 PostgreSQL 排序暫存檔大小（**`3.73–5.25 MB`**）佐證資料規模。
+
+#### 10.13.3 三項假設逐一檢驗、`684f24d8` 程式核對與 48 小時 3 次 OOM 重現對照
+
+- **`684f24d8` 相關程式位置**：
+  - `apps/api/src/modules/reporting/reporting.repository.ts:686–788`：`loadDailyDispatchRecordSource()` 同時完整讀取 `ops.phase1_owned_orders`、`ops.phase1_dispatch_jobs`、`ops.phase1_dispatch_assignments`、`ops.phase1_driver_tasks`、`ops.phase1_dispatch_trace_logs`、`crm.phase1_complaint_cases` 六張表，**無任何日期條件**。
+  - `apps/api/src/modules/reporting/reporting.service.ts:355–385`：`listDailyDispatchRecords()` 每次 `GET` 都呼叫 `rebuildDailyDispatchRecords(query, stored)` → `loadDailyDispatchRecordSource()`。
+  - `apps/api/src/modules/reporting-filing/reporting-filing.module.ts:83–85`：每筆 `POST /api/reports/jobs` 再次呼叫 `listDailyDispatchRecords()`，導致 **12 秒內連做 6 次全表載入**。
+  - `apps/api/src/modules/owned-mobility/owned-mobility.controller.ts:505–520`：`GET /api/orders` 無分頁或時間範圍限制，一次回傳 **`19.10 MB`** JSON。
+  - `apps/api/src/modules/owned-mobility/owned-mobility.repository.ts:1380–1433`：啟動時完整重載 `ops.phase1_dispatch_trace_logs`，拉長冷重啟至 **`21.54s`**。
+  - `.github/workflows/deploy-dev.yml:2232`：`drts-dev-api` 記憶體上限設為 **`512Mi`** 且 `maxScale=1`。
+- **三項假設結論**：
+  1. **假設一（API 查詢本身太慢／超過 15 秒）**：**單次查詢耗時未超過 15 秒（實測 `1.031s–2.141s`）**，但上述無邊界全表載入（`loadDailyDispatchRecordSource` ×6 + `GET /api/reports/jobs` `10.36 MB` ×2 + `GET /api/orders` `19.10 MB`）確定性地將 `drts-dev-api` 推超過 `512 MiB` 上限並 **OOM 殺死唯一實例**，加上啟動期全表重載使冷重啟耗時 **`21.54s > 15s`**，構成**可穩定重現的產品／資源配置缺陷**。
+  2. **假設二（實例或 DB 短暫停頓）**：**同時段確有多條路由同步變慢**（`incidents` `21.88s`、`daily-dispatch-records` `20.08s`、`health` `17.04s`／`16.91s`），但 DB 無錯誤；**非隨機短暫停頓**，而是 48 小時內已重現 **3 次** 的確定性 OOM-kill + `21.54s` 單實例冷重啟。
+  3. **假設三（Ops 代理層停頓）**：**已排除**。`ops-00272-ssv` 零重啟／零錯誤，四筆請求均在 **`25–58 ms`** 內轉發至 API（Cloud Trace ID 完全一致）。第 2–4 筆 API 端 `httpRequest.latency` 較短（`1.031s`／`0.333s`／`0.201s`）是因為前段時間排隊在 Cloud Run 入口等候新實例就緒（`receiveTimestamp` 為 `11:39:25.79Z–11:39:26.46Z`）。
+- **48 小時內 3 次可重現 OOM 紀錄（完全相同觸發序列）**：
+
+| 時間（UTC） | Revision（Instance） | 記憶體峰值 | 觸發序列與 OPS 現象 |
+| --- | --- | --- | --- |
+| `2026-12-29T06:08:41.613187Z` | `drts-dev-api-00412-27g`（`00589257ebbf`） | `520 MiB / 512 MiB` | `3× POST /api/reports/jobs` + `GET /api/reports/jobs`（`7,483,364` B）+ PDF 後 `GET /api/orders`（`17,421,133` B）後 **`2.24s`** OOM |
+| `2026-12-31T08:08:25.155366Z` | `drts-dev-api-00433-msn`（`00589257eb2d`） | `519 MiB / 512 MiB` | 日報 ×2 + rebuild + `3× jobs` + PDF 後 `GET /api/orders` 後 **`2.68s`** OOM；OPS 同步卡頓：`incidents` `22.946s`、`daily-dispatch-records` `20.978s`、`health` `17.954s`／`17.931s` |
+| `2026-12-31T11:39:03.250798Z` | `drts-dev-api-00436-hd4`（`00589257eb31`） | `513 MiB / 512 MiB` | Run **`52956880846`**：日報 ×2 + rebuild + `3× jobs` + `GET /api/reports/jobs`（`10,363,091` B）+ PDF 後 `GET /api/orders`（`19,103,265` B）後 **`2.16s`** OOM；OPS 同步卡頓：`incidents` `21.875s`、`daily-dispatch-records` `20.077s`、`health` `17.038s`／`16.906s` |
+
+#### 10.13.4 處置決定（`blocker` 交回 `Supervisor`）、`#5032` 狀態與本機增量證據索引
+
+- **`origin/dev` 差異檢查**：`origin/dev`（`d8cb3d57cae7afd56890c15a7fa01833a627afe1`）與 `684f24d8` 在 `apps/api/src/modules/reporting/`、`apps/api/src/modules/owned-mobility/`、`.github/workflows/deploy-dev.yml` 上均為 **0 筆變更**。
+- **`DEV-FIX-A078FBD48770D2DF`（PR `#5032`）**：仍為 **`OPEN`**（`headRefOid: 607f4da98e1ab58e0cc1fcb387b4e41e854f4d45`，`mergedAt: null`），待 `13:00Z` 後由其 owner（`Claude`）重跑 CI（本卡未代跑）。**重要風險**：單獨合併 `#5032` 並不會修復上述 `512 MiB` OOM 與無邊界全表載入問題，若未先修產品或資源限制，下一版在續期 A 同一步驟仍會重演 OOM。
+- **處置**：依裁定第一段之交回條件（確認為 API／資源上限導致穩定重現的 `> 15s` 中斷），停在此處並以 **`blocker`** 交回 **`Supervisor`** 派發修正，再決定是否等待修正後部署與執行第二段。本卡不改產品碼、不延長 15 秒、不加重試、不部署、不重跑 `52956880846`。
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round11-daily-report-timeout-root-cause-audit.json`（`14,596` bytes，SHA-256 `d72fd87fb090c43bc3463b6f69bc9b0f3395b13759ec155b6a5a4e2a491b435b`，已登錄於同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）。
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
