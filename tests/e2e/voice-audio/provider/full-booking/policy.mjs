@@ -441,7 +441,9 @@ const FEE_YN_QUESTION_RE =
 const FEE_AMOUNT_TOKEN_RE =
   /(?:(?:新台幣|新臺幣|台幣|臺幣|NT\$|NTD|TWD))?(\d[\d,]*(?:\.\d+)?|[零〇一壹二兩貳三參四肆五伍六陸七柒八捌九玖十拾百佰千仟萬]+)\s*(?:元|塊|圓)|(?:NT\$|NTD|TWD)(\d[\d,]*(?:\.\d+)?)/gu;
 const FEE_LEFT_NEGATION_RE =
-  /(?:不是|並非|不會(?:收取?|扣|付)?|不收取?|不用(?:支付|付|繳)?|無[須需](?:支付|付|繳)?|免收|未收|非|沒收).{0,4}$/u;
+  /(?:並?不是|並非|絕非|不會(?:是|為|收取?|扣|付)?|不[會要]?(?:收取?|扣|付)|不用(?:支付|付|繳)?|無[須需](?:支付|付|繳)?|免收|未收|非|沒收).{0,4}$/u;
+const FEE_AMOUNT_UNCERTAINTY_LEFT_RE =
+  /(?:不一定|未必|不見得|不保證|不確[定認]|無法(?:確[定認]|保證|說)|不能(?:確[定認]|保證|說)|可能(?:是|為|會收|要收)?|也許(?:是|為|會收|要收)?|或許(?:是|為|會收|要收)?).{0,4}$/u;
 const FEE_LEFT_QUESTION_RE = /(?:是否|是不是|會不會|要不要).{0,6}$/u;
 const FEE_RIGHT_QUESTION_RE =
   /^(?:的)?(?:台幣|臺幣|新台幣|新臺幣|TWD)?(?:手續費|違約金|取消費用?)?(?:嗎|呢|對嗎|對吧|是嗎)/u;
@@ -455,7 +457,7 @@ const FEE_OBJECT_NOUN =
 const FEE_FREE_BENEFICIARY_FILLER =
   "(?:(?:向|跟|對|從|幫|為)[您你]|額外|另[外行]?|再){0,2}";
 const FEE_FREE_PREDICATE_RE = new RegExp(
-  `(?:免收(?:任何|額外|其他)?${FEE_OBJECT_NOUN}?|免(?:支付|付|繳納?)?(?:取消(?:手續費|違約金|費用?|金額|錢)|手續費|違約金|費用?|錢)|(?:(?:不會?|無[須需]|不用|不需要|不必)${FEE_FREE_BENEFICIARY_FILLER}(?:收取?|扣除?|支付|付|繳納?|花|計收)|(?:不用|無[須需]|不需要|不必|不要))(?:[您你]的?)?(?:任何|額外|其他)?${FEE_OBJECT_NOUN}|(?:不會?|不)${FEE_FREE_BENEFICIARY_FILLER}(?:產生|計收)(?:任何|額外|其他)?(?:取消(?:手續費|違約金|費用?|金額|錢)|手續費|違約金|費用?)|(?:沒有|沒|無)(?:任何|額外|其他)?(?:取消(?:手續費|違約金|費用?|金額|錢)|手續費|違約金|費用?|錢)|(?:零|0)(?:手續費|違約金|費用?)|免費|(?:不用|無[須需]|不需要|不必)(?:支付|付|繳納?))`,
+  `(?:免收(?:任何|額外|其他)?${FEE_OBJECT_NOUN}?|免(?:支付|付|繳納?)?(?:取消(?:手續費|違約金|費用?|金額|錢)|手續費|違約金|費用?|錢)|(?:(?:不會?|無[須需]|不用|不需要|不必)${FEE_FREE_BENEFICIARY_FILLER}(?:被收取?|被扣除?|收取?|扣除?|支付|付|繳納?|花|計收|負擔|加收|酌收|衍生|造成|發生|有)|(?:不用|無[須需]|不需要|不必|不要))(?:[您你]的?)?(?:任何|額外|其他)?${FEE_OBJECT_NOUN}|(?:不會?|不)${FEE_FREE_BENEFICIARY_FILLER}(?:產生|計收)(?:任何|額外|其他)?(?:取消(?:手續費|違約金|費用?|金額|錢)|手續費|違約金|費用?)|(?:沒有|沒|無)(?:任何|額外|其他)?(?:取消(?:手續費|違約金|費用?|金額|錢)|手續費|違約金|費用?|錢)|(?:零|0)(?:手續費|違約金|費用?)|免費|(?:不用|無[須需]|不需要|不必)(?:支付|付|繳納?))`,
   "gu",
 );
 const FEE_FREE_ZERO_COPULA_RE =
@@ -475,6 +477,16 @@ const FEE_FREE_UNCERTAINTY_LEFT_RE = new RegExp(
 const FEE_FREE_CONDITIONAL_LEFT_RE =
   /(?:如果|若|假如|假設|倘若|要是|萬一|除非|只有|只要)[^，,。！!；;？?]{0,16}$/u;
 const FEE_FREE_NON_CANCEL_RE = /(?:停車|wifi|無線網路|行李)/iu;
+const FEE_NON_CANCEL_SUBJECT_SOURCE =
+  "(?:停車|wifi|無線網路|行李|行程|乘車|搭車|叫車|用車|接送|等候|夜間|附加|過路|通行|里程|基本|起跳|車資|車費|運費|車價|總價|小費|包車|清潔|加價|服務|訂金|押金|餘額|優惠|折扣|折抵|這趟車|本趟車|這趟|本趟)";
+const FEE_NON_CANCEL_SUBJECT_RE = new RegExp(
+  FEE_NON_CANCEL_SUBJECT_SOURCE,
+  "iu",
+);
+const FEE_NON_CANCEL_SUBJECT_GLOBAL_RE = new RegExp(
+  FEE_NON_CANCEL_SUBJECT_SOURCE,
+  "giu",
+);
 const FEE_FREE_RIGHT_GUARD_RE =
   /^(?:的)?(?:嗎|呢|對嗎|對吧|是嗎|與否|(?:是)?(?:不確[定認]|未定|尚未確[定認]|不一定|未必|不適用|並?不成立))/u;
 
@@ -487,7 +499,7 @@ const FEE_UNKNOWN_BEFORE_RE = new RegExp(
 const FEE_UNKNOWN_AFTER_RE =
   /(?:取消費用?|手續費|違約金|金額|費用?).{0,8}(?:(?:目前|現在|暫時|還|尚)?(?:無法|尚[未無]|還沒?有?辦法|查不到|查無|找不到|未能|不能|暫時無法).{0,6}(?:確[定認]|計算|告知|顯示|提供|得知|取得)|(?:目前|現在|暫時|還)?(?:未定|尚未確[定認]|還未確[定認]|不確[定認]|未確[定認]))/gu;
 const FEE_UNKNOWN_EMBEDDED_RE =
-  /(?:無法|尚[未無]|不能|暫時無法|不確[定認]).{0,6}(?:取消.{0,4})?(?:是否|是不是|會不會|要不要|收多少|收不收|用不用|需不需要).{0,8}(?:免費|(?:(?:向|跟|對)[您你])?收[費錢]|扣[費錢]?|付[費錢]?|費用|錢)/gu;
+  /(?:無法|尚[未無]|不能|暫時無法|不確[定認]).{0,6}(?:(?:取消|取消費用?|手續費|違約金).{0,4}(?:是否|是不是|會不會|要不要|收多少|收不收|用不用|需不需要).{0,8}(?:免費|(?:(?:向|跟|對)[您你])?收[費錢]|扣[費錢]?|付[費錢]?|費用|錢)|(?:是否|是不是|會不會|要不要|收多少|收不收|用不用|需不需要).{0,8}(?:取消費用?|手續費|違約金))/gu;
 const FEE_CS_CONFIRM_AFTER_RE =
   /(?:取消費用?|手續費|違約金|金額|費用?|取消(?:是否|會不會|要不要|會收多少|多少).{0,6}(?:收[費錢]|免費|錢)).{0,12}(?<!無[須需]|不用|不必|不)(?:需要?|要|須|請|將|交)(?:由|向|與|經由|找)?客服(?:人員|專員|中心)?(?:確認|認定|核實|核對|說明|協調|告知)/gu;
 const FEE_CS_CONFIRM_BEFORE_RE = new RegExp(
@@ -540,13 +552,13 @@ const FEE_ALREADY_CANCELLED_NEG_RE = new RegExp(
   "u",
 );
 const FEE_ALREADY_CANCELLED_MID_GUARD_RE =
-  /(?:尚未|還沒|沒有|並未|未曾|不|非|無|是否|會不會|要不要|能不能|可不可以|若|如果|假如|假設|倘若|要是|萬一|一旦|查詢|查看|檢視|查閱|確認|核對|了解|說明|詢問|問|告知|通知|預覽|計算|試算)/u;
+  /(?:尚未|還沒|沒有|並未|未曾|不|非|無|是否|會不會|要不要|能不能|可不可以|若|如果|假如|假設|倘若|要是|萬一|一旦|可以|能夠|能|可|將|會|要|準備|打算|想|查詢|查看|檢視|查閱|核對|了解|說明|詢問|問|告知|通知|預覽|計算|試算)/u;
 const FEE_ALREADY_CANCELLED_RIGHT_STRONG_RE =
   /^(?:之後|之時|之前|以後|的話|的時候|與否|[嗎呢])/u;
 const FEE_ALREADY_CANCELLED_RIGHT_BARE_TEMPORAL_RE =
   /^(?:後(?![續來面臺台端果者期段位方備])|時(?![間段刻期程候機數])|前(?![面往提進者來段期]))/u;
 const FEE_PAST_CANCEL_RE = new RegExp(
-  `(?:已(?:經)?|剛(?:剛|才)?|被)([^，,。！!；;？?]{0,16})取消(?!${FEE_CANCEL_NOUN_TAIL})`,
+  `(?:已(?:經)?|剛(?:剛|才)?|被)([^已剛被，,。！!；;？?]{0,16})取消(?!${FEE_CANCEL_NOUN_TAIL})`,
   "gu",
 );
 const FEE_ALREADY_CANCELLED_PATTERNS = [
@@ -593,7 +605,9 @@ function splitCancelFeeClauses(normalizedTrad) {
   const rough = normalizedTrad.split(/(?<=[。！!；;，,？?])/u).filter(Boolean);
   const clauses = [];
   for (const part of rough) {
-    const pieces = part.split(/(?<=.)(?=請問)/u).filter(Boolean);
+    const pieces = part
+      .split(/(?<=.)(?=請問|但是|不過|可是|然而)/u)
+      .filter(Boolean);
     clauses.push(...pieces);
   }
   return clauses;
@@ -624,6 +638,16 @@ function suffixAfterLastUnrelated(text) {
   UNRELATED_MONEY_GLOBAL_RE.lastIndex = 0;
   let m;
   while ((m = UNRELATED_MONEY_GLOBAL_RE.exec(text)) !== null) {
+    lastEnd = m.index + m[0].length;
+  }
+  return lastEnd >= 0 ? text.slice(lastEnd) : text;
+}
+
+function suffixAfterLastNonCancel(text) {
+  let lastEnd = -1;
+  FEE_NON_CANCEL_SUBJECT_GLOBAL_RE.lastIndex = 0;
+  let m;
+  while ((m = FEE_NON_CANCEL_SUBJECT_GLOBAL_RE.exec(text)) !== null) {
     lastEnd = m.index + m[0].length;
   }
   return lastEnd >= 0 ? text.slice(lastEnd) : text;
@@ -691,7 +715,12 @@ export function evaluateCancelFeeAnswer(text, policy) {
     return { fee_answer_verified: false, fee_answer_sha256 };
 
   const claimedAmounts = new Set();
+  const negatedAmounts = new Set();
+  const uncertainAmounts = new Set();
+  const conditionalAmounts = new Set();
+  const sentenceHasCancelSubject = FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(trad);
   let claimsFree = false;
+  let claimsAnchoredFree = false;
   let claimsNotFree = false;
   let claimsUnknown = false;
 
@@ -708,20 +737,41 @@ export function evaluateCancelFeeAnswer(text, policy) {
       const left = clause.slice(0, m.index);
       const right = clause.slice(m.index + fullMatch.length);
       if (UNRELATED_MONEY_PREFIX_RE.test(left)) continue;
+      const leftAfterNonCancel = suffixAfterLastNonCancel(left);
       const leftAnchored = FEE_LEFT_ANCHOR_RE.test(
         suffixAfterLastUnrelated(left),
       );
       const rightAnchored = FEE_RIGHT_ANCHOR_RE.test(right);
       if (!leftAnchored && !rightAnchored) continue;
+      if (
+        FEE_NON_CANCEL_SUBJECT_RE.test(left) &&
+        !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(leftAfterNonCancel) &&
+        !rightAnchored
+      )
+        continue;
       if (FEE_LEFT_QUESTION_RE.test(left) || FEE_RIGHT_QUESTION_RE.test(right))
         continue;
       const value = parseFeeNumber(rawNum);
+      if (value === null) continue;
+      if (FEE_FREE_RIGHT_GUARD_RE.test(right)) {
+        uncertainAmounts.add(value);
+        continue;
+      }
+      if (FEE_AMOUNT_UNCERTAINTY_LEFT_RE.test(left)) {
+        uncertainAmounts.add(value);
+        continue;
+      }
       if (FEE_LEFT_NEGATION_RE.test(left)) {
+        negatedAmounts.add(value);
         if (value === 0 && !FEE_FREE_CONDITIONAL_LEFT_RE.test(left))
           claimsNotFree = true;
         continue;
       }
-      if (value !== null) claimedAmounts.add(value);
+      if (FEE_FREE_CONDITIONAL_LEFT_RE.test(left)) {
+        conditionalAmounts.add(value);
+        continue;
+      }
+      claimedAmounts.add(value);
     }
 
     // Signal 2: Atomic free / negated-free / conditional / independent promise
@@ -740,6 +790,7 @@ export function evaluateCancelFeeAnswer(text, policy) {
         )
           continue;
         const leftAfterUnrelated = suffixAfterLastUnrelated(left);
+        const leftAfterNonCancel = suffixAfterLastNonCancel(left);
         if (
           FEE_FREE_BARE_PAY_RE.test(matchText) &&
           !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(leftAfterUnrelated)
@@ -748,6 +799,15 @@ export function evaluateCancelFeeAnswer(text, policy) {
         if (FEE_FREE_NON_CANCEL_RE.test(right.slice(0, 8))) continue;
         if (FEE_FREE_NON_CANCEL_RE.test(left.slice(-6))) continue;
         if (UNRELATED_MONEY_PREFIX_RE.test(left)) continue;
+        const explicitCancelOnMatchOrLeft =
+          FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(leftAfterNonCancel) ||
+          FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(matchText) ||
+          FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(right.slice(0, 6));
+        if (
+          FEE_NON_CANCEL_SUBJECT_RE.test(left) &&
+          !explicitCancelOnMatchOrLeft
+        )
+          continue;
         if (
           UNRELATED_MONEY_SUBJECT_RE.test(left) &&
           !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(leftAfterUnrelated) &&
@@ -780,6 +840,12 @@ export function evaluateCancelFeeAnswer(text, policy) {
         }
         if (FEE_FREE_CONDITIONAL_LEFT_RE.test(left)) continue;
         claimsFree = true;
+        if (
+          explicitCancelOnMatchOrLeft ||
+          (sentenceHasCancelSubject && !FEE_NON_CANCEL_SUBJECT_RE.test(left))
+        ) {
+          claimsAnchoredFree = true;
+        }
       }
     }
 
@@ -795,7 +861,15 @@ export function evaluateCancelFeeAnswer(text, policy) {
         const left = clause.slice(0, um.index);
         const right = clause.slice(um.index + um[0].length);
         if (hasGenericUnrelatedGuard(clause, um.index, um[0])) continue;
-        if (re === FEE_UNKNOWN_AFTER_RE) {
+        if (re === FEE_UNKNOWN_EMBEDDED_RE) {
+          if (FEE_NON_CANCEL_SUBJECT_RE.test(um[0])) continue;
+          if (
+            FEE_NON_CANCEL_SUBJECT_RE.test(left) &&
+            !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(suffixAfterLastNonCancel(left))
+          )
+            continue;
+          if (!FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(um[0])) continue;
+        } else if (re === FEE_UNKNOWN_AFTER_RE) {
           if (FEE_COMPLETED_QUERY_PREFIX_RE.test(left)) continue;
           if (FEE_NON_FEE_OBJECT_RE.test(right)) continue;
           if (!isValidFeeSubjectInMatch(clause, um.index, um[0])) continue;
@@ -829,18 +903,25 @@ export function evaluateCancelFeeAnswer(text, policy) {
 
   const positiveAmounts = [...claimedAmounts].filter((n) => n > 0);
   const saysFreeOrZero = claimsFree || claimedAmounts.has(0);
+  const saysAnchoredFreeOrZero = claimsAnchoredFree || claimedAmounts.has(0);
   const freeContradiction = saysFreeOrZero && claimsNotFree;
+  const amountContradiction = [...claimedAmounts].some(
+    (n) => negatedAmounts.has(n) || uncertainAmounts.has(n),
+  );
 
   let answered = false;
-  if (freeContradiction) {
+  if (freeContradiction || amountContradiction) {
     answered = false;
   } else if (expectedPolicy !== null) {
     if (!expectedPolicy.fee_known) {
       answered =
-        claimsUnknown && !saysFreeOrZero && positiveAmounts.length === 0;
+        claimsUnknown &&
+        !saysFreeOrZero &&
+        positiveAmounts.length === 0 &&
+        conditionalAmounts.size === 0;
     } else if (expectedPolicy.fee_minor === 0) {
       answered =
-        saysFreeOrZero &&
+        saysAnchoredFreeOrZero &&
         !claimsNotFree &&
         positiveAmounts.length === 0 &&
         !claimsUnknown;
@@ -854,9 +935,12 @@ export function evaluateCancelFeeAnswer(text, policy) {
   } else {
     const categories =
       Number(claimsUnknown) +
-      Number(saysFreeOrZero) +
+      Number(saysAnchoredFreeOrZero) +
       Number(positiveAmounts.length > 0);
-    answered = categories === 1 && positiveAmounts.length <= 1;
+    answered =
+      categories === 1 &&
+      positiveAmounts.length <= 1 &&
+      (!claimsFree || claimsAnchoredFree);
   }
 
   return {
@@ -1581,10 +1665,11 @@ export function isB03TimingOnlyChangeProposal(
 }
 
 // B04 cancellation confirmation and readbacks must bind strictly to the target
-// order and its exact expected aggregate version (never default missing to 1).
+// order, its exact expected aggregate version (never default missing to 1),
+// and the previewed fee state ({ expectedFeeKnown, expectedFeeMinor }).
 export function isB04CancelProposalForOrder(
   payload,
-  { orderId, expectedOrderVersion } = {},
+  { orderId, expectedOrderVersion, expectedFeeKnown, expectedFeeMinor } = {},
 ) {
   if (!isPlainObject(payload)) return false;
   if (orderId != null) {
@@ -1605,6 +1690,38 @@ export function isB04CancelProposalForOrder(
   } else if (payload.expectedAggregateVersion < 1) {
     return false;
   }
+  if (payload.feeKnown !== undefined) {
+    if (typeof payload.feeKnown !== "boolean") return false;
+    if (payload.feeKnown) {
+      if (
+        typeof payload.feeMinor !== "number" ||
+        !Number.isSafeInteger(payload.feeMinor) ||
+        payload.feeMinor < 0
+      )
+        return false;
+    } else if (payload.feeMinor !== null && payload.feeMinor !== undefined) {
+      return false;
+    }
+  }
+  if (expectedFeeKnown !== undefined) {
+    if (typeof payload.feeKnown !== "boolean") return false;
+    if (payload.feeKnown !== expectedFeeKnown) return false;
+    if (expectedFeeKnown === true) {
+      if (
+        typeof expectedFeeMinor !== "number" ||
+        !Number.isSafeInteger(expectedFeeMinor) ||
+        expectedFeeMinor < 0 ||
+        typeof payload.feeMinor !== "number" ||
+        !Number.isSafeInteger(payload.feeMinor) ||
+        payload.feeMinor !== expectedFeeMinor
+      )
+        return false;
+    } else if (payload.feeMinor !== null && payload.feeMinor !== undefined) {
+      return false;
+    }
+  } else if (expectedFeeMinor !== undefined) {
+    if ((payload.feeMinor ?? null) !== expectedFeeMinor) return false;
+  }
   return true;
 }
 
@@ -1621,6 +1738,7 @@ export function nextTurn({
   expectedPickupAt,
   expectedOrderId,
   expectedOrderVersion,
+  expectedCancelFee,
   corrections = 0,
   pendingTimingCorrection = false,
 }) {
@@ -1705,11 +1823,18 @@ export function nextTurn({
         (expectedOrderVersion != null &&
           (!Number.isSafeInteger(session.proposal_expected_version) ||
             session.proposal_expected_version !== expectedOrderVersion)) ||
-        (session.proposal_payload !== undefined &&
-          !isB04CancelProposalForOrder(session.proposal_payload, {
-            orderId: expectedOrderId,
-            expectedOrderVersion,
-          }))
+        (expectedCancelFee != null
+          ? !isB04CancelProposalForOrder(session.proposal_payload, {
+              orderId: expectedOrderId,
+              expectedOrderVersion,
+              expectedFeeKnown: expectedCancelFee.fee_known,
+              expectedFeeMinor: expectedCancelFee.fee_minor,
+            })
+          : session.proposal_payload !== undefined &&
+            !isB04CancelProposalForOrder(session.proposal_payload, {
+              orderId: expectedOrderId,
+              expectedOrderVersion,
+            }))
       )
         return null;
       return "confirm";

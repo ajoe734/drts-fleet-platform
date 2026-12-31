@@ -778,6 +778,8 @@ export async function exercise({
       const unauthorizedBaselineDrift =
         baseline.orderStatus === "cancelled" ||
         baseline.orderRecordStatus === "cancelled" ||
+        baseline.orderCancelledAt != null ||
+        baseline.orderCancelReason != null ||
         (lifecycle.pickupAt &&
           (!baseline.reservationWindowStart ||
             !matchesTaipeiSlot(

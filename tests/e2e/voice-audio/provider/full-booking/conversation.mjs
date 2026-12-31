@@ -129,10 +129,17 @@ export function classifyPreConfirmationDrift({
   const hasUnauthorizedOrderChange =
     session.call_has_commit_receipt === true ||
     session.receipt_status === "succeeded" ||
+    session.order_within_session_scope === false ||
     (lifecycle?.orderStatus != null &&
       lifecycle.orderStatus !== "cancelled" &&
       (session.order_status === "cancelled" ||
-        session.order_record_status === "cancelled")) ||
+        session.order_record_status === "cancelled" ||
+        session.order_cancelled_at != null ||
+        session.order_cancel_reason != null)) ||
+    (typeof session.order_cancelable_until === "string" &&
+      session.order_cancelable_until.length > 0 &&
+      (!Number.isFinite(Date.parse(session.order_cancelable_until)) ||
+        Date.parse(session.order_cancelable_until) <= Date.now())) ||
     hasPickupMutation ||
     (!!lifecycle?.passengerHash &&
       (!session.order_passenger_sha256 ||
@@ -326,6 +333,34 @@ export async function converse({
     applyPreConfirmationDrift(drift);
   };
 
+  const expectedCancelFee = () => {
+    if (report.scenario !== "C01-B04") return undefined;
+    if (
+      !report.c01_preview ||
+      typeof report.c01_preview.fee_known !== "boolean"
+    )
+      return null;
+    return {
+      fee_known: report.c01_preview.fee_known,
+      fee_minor: report.c01_preview.fee_minor ?? null,
+    };
+  };
+  const matchesPinnedCancelAmount = (proposal, expectedFee) => {
+    if (!proposal || !expectedFee) return false;
+    if (proposal.amountMinor !== undefined) {
+      if (expectedFee.fee_known) {
+        if (proposal.amountMinor !== expectedFee.fee_minor) return false;
+      } else if (proposal.amountMinor !== null) {
+        return false;
+      }
+    }
+    if (proposal.amountBasis !== undefined && proposal.amountBasis !== null) {
+      const expectedBasis = expectedFee.fee_known ? "fixed" : "estimate";
+      if (proposal.amountBasis !== expectedBasis) return false;
+    }
+    return true;
+  };
+
   // The caller must have heard the whole summary, and the slot, the armed
   // playback and a new marker must all belong to it. Every summary, including
   // a repeated one, goes through the same checks before it is answered.
@@ -340,6 +375,8 @@ export async function converse({
       !rx.since(baseline).includes(live.readback)
     )
       return;
+    const cancelFee = expectedCancelFee();
+    if (report.scenario === "C01-B04" && !cancelFee) return;
     report.playback = {
       markers: marker,
       sequence: live.armed.sequence,
@@ -371,6 +408,7 @@ export async function converse({
       expectedPickupAt,
       expectedOrderId: lifecycle?.orderId,
       expectedOrderVersion: lifecycle?.orderVersion,
+      expectedCancelFee: cancelFee,
       corrections,
       pendingTimingCorrection,
     });
@@ -402,10 +440,13 @@ export async function converse({
       return;
     if (
       report.scenario === "C01-B04" &&
-      !isB04CancelProposalForOrder(pinned?.proposal?.payload, {
+      (!isB04CancelProposalForOrder(pinned?.proposal?.payload, {
         orderId: lifecycle?.orderId,
         expectedOrderVersion: lifecycle?.orderVersion,
-      })
+        expectedFeeKnown: cancelFee.fee_known,
+        expectedFeeMinor: cancelFee.fee_minor,
+      }) ||
+        !matchesPinnedCancelAmount(pinned?.proposal, cancelFee))
     )
       return;
     if (
@@ -830,6 +871,8 @@ export async function converse({
       !audible(rx.since(prompt.spoken_from))
     )
       return;
+    const cancelFee = expectedCancelFee();
+    if (report.scenario === "C01-B04" && !cancelFee) return;
     const next = nextTurn({
       scenario: report.scenario,
       history,
@@ -841,6 +884,7 @@ export async function converse({
       expectedPickupAt,
       expectedOrderId: lifecycle?.orderId,
       expectedOrderVersion: lifecycle?.orderVersion,
+      expectedCancelFee: cancelFee,
     });
     if (
       next &&
@@ -857,10 +901,13 @@ export async function converse({
     if (
       next &&
       report.scenario === "C01-B04" &&
-      !isB04CancelProposalForOrder(presentation?.proposal?.payload, {
+      (!isB04CancelProposalForOrder(presentation?.proposal?.payload, {
         orderId: lifecycle?.orderId,
         expectedOrderVersion: lifecycle?.orderVersion,
-      })
+        expectedFeeKnown: cancelFee.fee_known,
+        expectedFeeMinor: cancelFee.fee_minor,
+      }) ||
+        !matchesPinnedCancelAmount(presentation?.proposal, cancelFee))
     )
       return;
     if (next && report.playback) report.playback.received_frames = rx.count;
@@ -1282,11 +1329,25 @@ export function verdict(
       report.c01_preview.fee_matches_order_policy === true &&
       typeof report.c01_preview.fee_answer_sha256 === "string" &&
       /^[a-f0-9]{64}$/.test(report.c01_preview.fee_answer_sha256) &&
+      typeof report.c01_preview.fee_known === "boolean" &&
       !!report.cancel &&
       report.cancel.order_status === "cancelled" &&
       report.cancel.order_version === report.cancel.previous_version + 1 &&
       report.cancel.hold_status === "released" &&
       report.cancel.fee_matches_order_policy === true &&
+      report.cancel.fee_known === report.c01_preview.fee_known &&
+      (report.c01_preview.fee_known
+        ? Number.isSafeInteger(report.c01_preview.fee_minor) &&
+          report.c01_preview.fee_minor >= 0 &&
+          report.cancel.fee_minor === report.c01_preview.fee_minor
+        : report.c01_preview.fee_minor === null &&
+          report.cancel.fee_minor === null) &&
+      (report.c01_preview.amount_basis == null ||
+        report.cancel.amount_basis === report.c01_preview.amount_basis) &&
+      (report.c01_preview.policy_version == null ||
+        report.cancel.policy_version === report.c01_preview.policy_version) &&
+      report.cancel.immutable_fields_unchanged === true &&
+      report.cancel.pickup_unchanged === true &&
       report.cancel.jobs_released === true &&
       report.cancel.assignments_released === true &&
       report.cancel.tasks_released === true &&

@@ -307,6 +307,15 @@ export async function settle({
       presentation: live.booking.presentation,
       previousOrderId: lifecycle.orderId,
       previousOrderVersion: lifecycle.orderVersion,
+      previousOrder: lifecycle.orderSnapshot,
+      previousPickupAt: lifecycle.pickupAt,
+      previousWindowEnd: lifecycle.reservationWindowEnd ?? null,
+      previousHold: lifecycle.holdId
+        ? {
+            holdId: lifecycle.holdId,
+            holdExpiresAt: lifecycle.holdExpiresAt,
+          }
+        : undefined,
       previousDispatch: lifecycle.dispatchResources ?? null,
       dispatchExpectation,
       requireCrossCallGrant: true,

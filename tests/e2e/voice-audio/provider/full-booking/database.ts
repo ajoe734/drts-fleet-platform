@@ -13,7 +13,11 @@ import { ServiceProductRepository } from "../../../../../apps/api/src/modules/se
 import { ServiceProductService } from "../../../../../apps/api/src/modules/service-product/service-product.service";
 import { VehicleEligibilityRepository } from "../../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
 import { VehicleEligibilityService } from "../../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
-import { VoiceBookingRepository } from "../../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import {
+  VoiceBookingRepository,
+  extractTenantIdFromRuntimeMapping,
+  isOrderWithinVoiceScope,
+} from "../../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { bindVoiceAudioReadback } from "../../api-db/readback";
 import type { VoiceAudioDatabaseRun } from "../../api-db/postgres-run";
 import type { VoiceAudioFixture } from "../../api-db/run-fixture";
@@ -234,6 +238,11 @@ interface Slot {
   order_hold_status: string | null;
   order_hold_id: string | null;
   order_hold_expires_at: string | null;
+  order_cancelled_at: string | null;
+  order_cancel_reason: string | null;
+  order_cancelable_until: string | null;
+  order_modifiable_until: string | null;
+  order_within_session_scope?: boolean;
   call_has_commit_receipt: boolean;
   has_unarmed_cancel_preview: boolean;
   identity_grant_count: number;
@@ -256,6 +265,11 @@ type RawSlotRow = Omit<
   | "order_hold_status"
   | "order_hold_id"
   | "order_hold_expires_at"
+  | "order_cancelled_at"
+  | "order_cancel_reason"
+  | "order_cancelable_until"
+  | "order_modifiable_until"
+  | "order_within_session_scope"
   | "proposal_booking_ref"
   | "proposal_expected_version"
   | "change_timing_only"
@@ -266,6 +280,12 @@ type RawSlotRow = Omit<
   order_service_product_code: string | null;
   order_runtime_profile_code: string | null;
   order_record: unknown;
+  scope_id?: string | null;
+  scope_status?: string | null;
+  scope_brand_id?: string | null;
+  scope_operating_unit_id?: string | null;
+  scope_runtime_mapping?: Record<string, unknown> | null;
+  order_receipt_brand_id?: string | null;
 };
 
 type QueryExecutor = Pick<VoiceAudioDatabaseRun["database"], "query">;
@@ -316,12 +336,26 @@ export async function readSlotInExecutor(
            p.payload AS proposal_payload,
            CASE WHEN p.effect='create_booking' THEN r.status
                 WHEN r.status IS NOT NULL THEN r.status
-                WHEN i.status='committed' THEN 'succeeded'
+                WHEN i.status='committed'
+                  AND i.operation_ref=p.operation_ref
+                  AND i.task_ref=p.task_ref
+                  AND i.effect=p.effect
+                  AND i.action=p.effect
+                  AND i.target_resource_type='order'
+                  AND i.target_resource_ref=i.bound_order_id
+                  THEN 'succeeded'
                 WHEN i.status='failed' THEN 'failed'
                 WHEN i.status='abandoned' THEN 'rejected'
                 ELSE NULL END AS receipt_status,
            CASE WHEN p.effect='create_booking' THEN r.order_id
-                ELSE coalesce(r.order_id, CASE WHEN i.status='committed' THEN i.bound_order_id ELSE NULL END)
+                ELSE coalesce(r.order_id, CASE WHEN i.status='committed'
+                  AND i.operation_ref=p.operation_ref
+                  AND i.task_ref=p.task_ref
+                  AND i.effect=p.effect
+                  AND i.action=p.effect
+                  AND i.target_resource_type='order'
+                  AND i.target_resource_ref=i.bound_order_id
+                  THEN i.bound_order_id ELSE NULL END)
                 END AS order_id,
            target_o.status AS order_status,
            target_o.aggregate_version AS order_aggregate_version,
@@ -330,9 +364,16 @@ export async function readSlotInExecutor(
            target_o.service_product_code AS order_service_product_code,
            target_o.runtime_profile_code AS order_runtime_profile_code,
            target_o.record AS order_record,
+           target_o_receipt.brand_id AS order_receipt_brand_id,
+           rs.scope_id AS scope_id,
+           rs.status AS scope_status,
+           rs.brand_id AS scope_brand_id,
+           rs.operating_unit_id AS scope_operating_unit_id,
+           rs.runtime_mapping AS scope_runtime_mapping,
            w.status AS work_status,j.dispatch_job_id AS job_id
     FROM voice.session s
     JOIN crm.phase1_call_sessions crm ON crm.call_id=s.call_id
+    LEFT JOIN voice.resource_scope rs ON rs.scope_id=s.resource_scope_id
     LEFT JOIN voice.confirmation c ON c.voice_session_id=s.voice_session_id
       AND c.confirmation_id=coalesce($5::uuid,s.active_confirmation_id)
       AND c.confirmation_method='speech_llm'
@@ -344,6 +385,10 @@ export async function readSlotInExecutor(
     LEFT JOIN voice.command_receipt r ON r.intent_id=p.intent_id AND r.call_id=s.call_id
       AND r.action = CASE p.effect WHEN 'create_booking' THEN 'create_owned_order' ELSE p.effect END
     LEFT JOIN ops.phase1_owned_orders target_o ON target_o.order_id = $7::varchar
+    LEFT JOIN voice.command_receipt target_o_receipt ON target_o_receipt.order_id = target_o.order_id
+      AND target_o_receipt.command_id = CASE
+        WHEN target_o.record->>'commandId' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        THEN (target_o.record->>'commandId')::uuid END
     LEFT JOIN voice.work_item w ON w.command_id=r.command_id AND w.work_type='request_dispatch'
     LEFT JOIN ops.phase1_dispatch_jobs j ON j.order_id=r.order_id
     WHERE s.provider_account_id=$1 AND s.provider_call_id=$2 AND s.resource_scope_id=$3 AND s.line_binding_id=$4`,
@@ -367,6 +412,12 @@ export async function readSlotInExecutor(
     order_service_product_code,
     order_runtime_profile_code,
     order_record,
+    order_receipt_brand_id,
+    scope_id,
+    scope_status,
+    scope_brand_id,
+    scope_operating_unit_id,
+    scope_runtime_mapping,
     proposal_payload,
     ...rest
   } = row;
@@ -466,6 +517,33 @@ export async function readSlotInExecutor(
     orderRec.reservationHoldExpiresAt.length > 0
       ? orderRec.reservationHoldExpiresAt
       : null;
+  const orderCancelledAt =
+    orderRec?.cancelledAt === undefined ? null : (orderRec.cancelledAt as string | null);
+  const orderCancelReason =
+    orderRec?.cancelReason === undefined ? null : (orderRec.cancelReason as string | null);
+  const orderCancelableUntil =
+    orderRec?.cancelableUntil === undefined
+      ? null
+      : (orderRec.cancelableUntil as string | null);
+  const orderModifiableUntil =
+    orderRec?.modifiableUntil === undefined
+      ? null
+      : (orderRec.modifiableUntil as string | null);
+  const orderWithinSessionScope =
+    options?.orderId && orderRec
+      ? evaluateOrderWithinScopeFields({
+          scopeRow: {
+            scope_id: scope_id ?? null,
+            status: scope_status ?? null,
+            brand_id: scope_brand_id ?? null,
+            operating_unit_id: scope_operating_unit_id ?? null,
+            runtime_mapping: scope_runtime_mapping ?? null,
+          },
+          orderRecord: orderRec,
+          receiptBrandId: order_receipt_brand_id ?? null,
+          fixture,
+        })
+      : undefined;
   return {
     ...rest,
     order_record_status: orderRecordStatus,
@@ -474,6 +552,9 @@ export async function readSlotInExecutor(
     ...(orderDualConsistent !== undefined
       ? { order_dual_consistent: orderDualConsistent }
       : {}),
+    ...(orderWithinSessionScope !== undefined
+      ? { order_within_session_scope: orderWithinSessionScope }
+      : {}),
     order_pickup_at: orderPickupAt,
     order_reservation_window_start: orderReservationWindowStart,
     order_reservation_window_end: orderReservationWindowEnd,
@@ -481,6 +562,10 @@ export async function readSlotInExecutor(
     order_hold_status: orderHoldStatus,
     order_hold_id: orderHoldId,
     order_hold_expires_at: orderHoldExpiresAt,
+    order_cancelled_at: orderCancelledAt,
+    order_cancel_reason: orderCancelReason,
+    order_cancelable_until: orderCancelableUntil,
+    order_modifiable_until: orderModifiableUntil,
     proposal_payload: payload,
     proposal_booking_ref: proposalBookingRef,
     proposal_expected_version: proposalExpectedVersion,
@@ -752,21 +837,156 @@ type OrderRow = {
   record: Record<string, unknown>;
 };
 
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function orderRecordScopeId(own: Record<string, unknown>): string | null {
+  const qual = asRecord(own.bookingQualification);
+  return (
+    nonEmptyString(own.resourceScopeId) ??
+    nonEmptyString(qual.resourceScopeId)
+  );
+}
+
+function evaluateOrderWithinScopeFields(input: {
+  scopeRow: {
+    scope_id: string | null;
+    status: string | null;
+    brand_id: string | null;
+    operating_unit_id: string | null;
+    runtime_mapping: Record<string, unknown> | null;
+    scope_updated_at?: string | Date | null;
+  } | null;
+  orderRecord: Record<string, unknown>;
+  receiptBrandId: string | null;
+  fixture?: Partial<VoiceAudioFixture> | undefined;
+  grantCreatedAt?: string | Date | null | undefined;
+}): boolean {
+  const { scopeRow, orderRecord, receiptBrandId, fixture, grantCreatedAt } =
+    input;
+  if (!scopeRow || scopeRow.status !== "active") return false;
+  const scopeId = nonEmptyString(scopeRow.scope_id);
+  const brandId = nonEmptyString(scopeRow.brand_id);
+  if (!scopeId || !brandId) return false;
+  if (fixture?.scopeId && scopeId !== fixture.scopeId) return false;
+  if (fixture?.brandId && brandId !== fixture.brandId) return false;
+  const scope = {
+    resourceScopeId: scopeId,
+    brandId,
+    operatingUnitId: scopeRow.operating_unit_id ?? null,
+    tenantId: extractTenantIdFromRuntimeMapping(scopeRow.runtime_mapping),
+  };
+  if (
+    !isOrderWithinVoiceScope(
+      orderRecord as unknown as Parameters<typeof isOrderWithinVoiceScope>[0],
+      scope,
+    )
+  )
+    return false;
+  const resolvedBrandId = nonEmptyString(orderRecord.brandId) ?? receiptBrandId;
+  if (resolvedBrandId !== scope.brandId) return false;
+  if (
+    orderRecord.operatingUnitId === undefined ||
+    nonEmptyString(orderRecord.operatingUnitId) !==
+      nonEmptyString(scope.operatingUnitId)
+  )
+    return false;
+  if (orderRecordScopeId(orderRecord) === null && grantCreatedAt != null) {
+    const scopeUpdatedMs = Date.parse(String(scopeRow.scope_updated_at ?? ""));
+    const grantCreatedMs = Date.parse(String(grantCreatedAt));
+    if (
+      !Number.isFinite(scopeUpdatedMs) ||
+      !Number.isFinite(grantCreatedMs) ||
+      scopeUpdatedMs > grantCreatedMs
+    )
+      return false;
+  }
+  return true;
+}
+
+// Read-only counterpart of VoiceBookingRepository.findOrdersInSessionScope /
+// keepGrantsInSessionScope (no FOR SHARE so it executes in REPEATABLE READ READ ONLY).
+async function assertOrderWithinSessionScope(
+  tx: Tx,
+  voiceSessionId: string,
+  orderId: string,
+  options: {
+    fixture?: Partial<VoiceAudioFixture> | undefined;
+    grantCreatedAt?: string | Date | null | undefined;
+    errorCode?: string | undefined;
+  } = {},
+) {
+  const errorCode = options.errorCode ?? "missing_identity_grant";
+  const { rows: scopes } = await tx.query<{
+    scope_id: string;
+    brand_id: string;
+    operating_unit_id: string | null;
+    runtime_mapping: Record<string, unknown> | null;
+    scope_updated_at: string | Date;
+  }>(
+    `SELECT r.scope_id, r.brand_id, r.operating_unit_id, r.runtime_mapping, r.updated_at AS scope_updated_at
+       FROM voice.session s
+       JOIN voice.resource_scope r ON r.scope_id = s.resource_scope_id
+      WHERE s.voice_session_id = $1
+        AND r.status = 'active'`,
+    [voiceSessionId],
+  );
+  const [scopeRow] = scopes;
+  if (!scopeRow || scopes.length !== 1) throw Error(errorCode);
+  const { rows: orders } = await tx.query<{
+    order_id: string;
+    record: Record<string, unknown>;
+    receipt_brand_id: string | null;
+  }>(
+    `SELECT o.order_id, o.record, c.brand_id AS receipt_brand_id
+       FROM ops.phase1_owned_orders o
+       LEFT JOIN voice.command_receipt c ON c.order_id = o.order_id
+         AND c.command_id = CASE
+           WHEN o.record->>'commandId' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+           THEN (o.record->>'commandId')::uuid END
+      WHERE o.order_id = $1`,
+    [orderId],
+  );
+  const [orderRow] = orders;
+  if (!orderRow || orders.length !== 1) throw Error(errorCode);
+  const ok = evaluateOrderWithinScopeFields({
+    scopeRow: {
+      scope_id: scopeRow.scope_id,
+      status: "active",
+      brand_id: scopeRow.brand_id,
+      operating_unit_id: scopeRow.operating_unit_id,
+      runtime_mapping: scopeRow.runtime_mapping,
+      scope_updated_at: scopeRow.scope_updated_at,
+    },
+    orderRecord: asRecord(orderRow.record),
+    receiptBrandId: orderRow.receipt_brand_id,
+    fixture: options.fixture,
+    grantCreatedAt: options.grantCreatedAt,
+  });
+  if (!ok) throw Error(errorCode);
+}
+
 async function requireCrossCallIdentityGrant(
   tx: Tx,
   voiceSessionId: string,
   orderId: string,
   expectedGrantRef: string | null | undefined,
+  fixture?: Partial<VoiceAudioFixture>,
 ) {
   if (typeof expectedGrantRef !== "string" || !expectedGrantRef.trim())
     throw Error("missing_identity_grant");
   const { rows } = await tx.query<{
+    grant_id: string;
     grant_ref: string;
     verified_method: string;
     account_verified: boolean;
     allowed_resource_refs: unknown;
+    created_at: string | Date;
   }>(
-    `SELECT grant_ref, verified_method, account_verified, allowed_resource_refs
+    `SELECT grant_id, grant_ref, verified_method, account_verified, allowed_resource_refs, created_at
        FROM voice.identity_grant
       WHERE voice_session_id = $1
         AND grant_ref = $2
@@ -784,6 +1004,11 @@ async function requireCrossCallIdentityGrant(
       row.allowed_resource_refs.includes(orderId),
   );
   if (!match) throw Error("missing_identity_grant");
+  await assertOrderWithinSessionScope(tx, voiceSessionId, orderId, {
+    fixture,
+    grantCreatedAt: match.created_at,
+    errorCode: "missing_identity_grant",
+  });
   return {
     grant_sha256: hash(match.grant_ref),
     verified_method: match.verified_method,
@@ -1087,6 +1312,35 @@ function assertAutonomousServiceAreaQualification(
 }
 
 export interface OrderImmutableSnapshot {
+  orderId: unknown;
+  orderNo: unknown;
+  orderSource: unknown;
+  serviceBucket: unknown;
+  brandId: unknown;
+  operatingUnitId: unknown;
+  tenantId: unknown;
+  resourceScopeId: unknown;
+  callId: unknown;
+  voiceIntentId: unknown;
+  customerConfirmationId: unknown;
+  recordingId: unknown;
+  recordingEvidenceRef: unknown;
+  bookingActor: unknown;
+  cancellationFeeMinor: unknown;
+  modifiableUntil: unknown;
+  cancelableUntil: unknown;
+  fixedPrice: unknown;
+  quotedFare: unknown;
+  quotedFareSource: unknown;
+  quotedFareRuleVersion: unknown;
+  manualFareOverride: unknown;
+  vehiclePreference: unknown;
+  flightNo: unknown;
+  terminal: unknown;
+  costCenter: unknown;
+  onsiteContact: unknown;
+  bookedBy: unknown;
+  recurrenceRule: unknown;
   pickup: unknown;
   dropoff: unknown;
   passenger: unknown;
@@ -1164,6 +1418,35 @@ export function extractOrderImmutableSnapshot(
       ? (qual.serviceArea as Record<string, unknown>)
       : null;
   return {
+    orderId: rec.orderId ?? null,
+    orderNo: rec.orderNo ?? null,
+    orderSource: rec.orderSource ?? null,
+    serviceBucket: rec.serviceBucket ?? null,
+    brandId: rec.brandId ?? null,
+    operatingUnitId: rec.operatingUnitId ?? null,
+    tenantId: rec.tenantId ?? null,
+    resourceScopeId: rec.resourceScopeId ?? null,
+    callId: rec.callId ?? null,
+    voiceIntentId: rec.voiceIntentId ?? null,
+    customerConfirmationId: rec.customerConfirmationId ?? null,
+    recordingId: rec.recordingId ?? null,
+    recordingEvidenceRef: rec.recordingEvidenceRef ?? null,
+    bookingActor: rec.bookingActor ?? null,
+    cancellationFeeMinor: rec.cancellationFeeMinor ?? null,
+    modifiableUntil: rec.modifiableUntil ?? null,
+    cancelableUntil: rec.cancelableUntil ?? null,
+    fixedPrice: rec.fixedPrice ?? null,
+    quotedFare: rec.quotedFare ?? null,
+    quotedFareSource: rec.quotedFareSource ?? null,
+    quotedFareRuleVersion: rec.quotedFareRuleVersion ?? null,
+    manualFareOverride: rec.manualFareOverride ?? null,
+    vehiclePreference: rec.vehiclePreference ?? null,
+    flightNo: rec.flightNo ?? null,
+    terminal: rec.terminal ?? null,
+    costCenter: rec.costCenter ?? null,
+    onsiteContact: rec.onsiteContact ?? null,
+    bookedBy: rec.bookedBy ?? null,
+    recurrenceRule: rec.recurrenceRule ?? null,
     pickup: normalizeImmutableAddress(rec.pickup),
     dropoff: normalizeImmutableAddress(rec.dropoff),
     passenger: rec.passenger ?? null,
@@ -1295,12 +1578,47 @@ function assertMatchesPresentation(
     "identityGrantRef" in prepared
       ? (prepared as { identityGrantRef?: string | null }).identityGrantRef
       : undefined;
+  const preparedVoiceSessionId =
+    "voiceSessionId" in prepared
+      ? (prepared as { voiceSessionId?: string }).voiceSessionId
+      : undefined;
+  const preparedIntentId =
+    "intentId" in prepared
+      ? (prepared as { intentId?: string }).intentId
+      : undefined;
+  const preparedOperationRef =
+    "operationRef" in prepared
+      ? (prepared as { operationRef?: string }).operationRef
+      : undefined;
+  const preparedEffect =
+    "effect" in prepared
+      ? (prepared as { effect?: string }).effect
+      : undefined;
+  const preparedPurpose =
+    "confirmationPurpose" in prepared
+      ? (prepared as { confirmationPurpose?: string }).confirmationPurpose
+      : undefined;
   if (
     proposal.proposal_id !== prepared.proposalId ||
     proposal.task_ref !== prepared.taskRef ||
     Number(proposal.proposal_version) !== prepared.proposalVersion ||
     proposal.payload_hash !== prepared.payloadHash ||
     proposal.policy_version !== prepared.policyVersion ||
+    (preparedVoiceSessionId !== undefined &&
+      (proposal.voice_session_id !== preparedVoiceSessionId ||
+        confirmation.voice_session_id !== preparedVoiceSessionId)) ||
+    (preparedIntentId !== undefined &&
+      (proposal.intent_id !== preparedIntentId ||
+        confirmation.intent_id !== preparedIntentId)) ||
+    (preparedOperationRef !== undefined &&
+      proposal.operation_ref !== preparedOperationRef) ||
+    (preparedEffect !== undefined &&
+      (proposal.effect !== preparedEffect ||
+        confirmation.action !== preparedEffect)) ||
+    (preparedPurpose !== undefined &&
+      (proposal.confirmation_purpose !== preparedPurpose ||
+        confirmation.confirmation_purpose !== preparedPurpose)) ||
+    confirmation.proposal_id !== prepared.proposalId ||
     (rawPreparedGrantRef !== undefined &&
       (proposal.identity_grant_ref ?? null) !==
         (rawPreparedGrantRef ?? null)) ||
@@ -1318,6 +1636,115 @@ function assertMatchesPresentation(
     )
   )
     throw Error("presentation_mismatch");
+}
+
+async function assertCommittedOperationReceipt(
+  tx: Tx,
+  input: {
+    voiceSessionId: string;
+    intentId: string;
+    proposal: PersistedProposalRow;
+    confirmations: PersistedConfirmationRow[];
+    slotConfirmationId: string;
+    slotOperationRef?: string | null | undefined;
+    expectedEffect: "change_booking" | "cancel_booking";
+    expectedOrderId: string;
+    presentation?: Presentation | undefined;
+    proposalErrorCode: string;
+    receiptErrorCode: string;
+  },
+) {
+  const {
+    voiceSessionId,
+    intentId,
+    proposal,
+    confirmations,
+    slotConfirmationId,
+    slotOperationRef,
+    expectedEffect,
+    expectedOrderId,
+    presentation,
+    proposalErrorCode,
+    receiptErrorCode,
+  } = input;
+  if (
+    proposal.voice_session_id !== voiceSessionId ||
+    proposal.intent_id !== intentId ||
+    typeof proposal.operation_ref !== "string" ||
+    !proposal.operation_ref.trim() ||
+    typeof proposal.task_ref !== "string" ||
+    !proposal.task_ref.trim() ||
+    (slotOperationRef != null && proposal.operation_ref !== slotOperationRef) ||
+    proposal.effect !== expectedEffect ||
+    proposal.confirmation_purpose !== expectedEffect
+  )
+    throw Error(proposalErrorCode);
+  const [confirmation] = confirmations;
+  const confirmedAtMs =
+    confirmation?.confirmed_at != null
+      ? new Date(confirmation.confirmed_at).getTime()
+      : NaN;
+  if (
+    confirmations.length !== 1 ||
+    !confirmation ||
+    confirmation.confirmation_id !== slotConfirmationId ||
+    confirmation.voice_session_id !== voiceSessionId ||
+    confirmation.intent_id !== intentId ||
+    confirmation.proposal_id !== proposal.proposal_id ||
+    confirmation.action !== expectedEffect ||
+    confirmation.confirmation_purpose !== expectedEffect ||
+    confirmation.confirmation_method !== "speech_llm" ||
+    confirmation.snapshot_hash !== proposal.payload_hash ||
+    confirmation.state !== "consumed" ||
+    confirmation.decision !== "confirm" ||
+    !Number.isFinite(confirmedAtMs)
+  )
+    throw Error("confirmation_state_mismatch");
+  if (presentation)
+    assertMatchesPresentation(proposal, confirmation, presentation);
+  const { rows } = await tx.query<{
+    intent_id: string;
+    voice_session_id: string;
+    task_ref: string;
+    operation_ref: string;
+    action: string;
+    effect: string;
+    target_resource_type: string | null;
+    target_resource_ref: string | null;
+    bound_order_id: string | null;
+    intent_status: string;
+    receipt_status: string | null;
+    receipt_order_id: string | null;
+  }>(
+    `SELECT i.intent_id, i.voice_session_id, i.task_ref, i.operation_ref,
+            i.action, i.effect, i.target_resource_type, i.target_resource_ref,
+            i.bound_order_id, i.status AS intent_status,
+            r.status AS receipt_status, r.order_id AS receipt_order_id
+       FROM voice.intent i
+       LEFT JOIN voice.command_receipt r ON r.intent_id = i.intent_id
+      WHERE i.voice_session_id = $1
+        AND i.operation_ref = $2`,
+    [voiceSessionId, proposal.operation_ref],
+  );
+  const [row] = rows;
+  if (
+    rows.length !== 1 ||
+    !row ||
+    row.intent_id !== intentId ||
+    row.voice_session_id !== voiceSessionId ||
+    row.operation_ref !== proposal.operation_ref ||
+    row.task_ref !== proposal.task_ref ||
+    row.action !== expectedEffect ||
+    row.effect !== expectedEffect ||
+    row.intent_status !== "committed" ||
+    row.target_resource_type !== "order" ||
+    row.target_resource_ref !== expectedOrderId ||
+    row.bound_order_id !== expectedOrderId ||
+    (row.receipt_status != null &&
+      (row.receipt_status !== "succeeded" ||
+        row.receipt_order_id !== expectedOrderId))
+  )
+    throw Error(receiptErrorCode);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -1602,6 +2029,20 @@ export async function readOrderBaseline(
         typeof rec.reservationHoldExpiresAt === "string"
           ? rec.reservationHoldExpiresAt
           : null,
+      orderCancelledAt:
+        rec.cancelledAt === undefined ? null : (rec.cancelledAt as string | null),
+      orderCancelReason:
+        rec.cancelReason === undefined
+          ? null
+          : (rec.cancelReason as string | null),
+      orderCancelableUntil:
+        rec.cancelableUntil === undefined
+          ? null
+          : (rec.cancelableUntil as string | null),
+      orderModifiableUntil:
+        rec.modifiableUntil === undefined
+          ? null
+          : (rec.modifiableUntil as string | null),
       orderSnapshot,
       jobs: jobs.length,
       assignments: assignments.length,
@@ -1774,11 +2215,17 @@ export async function readScheduledBooking(
       rec.customerConfirmationId !== slot.confirmation_id ||
       rec.brandId !== fixture.brandId ||
       rec.resourceScopeId !== fixture.scopeId ||
+      (rec.cancelledAt ?? null) !== null ||
+      (rec.cancelReason ?? null) !== null ||
       bookingActor.type !== "voice_agent" ||
       bookingActor.voiceSessionId !== slot.voice_session_id ||
       bookingActor.principalId !== presentation.principalId
     )
       throw Error("scheduled_booking_mismatch");
+    await assertOrderWithinSessionScope(tx, slot.voice_session_id, slot.order_id, {
+      fixture,
+      errorCode: "scheduled_booking_mismatch",
+    });
     const payload = asRecord(proposal.payload);
     const req = asRecord(rec.bookingRequirements);
     const qualification = asRecord(rec.bookingQualification);
@@ -2126,8 +2573,13 @@ export async function readChangedBooking(
           slot.voice_session_id,
           previousOrderId,
           newProposal.identity_grant_ref,
+          fixture,
         )
       : null;
+    await assertOrderWithinSessionScope(tx, slot.voice_session_id, previousOrderId, {
+      fixture,
+      errorCode: "missing_identity_grant",
+    });
     if (
       !isB03TimingOnlyChangeProposal(newProposal.payload, {
         orderId: previousOrderId,
@@ -2142,31 +2594,19 @@ export async function readChangedBooking(
       `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
       [slot.confirmation_id],
     );
-    const [confirmation] = confirmations;
-    if (
-      !confirmation ||
-      confirmation.state !== "consumed" ||
-      confirmation.decision !== "confirm" ||
-      confirmation.snapshot_hash !== newProposal.payload_hash
-    )
-      throw Error("confirmation_state_mismatch");
-    if (presentation)
-      assertMatchesPresentation(newProposal, confirmation, presentation);
-    const { rows: receipts } = await tx.query<{
-      status: string;
-      order_id: string | null;
-    }>(
-      `SELECT status, bound_order_id AS order_id FROM voice.intent
-        WHERE intent_id = $1 AND action = 'change_booking'`,
-      [slot.intent_id],
-    );
-    const [receipt] = receipts;
-    if (
-      receipts.length !== 1 ||
-      receipt?.status !== "committed" ||
-      receipt.order_id !== previousOrderId
-    )
-      throw Error("change_receipt_mismatch");
+    await assertCommittedOperationReceipt(tx, {
+      voiceSessionId: slot.voice_session_id,
+      intentId: slot.intent_id,
+      proposal: newProposal,
+      confirmations,
+      slotConfirmationId: slot.confirmation_id,
+      slotOperationRef: slot.operation_ref,
+      expectedEffect: "change_booking",
+      expectedOrderId: previousOrderId,
+      presentation,
+      proposalErrorCode: "proposal_state_mismatch",
+      receiptErrorCode: "change_receipt_mismatch",
+    });
     const { rows: orders } = await tx.query<OrderRow>(
       `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [previousOrderId],
@@ -2253,6 +2693,8 @@ export async function readChangedBooking(
       "change_booking_mismatch",
     );
     // Enforce that non-timing order fields remain unchanged.
+    if ((rec.cancelledAt ?? null) !== null || (rec.cancelReason ?? null) !== null)
+      throw Error("change_mutated_non_timing_field");
     const currentSnap = extractOrderImmutableSnapshot(rec);
     if (previousOrder) {
       if (!isDeepStrictEqual(currentSnap, previousOrder))
@@ -2270,6 +2712,7 @@ export async function readChangedBooking(
             ? oldPayload.pickupNotes
             : null;
       if (
+        (rec.cancellationFeeMinor ?? null) !== null ||
         (req.passengerCount !== undefined &&
           req.passengerCount !== expectedPax) ||
         (req.luggageCount !== undefined &&
@@ -2633,23 +3076,36 @@ export async function readCancelPreviewSnapshot(
         !String(asRecord(reqObj.passengerContact).phone).trim() ||
         typeof asRecord(reqObj.bookerContact).phone !== "string" ||
         !String(asRecord(reqObj.bookerContact).phone).trim());
+    const cancelableUntilPast =
+      typeof rec.cancelableUntil === "string" &&
+      rec.cancelableUntil.length > 0 &&
+      (!Number.isFinite(Date.parse(rec.cancelableUntil)) ||
+        Date.parse(rec.cancelableUntil) <= Date.now());
     const immutableMutated =
       (expectedSnapshot !== null &&
         !isDeepStrictEqual(currentSnap, expectedSnapshot)) ||
       (!!input.expectedOrderImmutableHash &&
         currentImmutableHash !== input.expectedOrderImmutableHash) ||
-      missingReqContactPhone;
+      missingReqContactPhone ||
+      cancelableUntilPast;
     // Priority 1: any observed commit receipt or unauthorized order mutation.
     if (
       cancelReceiptCount > 0 ||
       (input.expectedOrderStatus !== "cancelled" &&
-        (order.status === "cancelled" || rec.status === "cancelled")) ||
+        (order.status === "cancelled" ||
+          rec.status === "cancelled" ||
+          rec.cancelledAt != null ||
+          rec.cancelReason != null)) ||
       pickupMutated ||
       (!!input.expectedPassengerHash &&
         orderPassengerHash !== input.expectedPassengerHash) ||
       immutableMutated
     )
       throw Error("unauthorized_mutation");
+    await assertOrderWithinSessionScope(tx, input.voiceSessionId, input.orderId, {
+      fixture,
+      errorCode: "unauthorized_mutation",
+    });
     // Priority 2: pure confirmation violation without order mutation.
     if (confirmationCount > 0)
       throw Error("unauthorized_preview_confirmation");
@@ -2704,6 +3160,7 @@ export async function readCancelPreviewSnapshot(
         input.voiceSessionId,
         input.orderId,
         proposal.identity_grant_ref,
+        fixture,
       );
     }
     // Priority 6: active linked dispatch triplet, driver/vehicle, and paired resource reservations.
@@ -2813,6 +3270,10 @@ export async function readCancelledBooking(
     presentation?: Presentation;
     previousOrderId: string;
     previousOrderVersion: number;
+    previousOrder?: OrderImmutableSnapshot | null;
+    previousPickupAt?: string | null;
+    previousWindowEnd?: string | null;
+    previousHold?: { holdId: string; holdExpiresAt: string } | null;
     previousDispatch?: DispatchResourceIds | null;
     dispatchExpectation?: "immediate_offer" | "deferred_hold";
     requireCrossCallGrant: boolean;
@@ -2822,6 +3283,10 @@ export async function readCancelledBooking(
     presentation,
     previousOrderId,
     previousOrderVersion,
+    previousOrder,
+    previousPickupAt,
+    previousWindowEnd,
+    previousHold,
     previousDispatch,
     requireCrossCallGrant,
   } = input;
@@ -2857,37 +3322,30 @@ export async function readCancelledBooking(
           slot.voice_session_id,
           previousOrderId,
           proposal.identity_grant_ref,
+          fixture,
         )
       : null;
+    await assertOrderWithinSessionScope(tx, slot.voice_session_id, previousOrderId, {
+      fixture,
+      errorCode: "missing_identity_grant",
+    });
     const { rows: confirmations } = await tx.query<PersistedConfirmationRow>(
       `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
       [slot.confirmation_id],
     );
-    const [confirmation] = confirmations;
-    if (
-      !confirmation ||
-      confirmation.state !== "consumed" ||
-      confirmation.decision !== "confirm" ||
-      confirmation.snapshot_hash !== proposal.payload_hash
-    )
-      throw Error("confirmation_state_mismatch");
-    if (presentation)
-      assertMatchesPresentation(proposal, confirmation, presentation);
-    const { rows: receipts } = await tx.query<{
-      status: string;
-      order_id: string | null;
-    }>(
-      `SELECT status, bound_order_id AS order_id FROM voice.intent
-        WHERE intent_id = $1 AND action = 'cancel_booking'`,
-      [slot.intent_id],
-    );
-    const [receipt] = receipts;
-    if (
-      receipts.length !== 1 ||
-      receipt?.status !== "committed" ||
-      receipt.order_id !== previousOrderId
-    )
-      throw Error("cancel_receipt_mismatch");
+    await assertCommittedOperationReceipt(tx, {
+      voiceSessionId: slot.voice_session_id,
+      intentId: slot.intent_id,
+      proposal,
+      confirmations,
+      slotConfirmationId: slot.confirmation_id,
+      slotOperationRef: slot.operation_ref,
+      expectedEffect: "cancel_booking",
+      expectedOrderId: previousOrderId,
+      presentation,
+      proposalErrorCode: "cancel_proposal_mismatch",
+      receiptErrorCode: "cancel_receipt_mismatch",
+    });
     const { rows: orders } = await tx.query<OrderRow>(
       `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [previousOrderId],
@@ -2897,20 +3355,74 @@ export async function readCancelledBooking(
     const rec = order.record;
     const orderVersion = Number(rec.aggregateVersion ?? 0);
     const fee = assertCancelPolicyFields(proposal, rec);
+    if (!previousOrder) throw Error("missing_previous_order_snapshot");
     const { jobs, assignments, tasks, reservations } = await readDispatchSummary(
       tx,
       previousOrderId,
     );
     if (
       !isOrderDualConsistent(order, previousOrderId) ||
+      order.timing_mode !== "scheduled" ||
+      order.dispatch_semantics !== "reservation" ||
+      order.service_product_code !== "taxi_reservation" ||
+      order.runtime_profile_code !== "ordinary_taxi" ||
       rec.brandId !== fixture.brandId ||
       rec.resourceScopeId !== fixture.scopeId ||
       order.status !== "cancelled" ||
       rec.status !== "cancelled" ||
       orderVersion !== previousOrderVersion + 1 ||
-      rec.reservationHoldStatus !== "released"
+      rec.reservationHoldStatus !== "released" ||
+      !isExplicitIsoInstant(rec.cancelledAt)
     )
       throw Error("cancel_booking_mismatch");
+    const deadlinesNull =
+      rec.modifiableUntil === null && rec.cancelableUntil === null;
+    if (!deadlinesNull) throw Error("unexpected_reservation_deadlines");
+    const qual = asRecord(rec.bookingQualification);
+    const reqObj = asRecord(rec.bookingRequirements);
+    const passengerObj = asRecord(rec.passenger);
+    const reservationWindowStart = rec.reservationWindowStart;
+    const reservationWindowEnd = rec.reservationWindowEnd;
+    const qualRequestedAt = qual.requestedAt;
+    if (
+      !isExplicitIsoInstant(reservationWindowStart) ||
+      !isExplicitIsoInstant(reservationWindowEnd) ||
+      !isExplicitIsoInstant(qualRequestedAt) ||
+      !matchesTaipeiSlot(reservationWindowStart, qualRequestedAt) ||
+      !matchesTaipeiSlot(
+        reservationWindowEnd,
+        new Date(Date.parse(reservationWindowStart) + 30 * 60_000).toISOString(),
+      ) ||
+      (previousPickupAt != null &&
+        !matchesTaipeiSlot(reservationWindowStart, previousPickupAt)) ||
+      (previousWindowEnd != null &&
+        !matchesTaipeiSlot(reservationWindowEnd, previousWindowEnd))
+    )
+      throw Error("cancel_mutated_immutable_field");
+    if (
+      !nonEmptyString(passengerObj.phone) ||
+      !nonEmptyString(asRecord(reqObj.passengerContact).phone) ||
+      !nonEmptyString(asRecord(reqObj.bookerContact).phone)
+    )
+      throw Error("cancel_mutated_immutable_field");
+    const currentSnap = extractOrderImmutableSnapshot(rec);
+    if (!isDeepStrictEqual(currentSnap, previousOrder))
+      throw Error("cancel_mutated_immutable_field");
+    const holdId = nonEmptyString(rec.reservationHoldId);
+    const holdExpiresAt = rec.reservationHoldExpiresAt;
+    if (!holdId || !isExplicitIsoInstant(holdExpiresAt))
+      throw Error("reservation_hold_mismatch");
+    if (previousHold && holdId !== previousHold.holdId)
+      throw Error("reservation_hold_id_changed");
+    if (dispatchExpectation === "immediate_offer") {
+      if (
+        previousHold &&
+        !matchesTaipeiSlot(holdExpiresAt, previousHold.holdExpiresAt)
+      )
+        throw Error("reservation_hold_expiry_changed");
+    } else if (!matchesTaipeiSlot(holdExpiresAt, String(rec.cancelledAt))) {
+      throw Error("invalid_reservation_hold_expiry");
+    }
     let jobsReleased = false;
     let assignmentsReleased = false;
     let tasksReleased = false;
@@ -2983,6 +3495,7 @@ export async function readCancelledBooking(
       tasksReleased = true;
       reservationsReleased = true;
     }
+    const orderImmutableHash = hash(JSON.stringify(currentSnap));
     const summary = {
       order_sha256: hash(previousOrderId),
       proposal_sha256: hash(slot.proposal_ref!),
@@ -2991,6 +3504,11 @@ export async function readCancelledBooking(
       order_version: orderVersion,
       order_status: order.status,
       hold_status: String(rec.reservationHoldStatus),
+      immutable_fields_unchanged: true,
+      pickup_unchanged: true,
+      deadlines_null: deadlinesNull,
+      order_immutable_sha256: orderImmutableHash,
+      previous_order_immutable_sha256: hash(JSON.stringify(previousOrder)),
       dispatch_resources_matched: true,
       driver_vehicle_matched:
         dispatchExpectation === "immediate_offer" ? true : null,
@@ -3016,6 +3534,8 @@ export async function readCancelledBooking(
       summary,
       orderVersion,
       orderStatus: order.status,
+      pickupAt: String(rec.reservationWindowStart),
+      passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
     };
   });
 }
