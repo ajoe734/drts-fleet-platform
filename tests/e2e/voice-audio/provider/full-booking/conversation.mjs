@@ -5,8 +5,11 @@ import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import {
   evaluateCancelFeeAnswer,
+  isB02AuthoritativeReadback,
   isB02ReadbackMatch,
+  isB03AuthoritativeReadback,
   isB03TimingOnlyChangeProposal,
+  isB04AuthoritativeReadback,
   isB04CancelProposalForOrder,
   isScheduledTaipeiTiming,
   matchesTaipeiSlot,
@@ -376,8 +379,78 @@ export async function converse({
       !rx.since(baseline).includes(live.readback)
     )
       return;
+    if (isDev5 && s.proposal_current !== true) return;
     const cancelFee = expectedCancelFee();
     if (report.scenario === "C01-B04" && !cancelFee) return;
+    const liveSummary =
+      typeof live.summary === "string" ? live.summary.trim() : null;
+    const slotSummary =
+      typeof s.authoritative_readback === "string"
+        ? s.authoritative_readback.trim()
+        : null;
+    const summariesConflict =
+      liveSummary !== null && slotSummary !== null && liveSummary !== slotSummary;
+    const preReadback = summariesConflict
+      ? ""
+      : liveSummary !== null
+        ? liveSummary
+        : slotSummary !== null
+          ? slotSummary
+          : undefined;
+    const sForTurn =
+      preReadback !== undefined
+        ? { ...s, authoritative_readback: preReadback }
+        : s;
+    const recordB02FirstReadback = (ok, slotMatch) => {
+      if (report.scenario !== "B02" || report.first_readback_correct !== null)
+        return;
+      report.timing_mode =
+        s.timing === "scheduled" || s.timing === "on_demand"
+          ? s.timing
+          : "unknown";
+      report.pickup_slot_match = slotMatch;
+      report.first_readback_correct = ok;
+      report.recovered = false;
+      onProgress?.();
+    };
+    const triggerB02Correction = () => {
+      markers = marker;
+      corrections += 1;
+      report.corrections = corrections;
+      correctingConfirmation = live.armed.confirmation;
+      correctionAnswers = 1;
+      report.correction_answers = correctionAnswers;
+      lastCorrectionPromptId = live.prompts.at(-1)?.id ?? null;
+      pendingTimingCorrection = true;
+      onProgress?.();
+      return { kind: "correction", branch: "reject" };
+    };
+    const matchesReadbackText = (text, payloadForB02) => {
+      if (typeof text !== "string" || !text.trim()) return false;
+      const trimmed = text.trim();
+      if (liveSummary !== null && trimmed !== liveSummary) return false;
+      if (slotSummary !== null && trimmed !== slotSummary) return false;
+      if (report.scenario === "B02") {
+        return isB02AuthoritativeReadback(trimmed, {
+          expectedPickupAt,
+          expectedPassengerCount: payloadForB02?.passengerCount ?? 1,
+        });
+      }
+      if (report.scenario === "B03") {
+        return isB03AuthoritativeReadback(trimmed, {
+          orderId: lifecycle?.orderId,
+          expectedPickupAt,
+        });
+      }
+      if (report.scenario === "C01-B04") {
+        return isB04AuthoritativeReadback(trimmed, {
+          orderId: lifecycle?.orderId,
+          expectedFeeKnown: cancelFee.fee_known,
+          expectedFeeMinor: cancelFee.fee_minor,
+        });
+      }
+      return true;
+    };
     report.playback = {
       markers: marker,
       sequence: live.armed.sequence,
@@ -385,22 +458,10 @@ export async function converse({
       confirmation_sha256: hashOpaqueId(live.armed.confirmation),
       received_frames: rx.count,
     };
-    if (report.scenario === "B02" && report.first_readback_correct === null) {
-      report.timing_mode =
-        s.timing === "scheduled" || s.timing === "on_demand"
-          ? s.timing
-          : "unknown";
-      report.pickup_slot_match = expectedPickupAt
-        ? matchesTaipeiSlot(s.pickup_at, expectedPickupAt)
-        : s.timing === "scheduled";
-      report.first_readback_correct = isB02ReadbackMatch(s, expectedPickupAt);
-      report.recovered = false;
-      onProgress?.();
-    }
     const next = nextTurn({
       scenario: report.scenario,
       history,
-      session: s,
+      session: sForTurn,
       ready: live.ready,
       armed: live.armed,
       drained: playback.drained,
@@ -415,24 +476,50 @@ export async function converse({
     });
     if (!next) return;
     if (report.scenario === "B02" && next === "reject") {
-      markers = marker;
-      corrections += 1;
-      report.corrections = corrections;
-      correctingConfirmation = live.armed.confirmation;
-      correctionAnswers = 1;
-      report.correction_answers = correctionAnswers;
-      lastCorrectionPromptId = live.prompts.at(-1)?.id ?? null;
-      pendingTimingCorrection = true;
-      onProgress?.();
-      return { kind: "correction", branch: "reject" };
+      const slotMatch =
+        (expectedPickupAt
+          ? matchesTaipeiSlot(s.pickup_at, expectedPickupAt)
+          : s.timing === "scheduled") &&
+        (preReadback === undefined ||
+          isB02AuthoritativeReadback(preReadback, {
+            expectedPickupAt,
+            expectedPassengerCount: s.proposal_payload?.passengerCount ?? 1,
+          }));
+      recordB02FirstReadback(false, slotMatch);
+      return triggerB02Correction();
     }
     const armed = live.armed;
     const pinned = await capturePresentation(run, s, armed);
     if (
-      report.scenario === "B02" &&
-      !isScheduledTaipeiTiming(pinned?.proposal?.payload?.timing, expectedPickupAt)
+      isDev5 &&
+      pinned?.proposal?.expiresAt !== undefined &&
+      !(
+        Number.isFinite(Date.parse(pinned.proposal.expiresAt)) &&
+        Date.parse(pinned.proposal.expiresAt) > Date.now()
+      )
     )
       return;
+    const pinnedReadbackOk =
+      !isDev5 ||
+      matchesReadbackText(
+        pinned?.proposal?.authoritativeReadback,
+        pinned?.proposal?.payload,
+      );
+    if (report.scenario === "B02") {
+      if (
+        !isScheduledTaipeiTiming(
+          pinned?.proposal?.payload?.timing,
+          expectedPickupAt,
+        ) ||
+        !pinnedReadbackOk
+      ) {
+        recordB02FirstReadback(false, false);
+        if (corrections < scenarioPolicy.maxReadbackCorrections)
+          return triggerB02Correction();
+        return;
+      }
+      recordB02FirstReadback(true, true);
+    }
     if (
       report.scenario === "B03" &&
       (!isB03TimingOnlyChangeProposal(pinned?.proposal?.payload, {
@@ -441,7 +528,8 @@ export async function converse({
         expectedPickupAt,
       }) ||
         (Array.isArray(pinned?.proposal?.locationEvidenceRefs) &&
-          pinned.proposal.locationEvidenceRefs.length > 0))
+          pinned.proposal.locationEvidenceRefs.length > 0) ||
+        !pinnedReadbackOk)
     )
       return;
     if (
@@ -452,7 +540,8 @@ export async function converse({
         expectedFeeKnown: cancelFee.fee_known,
         expectedFeeMinor: cancelFee.fee_minor,
       }) ||
-        !matchesPinnedCancelAmount(pinned?.proposal, cancelFee))
+        !matchesPinnedCancelAmount(pinned?.proposal, cancelFee) ||
+        !pinnedReadbackOk)
     )
       return;
     if (
@@ -879,10 +968,37 @@ export async function converse({
       return;
     const cancelFee = expectedCancelFee();
     if (report.scenario === "C01-B04" && !cancelFee) return;
+    if (
+      isDev5 &&
+      presentation?.proposal?.expiresAt !== undefined &&
+      !(
+        Number.isFinite(Date.parse(presentation.proposal.expiresAt)) &&
+        Date.parse(presentation.proposal.expiresAt) > Date.now()
+      )
+    )
+      return;
+    const liveSummary =
+      typeof live.summary === "string" ? live.summary.trim() : null;
+    const slotSummary =
+      typeof s.authoritative_readback === "string"
+        ? s.authoritative_readback.trim()
+        : null;
+    const pinnedSummary =
+      typeof presentation?.proposal?.authoritativeReadback === "string"
+        ? presentation.proposal.authoritativeReadback.trim()
+        : null;
+    if (
+      isDev5 &&
+      (!pinnedSummary ||
+        (liveSummary !== null && pinnedSummary !== liveSummary) ||
+        (slotSummary !== null && pinnedSummary !== slotSummary))
+    )
+      return;
+    const sForReask = isDev5 ? { ...s, authoritative_readback: pinnedSummary } : s;
     const next = nextTurn({
       scenario: report.scenario,
       history,
-      session: s,
+      session: sForReask,
       ready: live.ready,
       armed: live.armed,
       drained: playback.drained,
@@ -895,11 +1011,16 @@ export async function converse({
     if (
       next &&
       report.scenario === "B02" &&
-      (!isB02ReadbackMatch(s, expectedPickupAt) ||
+      (!isB02ReadbackMatch(sForReask, expectedPickupAt) ||
         !isScheduledTaipeiTiming(
           presentation?.proposal?.payload?.timing,
           expectedPickupAt,
-        ))
+        ) ||
+        !isB02AuthoritativeReadback(pinnedSummary, {
+          expectedPickupAt,
+          expectedPassengerCount:
+            presentation?.proposal?.payload?.passengerCount ?? 1,
+        }))
     )
       return;
     if (
@@ -911,7 +1032,11 @@ export async function converse({
         expectedPickupAt,
       }) ||
         (Array.isArray(presentation?.proposal?.locationEvidenceRefs) &&
-          presentation.proposal.locationEvidenceRefs.length > 0))
+          presentation.proposal.locationEvidenceRefs.length > 0) ||
+        !isB03AuthoritativeReadback(pinnedSummary, {
+          orderId: lifecycle?.orderId,
+          expectedPickupAt,
+        }))
     )
       return;
     if (
@@ -923,7 +1048,12 @@ export async function converse({
         expectedFeeKnown: cancelFee.fee_known,
         expectedFeeMinor: cancelFee.fee_minor,
       }) ||
-        !matchesPinnedCancelAmount(presentation?.proposal, cancelFee))
+        !matchesPinnedCancelAmount(presentation?.proposal, cancelFee) ||
+        !isB04AuthoritativeReadback(pinnedSummary, {
+          orderId: lifecycle?.orderId,
+          expectedFeeKnown: cancelFee.fee_known,
+          expectedFeeMinor: cancelFee.fee_minor,
+        }))
     )
       return;
     if (next && report.playback) report.playback.received_frames = rx.count;

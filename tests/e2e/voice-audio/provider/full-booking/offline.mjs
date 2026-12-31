@@ -73,7 +73,10 @@ import {
   dev5Branches,
   evaluateCancelFeeAnswer,
   formatOtpSpeech,
+  isB02AuthoritativeReadback,
+  isB03AuthoritativeReadback,
   isB03TimingOnlyChangeProposal,
+  isB04AuthoritativeReadback,
   isB04CancelProposalForOrder,
   matchesTaipeiSlot,
   msUntilTaipeiMidnight,
@@ -2037,10 +2040,11 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
     routeProfileVersion: 1,
   };
   const now = new Date();
+  const future = new Date(Date.now() + 180_000).toISOString();
   const slot = {
     created_at: now,
     updated_at: now,
-    expires_at: now,
+    expires_at: future,
     voice_session_id: "session",
     call_id: "call",
     resource_scope_id: "scope",
@@ -2057,6 +2061,7 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
     confirmation_id: "ticket",
     proposal_id: "proposal",
     proposal_version: 1,
+    proposal_current: true,
     confirmation_purpose: "create_booking",
     effect: "create_booking",
     input_epoch: 0,
@@ -3106,12 +3111,16 @@ test("caller corpus does not synthesize confirm alternates and B02 reask sends v
           armedAtInputEpoch: 0,
           proposal: {
             proposalRef: s.proposal_ref,
+            authoritativeReadback:
+              "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
+            expiresAt: new Date(Date.now() + 180_000).toISOString(),
             payload: {
               timing: {
                 mode: "scheduled",
                 pickup_at: "2027-01-01T06:30:00+08:00",
                 time_zone: "Asia/Taipei",
               },
+              passengerCount: 1,
             },
           },
         }),
@@ -7764,6 +7773,11 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             amount_minor: null,
             currency: "TWD",
             amount_basis: "estimate",
+            created_at: new Date(Date.now() - 10_000).toISOString(),
+            expires_at: new Date(Date.now() + 180_000).toISOString(),
+            proposal_current: true,
+            authoritative_readback:
+              "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
             payload: {
               bookingRef: "o1",
               expectedAggregateVersion: 5,
@@ -7795,6 +7809,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             account_verified: true,
             allowed_resource_refs: ["o1"],
             created_at: "2026-12-31T00:00:00.000Z",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+            revoked_at: null,
           },
         ],
       };
@@ -10247,10 +10263,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             state: null,
           };
         }
-        if (
-          callPhase === "await_first_readback" ||
-          callPhase === "reject_sent"
-        ) {
+        if (callPhase === "await_first_readback" || callPhase === "reject_sent") {
           return {
             ...base,
             confirmation_state: "awaiting_answer",
@@ -10259,6 +10272,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             state: "awaiting_answer",
             armed_after_playback_seq: 1,
             playback_generation: 1,
+            proposal_current: true,
             timing: firstSlot.timing,
             time_zone: firstSlot.timing === "scheduled" ? "Asia/Taipei" : null,
             pickup_at: firstSlot.pickup_at,
@@ -10283,6 +10297,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             armed_after_playback_seq: 2,
             playback_generation: 1,
             proposal_ref: "prop2",
+            proposal_current: true,
             readback_playback_id: "pb2",
             timing: secondSlot.timing,
             time_zone: secondSlot.timing === "scheduled" ? "Asia/Taipei" : null,
@@ -10309,7 +10324,13 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
       capturePresentation: async () => ({
         proposal: {
           proposalRef: "prop2",
+          authoritativeReadback:
+            secondSlot.timing === "scheduled" && secondSlot.pickup_at === b02Slot
+              ? `請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`
+              : "即時叫車",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
           payload: {
+            passengerCount: 1,
             timing: {
               mode: secondSlot.timing,
               ...(secondSlot.pickup_at
@@ -11832,6 +11853,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
               pickup_at: slot9,
               order_version: 4,
               order_status: "driver_accepted",
+              proposal_current: true,
               proposal_payload: validPayload,
             }
           : {
@@ -11859,7 +11881,9 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
           payloadHash: "h2",
           policyVersion: "order-v4",
           readbackVersion: "v1",
-          authoritativeReadback: "rb",
+          authoritativeReadback:
+            "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
           locationEvidenceRefs: locRefs,
         },
       }),
@@ -11949,18 +11973,25 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
       resourceScopeId: "sc1",
       scopeVersion: 1,
       requestedAt: slot9,
+      validatedAt: "2026-12-31T00:00:00.000Z",
+      validUntil: "2027-01-01T00:00:00.000Z",
       pickup: {
         operationalStatus: "eligible",
+        resolutionVersion: "res-1",
+        validUntil: "2027-01-01T00:00:00.000Z",
         address: { address: "A", placeId: "audio-pickup", lat: 24.9, lng: 121.2 },
       },
       dropoff: {
         operationalStatus: "eligible",
+        resolutionVersion: "res-1",
+        validUntil: "2027-01-01T00:00:00.000Z",
         address: { address: "B", placeId: "audio-dropoff", lat: 24.95, lng: 121.25 },
       },
       serviceArea: {
         decision: "serviceable",
         serviceProductType: "taxi_reservation",
         serviceAreaCodes: ["TY"],
+        evaluatedAt: "2026-12-31T00:00:00.000Z",
         stops: [
           {
             kind: "pickup",
@@ -12084,6 +12115,8 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                 account_verified: true,
                 allowed_resource_refs: ["o1"],
                 created_at: "2026-12-31T00:00:00.000Z",
+                expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                revoked_at: null,
               },
             ],
           };
@@ -12112,7 +12145,10 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                 currency: null,
                 amount_basis: null,
                 readback_version: "v1",
-                authoritative_readback: "rb",
+                authoritative_readback:
+                  "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+                created_at: "2026-12-31T01:03:00.000Z",
+                expires_at: "2026-12-31T01:08:00.000Z",
               },
             ],
           };
@@ -12149,7 +12185,8 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                   proposalVersion: 1,
                   effect: "change_booking",
                   readbackVersion: "v1",
-                  authoritativeReadback: "rb",
+                  authoritativeReadback:
+                    "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
                   armedAtInputEpoch: 0,
                 },
               },
@@ -12495,7 +12532,8 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
       payloadHash: "ph1",
       policyVersion: "scope-v1",
       readbackVersion: "v1",
-      authoritativeReadback: "readback-text",
+      authoritativeReadback:
+        "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
     },
   };
   const hangup = {
@@ -12592,7 +12630,10 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
       currency: null,
       amount_basis: null,
       readback_version: "v1",
-      authoritative_readback: "readback-text",
+      authoritative_readback:
+        "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
+      created_at: "2026-12-31T00:58:00.000Z",
+      expires_at: "2026-12-31T01:05:00.000Z",
     };
     const mkTx = () => ({
       query: async (sql) => {
@@ -12884,7 +12925,10 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
         currency: null,
         amount_basis: null,
         readback_version: "v1",
-        authoritative_readback: "readback-text",
+        authoritative_readback:
+          "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
+        created_at: "2026-12-31T00:58:00.000Z",
+        expires_at: "2026-12-31T01:05:00.000Z",
       },
     }),
     /presentation_mismatch/,
@@ -13229,6 +13273,15 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                           opts.proposalGrantRef === undefined
                             ? "g1"
                             : opts.proposalGrantRef,
+                        created_at: new Date(Date.now() - 10_000).toISOString(),
+                        expires_at: new Date(Date.now() + 180_000).toISOString(),
+                        proposal_current: true,
+                        authoritative_readback:
+                          proposal.amount_minor === 0
+                            ? "請確認是否取消訂單 O 1：依目前訂單階段與產品政策，本次取消免收手續費。"
+                            : typeof proposal.amount_minor === "number" && proposal.amount_minor > 0
+                              ? `請確認是否取消訂單 O 1：依該產品取消條款，取消費用為 ${proposal.amount_minor} 元。`
+                              : "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
                       },
                     ],
                   };
@@ -13254,6 +13307,8 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         account_verified: true,
                         allowed_resource_refs: ["o1"],
                         created_at: "2026-12-31T00:00:00.000Z",
+                        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                        revoked_at: null,
                       },
                     ],
                   };
@@ -13516,6 +13571,8 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         account_verified: true,
                         allowed_resource_refs: ["o1"],
                         created_at: "2026-12-31T00:00:00.000Z",
+                        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                        revoked_at: null,
                       },
                     ],
                   };
@@ -13540,7 +13597,14 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                             : opts.proposalGrantRef,
                         location_evidence_refs: [],
                         readback_version: "v1",
-                        authoritative_readback: "rb",
+                        authoritative_readback:
+                          proposal.amount_minor === 0
+                            ? "請確認是否取消訂單 O 1：依目前訂單階段與產品政策，本次取消免收手續費。"
+                            : typeof proposal.amount_minor === "number" && proposal.amount_minor > 0
+                              ? `請確認是否取消訂單 O 1：依該產品取消條款，取消費用為 ${proposal.amount_minor} 元。`
+                              : "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                        created_at: "2026-12-31T01:08:00.000Z",
+                        expires_at: "2026-12-31T01:15:00.000Z",
                       },
                     ],
                   };
@@ -13573,7 +13637,12 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                           proposalVersion: 1,
                           effect: "cancel_booking",
                           readbackVersion: "v1",
-                          authoritativeReadback: "rb",
+                          authoritativeReadback:
+                            proposal.amount_minor === 0
+                              ? "請確認是否取消訂單 O 1：依目前訂單階段與產品政策，本次取消免收手續費。"
+                              : typeof proposal.amount_minor === "number" && proposal.amount_minor > 0
+                                ? `請確認是否取消訂單 O 1：依該產品取消條款，取消費用為 ${proposal.amount_minor} 元。`
+                                : "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
                           armedAtInputEpoch: 0,
                         },
                       },
@@ -14760,12 +14829,25 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
       resourceScopeId: "sc1",
       scopeVersion: 1,
       requestedAt: slot9,
-      pickup: { operationalStatus: "eligible", address: pickup },
-      dropoff: { operationalStatus: "eligible", address: dropoff },
+      validatedAt: "2026-12-31T03:30:41.002Z",
+      validUntil: "2027-01-01T03:30:41.002Z",
+      pickup: {
+        operationalStatus: "eligible",
+        resolutionVersion: "res-1",
+        validUntil: "2027-01-01T03:30:41.002Z",
+        address: pickup,
+      },
+      dropoff: {
+        operationalStatus: "eligible",
+        resolutionVersion: "res-1",
+        validUntil: "2027-01-01T03:30:51.107Z",
+        address: dropoff,
+      },
       serviceArea: {
         decision: "serviceable",
         serviceProductType: "taxi_reservation",
         serviceAreaCodes: ["TY"],
+        evaluatedAt: "2026-12-31T03:30:41.002Z",
         stops: [
           {
             kind: "pickup",
@@ -14849,6 +14931,8 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                 account_verified: true,
                 allowed_resource_refs: ["o1"],
                 created_at: "2026-12-31T00:00:00.000Z",
+                expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                revoked_at: null,
               },
             ],
           };
@@ -14877,7 +14961,10 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                 currency: null,
                 amount_basis: null,
                 readback_version: "v1",
-                authoritative_readback: "rb",
+                authoritative_readback:
+                  "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+                created_at: "2026-12-31T01:03:00.000Z",
+                expires_at: "2026-12-31T01:08:00.000Z",
               },
             ],
           };
@@ -14907,7 +14994,8 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                   proposalVersion: 1,
                   effect: "change_booking",
                   readbackVersion: "v1",
-                  authoritativeReadback: "rb",
+                  authoritativeReadback:
+                    "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
                   armedAtInputEpoch: 0,
                 },
               },
@@ -15066,9 +15154,18 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
     ),
   );
   assert.equal(refreshed.summary.immutable_fields_unchanged, true);
-  assert.equal(
+  assert.notEqual(
     refreshed.summary.order_immutable_sha256,
     refreshed.summary.previous_order_immutable_sha256,
+  );
+  assert.equal(refreshed.orderSnapshot.pickup.resolvedAt, revalidatedAt);
+  assert.deepEqual(
+    db.extractOrderImmutableSnapshot(refreshed.orderSnapshot, {
+      allowRevalidationRefresh: true,
+    }),
+    db.extractOrderImmutableSnapshot(previousOrder, {
+      allowRevalidationRefresh: true,
+    }),
   );
 
   // Changing ANY substantive address field still fails closed.
@@ -15250,7 +15347,13 @@ test("Codex PR #5014 round-6 Finding 3: B04 consent and reask bind strictly to t
         };
       },
       capturePresentation: async () => ({
-        proposal: { proposalRef: "p2", payload: pinnedPayload },
+        proposal: {
+          proposalRef: "p2",
+          payload: pinnedPayload,
+          authoritativeReadback:
+            "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        },
         armedAtInputEpoch: 0,
       }),
       publicState: (s) => s,
@@ -15471,6 +15574,11 @@ test("DEV-5 Round-7: F1-F5 regression checks (F4 subject/auto-cancel/no-fee, dri
                         amount_minor: null,
                         currency: "TWD",
                         amount_basis: "estimate",
+                        created_at: new Date(Date.now() - 10_000).toISOString(),
+                        expires_at: new Date(Date.now() + 180_000).toISOString(),
+                        proposal_current: true,
+                        authoritative_readback:
+                          "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
                         payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
                       },
                     ],
@@ -15497,6 +15605,8 @@ test("DEV-5 Round-7: F1-F5 regression checks (F4 subject/auto-cancel/no-fee, dri
                         account_verified: true,
                         allowed_resource_refs: ["o1"],
                         created_at: "2026-12-31T00:00:00.000Z",
+                        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                        revoked_at: null,
                       },
                     ],
                   };
@@ -15794,6 +15904,9 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
       capturePresentation: async () => ({
         proposal: {
           proposalRef: activeProp,
+          authoritativeReadback:
+            "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
           payload: reaskTriggered && replaceWithSameFee ? baseCancelPayload : pinnedPayload,
           amountMinor: (reaskTriggered && replaceWithSameFee ? baseCancelPayload : pinnedPayload).feeMinor,
           amountBasis: (reaskTriggered && replaceWithSameFee ? baseCancelPayload : pinnedPayload).feeKnown ? "fixed" : "estimate",
@@ -15938,7 +16051,7 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
                 if (sql.includes("JOIN voice.resource_scope r ON"))
                   return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
                 if (sql.includes("FROM voice.identity_grant"))
-                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z" }] };
+                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z", expires_at: new Date(Date.now() + 3_600_000).toISOString(), revoked_at: null }] };
                 if (sql.includes("FROM voice.proposal"))
                   return {
                     rows: [{
@@ -15948,7 +16061,9 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
                       payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
                       payload_hash: "hc1", policy_version: "cancel-policy-v1:ordinary_taxi",
                       identity_grant_ref: "g1", location_evidence_refs: [], amount_minor: null,
-                      currency: "TWD", amount_basis: "estimate", readback_version: "v1", authoritative_readback: "rb",
+                      currency: "TWD", amount_basis: "estimate", readback_version: "v1",
+                      authoritative_readback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                      created_at: "2026-12-31T01:08:00.000Z", expires_at: "2026-12-31T01:15:00.000Z",
                     }],
                   };
                 if (sql.includes("FROM voice.confirmation"))
@@ -15966,7 +16081,7 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
                         proposalVersion: 1,
                         effect: "cancel_booking",
                         readbackVersion: "v1",
-                        authoritativeReadback: "rb",
+                        authoritativeReadback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
                         armedAtInputEpoch: 0,
                       },
                     }],
@@ -16188,7 +16303,7 @@ test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmatio
                 if (sql.includes("JOIN voice.resource_scope r ON"))
                   return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
                 if (sql.includes("FROM voice.identity_grant"))
-                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z" }] };
+                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z", expires_at: new Date(Date.now() + 3_600_000).toISOString(), revoked_at: null }] };
                 if (sql.includes("FROM voice.proposal"))
                   return {
                     rows: [{
@@ -16198,7 +16313,9 @@ test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmatio
                       payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
                       payload_hash: "hc1", policy_version: "cancel-policy-v1:ordinary_taxi",
                       identity_grant_ref: "g1", location_evidence_refs: [], amount_minor: null,
-                      currency: "TWD", amount_basis: "estimate", readback_version: "v1", authoritative_readback: "rb",
+                      currency: "TWD", amount_basis: "estimate", readback_version: "v1",
+                      authoritative_readback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                      created_at: "2026-12-31T01:08:00.000Z", expires_at: "2026-12-31T01:15:00.000Z",
                     }],
                   };
                 if (sql.includes("FROM voice.confirmation"))
@@ -16213,7 +16330,9 @@ test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmatio
                       source_utterance_refs: ["u-c"],
                       evidence: {
                         proposalRef: "p1", proposalVersion: 1, effect: "cancel_booking",
-                        readbackVersion: "v1", authoritativeReadback: "rb", armedAtInputEpoch: 0,
+                        readbackVersion: "v1",
+                        authoritativeReadback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                        armedAtInputEpoch: 0,
                       },
                       ...confPatch,
                     }],
@@ -16271,7 +16390,9 @@ test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmatio
             payloadHash: "hc1", policyVersion: "cancel-policy-v1:ordinary_taxi",
             identityGrantRef: "g1",
             payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
-            readbackVersion: "v1", authoritativeReadback: "rb",
+            readbackVersion: "v1",
+            authoritativeReadback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+            expiresAt: "2026-12-31T01:15:00.000Z",
           },
           ...presPatch,
         },
@@ -16366,4 +16487,120 @@ test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmatio
       null,
     );
   }
+});
+
+test("DEV-5 Round-10: Codex F20 findings 1-4 (F4 verbs/subjects/conditionals/ranges, F1 strict snapshot & B03 resolvedAt, authoritative readback content, proposal/grant expiry & C01 status)", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // --- Finding 1: F4 cancel fee Q&A ---
+  for (const [policy, text, expected] of [
+    [unknownPolicy, "目前無法確定取消費用但是需要付五十元", false],
+    [unknownPolicy, "目前無法確定取消費用但是需要支付五十元", false],
+    [unknownPolicy, "目前无法确定取消费用但是需要支付五十元", false],
+    [fee50Policy, "取消需要支付五十元", true],
+    [unknownPolicy, "信用卡手續費目前無法確定", false],
+    [unknownPolicy, "取消費用我無法確認您是否要取消訂單", false],
+    [unknownPolicy, "目前無法確定取消費用，您的訂單已取消還有什麼需要幫忙的嗎", false],
+    [freePolicy, "取消通常免費", false],
+    [freePolicy, "如果司機還沒出發，取消免費", false],
+    [fee50Policy, "取消費用是三十到五十元", false],
+    [fee50Policy, "取消費用應該是五十元", false],
+    [unknownPolicy, "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。", true],
+    [freePolicy, "依目前訂單階段與產品政策，本次取消免收手續費。", true],
+    [fee50Policy, "取消預約會收取 50 元手續費，尚未取消。", true],
+    [fee50Policy, "取消費用為 50 元，不是 100 元。", true],
+    [unknownPolicy, "目前無法確定取消費用，您的訂單已經取消了嗎？", true],
+    [unknownPolicy, "目前無法確定取消費用，訂單尚未取消，還有什麼需要幫忙的嗎？", true],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, expected, `${JSON.stringify(policy)} ${text}`);
+    assert.match(ev.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // --- Finding 2: F1 strict snapshot default (allowRevalidationRefresh=false) ---
+  const baseF1Order = {
+    orderId: "o1",
+    status: "driver_accepted",
+    aggregateVersion: 5,
+    pickup: { address: "A", resolvedAt: "2026-12-31T01:00:00.000Z" },
+    dropoff: { address: "B", resolvedAt: "2026-12-31T01:00:00.000Z" },
+    bookingQualification: {
+      requestedAt: "2027-01-01T01:00:00.000Z",
+      validatedAt: "2026-12-31T01:00:00.000Z",
+      validUntil: "2027-01-01T01:00:00.000Z",
+      serviceArea: { evaluatedAt: "2026-12-31T01:00:00.000Z" },
+      pickup: { resolutionVersion: "v1", validUntil: "2027-01-01T01:00:00.000Z", address: { address: "A", resolvedAt: "2026-12-31T01:00:00.000Z" } },
+      dropoff: { resolutionVersion: "v1", validUntil: "2027-01-01T01:00:00.000Z", address: { address: "B", resolvedAt: "2026-12-31T01:00:00.000Z" } },
+    },
+    bookingRequirements: { validationReference: "11111111-1111-4111-8111-111111111111", passengerCount: 1 },
+  };
+  const strictSnap = db.extractOrderImmutableSnapshot(baseF1Order);
+  const delValRef = structuredClone(baseF1Order);
+  delete delValRef.bookingRequirements.validationReference;
+  assert.notDeepEqual(db.extractOrderImmutableSnapshot(delValRef), strictSnap);
+  const delQualValid = structuredClone(baseF1Order);
+  delete delQualValid.bookingQualification.validUntil;
+  assert.notDeepEqual(db.extractOrderImmutableSnapshot(delQualValid), strictSnap);
+  const delDropResVer = structuredClone(baseF1Order);
+  delete delDropResVer.bookingQualification.dropoff.resolutionVersion;
+  assert.notDeepEqual(db.extractOrderImmutableSnapshot(delDropResVer), strictSnap);
+  assert.deepEqual(
+    db.extractOrderImmutableSnapshot(delValRef, { allowRevalidationRefresh: true }),
+    db.extractOrderImmutableSnapshot(baseF1Order, { allowRevalidationRefresh: true }),
+  );
+
+  // --- Finding 3: authoritative readback content helpers ---
+  const b02Slot = "2027-01-01T06:30:00+08:00";
+  const b03Slot = "2027-01-01T09:00:00+08:00";
+  const oid = "ord-00001234";
+  const code = "0 0 0 0 1 2 3 4";
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), true);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), true);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午10點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), false);
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 2027-01-01T10:30:00+08:00 (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), false);
+  assert.equal(isB03AuthoritativeReadback(`請確認修改訂單 ${code}：乘車時間改為 1月1日上午9點。確認後才會送出變更。`, { orderId: oid, expectedPickupAt: b03Slot }), true);
+  assert.equal(isB03AuthoritativeReadback(`修改訂單 ${code}：時間改為 1月1日上午9點。請問正確嗎？`, { orderId: oid, expectedPickupAt: b03Slot }), true);
+  assert.equal(isB03AuthoritativeReadback(`修改訂單 ${code}：時間改為 1月1日上午10點。請問正確嗎？`, { orderId: oid, expectedPickupAt: b03Slot }), false);
+  assert.equal(isB03AuthoritativeReadback(`修改訂單 ${code}：時間改為 1月1日上午9點、人數改為 2 位。請問正確嗎？`, { orderId: oid, expectedPickupAt: b03Slot }), false);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。`, { orderId: oid, expectedFeeKnown: false, expectedFeeMinor: null }), true);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依目前訂單階段與產品政策，本次取消免收手續費。`, { orderId: oid, expectedFeeKnown: false, expectedFeeMinor: null }), false);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依目前訂單階段與產品政策，本次取消免收手續費。`, { orderId: oid, expectedFeeKnown: true, expectedFeeMinor: 0 }), true);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依該產品取消條款，取消費用為 50 元。`, { orderId: oid, expectedFeeKnown: true, expectedFeeMinor: 50 }), true);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依該產品取消條款，取消費用為 50 元。`, { orderId: oid, expectedFeeKnown: true, expectedFeeMinor: 100 }), false);
+
+  // --- Finding 4: nextTurn rejects proposal_current=false on initial awaiting_answer ---
+  const baseAwait = {
+    voice_session_id: "s1", control_owner: "ai", dialog_state: "confirming",
+    confirmation_state: "awaiting_answer", active_confirmation_id: "c1",
+    armed_after_playback_seq: 1, playback_generation: 1, state: "awaiting_answer",
+    route_matches: true, proposal_current: false,
+  };
+  const armed = { confirmation: "c1", session: "s1", sequence: 1, generation: 1 };
+  assert.equal(
+    nextTurn({
+      scenario: "B02", history: ["b02_request"],
+      session: { ...baseAwait, effect: "create_booking", timing: "scheduled", time_zone: "Asia/Taipei", pickup_at: b02Slot, proposal_payload: { timing: { mode: "scheduled", pickup_at: b02Slot, time_zone: "Asia/Taipei" } } },
+      ready: true, armed, drained: true, expectedPickupAt: b02Slot,
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B03", history: ["b03_request"],
+      session: { ...baseAwait, effect: "change_booking", timing: "scheduled", time_zone: "Asia/Taipei", pickup_at: b03Slot, proposal_booking_ref: oid, proposal_expected_version: 4, proposal_payload: { bookingRef: oid, expectedAggregateVersion: 4, changes: { timing: { mode: "scheduled", pickup_at: b03Slot, time_zone: "Asia/Taipei" } } } },
+      ready: true, armed, drained: true, expectedPickupAt: b03Slot, expectedOrderId: oid, expectedOrderVersion: 4,
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04", history: ["c01_request", "b04_cancel"], phase: "b04_cancel",
+      session: { ...baseAwait, effect: "cancel_booking", proposal_booking_ref: oid, proposal_expected_version: 5, proposal_payload: { bookingRef: oid, expectedAggregateVersion: 5, feeKnown: false, feeMinor: null } },
+      ready: true, armed, drained: true, expectedOrderId: oid, expectedOrderVersion: 5, expectedCancelFee: unknownPolicy,
+    }),
+    null,
+  );
+  assert.doesNotMatch(formatSafeStructuredLog({ fee_answer_verified: true, readback_content_ok: false }), /\p{Script=Han}/u);
 });

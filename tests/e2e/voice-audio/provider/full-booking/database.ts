@@ -42,6 +42,130 @@ function matchesTaipeiSlot(actualIso: string, expectedIso: string): boolean {
 
 const EXPECTED_TAIPEI_TIME_ZONE = "Asia/Taipei";
 
+function formatSpokenTaipeiTime(iso: string): string | null {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const at = new Date(ms + 8 * 60 * 60 * 1000);
+  const hour = at.getUTCHours();
+  const minute = at.getUTCMinutes();
+  const part =
+    hour < 6
+      ? "凌晨"
+      : hour < 12
+        ? "上午"
+        : hour === 12
+          ? "中午"
+          : hour < 18
+            ? "下午"
+            : "晚上";
+  return `${at.getUTCMonth() + 1}月${at.getUTCDate()}日${part}${hour > 12 ? hour - 12 : hour}點${minute ? `${minute}分` : ""}`;
+}
+
+function formatSpokenOrderCode(orderId: string): string {
+  const alnum = orderId.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  const code = alnum.slice(-8) || "ORDER";
+  return [...code].join(" ");
+}
+
+const B02_FULL_READBACK_RE =
+  /^請確認本次預約時間 ([^\s()]+) \(Asia\/Taipei\)：上車地點 .+?，下車地點 .+?，乘客 (\d+) 位(?:，[^。]+)?。(?:其他描述會交給司機。)?如果資料正確請告訴我確認。$/u;
+const B02_BRIEF_READBACK_RE =
+  /^預約(\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)，上車 .+?，下車 .+?，乘客 (\d+) 位(?:，[^。]+)?。(?:其他描述會交給司機。)?請問正確嗎？$/u;
+const B03_FULL_READBACK_RE =
+  /^請確認修改訂單 ([A-Z0-9](?: [A-Z0-9]){0,7})：乘車時間改為 (\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)。確認後才會送出變更。$/u;
+const B03_BRIEF_READBACK_RE =
+  /^修改訂單 ([A-Z0-9](?: [A-Z0-9]){0,7})：時間改為 (\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)。請問正確嗎？$/u;
+const B04_READBACK_RE =
+  /^請確認是否取消訂單 ([A-Z0-9](?: [A-Z0-9]){0,7})：(.+)$/u;
+const B04_UNKNOWN_FEE_NOTE =
+  "尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。";
+const B04_FREE_FEE_NOTE = "依目前訂單階段與產品政策，本次取消免收手續費。";
+
+function isB02AuthoritativeReadback(
+  text: unknown,
+  options: {
+    expectedPickupAt?: string | undefined;
+    expectedPassengerCount?: number | undefined;
+  } = {},
+): boolean {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (!t || t.includes("即時叫車")) return false;
+  const expectedPax = options.expectedPassengerCount ?? 1;
+  const full = B02_FULL_READBACK_RE.exec(t);
+  if (full) {
+    if (Number(full[2]) !== expectedPax) return false;
+    if (options.expectedPickupAt)
+      return matchesTaipeiSlot(full[1] ?? "", options.expectedPickupAt);
+    return (
+      /(?:Z|[+-]\d{2}:\d{2})$/.test(full[1] ?? "") &&
+      Number.isFinite(Date.parse(full[1] ?? ""))
+    );
+  }
+  const brief = B02_BRIEF_READBACK_RE.exec(t);
+  if (brief) {
+    if (Number(brief[2]) !== expectedPax) return false;
+    if (!options.expectedPickupAt) return true;
+    const expectedSpoken = formatSpokenTaipeiTime(options.expectedPickupAt);
+    return !!expectedSpoken && brief[1] === expectedSpoken;
+  }
+  return false;
+}
+
+function isB03AuthoritativeReadback(
+  text: unknown,
+  options: {
+    orderId?: string | undefined;
+    expectedPickupAt?: string | undefined;
+  } = {},
+): boolean {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (!t || t.includes("即時乘車")) return false;
+  const match = B03_FULL_READBACK_RE.exec(t) ?? B03_BRIEF_READBACK_RE.exec(t);
+  if (!match) return false;
+  if (options.orderId !== undefined) {
+    if (match[1] !== formatSpokenOrderCode(options.orderId)) return false;
+  }
+  if (options.expectedPickupAt) {
+    const expectedSpoken = formatSpokenTaipeiTime(options.expectedPickupAt);
+    if (!expectedSpoken || match[2] !== expectedSpoken) return false;
+  }
+  return true;
+}
+
+function isB04AuthoritativeReadback(
+  text: unknown,
+  options: {
+    orderId?: string | undefined;
+    expectedFeeKnown?: boolean | undefined;
+    expectedFeeMinor?: number | null | undefined;
+  } = {},
+): boolean {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (!t) return false;
+  const match = B04_READBACK_RE.exec(t);
+  if (!match) return false;
+  if (options.orderId !== undefined) {
+    if (match[1] !== formatSpokenOrderCode(options.orderId)) return false;
+  }
+  const note = match[2];
+  if (options.expectedFeeKnown === false) return note === B04_UNKNOWN_FEE_NOTE;
+  if (options.expectedFeeKnown === true) {
+    if (options.expectedFeeMinor === 0) return note === B04_FREE_FEE_NOTE;
+    if (
+      typeof options.expectedFeeMinor === "number" &&
+      Number.isSafeInteger(options.expectedFeeMinor) &&
+      options.expectedFeeMinor > 0
+    ) {
+      return note === `依該產品取消條款，取消費用為 ${options.expectedFeeMinor} 元。`;
+    }
+    return false;
+  }
+  return false;
+}
+
 function isScheduledTaipeiTiming(
   timing: unknown,
   expectedPickupAt?: string | undefined,
@@ -253,6 +377,7 @@ interface Slot {
   proposal_status: string | null;
   proposal_current: boolean | null;
   proposal_payload: Record<string, unknown> | null;
+  authoritative_readback?: string | null;
   proposal_booking_ref: string | null;
   proposal_expected_version: number | null;
   change_timing_only: boolean | null;
@@ -345,7 +470,7 @@ export async function readSlotInExecutor(
              AND h.call_id=s.call_id AND h.resource_scope_id=s.resource_scope_id
              AND h.state IN ('queued','claimed','active')) AS handoff_queued,
            EXISTS (SELECT FROM voice.proposal cp WHERE cp.voice_session_id=s.voice_session_id
-             AND cp.effect='cancel_booking' AND cp.status <> 'consumed') AS has_unarmed_cancel_preview,
+             AND cp.effect='cancel_booking' AND cp.status = 'prepared' AND cp.expires_at > now()) AS has_unarmed_cancel_preview,
            (EXISTS (SELECT FROM voice.command_receipt mr WHERE mr.call_id=s.call_id
              AND mr.action IN ('create_owned_order','change_booking','cancel_booking')
              AND mr.status='succeeded')
@@ -370,6 +495,7 @@ export async function readSlotInExecutor(
            p.intent_id,p.proposal_ref,p.operation_ref,p.status AS proposal_status,
            p.expires_at > now() AS proposal_current,
            p.payload AS proposal_payload,
+           p.authoritative_readback AS authoritative_readback,
            CASE WHEN p.effect='create_booking' THEN r.status
                 WHEN r.status IS NOT NULL THEN r.status
                 WHEN i.status='committed'
@@ -769,6 +895,12 @@ export async function capturePresentation(
   ).findProposalByRef(slot.proposal_ref);
   if (
     proposal?.status !== "awaiting_confirmation" ||
+    slot.proposal_current !== true ||
+    !(
+      typeof proposal.expiresAt === "string" &&
+      Number.isFinite(Date.parse(proposal.expiresAt)) &&
+      Date.parse(proposal.expiresAt) > Date.now()
+    ) ||
     proposal.voiceSessionId !== slot.voice_session_id ||
     proposal.proposalId !== slot.proposal_id ||
     proposal.intentId !== slot.intent_id ||
@@ -1039,6 +1171,7 @@ async function requireCrossCallIdentityGrant(
   orderId: string,
   expectedGrantRef: string | null | undefined,
   fixture?: Partial<VoiceAudioFixture>,
+  options: { asOfMs?: number | undefined; proposalCreatedAtMs?: number | undefined } = {},
 ) {
   if (typeof expectedGrantRef !== "string" || !expectedGrantRef.trim())
     throw Error("missing_identity_grant");
@@ -1049,16 +1182,17 @@ async function requireCrossCallIdentityGrant(
     account_verified: boolean;
     allowed_resource_refs: unknown;
     created_at: string | Date;
+    expires_at?: string | Date | null;
+    revoked_at?: string | Date | null;
   }>(
-    `SELECT grant_id, grant_ref, verified_method, account_verified, allowed_resource_refs, created_at
+    `SELECT grant_id, grant_ref, verified_method, account_verified, allowed_resource_refs, created_at, expires_at, revoked_at
        FROM voice.identity_grant
       WHERE voice_session_id = $1
         AND grant_ref = $2
         AND purpose = 'booking_access'
         AND verified_method = 'sms_otp'
         AND account_verified = true
-        AND revoked_at IS NULL
-        AND expires_at > now()`,
+        AND revoked_at IS NULL`,
     [voiceSessionId, expectedGrantRef],
   );
   const match = rows.find(
@@ -1067,7 +1201,26 @@ async function requireCrossCallIdentityGrant(
       Array.isArray(row.allowed_resource_refs) &&
       row.allowed_resource_refs.includes(orderId),
   );
-  if (!match) throw Error("missing_identity_grant");
+  if (!match || match.revoked_at != null) throw Error("missing_identity_grant");
+  const grantCreatedAtMs = parseTimestampMs(match.created_at);
+  const grantExpiresAtMs = parseTimestampMs(match.expires_at);
+  const checkAtMs = options.asOfMs ?? Date.now();
+  if (
+    !Number.isFinite(grantCreatedAtMs) ||
+    !Number.isFinite(grantExpiresAtMs) ||
+    grantCreatedAtMs >= grantExpiresAtMs ||
+    !Number.isFinite(checkAtMs) ||
+    grantCreatedAtMs > checkAtMs ||
+    checkAtMs >= grantExpiresAtMs
+  )
+    throw Error("missing_identity_grant");
+  if (
+    options.proposalCreatedAtMs !== undefined &&
+    Number.isFinite(options.proposalCreatedAtMs) &&
+    (grantCreatedAtMs > options.proposalCreatedAtMs ||
+      options.proposalCreatedAtMs >= grantExpiresAtMs)
+  )
+    throw Error("missing_identity_grant");
   await assertOrderWithinSessionScope(tx, voiceSessionId, orderId, {
     fixture,
     grantCreatedAt: match.created_at,
@@ -1426,7 +1579,7 @@ export function extractOrderImmutableSnapshot(
   rec: Record<string, unknown>,
   options: { allowRevalidationRefresh?: boolean } = {},
 ): OrderImmutableSnapshot {
-  const allowRevalidationRefresh = options.allowRevalidationRefresh !== false;
+  const allowRevalidationRefresh = options.allowRevalidationRefresh === true;
   const copy = structuredClone(rec);
   for (const key of ORDER_DYNAMIC_TOP_LEVEL_KEYS) {
     delete copy[key];
@@ -1493,6 +1646,8 @@ type PersistedProposalRow = {
   amount_basis: string | null;
   readback_version: string;
   authoritative_readback: string;
+  created_at?: string | Date | null;
+  expires_at?: string | Date | null;
 };
 
 type PersistedConfirmationRow = {
@@ -1516,7 +1671,7 @@ type PersistedConfirmationRow = {
   evidence: unknown;
 };
 
-const PROPOSAL_COLUMNS = `proposal_id, proposal_ref, voice_session_id, intent_id, task_ref, operation_ref, proposal_version, effect, confirmation_purpose, status, payload, payload_hash, policy_version, identity_grant_ref, location_evidence_refs, amount_minor, currency, amount_basis, readback_version, authoritative_readback`;
+const PROPOSAL_COLUMNS = `proposal_id, proposal_ref, voice_session_id, intent_id, task_ref, operation_ref, proposal_version, effect, confirmation_purpose, status, payload, payload_hash, policy_version, identity_grant_ref, location_evidence_refs, amount_minor, currency, amount_basis, readback_version, authoritative_readback, created_at, expires_at`;
 const CONFIRMATION_COLUMNS = `confirmation_id, voice_session_id, intent_id, proposal_id, action, confirmation_purpose, confirmation_method, snapshot_hash, state, decision, created_at, expires_at, confirmed_at, readback_playback_id, playback_generation, armed_after_playback_seq, source_utterance_refs, evidence`;
 
 function parseTimestampMs(value: unknown): number {
@@ -1535,15 +1690,34 @@ function assertConfirmationValidityAndEvidence(
   const createdAtMs = parseTimestampMs(confirmation.created_at);
   const expiresAtMs = parseTimestampMs(confirmation.expires_at);
   const confirmedAtMs = parseTimestampMs(confirmation.confirmed_at);
+  const proposalCreatedAtMs = parseTimestampMs(proposal.created_at);
+  const proposalExpiresAtMs = parseTimestampMs(proposal.expires_at);
   if (
     !Number.isFinite(createdAtMs) ||
     !Number.isFinite(expiresAtMs) ||
     !Number.isFinite(confirmedAtMs) ||
+    !Number.isFinite(proposalCreatedAtMs) ||
+    !Number.isFinite(proposalExpiresAtMs) ||
     createdAtMs > expiresAtMs ||
     confirmedAtMs < createdAtMs ||
-    confirmedAtMs > expiresAtMs
+    confirmedAtMs > expiresAtMs ||
+    proposalCreatedAtMs > proposalExpiresAtMs ||
+    proposalCreatedAtMs > createdAtMs ||
+    proposalCreatedAtMs > confirmedAtMs ||
+    confirmedAtMs >= proposalExpiresAtMs
   )
     throw Error("confirmation_state_mismatch");
+  if (
+    presentation?.proposal &&
+    "expiresAt" in presentation.proposal &&
+    (presentation.proposal as { expiresAt?: unknown }).expiresAt !== undefined
+  ) {
+    const presExpiresMs = parseTimestampMs(
+      (presentation.proposal as { expiresAt?: unknown }).expiresAt,
+    );
+    if (!Number.isFinite(presExpiresMs) || presExpiresMs !== proposalExpiresAtMs)
+      throw Error("confirmation_state_mismatch");
+  }
   const armedSeq =
     confirmation.armed_after_playback_seq != null
       ? Number(confirmation.armed_after_playback_seq)
@@ -2376,6 +2550,13 @@ export async function readScheduledBooking(
       !isDeepStrictEqual(rec.dropoff, qualDropoff.address)
     )
       throw Error("booking_qualification_mismatch");
+    if (
+      !isB02AuthoritativeReadback(proposal.authoritative_readback, {
+        expectedPickupAt,
+        expectedPassengerCount: Number(expectedPassengerCount),
+      })
+    )
+      throw Error("readback_content_mismatch");
     assertAutonomousServiceAreaQualification(
       serviceArea,
       qualPickupAddr,
@@ -2621,19 +2802,6 @@ export async function readChangedBooking(
         previousOrderVersion
     )
       throw Error("proposal_state_mismatch");
-    const grant = requireCrossCallGrant
-      ? await requireCrossCallIdentityGrant(
-          tx,
-          slot.voice_session_id,
-          previousOrderId,
-          newProposal.identity_grant_ref,
-          fixture,
-        )
-      : null;
-    await assertOrderWithinSessionScope(tx, slot.voice_session_id, previousOrderId, {
-      fixture,
-      errorCode: "missing_identity_grant",
-    });
     if (
       !isB03TimingOnlyChangeProposal(newProposal.payload, {
         orderId: previousOrderId,
@@ -2648,6 +2816,24 @@ export async function readChangedBooking(
       `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
       [slot.confirmation_id],
     );
+    const confirmedAtMs = parseTimestampMs(confirmations[0]?.confirmed_at);
+    const proposalCreatedAtMs = parseTimestampMs(newProposal.created_at);
+    const grant = requireCrossCallGrant
+      ? await requireCrossCallIdentityGrant(
+          tx,
+          slot.voice_session_id,
+          previousOrderId,
+          newProposal.identity_grant_ref,
+          fixture,
+          Number.isFinite(confirmedAtMs)
+            ? { asOfMs: confirmedAtMs, proposalCreatedAtMs }
+            : {},
+        )
+      : null;
+    await assertOrderWithinSessionScope(tx, slot.voice_session_id, previousOrderId, {
+      fixture,
+      errorCode: "missing_identity_grant",
+    });
     await assertCommittedOperationReceipt(tx, {
       voiceSessionId: slot.voice_session_id,
       intentId: slot.intent_id,
@@ -2662,6 +2848,13 @@ export async function readChangedBooking(
       proposalErrorCode: "proposal_state_mismatch",
       receiptErrorCode: "change_receipt_mismatch",
     });
+    if (
+      !isB03AuthoritativeReadback(newProposal.authoritative_readback, {
+        orderId: previousOrderId,
+        expectedPickupAt,
+      })
+    )
+      throw Error("readback_content_mismatch");
     const { rows: orders } = await tx.query<OrderRow>(
       `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [previousOrderId],
@@ -2711,12 +2904,19 @@ export async function readChangedBooking(
         !isExplicitIsoInstant(asRecord(rec.pickup).resolvedAt)) ||
       (asRecord(rec.dropoff).resolvedAt !== undefined &&
         !isExplicitIsoInstant(asRecord(rec.dropoff).resolvedAt)) ||
-      (qualification.validatedAt !== undefined &&
-        !isExplicitIsoInstant(qualification.validatedAt)) ||
-      (qualification.validUntil !== undefined &&
-        !isExplicitIsoInstant(qualification.validUntil)) ||
-      (qualServiceArea.evaluatedAt !== undefined &&
-        !isExplicitIsoInstant(qualServiceArea.evaluatedAt)) ||
+      !isExplicitIsoInstant(qualification.validatedAt) ||
+      !isExplicitIsoInstant(qualification.validUntil) ||
+      Date.parse(qualification.validUntil) <
+        Date.parse(qualification.validatedAt) ||
+      !isExplicitIsoInstant(qualServiceArea.evaluatedAt) ||
+      !nonEmptyString(qualPickup.resolutionVersion) ||
+      !isExplicitIsoInstant(qualPickup.validUntil) ||
+      !nonEmptyString(qualDropoff.resolutionVersion) ||
+      !isExplicitIsoInstant(qualDropoff.validUntil) ||
+      (qualPickupAddr.resolvedAt !== undefined &&
+        !isExplicitIsoInstant(qualPickupAddr.resolvedAt)) ||
+      (qualDropoffAddr.resolvedAt !== undefined &&
+        !isExplicitIsoInstant(qualDropoffAddr.resolvedAt)) ||
       !Number.isSafeInteger(scopeVersion) ||
       scopeVersion <= 0 ||
       !isDeepStrictEqual(newProposal.payload?.qualificationScope, {
@@ -2730,14 +2930,8 @@ export async function readChangedBooking(
       validationReference === previousProposalRef ||
       qualPickup.operationalStatus !== "eligible" ||
       qualDropoff.operationalStatus !== "eligible" ||
-      !isDeepStrictEqual(
-        normalizeImmutableAddress(rec.pickup),
-        normalizeImmutableAddress(qualPickupAddr),
-      ) ||
-      !isDeepStrictEqual(
-        normalizeImmutableAddress(rec.dropoff),
-        normalizeImmutableAddress(qualDropoffAddr),
-      ) ||
+      !isDeepStrictEqual(rec.pickup, qualPickupAddr) ||
+      !isDeepStrictEqual(rec.dropoff, qualDropoffAddr) ||
       orderVersion !== previousOrderVersion + 1 ||
       !matchesTaipeiSlot(
         String(rec.reservationWindowStart ?? ""),
@@ -2765,7 +2959,39 @@ export async function readChangedBooking(
       throw Error("change_mutated_non_timing_field");
     const currentSnap = extractOrderImmutableSnapshot(rec);
     if (previousOrder) {
-      if (!isDeepStrictEqual(currentSnap, previousOrder))
+      const prevQual = asRecord(previousOrder.bookingQualification);
+      const prevServiceArea = asRecord(prevQual.serviceArea);
+      const prevQualPickup = asRecord(prevQual.pickup);
+      const prevQualDropoff = asRecord(prevQual.dropoff);
+      const tsChecks: [unknown, unknown][] = [
+        [prevQual.validatedAt, qualification.validatedAt],
+        [prevQual.validUntil, qualification.validUntil],
+        [prevServiceArea.evaluatedAt, qualServiceArea.evaluatedAt],
+        [prevQualPickup.validUntil, qualPickup.validUntil],
+        [prevQualDropoff.validUntil, qualDropoff.validUntil],
+        [asRecord(previousOrder.pickup).resolvedAt, asRecord(rec.pickup).resolvedAt],
+        [asRecord(previousOrder.dropoff).resolvedAt, asRecord(rec.dropoff).resolvedAt],
+      ];
+      for (const [prevTs, nextTs] of tsChecks) {
+        if (prevTs !== undefined && isExplicitIsoInstant(prevTs)) {
+          if (
+            !isExplicitIsoInstant(nextTs) ||
+            Date.parse(nextTs) < Date.parse(prevTs)
+          ) {
+            throw Error("change_booking_mismatch");
+          }
+        }
+      }
+      if (
+        !isDeepStrictEqual(
+          extractOrderImmutableSnapshot(currentSnap, {
+            allowRevalidationRefresh: true,
+          }),
+          extractOrderImmutableSnapshot(previousOrder, {
+            allowRevalidationRefresh: true,
+          }),
+        )
+      )
         throw Error("change_mutated_non_timing_field");
     } else {
       const oldPayload = asRecord(oldProposal.payload);
@@ -3062,8 +3288,12 @@ export async function readCancelPreviewSnapshot(
       currency: string | null;
       amount_basis: string | null;
       payload: Record<string, unknown>;
+      authoritative_readback?: string | null;
+      created_at?: string | Date | null;
+      expires_at?: string | Date | null;
+      proposal_current?: boolean | null;
     }>(
-      `SELECT proposal_ref, status, policy_version, identity_grant_ref, amount_minor, currency, amount_basis, payload
+      `SELECT proposal_ref, status, policy_version, identity_grant_ref, amount_minor, currency, amount_basis, payload, authoritative_readback, created_at, expires_at, (expires_at > now()) AS proposal_current
          FROM voice.proposal
         WHERE voice_session_id = $1 AND effect = 'cancel_booking'
         ORDER BY created_at DESC LIMIT 1`,
@@ -3227,8 +3457,18 @@ export async function readCancelPreviewSnapshot(
           !matchesTaipeiSlot(holdExpiresAt, input.expectedHold.holdExpiresAt)))
     )
       throw Error("reservation_hold_mismatch");
-    // Priority 5: proposal validity (require explicit integer expectedAggregateVersion & grant binding).
-    if (!proposal || proposal.status === "consumed")
+    // Priority 5: proposal validity (require unpresented prepared unexpired proposal, integer expectedAggregateVersion & grant binding).
+    const propCreatedMs = parseTimestampMs(proposal?.created_at);
+    const propExpiresMs = parseTimestampMs(proposal?.expires_at);
+    if (
+      !proposal ||
+      proposal.status !== "prepared" ||
+      proposal.proposal_current === false ||
+      !Number.isFinite(propCreatedMs) ||
+      !Number.isFinite(propExpiresMs) ||
+      propCreatedMs >= propExpiresMs ||
+      propExpiresMs <= Date.now()
+    )
       throw Error("preview_proposal_invalid");
     if (
       proposal.payload?.bookingRef !== input.orderId ||
@@ -3247,6 +3487,7 @@ export async function readCancelPreviewSnapshot(
         input.orderId,
         proposal.identity_grant_ref,
         fixture,
+        { proposalCreatedAtMs: propCreatedMs },
       );
     }
     // Priority 6: active linked dispatch triplet, driver/vehicle, and paired resource reservations.
@@ -3316,6 +3557,14 @@ export async function readCancelPreviewSnapshot(
       throw Error("preview_released_dispatch_resources");
     }
     const fee = assertCancelPolicyFields(proposal, rec);
+    if (
+      !isB04AuthoritativeReadback(proposal.authoritative_readback, {
+        orderId: input.orderId,
+        expectedFeeKnown: fee.fee_known,
+        expectedFeeMinor: fee.fee_minor,
+      })
+    )
+      throw Error("preview_proposal_invalid");
     return {
       proposal_sha256: hash(proposal.proposal_ref),
       proposal_status: proposal.status,
@@ -3402,6 +3651,12 @@ export async function readCancelledBooking(
       proposal.payload.expectedAggregateVersion !== previousOrderVersion
     )
       throw Error("cancel_proposal_mismatch");
+    const { rows: confirmations } = await tx.query<PersistedConfirmationRow>(
+      `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
+      [slot.confirmation_id],
+    );
+    const confirmedAtMs = parseTimestampMs(confirmations[0]?.confirmed_at);
+    const proposalCreatedAtMs = parseTimestampMs(proposal.created_at);
     const grant = requireCrossCallGrant
       ? await requireCrossCallIdentityGrant(
           tx,
@@ -3409,16 +3664,15 @@ export async function readCancelledBooking(
           previousOrderId,
           proposal.identity_grant_ref,
           fixture,
+          Number.isFinite(confirmedAtMs)
+            ? { asOfMs: confirmedAtMs, proposalCreatedAtMs }
+            : {},
         )
       : null;
     await assertOrderWithinSessionScope(tx, slot.voice_session_id, previousOrderId, {
       fixture,
       errorCode: "missing_identity_grant",
     });
-    const { rows: confirmations } = await tx.query<PersistedConfirmationRow>(
-      `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
-      [slot.confirmation_id],
-    );
     await assertCommittedOperationReceipt(tx, {
       voiceSessionId: slot.voice_session_id,
       intentId: slot.intent_id,
@@ -3442,6 +3696,14 @@ export async function readCancelledBooking(
     const rec = order.record;
     const orderVersion = Number(rec.aggregateVersion ?? 0);
     const fee = assertCancelPolicyFields(proposal, rec);
+    if (
+      !isB04AuthoritativeReadback(proposal.authoritative_readback, {
+        orderId: previousOrderId,
+        expectedFeeKnown: fee.fee_known,
+        expectedFeeMinor: fee.fee_minor,
+      })
+    )
+      throw Error("readback_content_mismatch");
     if (!previousOrder) throw Error("missing_previous_order_snapshot");
     const { jobs, assignments, tasks, reservations } = await readDispatchSummary(
       tx,
