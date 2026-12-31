@@ -1386,3 +1386,60 @@
 - **`DEV-FIX-A078FBD48770D2DF` 最新狀態**：**`review`**（Owner `Claude`／Reviewer `Gemini2`），草稿 PR **`#5032`**（`OPEN`），候選 SHA **`607f4da98e1ab58e0cc1fcb387b4e41e854f4d45`**；`ci-integ` Run **`52949382723`** 已 **`completed / success`**（`37/37` jobs 通過，`updatedAt: 2026-12-31T11:10:26Z`）；**尚未合併至 `dev`**（`origin/dev` 仍為 `d8cb3d57cae7afd56890c15a7fa01833a627afe1`）。
 - **處置與接回**：共享 dev 當前雖已部署 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，但兩個驗收工作皆失敗，依 §10.9.3 結果乙與任務限制**不採用 `684f24d8be` 收證、不重跑、不另送 `ci-integ` 唯讀／排程匯出或續期 A**；已以 `blocker` 交回 `Supervisor` 裁定新修正卡（`ride-controls.tsx` `5 s` 確認同步逾時／並行驗收延遲與 `quote-expiry` `30 s` `recordOrderEvidence` 讀取逾時）及等待 `DEV-FIX-A078FBD48770D2DF`（PR `#5032`）合併後之下一版部署。
 - **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round8-deploy-52947550071-failure-audit.json`（雜湊已登錄於同目錄 `SHA256SUMS`）。
+
+### 10.11 2026-12-31 線上版 684f24d8be 續期 A 前置核對與單次派送紀錄（依 Supervisor 裁定，供 BUREAU／R14 共用）
+
+本小節接續 §10.10，依最新裁定執行線上版 **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`** 之續期 A 前置核對、固定不可變工具分支與單次派送。舊節（第一至九節與 10.1–10.10）零改動。本輪**未修改任何產品、測試或工作流程檔案**、**未部署或重跑 `52947550071`**、**未開 PR**、**未設定時器或輪詢**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.11.1 裁定摘要與後續收證邊界
+
+- **失敗項分流**：§10.10 所述之報價過期逾時（Job `163936743616` Stage `30/30`）與評分付款確認逾時（Job `163936743709` Stage `45/45`）兩項失敗，交共用修正處理；本卡不改產品、測試或工作流程，亦不重跑 `52947550071`。
+- **續期 A 與 B 目標版本**：改用目前已上線之 **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**，不另外部署；A 與 B 之收據標明版本為 `684f24d8`，供 `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025` 與 `R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` 兩卡共用。
+- **留待下一版整筆成功部署之項目**：因 `infra/gcp/dev/ops-drill/export_scheduler_restart.py` 第 398 行要求整筆部署成功，`52947550071` 不能用於排程匯出。雲端唯讀讀回（`readonly_dev_metadata`）、排程匯出（`readonly_scheduler_restart_export`）、機關、九身分（合成門號 `0900000610`–`0900000618` **本版保留未耗用**）、機場與旅行社、四入口與兩套 G1–G8 共 16 列重算，皆留待下一次整筆成功的部署後依序執行。屆時重算 16 列，本版續期 A／B 另列，不寫成下一版的結果。
+
+#### 10.11.2 續期 A 送出前唯讀前置核對結果（`2026-12-31T11:30:47Z`，全數通過）
+
+| 核對項目 | 結果 | 依據／明細 |
+| --- | --- | --- |
+| UTC 時間窗（`< 2026-12-31T23:00:00Z`） | **通過** | `2026-12-31T11:30:47+00:00` |
+| 最新 `deploy-dev.yml` 仍為 `52947550071` | **通過** | `id=52947550071`、`head_sha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`；`DB migration`（`163930830542`）、`Deploy services`（`163931957737`）、`Dev health check`（`163935456171`）、`Fail-closed retired service cleanup`（`163936274151`）均為 `completed / success` |
+| 無並行部署／夜間發布／其他共用驗收 | **通過** | `deploy-dev.yml`、`nightly-publish.yml`、`ci-integ.yml`（`workflow_dispatch`）及 10 個共用驗收工作流程在 `in_progress`/`queued`/`waiting`/`pending` 皆為 **`0`** 筆（另有 9 筆隔離 `pull_request` `ci-integ.yml`，不衝突） |
+| `ci-integ` 成功 run（`684f24d8`） | **通過** | Run **`52937472051`** Attempt `1`（`push`、`dev`、`head_sha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`、`2026-12-31T09:12:17Z → 09:49:03Z`）：`completed / success`、`37/37` jobs 通過、`0` 失敗 |
+| 含 `7fd27e2a888e`（`#5017`）祖先檢查 | **通過** | `git merge-base --is-ancestor 7fd27e2a888e781340f209a93becb75718246f7d 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` 退出碼 **`0`** |
+| GitHub compare 祖先確認（`#5017`／`#4988`／`#3022`／`#4951`） | **通過** | `#5017`（`7fd27e2a888e`）：`ahead`, `behind_by=0`；`#4988`（`15cbfa9f8d`）：`ahead`, `behind_by=0`；`#3022`（`aa1b38d988`）：`ahead`, `behind_by=0`；`#4951`（`bd2ad7d65c`）：`ahead`, `behind_by=0` |
+| 工具分支原本不存在／無本機鎖檔／無 B 計時器 | **通過** | `origin` 上無 `refs/heads/f13/stage-ab-684f24d8be-20261231`；本機無 `stage-a-dispatch-684f24d8.json`；`systemctl --user list-timers --all` 無 `stage`/`f13`/`renewal` 計時器 |
+| R14 目標選取離線預演（全新受控車與司機） | **通過** | `discover_prior_owned_target`（`current_utc_date=2026-12-31`，掃描 `76` runs）：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`（確認建立全新受控車與司機，不重用 `32d444a60d` 舊組） |
+
+五個服務修訂（取自 `52947550071` Job `163931957737` 日誌）與即時無憑證 HTTP 探測（不跟隨重導向）：
+
+| 服務名稱 | 目前修訂（`52947550071`） | 即時 HTTP 探測 | `x-drts-candidate-sha` | 備註 |
+| --- | --- | --- | --- | --- |
+| `drts-dev-api` | **`drts-dev-api-00436-hd4`**（rollout：`00434-fq4` → `00435-ktw` → `00436-hd4`） | `/health` `200`、`/api/health` `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `drts-dev-fleet-partner-portal-web` | **`drts-dev-fleet-partner-portal-web-00271-9zp`** | `/api/health` `307`（預期轉登入） | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `drts-dev-referral-embed-web` | **`drts-dev-referral-embed-web-00271-2pj`** | `/api/health` `404`（預期無該路徑） | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `drts-dev-ops-console-web` | **`drts-dev-ops-console-web-00272-ssv`** | `/api/health` `403`（私有服務） | （私有無標頭） | 由 `52947550071` 部署，且由 hosted `runtime-check.py --phase before` 以 WIF 強制核對 |
+| `drts-dev-platform-admin-web` | **`drts-dev-platform-admin-web-00271-m8h`** | `/api/health` `403`（私有服務） | （私有無標頭） | 由 `52947550071` 部署，且由 hosted `runtime-check.py --phase before` 以 WIF 強制核對 |
+
+#### 10.11.3 固定工具分支與續期 A 單次派送紀錄
+
+- **固定工具分支（A 與 B 共用，B 結束前不刪不移）**：`refs/heads/f13/stage-ab-684f24d8be-20261231` → **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**（推送後經 `git ls-remote` 確認一致）。
+- **單次派送 Run**：`ci-integ.yml` Run **`52956880846`**（`https://github.com/ajoe734/drts-fleet-platform/actions/runs/52956880846`）
+- **派送時間（UTC）**：`2026-12-31T11:31:46Z`（run `createdAt`: `2026-12-31T11:31:47Z`，早於 `23:00Z` 截止線）
+- **精確命令**：
+  `gh workflow run ci-integ.yml --repo ajoe734/drts-fleet-platform --ref f13/stage-ab-684f24d8be-20261231 -f ref=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f -f owned_referral_business=true -f expected_runtime_sha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`
+- **派送當下狀態**：`queued`（未設定時器、未輪詢等待完成）。
+- **下一輪讀回計畫（只讀一次，不重跑）**：
+  - 若遇上傳暫時性 `503` 但重試成功，逐筆列出，不當成步驟失敗。
+  - 若 **A 失敗**：不重跑，記錄第一個錯誤與清場結果，以 `blocker` 交回 `Supervisor`。
+  - 若 **A 成功**：核對成品 SHA-256、全新車輛與司機目標綁定、五服務修訂前後不變與清場結果，補記本節並寫入進度，再以 `blocker` 註明等待 `2027-01-01T00:05Z` 送出續期 B（`03:00Z` 夜間發布前結束，不設定時器、不輪詢等待）。
+
+#### 10.11.4 本機增量證據索引與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round9-stage-a-preflight-684f24d8.json` | `11,910` | `aaeafd6205d006bc107ab479ac1e3ec226c917d37a393d24c3fba41d395081d4` |
+| `stage-a-dispatch-684f24d8.json` | `1,212` | `431ce20854453c95ebe9cf515387c20f79b4f3f90e0a82b6d2411fdd1b8ca09d` |
+
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
