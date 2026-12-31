@@ -4,14 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
+import functools
 import json
 import os
 import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -85,147 +87,230 @@ def registered_worktrees(repo_root: Path) -> dict[Path, bool]:
     return worktrees
 
 
-def host_clock() -> list:
-    """Which run of the host this is, and how many seconds it has lasted: what /proc dates processes by.
+def loaded_since(process: Path) -> float:
+    """The earliest a process can have loaded the program it runs, as a wall-clock timestamp.
 
-    The time of day will not do. It can be set, and then a service looks as if it
-    had been started after a move of the pointer that it was there to see.
+    Only a lower limit: a process keeps the time it was born when it turns into
+    another program, so it may be older than the release it runs from.
     """
-    return [Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip(), time.clock_gettime(time.CLOCK_BOOTTIME)]
-
-
-def shown_by(process: Path) -> tuple[float, dict[str, bytes]] | None:
-    """The earliest a process can have loaded what it runs, and what it shows of the files it uses. None if it is dead.
-
-    That time is only a lower limit: our services come up through scripts that end
-    in `exec`, and a process keeps the time the first of them began.
-    """
-    # The command name may hold spaces and brackets, and the kernel cuts it at 15
-    # bytes, which can be the middle of a character. So count from its end.
+    # The command name may hold spaces and brackets, so count from its end. The
+    # kernel cuts it at 15 bytes, which can be the middle of a character.
     fields = (process / "stat").read_bytes().rpartition(b")")[2].split()
-    if fields[0] in (b"Z", b"X") and int(fields[17]) < 2:
-        return None  # Nobody has collected it yet.
-    # PF_FORKNOEXEC: it runs what its parent had loaded, whenever that was.
-    began = 0.0 if int(fields[6]) & 0x40 else int(fields[19]) / os.sysconf("SC_CLK_TCK")
-    shown = {"cmdline": (process / "cmdline").read_bytes()}
-    refused: dict[str, OSError] = {}
-    names = ["environ", "maps", "cwd", "exe", "fd"]
-    for name in names:
-        path = process / name
-        try:
-            if name == "fd":
-                names.extend(f"fd/{number}" for number in os.listdir(path))
-            elif name in ("environ", "maps"):
-                shown[name] = path.read_bytes()
-            else:
-                shown[name] = os.fsencode(os.readlink(path))
-        except PermissionError as exc:
-            refused[name] = exc
-        except FileNotFoundError:
-            if not name.startswith("fd/"):  # That is a file it has just closed.
-                raise
-    # A login session and other users' processes hide these three together, and are
-    # always there. They still show their command line, as our services do. A read
-    # that failed in any other way does not show that a release is unused, and nor
-    # does the empty command line of one that is just turning into another program.
-    if refused.keys() >= {"environ", "cwd", "exe"}:
-        return began, shown
-    if refused:
-        raise next(iter(refused.values()))
-    if not shown["cmdline"]:
-        raise OSError("its command line is empty")
-    return began, shown
+    if int(fields[6]) & 0x40:  # PF_FORKNOEXEC: it still runs what its parent had loaded, whenever that was.
+        return 0.0
+    return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
 
 
-def read_process(process: Path) -> tuple[float, dict[str, bytes]] | None:
-    """What `shown_by` says, asked again for as long as a process needs to start or to end. None if it is dead or gone."""
-    for wait in (0.01, 0.02, 0.04, 0.08, None):
-        try:
-            return shown_by(process)
-        except OSError:
-            if not process.exists():
-                return None
-            if wait is None:
-                raise
-            time.sleep(wait)
+# What may stand before or after a path within an argument: the name of an
+# option or a variable, the next entry in a list, a quote. In a program, more.
+# With each, how a path begins: its first name up to such a mark.
+MARKS, HEAD = re.compile(rb"[:=,'\"]"), re.compile(rb"/*([^/:=,'\"]*)")
+PROGRAM_MARKS, PROGRAM_HEAD = re.compile(rb"[^\w./-]"), re.compile(rb"/*([\w.-]*)")
+# The option that the text of a program follows, or is part of.
+PROGRAM_OPTION = re.compile(rb"-\w*[ceE]|--eval\b")
+SHORT_OPTION = re.compile(rb"-\w")  # Its value may follow it directly.
+# What separates the entries in a list of paths, and how a line begins that
+# quotes one: `PATH=/one:/two` below the first line is part of a prompt.
+LIST_MARKS, QUOTED_LIST = re.compile(rb"[:,]"), re.compile(rb"\s*-*[\w.-]+=")
+
+# Reading that fails like this has found nothing, or nothing that is ours: the
+# process has exited, the path leads nowhere, it belongs to another user.
+NOTHING = {errno.ENOENT, errno.ENOTDIR, errno.ESRCH, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENAMETOOLONG}
 
 
-def pending_manifest(path: Path) -> Path:
-    """The next manifest, for as long as the pointer moves. It stays if the move was undone or cut short."""
-    return path.with_suffix(path.suffix + ".tmp")
+def look(read: Callable, *args):
+    """What a read gives, or None if there is nothing to read.
 
-
-def pointer_moves(path: Path) -> list[dict]:
-    """What the pointer was moved to, oldest first, as far back as that is known without a gap.
-
-    The manifest holds it: the pointer does not move unless that can be written,
-    and the audit log can miss a move. A tool from before this list, in a rollback,
-    does not add its own moves, but it does change `activated_at`.
+    Any other failure is not an answer. It is tried again, and then raised: a
+    release is unused only when all that could say otherwise has been read.
     """
-    pending = pending_manifest(path)
+    for tries_left in (2, 1, 0):
+        try:
+            return read(*args)
+        except OSError as exc:
+            if exc.errno in NOTHING:
+                return None
+            if exc.errno == errno.EINVAL or not tries_left:  # EINVAL: it is not a link.
+                raise
+
+
+@functools.lru_cache(maxsize=None)
+def entries(folder: bytes, head: re.Pattern | None = None) -> frozenset[bytes] | None:
+    """The names in a directory, or how they begin, if it can be listed.
+
+    Read once per pass: a long program has thousands of places where a path may
+    begin or end, and hardly any of them is one.
+    """
     try:
-        manifest = json.loads((pending if pending.exists() else path).read_text(encoding="utf-8"))
-        moves = manifest["moves"]
-        return moves if moves[-1]["activated_at"] == manifest["activated_at"] else []
-    except (OSError, ValueError, LookupError, TypeError):
-        return []
+        return frozenset(head.match(name)[1] if head else name for name in [b".", b"..", *os.listdir(folder)])
+    except OSError:
+        return None
 
 
-def named_since(moves: list[dict], boot: str, began: float) -> set[str] | None:
-    """The releases the pointer may have named since a process of this run of the host began, or None if that is not known."""
-    names = set()
-    for move in reversed(moves):
-        names.add(move["release"])
-        # Only a move that is known to have been made, and before the process began, rules out what came before it.
-        if move["made"] and (move["made"][0] != boot or move["made"][1] <= began):
-            return names
-    return None
+def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[bytes, bytes | None], marks: re.Pattern | None) -> set[bytes]:
+    """The names in the releases directory that the path at the start of a text leads through.
+
+    Goes link by link, as the kernel does. Resolving the path at once would only
+    tell where it leads today, and not that it went through the pointer. Any mark
+    may be part of a name, so only where nothing has the name as it is written
+    may the path have ended at one of the marks in it.
+    """
+    at, left, names, followed = b"/" if text.startswith(b"/") else here, text.split(b"/")[::-1], set(), 0
+    while left:
+        part = left.pop()
+        if part in (b"", b"."):
+            continue
+        if part == b"..":
+            at = os.path.dirname(at)
+            continue
+        if at == releases_dir:
+            names.add(part)
+        folder, at = at, os.path.join(at, part)
+        if at not in links:
+            try:
+                links[at] = look(os.readlink, at) or b""  # Empty when it is not there.
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    raise
+                links[at] = None
+        target = links[at]
+        if target is None:
+            continue
+        followed += 1
+        if not target or followed > 40:
+            if marks:
+                inside = entries(folder)
+                for mark in marks.finditer(part[:256]):  # No name is longer.
+                    if inside is None or part[:mark.start()] in inside:
+                        names |= names_followed(part[:mark.start()], folder, releases_dir, links, None)
+            break
+        at = b"/" if target.startswith(b"/") else folder
+        left.extend(target.split(b"/")[::-1])
+    return names
 
 
-def releases_in_use(releases_dir: Path, releases: Iterable[Path], moves: list[dict]) -> tuple[set[str], str | None]:
+def paths_in_lines(text: bytes, starts: set[int], here: bytes, variable: bool) -> tuple[set[int], set[bytes]]:
+    """Where paths start in an argument or a variable of many lines, and those that are entries in a list.
+
+    A worker's prompt is one argument of many lines, and what it quotes is not a
+    use. A path whose own name has a line break is there under that name. In a
+    list of paths the break is in one entry, and the others are paths as usual,
+    whatever that one looks like: nothing else tells a list from a prompt.
+    """
+    found, listed = set(), set()
+    for start in starts:
+        line = text.find(b"\n", start, start + 4096)
+        if line < 0:
+            continue
+        end = re.compile(rb"[^/]{,256}").match(text, line).end()  # No name is longer.
+        ends = [end, *(mark.start() for mark in MARKS.finditer(text, line, end))]
+        if any(look(os.lstat, os.path.join(here, text[start:end])) for end in ends):
+            found.add(start)
+    at, quoted = 0, None
+    for entry in LIST_MARKS.split(text):
+        if b"\n" in entry:
+            quoted = None if variable else QUOTED_LIST.match(entry, entry.rindex(b"\n") + 1)
+        elif not quoted:
+            values = {at, *(at + mark.end() for mark in re.finditer(b"=", entry))}
+            if at == 0 and SHORT_OPTION.match(text):
+                values.add(2)
+            found |= values
+            listed |= {entry, *(entry[value - at:] for value in values)}
+        at += len(entry) + 1
+    return found, listed
+
+
+def names_used(arguments: bytes, variables: bytes, cwd: Path, releases_dir: Path, known: set[bytes], links: dict[bytes, bytes | None]) -> set[bytes]:
+    """The known names in the releases directory that arguments or variables lead to.
+
+    A relative path is read from the process's working directory. When it leads
+    nowhere the process has moved since, or its directory cannot be read, so it
+    counts if it is spelled like the end of the path to that name.
+    """
+    here = os.fsencode(look(os.readlink, cwd) or cwd)
+    folder = os.fsencode(releases_dir)
+    used: set[bytes] = set()
+    words, before = arguments.split(b"\0"), b""
+    for number, word in enumerate([*words, *variables.split(b"\0")]):
+        program = PROGRAM_OPTION.fullmatch(before) or PROGRAM_OPTION.match(word)
+        before = word
+        marks, head = (PROGRAM_MARKS, PROGRAM_HEAD) if program else (MARKS, HEAD)
+        # In a program a backslash may keep the next character from being a mark.
+        for text in {word, re.sub(rb"\\(.)", rb"\1", word)} if program else {word}:
+            starts, paths = {0, *(mark.end() for mark in marks.finditer(text))}, {text, *MARKS.split(text)}
+            if SHORT_OPTION.match(text):
+                starts.add(2)
+                paths.add(MARKS.split(text[2:], 1)[0])
+            if b"\n" in text and not program:
+                starts, paths = paths_in_lines(text, starts, here, number >= len(words))
+            for start in starts:
+                begins = entries(b"/" if text.startswith(b"/", start) else here, head)
+                if begins is not None and head.match(text, start)[1] not in begins:
+                    continue
+                used |= known & names_followed(text[start:start + 4096], here, folder, links, marks)
+            for path in paths:
+                if path.startswith(b"/") or b"/" not in path:
+                    continue
+                parts = os.path.normpath(path).split(b"/")
+                for index, part in enumerate(parts):
+                    if part not in known or os.path.lexists(os.path.join(here, *parts[:index + 1])):
+                        continue
+                    if folder.endswith(b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")):
+                        used.add(part)
+    return used
+
+
+def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict) -> tuple[set[str], str | None]:
     """Releases a live process runs from, or may run from; and why that is not known for some process.
 
     Activation moves the pointer, not the processes already running: on
     2026-12-30 the dashboard was still serving from a release several
     activations old when retention deleted it, and every page became a 404.
     """
-    # As a path component, whatever follows it: a colon in a list of paths, a quote,
-    # or `(deleted)` in the links of a process whose release was removed and put
-    # back. A worker's prompt is part of its command line, so one that names a path
-    # into a release keeps it too, for as long as that worker runs.
+    # As a path component, absolute or relative, alone or in a list of paths. A
+    # worker's prompt is part of its command line, and prose that names a release
+    # is not a use of it; its full path is, even inside quotes. A release restored
+    # under a running process still shows as deleted in its links.
     patterns = {
-        release.name: re.compile(rb"(?:^|[\0/=:])" + re.escape(os.fsencode(release.name)) + rb"(?![\w.-])")
+        release.name: re.compile(rb"(?:^|[\0/=:])" + re.escape(os.fsencode(release.name))
+                                 + rb"(?: \(deleted\))?(?:[\0/:]|$)|"
+                                 + re.escape(os.fsencode(release.resolve())) + rb"(?![\w.-])")
         for release in releases
     }
-    folder = os.fsencode(releases_dir.resolve())
-    pointer = os.path.join(folder, os.fsencode(POINTER_NAME))
-    through_pointer = re.compile(re.escape(pointer) + rb"(?![\w.-])")
+    releases_dir = releases_dir.resolve()
+    pointer = os.fsencode(releases_dir / POINTER_NAME)
+    known = {os.fsencode(name) for name in (POINTER_NAME, *patterns)}
+    followed: dict[bytes, bytes | None] = {}
+    entries.cache_clear()
+    activated = manifest.get("activated_at")
+    activated_at = datetime.fromisoformat(activated).timestamp() if activated else float("inf")
     used: set[str] = set()
-    unread, boot = None, host_clock()[0]
+    unread = None
     for process in Path("/proc").iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
         try:
-            found = read_process(process)
+            seen = [look((process / name).read_bytes) or b"" for name in ("cmdline", "environ", "maps")]
+            names = names_used(*seen[:2], process / "cwd", releases_dir, known, followed)
+            links = [process / "cwd", process / "exe", *(look(lambda: list((process / "fd").iterdir())) or ())]
+            seen.extend(os.fsencode(look(os.readlink, link) or b"") for link in links)
         except OSError as exc:
             unread = unread or f"what process {process.name} uses could not be read: {exc}"
             continue
-        if found is None:
-            continue
-        began, shown = found
-        here = shown.get("cwd", b"")
-        # A relative path is read from where the process is.
-        paths = re.split(rb"[\0=:]", shown["cmdline"] + b"\0" + shown.get("environ", b""))
-        relative = [os.path.normpath(os.path.join(here, path)) for path in paths if here and b"/" in path]
-        text = b"\0".join([*shown.values(), *relative])
-        used.update(name for name, pattern in patterns.items() if pattern.search(text))
-        if not through_pointer.search(text):
-            continue
-        # The pointer does not say which release it named when the process went
-        # through it, and nothing does: the dashboard enters a release, may wait for a
-        # lock, and only then looks for its folder. So it is any of those named since.
-        named = named_since(moves, boot, began)
-        used.update(patterns if named is None else named)
+        text = b"\0".join(seen)
+        used.update(name for name, pattern in patterns.items() if os.fsencode(name) in names or pattern.search(text))
+        # Services are started through the pointer, which does not say which
+        # release that was. After the last activation it is the active one,
+        # already kept. Before it, it may be any of them.
+        if pointer in text or os.fsencode(POINTER_NAME) in names:
+            try:
+                since = loaded_since(process)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # It has exited.
+            except (OSError, ValueError, IndexError):
+                since = 0.0  # Alive, and it may use any of them.
+            if since < activated_at:
+                used.update(patterns)
     return used, unread
 
 
@@ -345,12 +430,6 @@ def select_release(args, target, *, verified, expected=None):
             raise RuntimeError("release selector changed")
         previous = [name for name in [old_active, *manifest.get("previous", [])] if name and name != target.name]
         manifest.update({"schema_version": 1, "active": target.name, "previous": previous[:2], "activated_at": now()})
-        move = {"release": target.name, "activated_at": manifest["activated_at"], "made": None}
-        manifest["moves"] = [*pointer_moves(args.manifest), move][-100:]
-        # First, because a service may start from this release even if the move is
-        # undone, and because a full disk shows here, before anything has moved.
-        pending = pending_manifest(args.manifest)
-        write_manifest(pending, manifest)
         pointer = args.releases_dir / POINTER_NAME
         temporary = args.releases_dir / f".{POINTER_NAME}.tmp"
         if temporary.exists() or temporary.is_symlink():
@@ -358,7 +437,7 @@ def select_release(args, target, *, verified, expected=None):
         temporary.symlink_to(target.name)
         temporary.replace(pointer)
         try:
-            pending.replace(args.manifest)
+            write_manifest(args.manifest, manifest)
         except OSError:
             if old_active:
                 temporary.symlink_to(old_active)
@@ -366,13 +445,6 @@ def select_release(args, target, *, verified, expected=None):
             else:
                 pointer.unlink()
             raise
-        try:
-            move["made"] = host_clock()
-            write_manifest(pending, manifest)
-            pending.replace(args.manifest)
-        except OSError as exc:
-            # The release is selected. Retention keeps the one before it for longer.
-            print(f"WARNING: could not record when the pointer moved: {exc}", file=sys.stderr)
     # `prune` has always written an audit record; `activate` never did. So the
     # one operation that decides which code runs left no trace of who ran it or
     # what moved, and a 134 KB audit log contained nothing but prunes. Pointer
@@ -385,10 +457,7 @@ def select_release(args, target, *, verified, expected=None):
         "previous_active": old_active,
         "verified": verified,
     })
-    # The kernel dates a process to a hundredth of a second, rounded down. One that
-    # is started once this returns should not look older than the move.
-    time.sleep(0.02)
-    print(json.dumps({key: value for key, value in manifest.items() if key != "moves"}, indent=2, sort_keys=True))
+    print(json.dumps(manifest, indent=2, sort_keys=True))
     return 0
 
 
@@ -407,7 +476,7 @@ def prune(args: argparse.Namespace) -> int:
     worktrees = registered_worktrees(args.repo_root)
     releases, pointed, unread = survey(args.releases_dir, worktrees)
     protected = protected_names(manifest, pointed or (), releases, args.keep)
-    in_use, unread_process = releases_in_use(args.releases_dir, releases, pointer_moves(args.manifest))
+    in_use, unread_process = releases_in_use(args.releases_dir, releases, manifest)
     candidates = []
     # What could not be read or checked stays, and the rest get their turn.
     for release in [*releases, *unread]:
