@@ -5765,6 +5765,7 @@ export class StasisCallController extends EventEmitter {
       isEarlier(ref.startedAt, timestamp);
     // Nor does this tell whether it is about the one whom PBX confirmed.
     const isNamedAgain = (ref: ExternalMediaRef) =>
+      !ended &&
       news.channel.creationtime === undefined &&
       isSameNode(ref, news) &&
       isEarlier(ref.startedAt, timestamp);

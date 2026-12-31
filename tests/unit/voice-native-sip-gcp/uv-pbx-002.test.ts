@@ -41834,6 +41834,35 @@ describe("paired carrier media start phase", () => {
         30_000,
       );
 
+      it("is still that of the caller whom PBX has when a handoff asks, although it named him again without a creation time while it could not tell who has the id", async () => {
+        await eachWay(async (paired, isTimed) => {
+          const c = inTurn(paired, [null, numbers.own, null]);
+          const { f, pbx, api } = c;
+          const he = c.callers[1]!;
+          const signal = AbortSignal.timeout(2_000);
+          try {
+            he.inbound.channel = timedOrNot(he.held, isTimed);
+            await c.start(1);
+            await c.connect();
+            pbx.script.rest = isBusy;
+            await f.fireAri(
+              sentAt(he.held, later(he.inbound.timestamp, 500), false),
+            );
+            await pause();
+            pbx.script.rest = asHeld;
+            const { controller } = f.gateway;
+            expect(
+              await controller.verifyHandoffChannelGone("chan-1", signal),
+            ).toBe(false);
+            await pause();
+            expect(controller.activeCarrierCalls).toBe(1);
+            expect(f.native.bridge.get(api.asked[0]!.sessionId!)).toBeDefined();
+          } finally {
+            f.cleanup();
+          }
+        });
+      });
+
       it.each(namings.map((type) => ({ type })))(
         "is asked for the caller whom PBX has once the one before him is cleaned up, although it named him again by a $type without a creation time meanwhile",
         async ({ type }) => {
