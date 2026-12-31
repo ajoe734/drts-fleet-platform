@@ -223,6 +223,8 @@ interface Slot {
   order_status: string | null;
   order_version: number | null;
   order_pickup_at: string | null;
+  order_reservation_window_start: string | null;
+  order_qualification_requested_at: string | null;
   order_passenger_sha256: string | null;
   call_has_commit_receipt: boolean;
   has_unarmed_cancel_preview: boolean;
@@ -233,6 +235,7 @@ interface Slot {
 
 type RawSlotRow = Omit<
   Slot,
+  | "order_pickup_at"
   | "order_passenger_sha256"
   | "proposal_booking_ref"
   | "proposal_expected_version"
@@ -298,7 +301,8 @@ export async function readSlotInExecutor(
                 END AS order_id,
            target_o.status AS order_status,
            (target_o.record->>'aggregateVersion')::int AS order_version,
-           coalesce(target_o.record->>'reservationWindowStart', target_o.record#>>'{bookingQualification,requestedAt}') AS order_pickup_at,
+           target_o.record->>'reservationWindowStart' AS order_reservation_window_start,
+           target_o.record#>>'{bookingQualification,requestedAt}' AS order_qualification_requested_at,
            target_o.record->'passenger' AS order_passenger,
            w.status AS work_status,j.dispatch_job_id AS job_id
     FROM voice.session s
@@ -351,8 +355,27 @@ export async function readSlotInExecutor(
           orderId: options?.orderId,
         })
       : null;
+  const orderReservationWindowStart =
+    typeof row.order_reservation_window_start === "string" &&
+    row.order_reservation_window_start.length > 0
+      ? row.order_reservation_window_start
+      : null;
+  const orderQualificationRequestedAt =
+    typeof row.order_qualification_requested_at === "string" &&
+    row.order_qualification_requested_at.length > 0
+      ? row.order_qualification_requested_at
+      : null;
+  const orderPickupAt =
+    orderReservationWindowStart &&
+    orderQualificationRequestedAt &&
+    matchesTaipeiSlot(orderReservationWindowStart, orderQualificationRequestedAt)
+      ? orderReservationWindowStart
+      : null;
   return {
     ...rest,
+    order_pickup_at: orderPickupAt,
+    order_reservation_window_start: orderReservationWindowStart,
+    order_qualification_requested_at: orderQualificationRequestedAt,
     proposal_payload: payload,
     proposal_booking_ref: proposalBookingRef,
     proposal_expected_version: proposalExpectedVersion,
@@ -824,6 +847,104 @@ export function assertHoldForDispatchExpectation(
   };
 }
 
+const UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+type CatalogContext = {
+  runtimePolicyUpdatedAt: string;
+  serviceProductUpdatedAt: string;
+};
+
+async function readCatalogContextInTx(
+  tx: Tx,
+  runtimeProfileCode: string,
+  serviceProductCode: string,
+): Promise<CatalogContext | null> {
+  const { rows: products } = await tx.query<{
+    record: Record<string, unknown>;
+  }>(
+    `SELECT record FROM ops.phase1_service_products
+      WHERE service_product_type = $1 ORDER BY created_at DESC`,
+    [serviceProductCode],
+  );
+  const { rows: policies } = await tx.query<{
+    record: Record<string, unknown>;
+  }>(
+    `SELECT record FROM ops.runtime_profile_service_product_policies
+      WHERE runtime_profile_code = $1 AND service_product_code = $2`,
+    [runtimeProfileCode, serviceProductCode],
+  );
+  if (products.length !== 1 || policies.length !== 1) return null;
+  const productUpdatedAt = products[0]?.record?.updatedAt;
+  const runtimePolicyUpdatedAt = policies[0]?.record?.updatedAt;
+  if (
+    typeof productUpdatedAt !== "string" ||
+    !productUpdatedAt ||
+    typeof runtimePolicyUpdatedAt !== "string" ||
+    !runtimePolicyUpdatedAt
+  )
+    return null;
+  return { runtimePolicyUpdatedAt, serviceProductUpdatedAt: productUpdatedAt };
+}
+
+async function resolveCatalogContext(
+  tx: Tx,
+  presentation: Presentation | undefined,
+  errorCode: string,
+): Promise<CatalogContext> {
+  const dbCatalog = await readCatalogContextInTx(
+    tx,
+    "ordinary_taxi",
+    "taxi_reservation",
+  );
+  if (
+    dbCatalog &&
+    presentation?.catalog &&
+    !isDeepStrictEqual(dbCatalog, presentation.catalog)
+  )
+    throw Error(errorCode);
+  const catalog = dbCatalog ?? presentation?.catalog ?? null;
+  if (!catalog) throw Error("unbound_catalog");
+  return catalog;
+}
+
+function assertAutonomousServiceAreaQualification(
+  serviceArea: Record<string, unknown>,
+  pickupAddr: Record<string, unknown>,
+  dropoffAddr: Record<string, unknown>,
+  expectedAreaCode: string | undefined,
+  errorCode: string,
+) {
+  if (typeof expectedAreaCode !== "string" || !expectedAreaCode)
+    throw Error(errorCode);
+  const expectedCodes = [expectedAreaCode];
+  const stops = Array.isArray(serviceArea.stops) ? serviceArea.stops : [];
+  if (
+    serviceArea.decision !== "serviceable" ||
+    serviceArea.serviceProductType !== "taxi_reservation" ||
+    !isDeepStrictEqual(serviceArea.serviceAreaCodes, expectedCodes) ||
+    stops.length !== 2
+  )
+    throw Error(errorCode);
+  for (const [idx, kind, addr] of [
+    [0, "pickup", pickupAddr],
+    [1, "dropoff", dropoffAddr],
+  ] as const) {
+    const stop = asRecord(stops[idx]);
+    if (
+      stop.kind !== kind ||
+      stop.decision !== "serviceable" ||
+      typeof addr.lat !== "number" ||
+      !Number.isFinite(addr.lat) ||
+      typeof addr.lng !== "number" ||
+      !Number.isFinite(addr.lng) ||
+      !isDeepStrictEqual(stop.location, { lat: addr.lat, lng: addr.lng }) ||
+      !isDeepStrictEqual(stop.serviceAreaCodes, expectedCodes)
+    )
+      throw Error(errorCode);
+  }
+}
+
 export interface OrderImmutableSnapshot {
   pickup: unknown;
   dropoff: unknown;
@@ -851,7 +972,16 @@ export interface OrderImmutableSnapshot {
   qualificationServiceProductType: string | null;
   qualificationPickupAddress: unknown;
   qualificationDropoffAddress: unknown;
+  serviceAreaDecision: string | null;
   serviceAreaCodes: unknown;
+  serviceAreaStops:
+    | {
+        kind: unknown;
+        decision: unknown;
+        location: unknown;
+        serviceAreaCodes: unknown;
+      }[]
+    | null;
 }
 
 function normalizeImmutableAddress(value: unknown): unknown {
@@ -943,7 +1073,20 @@ export function extractOrderImmutableSnapshot(
     qualificationDropoffAddress: normalizeImmutableAddress(
       qualDropoff?.address,
     ),
+    serviceAreaDecision:
+      typeof qualArea?.decision === "string" ? qualArea.decision : null,
     serviceAreaCodes: qualArea?.serviceAreaCodes ?? null,
+    serviceAreaStops: Array.isArray(qualArea?.stops)
+      ? qualArea.stops.map((raw) => {
+          const stop = asRecord(raw);
+          return {
+            kind: stop.kind ?? null,
+            decision: stop.decision ?? null,
+            location: stop.location ?? null,
+            serviceAreaCodes: stop.serviceAreaCodes ?? null,
+          };
+        })
+      : null,
   };
 }
 
@@ -1106,14 +1249,29 @@ export async function readOrderBaseline(
       tasks.find(
         (t) => t.status === "accepted" || t.status === "pending_acceptance",
       ) ?? null;
+    const reservationWindowStart =
+      typeof rec.reservationWindowStart === "string" &&
+      rec.reservationWindowStart.length > 0
+        ? rec.reservationWindowStart
+        : null;
+    const qualificationRequestedAt =
+      typeof asRecord(rec.bookingQualification).requestedAt === "string" &&
+      String(asRecord(rec.bookingQualification).requestedAt).length > 0
+        ? String(asRecord(rec.bookingQualification).requestedAt)
+        : null;
+    const pickupAt =
+      reservationWindowStart &&
+      qualificationRequestedAt &&
+      matchesTaipeiSlot(reservationWindowStart, qualificationRequestedAt)
+        ? reservationWindowStart
+        : null;
     return {
       orderId: order.order_id,
       orderStatus: order.status,
       orderVersion: Number(rec.aggregateVersion ?? 0),
-      pickupAt:
-        typeof rec.reservationWindowStart === "string"
-          ? rec.reservationWindowStart
-          : null,
+      pickupAt,
+      reservationWindowStart,
+      qualificationRequestedAt,
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
       holdStatus: String(rec.reservationHoldStatus ?? ""),
       holdId:
@@ -1333,6 +1491,11 @@ export async function readScheduledBooking(
     const validationReference = String(req.validationReference ?? "");
     const bookerContact = asRecord(req.bookerContact);
     const passengerContact = asRecord(req.passengerContact);
+    const catalog = await resolveCatalogContext(
+      tx,
+      presentation,
+      "booking_requirements_mismatch",
+    );
     if (
       req.passengerCount !== expectedPassengerCount ||
       req.luggageCount !== expectedLuggageCount ||
@@ -1349,12 +1512,9 @@ export async function readScheduledBooking(
         scopeVersion,
       }) ||
       validationReference === proposal.proposal_ref ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
-        validationReference,
-      ) ||
-      (presentation.catalog &&
-        req.policyVersion !==
-          `voice-v1:${scopeVersion}:${presentation.catalog.runtimePolicyUpdatedAt}:${presentation.catalog.serviceProductUpdatedAt}`) ||
+      !UUID_V4_RE.test(validationReference) ||
+      req.policyVersion !==
+        `voice-v1:${scopeVersion}:${catalog.runtimePolicyUpdatedAt}:${catalog.serviceProductUpdatedAt}` ||
       (callerPhone &&
         (passengerContact.phone !== callerPhone ||
           bookerContact.phone !== callerPhone ||
@@ -1368,8 +1528,6 @@ export async function readScheduledBooking(
     const qualPickupAddr = asRecord(qualPickup.address);
     const qualDropoffAddr = asRecord(qualDropoff.address);
     const serviceArea = asRecord(qualification.serviceArea);
-    const stops = Array.isArray(serviceArea.stops) ? serviceArea.stops : [];
-    const expectedCodes = [fixture.areaCode];
     if (
       !Array.isArray(locRefs) ||
       locRefs.length !== 2 ||
@@ -1382,24 +1540,16 @@ export async function readScheduledBooking(
       !isDeepStrictEqual(qualPickup, payload.pickupLocation) ||
       !isDeepStrictEqual(qualDropoff, payload.dropoffLocation) ||
       !isDeepStrictEqual(rec.pickup, qualPickup.address) ||
-      !isDeepStrictEqual(rec.dropoff, qualDropoff.address) ||
-      serviceArea.serviceProductType !== "taxi_reservation" ||
-      !isDeepStrictEqual(serviceArea.serviceAreaCodes, expectedCodes) ||
-      stops.length !== 2
+      !isDeepStrictEqual(rec.dropoff, qualDropoff.address)
     )
       throw Error("booking_qualification_mismatch");
-    for (const [idx, kind, addr] of [
-      [0, "pickup", qualPickupAddr],
-      [1, "dropoff", qualDropoffAddr],
-    ] as const) {
-      const stop = asRecord(stops[idx]);
-      if (
-        stop.kind !== kind ||
-        !isDeepStrictEqual(stop.location, { lat: addr.lat, lng: addr.lng }) ||
-        !isDeepStrictEqual(stop.serviceAreaCodes, expectedCodes)
-      )
-        throw Error("booking_qualification_mismatch");
-    }
+    assertAutonomousServiceAreaQualification(
+      serviceArea,
+      qualPickupAddr,
+      qualDropoffAddr,
+      fixture.areaCode,
+      "booking_qualification_mismatch",
+    );
     const { jobs, assignments, tasks } = await readDispatchSummary(
       tx,
       order.order_id,
@@ -1604,6 +1754,7 @@ export async function readChangedBooking(
       newProposal.status !== "consumed" ||
       newProposal.effect !== "change_booking" ||
       newProposal.confirmation_purpose !== "change_booking" ||
+      newProposal.policy_version !== `order-v${previousOrderVersion}` ||
       Number(newProposal.payload?.expectedAggregateVersion ?? -1) !==
         previousOrderVersion
     )
@@ -1655,18 +1806,23 @@ export async function readChangedBooking(
     if (!order || orders.length !== 1) throw Error("missing_order");
     const rec = order.record;
     const qualification = asRecord(rec.bookingQualification);
+    const qualPickup = asRecord(qualification.pickup);
+    const qualDropoff = asRecord(qualification.dropoff);
+    const qualPickupAddr = asRecord(qualPickup.address);
+    const qualDropoffAddr = asRecord(qualDropoff.address);
     const qualServiceArea = asRecord(qualification.serviceArea);
     const req = asRecord(rec.bookingRequirements);
+    const scopeVersion = Number(qualification.scopeVersion ?? 0);
+    const validationReference = String(req.validationReference ?? "");
+    const catalog = await resolveCatalogContext(
+      tx,
+      presentation,
+      "change_booking_mismatch",
+    );
     const orderVersion = Number(rec.aggregateVersion ?? 0);
     const expectedWindowEnd = new Date(
       Date.parse(expectedPickupAt) + 30 * 60_000,
     ).toISOString();
-    const areaCodesOk =
-      typeof fixture.areaCode === "string" && fixture.areaCode.length > 0
-        ? isDeepStrictEqual(qualServiceArea.serviceAreaCodes, [
-            fixture.areaCode,
-          ])
-        : true;
     if (
       rec.brandId !== fixture.brandId ||
       rec.resourceScopeId !== fixture.scopeId ||
@@ -1679,15 +1835,26 @@ export async function readChangedBooking(
       qualification.timingMode !== "scheduled" ||
       qualification.timeZone !== "Asia/Taipei" ||
       qualification.resourceScopeId !== fixture.scopeId ||
-      qualServiceArea.serviceProductType !== "taxi_reservation" ||
-      !areaCodesOk ||
+      !Number.isSafeInteger(scopeVersion) ||
+      scopeVersion <= 0 ||
+      !isDeepStrictEqual(newProposal.payload?.qualificationScope, {
+        resourceScopeId: fixture.scopeId,
+        scopeVersion,
+      }) ||
+      req.policyVersion !==
+        `voice-v1:${scopeVersion}:${catalog.runtimePolicyUpdatedAt}:${catalog.serviceProductUpdatedAt}` ||
+      !UUID_V4_RE.test(validationReference) ||
+      validationReference === newProposal.proposal_ref ||
+      validationReference === previousProposalRef ||
+      qualPickup.operationalStatus !== "eligible" ||
+      qualDropoff.operationalStatus !== "eligible" ||
       !isDeepStrictEqual(
         normalizeImmutableAddress(rec.pickup),
-        normalizeImmutableAddress(asRecord(qualification.pickup).address),
+        normalizeImmutableAddress(qualPickupAddr),
       ) ||
       !isDeepStrictEqual(
         normalizeImmutableAddress(rec.dropoff),
-        normalizeImmutableAddress(asRecord(qualification.dropoff).address),
+        normalizeImmutableAddress(qualDropoffAddr),
       ) ||
       orderVersion !== previousOrderVersion + 1 ||
       !matchesTaipeiSlot(
@@ -1704,6 +1871,13 @@ export async function readChangedBooking(
       )
     )
       throw Error("change_booking_mismatch");
+    assertAutonomousServiceAreaQualification(
+      qualServiceArea,
+      qualPickupAddr,
+      qualDropoffAddr,
+      fixture.areaCode,
+      "change_booking_mismatch",
+    );
     // Enforce that non-timing order fields remain unchanged.
     const currentSnap = extractOrderImmutableSnapshot(rec);
     if (previousOrder) {
@@ -1975,13 +2149,23 @@ export async function readCancelPreviewSnapshot(
     const orderVersion = Number(order.record.aggregateVersion ?? 0);
     const confirmationCount = confirmations[0]?.count ?? -1;
     const cancelReceiptCount = receipts[0]?.count ?? -1;
-    const orderPickupAt =
-      typeof order.record.reservationWindowStart === "string"
+    const reservationWindowStart =
+      typeof order.record.reservationWindowStart === "string" &&
+      order.record.reservationWindowStart.length > 0
         ? order.record.reservationWindowStart
-        : typeof asRecord(order.record.bookingQualification).requestedAt ===
-            "string"
-          ? String(asRecord(order.record.bookingQualification).requestedAt)
-          : null;
+        : null;
+    const qualificationRequestedAt =
+      typeof asRecord(order.record.bookingQualification).requestedAt ===
+        "string" &&
+      String(asRecord(order.record.bookingQualification).requestedAt).length > 0
+        ? String(asRecord(order.record.bookingQualification).requestedAt)
+        : null;
+    const pickupMutated =
+      !!input.expectedPickupAt &&
+      (!reservationWindowStart ||
+        !matchesTaipeiSlot(reservationWindowStart, input.expectedPickupAt) ||
+        !qualificationRequestedAt ||
+        !matchesTaipeiSlot(qualificationRequestedAt, input.expectedPickupAt));
     const orderPassengerHash =
       order.record.passenger != null
         ? hash(JSON.stringify(order.record.passenger))
@@ -1991,9 +2175,7 @@ export async function readCancelPreviewSnapshot(
       cancelReceiptCount > 0 ||
       (input.expectedOrderStatus !== "cancelled" &&
         order.status === "cancelled") ||
-      (!!input.expectedPickupAt &&
-        (!orderPickupAt ||
-          !matchesTaipeiSlot(orderPickupAt, input.expectedPickupAt))) ||
+      pickupMutated ||
       (!!input.expectedPassengerHash &&
         orderPassengerHash !== input.expectedPassengerHash)
     )

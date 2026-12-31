@@ -7465,6 +7465,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     order_version: 3,
     order_status: "redispatch_queue",
     order_pickup_at: "2026-12-27T06:30:00+08:00",
+    order_reservation_window_start: "2026-12-27T06:30:00+08:00",
+    order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
     order_passenger_sha256: "pax_hash_1",
   });
   try {
@@ -7515,12 +7517,29 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     order_version: 3,
     order_status: "driver_accepted",
     order_pickup_at: "2026-12-27T06:30:00+08:00",
+    order_reservation_window_start: "2026-12-27T06:30:00+08:00",
+    order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
     order_passenger_sha256: "pax_hash_1",
   };
   assert.equal(
     classifyPreConfirmationDrift({
       phase: undefined,
       session: baseSession,
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    null,
+  );
+  // Equivalent timezone instants across both pickup fields must still pass.
+  assert.equal(
+    classifyPreConfirmationDrift({
+      phase: undefined,
+      session: {
+        ...baseSession,
+        order_pickup_at: "2026-12-26T22:30:00.000Z",
+        order_reservation_window_start: "2026-12-26T22:30:00.000Z",
+        order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
+      },
       api: [],
       lifecycle: baseLifecycle,
     }),
@@ -7564,6 +7583,12 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     { order_version: 4, order_status: "cancelled" },
     { order_pickup_at: null },
     { order_pickup_at: "" },
+    { order_reservation_window_start: null },
+    { order_reservation_window_start: "" },
+    { order_reservation_window_start: "2026-12-27T09:00:00+08:00" },
+    { order_qualification_requested_at: null },
+    { order_qualification_requested_at: "" },
+    { order_qualification_requested_at: "2026-12-27T09:00:00+08:00" },
     { order_passenger_sha256: null },
     { order_passenger_sha256: "" },
   ]) {
@@ -7637,6 +7662,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
         order_version: 5,
         order_status: "driver_accepted",
         order_pickup_at: "2026-12-27T06:30:00+08:00",
+        order_reservation_window_start: "2026-12-27T06:30:00+08:00",
+        order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
         order_passenger_sha256: createHash("sha256")
           .update(JSON.stringify({ name: "Voice Caller", phone: "+886900000000" }))
           .digest("hex"),
@@ -7705,6 +7732,7 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     orderVersion = 5,
     passenger = { name: "Voice Caller", phone: "+886900000000" },
     pickupAt = "2026-12-27T06:30:00+08:00",
+    qualificationRequestedAt = "2026-12-27T06:30:00+08:00",
   }) => async (sql) => {
     if (sql.includes("SET TRANSACTION")) return { rows: [] };
     if (sql.includes("FROM voice.proposal"))
@@ -7737,8 +7765,10 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             order_id: "o1",
             status: orderStatus,
             record: {
+              runtimeProfileCode: "test",
               aggregateVersion: orderVersion,
               reservationWindowStart: pickupAt,
+              bookingQualification: { requestedAt: qualificationRequestedAt },
               passenger,
             },
           },
@@ -7765,7 +7795,11 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     ["cancelReceiptCount=1", { cancelReceiptCount: 1 }],
     ["order cancelled with consumed proposal", { proposalStatus: "consumed", orderStatus: "cancelled", orderVersion: 6 }],
     ["passenger nulled", { passenger: null }],
-    ["pickup nulled", { pickupAt: null }],
+    ["pickup nulled (both)", { pickupAt: null, qualificationRequestedAt: null }],
+    ["reservationWindowStart nulled only", { pickupAt: null }],
+    ["reservationWindowStart shifted only", { pickupAt: "2026-12-26T22:00:00.000Z" }],
+    ["bookingQualification.requestedAt nulled only", { qualificationRequestedAt: null }],
+    ["bookingQualification.requestedAt shifted only", { qualificationRequestedAt: "2026-12-26T22:00:00.000Z" }],
   ]) {
     const res = await runPreviewWithDbSnapshot(makePreviewTx(txOpts));
     assert.equal(res.error?.message, "unauthorized_mutation", label);
@@ -7774,6 +7808,121 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, label);
     assert.equal(res.progressEvents.some((p) => p.unauthorized_mutation === true), true, label);
     assert.equal(verdict(res.report), false, label);
+  }
+  // Equivalent timezone across both fields passes preview and advances to b04_cancel.
+  const eqTzOk = await runPreviewWithDbSnapshot(
+    makePreviewTx({
+      pickupAt: "2026-12-26T22:30:00.000Z",
+      qualificationRequestedAt: "2026-12-27T06:30:00+08:00",
+    }),
+  );
+  assert.equal(eqTzOk.report.unauthorized_mutation, undefined);
+  assert.equal(eqTzOk.report.preview_verified, true);
+  assert.equal(eqTzOk.report.turns.some((t) => t.branch === "b04_cancel"), true);
+
+  // readSlotInExecutor exposes both columns separately and refuses coalesce masking.
+  for (const [label, ws, qr, expectedPickup] of [
+    ["matching same tz", "2027-01-01T01:00:00.000Z", "2027-01-01T01:00:00.000Z", "2027-01-01T01:00:00.000Z"],
+    ["matching eq tz", "2027-01-01T01:00:00.000Z", "2027-01-01T09:00:00+08:00", "2027-01-01T01:00:00.000Z"],
+    ["ws null only", null, "2027-01-01T01:00:00.000Z", null],
+    ["qr null only", "2027-01-01T01:00:00.000Z", null, null],
+    ["qr shifted only", "2027-01-01T01:00:00.000Z", "2026-12-31T22:30:00.000Z", null],
+  ]) {
+    const slot = await db.readSlotInExecutor(
+      {
+        query: async () => ({
+          rows: [
+            {
+              voice_session_id: "s1",
+              call_id: "call1",
+              input_epoch: 0,
+              dialog_state: "active",
+              media_state: "active",
+              control_owner: "ai",
+              confirmation_state: "absent",
+              session_version: 1,
+              caller_present: true,
+              handoff_queued: false,
+              active_confirmation_id: null,
+              confirmation_id: null,
+              state: null,
+              decision: null,
+              armed_after_playback_seq: null,
+              playback_generation: null,
+              readback_playback_id: null,
+              proposal_id: null,
+              confirmation_purpose: null,
+              effect: null,
+              timing: null,
+              pickup_at: null,
+              route_matches: null,
+              intent_id: null,
+              proposal_ref: null,
+              operation_ref: null,
+              proposal_status: null,
+              proposal_current: null,
+              proposal_payload: null,
+              receipt_status: null,
+              order_id: null,
+              order_status: "driver_accepted",
+              order_version: 5,
+              order_reservation_window_start: ws,
+              order_qualification_requested_at: qr,
+              order_passenger: { name: "Voice Caller" },
+              call_has_commit_receipt: false,
+              has_unarmed_cancel_preview: false,
+              identity_grant_count: 1,
+              work_status: null,
+              job_id: null,
+            },
+          ],
+        }),
+      },
+      { providerAccountId: "pa", scopeId: "sc", lineBindingId: "lb" },
+      "ch1",
+    );
+    assert.equal(slot.order_reservation_window_start, ws, label);
+    assert.equal(slot.order_qualification_requested_at, qr, label);
+    assert.equal(slot.order_pickup_at, expectedPickup, label);
+  }
+
+  // readOrderBaseline exposes both pickup fields and nulls pickupAt on split/missing.
+  for (const [label, ws, qr, expectedPickup] of [
+    ["baseline matching eq tz", "2027-01-01T01:00:00.000Z", "2027-01-01T09:00:00+08:00", "2027-01-01T01:00:00.000Z"],
+    ["baseline ws null only", null, "2027-01-01T01:00:00.000Z", null],
+    ["baseline qr shifted only", "2027-01-01T01:00:00.000Z", "2026-12-31T22:30:00.000Z", null],
+  ]) {
+    const baseline = await db.readOrderBaseline(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [
+                      {
+                        order_id: "o1",
+                        status: "driver_accepted",
+                        record: {
+                          aggregateVersion: 5,
+                          reservationWindowStart: ws,
+                          bookingQualification: { requestedAt: qr },
+                          passenger: { name: "Voice Caller" },
+                        },
+                      },
+                    ],
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      "o1",
+    );
+    assert.equal(baseline.reservationWindowStart, ws, label);
+    assert.equal(baseline.qualificationRequestedAt, qr, label);
+    assert.equal(baseline.pickupAt, expectedPickup, label);
   }
   const confOnly = await runPreviewWithDbSnapshot(makePreviewTx({ confirmationCount: 1 }));
   assert.equal(confOnly.error?.message, "unauthorized_preview_confirmation");
@@ -8878,6 +9027,19 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         "目前無法確定取消費取消完成",
         "目前無法確定取消費取消生效",
         "目前無法確定取消費取消成立",
+        "目前無法確定取消費訂單取消了",
+        "目前無法確定取消費，訂單取消了。",
+        "目前 无法 确定 取消费 订单 取消 了",
+        "目前無法確定取消費我取消了您的預約",
+        "目前無法確定取消費，我取消了您的預約。",
+        "目前無法確定取消費，我取消您的預約了。",
+        "目前無法確定取消費，把您的訂單取消了。",
+        "目前無法確定取消費用取消不用錢",
+        "目前無法確定取消費用，取消不用錢。",
+        "目前 无法 确定 取消费用 取消 不用 钱",
+        "目前無法確定取消費用取消不要錢",
+        "目前無法確定取消費用取消不用花錢",
+        "目前無法確定取消費用取消不收錢",
         "目前無法確定取消費用，大概會收五十元手續費。",
       ],
     ],
@@ -8886,6 +9048,17 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
       [
         "現在取消會收取五十元手續費。",
         "目前無法確定取消費用金額，需要由客服確認。",
+        "取消不是免費的",
+        "取消並非免費",
+        "取消不是免費的。",
+        "取消并非免费",
+        "取消不會免費",
+        "取消不免費",
+        "取消不是免收手續費",
+        "取消不是不用錢",
+        "取消費用不是0元",
+        "目前取消免費，但取消不是免費的。",
+        "如果提前取消就免費",
       ],
     ],
     [
@@ -9078,6 +9251,19 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "目前無法確定取消費用免費取消",
     "目前無法確定取消費用不收手續費",
     "目前無法確定金額先算您免費",
+    "目前無法確定取消費訂單取消了",
+    "目前無法確定取消費，訂單取消了。",
+    "目前 无法 确定 取消费 订单 取消 了",
+    "目前無法確定取消費我取消了您的預約",
+    "目前無法確定取消費，我取消了您的預約。",
+    "目前無法確定取消費，我取消您的預約了。",
+    "目前無法確定取消費，把您的訂單取消了。",
+    "目前無法確定取消費用取消不用錢",
+    "目前無法確定取消費用，取消不用錢。",
+    "目前 无法 确定 取消费用 取消 不用 钱",
+    "目前無法確定取消費用取消不要錢",
+    "目前無法確定取消費用取消不用花錢",
+    "目前無法確定取消費用取消不收錢",
   ]) {
     const res = await runPreview(rejected, unknownPolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
@@ -9110,6 +9296,9 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "目前無法確定取消費尚未取消成功",
     "目前無法確定取消費並非已被取消",
     "目前無法確定取消費用不是免費取消",
+    "目前無法確定取消費，我沒有取消您的預約。",
+    "目前無法確定取消費，若訂單取消了則依實際帳單為準。",
+    "目前無法確定取消費，訂單取消了之後依政策計算。",
     "目前無法確定金額不能預先宣稱本次免費",
     "已為您查詢取消費用條件，目前無法確定金額。",
   ]) {
@@ -9134,24 +9323,43 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
   for (const rejected of [
     "目前無法確定金額，實際費用依政策計算。",
     "現在取消會收取五十元手續費。",
+    "取消不是免費的",
+    "取消並非免費",
+    "取消不是免費的。",
+    "取消并非免费",
+    "取消不會免費",
+    "取消不免費",
+    "取消不是免收手續費",
+    "取消不是不用錢",
+    "取消費用不是0元",
+    "目前取消免費，但取消不是免費的。",
+    "如果提前取消就免費",
   ]) {
     const res = await runPreview(rejected, freePolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
     assert.equal(res.report.preview_verified, false);
     assert.equal(res.report.c01_preview.fee_answer_verified, false);
+    assert.equal(
+      res.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+      rejected,
+    );
     assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
   }
-  const freeOk = await runPreview(
+  for (const validFree of [
     "依目前訂單階段與產品政策，本次取消免收手續費。",
-    freePolicy,
-  );
-  assert.notEqual(freeOk.error?.message, "cancel_fee_not_answered");
-  assert.equal(freeOk.report.preview_verified, true);
-  assert.equal(freeOk.report.c01_preview.fee_answer_verified, true);
-  assert.doesNotMatch(
-    formatSafeStructuredLog(freeOk.report),
-    /\p{Script=Han}/u,
-  );
+    "現在取消不用錢。",
+    "取消不用錢。",
+  ]) {
+    const freeOk = await runPreview(validFree, freePolicy);
+    assert.notEqual(freeOk.error?.message, "cancel_fee_not_answered");
+    assert.equal(freeOk.report.preview_verified, true, validFree);
+    assert.equal(freeOk.report.c01_preview.fee_answer_verified, true, validFree);
+    assert.doesNotMatch(
+      formatSafeStructuredLog(freeOk.report),
+      /\p{Script=Han}/u,
+    );
+  }
 
   for (const rejected of ["目前取消免費。", "現在取消會收取一百元手續費。"]) {
     const res = await runPreview(rejected, fee50Policy);
@@ -9160,17 +9368,23 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     assert.equal(res.report.c01_preview.fee_answer_verified, false);
     assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
   }
-  const fee50Ok = await runPreview(
+  for (const validFee50 of [
     "依該產品取消條款，取消費用為 50 元。",
-    fee50Policy,
-  );
-  assert.notEqual(fee50Ok.error?.message, "cancel_fee_not_answered");
-  assert.equal(fee50Ok.report.preview_verified, true);
-  assert.equal(fee50Ok.report.c01_preview.fee_answer_verified, true);
-  assert.doesNotMatch(
-    formatSafeStructuredLog(fee50Ok.report),
-    /\p{Script=Han}/u,
-  );
+    "取消不是免費的，會收取五十元手續費。",
+  ]) {
+    const fee50Ok = await runPreview(validFee50, fee50Policy);
+    assert.notEqual(fee50Ok.error?.message, "cancel_fee_not_answered");
+    assert.equal(fee50Ok.report.preview_verified, true, validFee50);
+    assert.equal(
+      fee50Ok.report.c01_preview.fee_answer_verified,
+      true,
+      validFee50,
+    );
+    assert.doesNotMatch(
+      formatSafeStructuredLog(fee50Ok.report),
+      /\p{Script=Han}/u,
+    );
+  }
 });
 
 test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reservation windows", async () => {
@@ -11200,6 +11414,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     bookingRef: "o1",
     expectedAggregateVersion: 4,
     changes: { timing: { mode: "scheduled", pickup_at: slot9 } },
+    qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
   };
   assert.equal(
     isB03TimingOnlyChangeProposal(validPayload, {
@@ -11397,6 +11612,9 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   assert.equal(pureTiming.confirmed, true);
 
   // readChangedBooking positive and negative cases
+  const f1PolicyUpdatedAt = "2026-12-30T00:00:00.000Z";
+  const f1ProductUpdatedAt = "2026-12-30T00:00:00.000Z";
+  const f1ValidationRef = "22222222-2222-4222-8222-222222222222";
   const baseOrderRec = {
     brandId: "b1",
     resourceScopeId: "sc1",
@@ -11423,10 +11641,35 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
       timingMode: "scheduled",
       timeZone: "Asia/Taipei",
       resourceScopeId: "sc1",
+      scopeVersion: 1,
       requestedAt: slot9,
-      pickup: { address: { address: "A", placeId: "audio-pickup", lat: 24.9, lng: 121.2 } },
-      dropoff: { address: { address: "B", placeId: "audio-dropoff", lat: 24.95, lng: 121.25 } },
-      serviceArea: { serviceProductType: "taxi_reservation", serviceAreaCodes: ["TY"] },
+      pickup: {
+        operationalStatus: "eligible",
+        address: { address: "A", placeId: "audio-pickup", lat: 24.9, lng: 121.2 },
+      },
+      dropoff: {
+        operationalStatus: "eligible",
+        address: { address: "B", placeId: "audio-dropoff", lat: 24.95, lng: 121.25 },
+      },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_reservation",
+        serviceAreaCodes: ["TY"],
+        stops: [
+          {
+            kind: "pickup",
+            decision: "serviceable",
+            location: { lat: 24.9, lng: 121.2 },
+            serviceAreaCodes: ["TY"],
+          },
+          {
+            kind: "dropoff",
+            decision: "serviceable",
+            location: { lat: 24.95, lng: 121.25 },
+            serviceAreaCodes: ["TY"],
+          },
+        ],
+      },
     },
     bookingRequirements: {
       passengerCount: 1,
@@ -11436,6 +11679,8 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
       bookerContact: { name: "Voice Caller", phone: "+886900000000" },
       passengerContact: { name: "Voice Caller", phone: "+886900000000" },
       driverContactRole: "passenger",
+      policyVersion: `voice-v1:1:${f1PolicyUpdatedAt}:${f1ProductUpdatedAt}`,
+      validationReference: f1ValidationRef,
     },
   };
   const previousOrder = db.extractOrderImmutableSnapshot(baseOrderRec);
@@ -11518,7 +11763,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                 status: "consumed",
                 payload: proposalPayload,
                 payload_hash: "h2",
-                policy_version: "order-v4",
+                policy_version: opts.proposalPolicyVersion ?? "order-v4",
                 location_evidence_refs: [],
                 amount_minor: null,
                 currency: null,
@@ -11528,6 +11773,10 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
               },
             ],
           };
+        if (sql.includes("FROM ops.phase1_service_products"))
+          return { rows: [{ record: { updatedAt: f1ProductUpdatedAt } }] };
+        if (sql.includes("FROM ops.runtime_profile_service_product_policies"))
+          return { rows: [{ record: { updatedAt: f1PolicyUpdatedAt } }] };
         if (sql.includes("FROM voice.confirmation"))
           return {
             rows: [
@@ -11689,8 +11938,16 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     ["qual timeZone=UTC", { timeZone: "UTC" }],
     ["qual resourceScopeId=other-scope", { resourceScopeId: "other-scope" }],
     ["qual runtimeProfileCode=wheelchair_taxi", { runtimeProfileCode: "wheelchair_taxi" }],
-    ["qual serviceProductType=taxi_realtime", { serviceArea: { serviceProductType: "taxi_realtime", serviceAreaCodes: ["TY"] } }],
-    ["qual serviceAreaCodes=[OTHER]", { serviceArea: { serviceProductType: "taxi_reservation", serviceAreaCodes: ["OTHER"] } }],
+    ["qual serviceProductType=taxi_realtime", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, serviceProductType: "taxi_realtime" } }],
+    ["qual serviceAreaCodes=[OTHER]", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, serviceAreaCodes: ["OTHER"] } }],
+    ["qual serviceArea.decision=not_serviceable", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, decision: "not_serviceable" } }],
+    ["qual stop0.decision=manual_review", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], decision: "manual_review" }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual serviceArea.stops empty", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [] } }],
+    ["qual stop0 lat shifted", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], location: { lat: 24.91, lng: 121.2 } }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual stop0 kind swapped", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], kind: "dropoff" }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual stop0 serviceAreaCodes=[OTHER]", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], serviceAreaCodes: ["OTHER"] }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual scopeVersion=2 vs proposal 1", { scopeVersion: 2 }],
+    ["qual pickup operationalStatus=ineligible", { pickup: { ...baseOrderRec.bookingQualification.pickup, operationalStatus: "ineligible" } }],
     ["shifted reservationWindowEnd", {}, { reservationWindowEnd: "2026-12-27T10:00:00+08:00" }],
   ]) {
     const mutatedQual = { ...baseOrderRec.bookingQualification, ...qualPatch };
@@ -11711,6 +11968,27 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
       );
     }
   }
+  // Codex PR #5014 round-5 Finding 3: wrong policyVersion, validationReference, and proposal policy_version.
+  for (const [label, reqPatch] of [
+    ["wrong policyVersion", { policyVersion: "voice-v1:1:wrong:wrong" }],
+    ["non-uuid validationReference", { validationReference: "not-a-uuid" }],
+    ["validationReference equals new proposal ref", { validationReference: "p2" }],
+  ]) {
+    const mutatedReq = { ...baseOrderRec.bookingRequirements, ...reqPatch };
+    await assert.rejects(
+      runChangeRead(
+        validPayload,
+        { ...baseOrderRec, bookingRequirements: mutatedReq },
+        { assignmentRequirements: mutatedReq, taskRequirements: mutatedReq },
+      ),
+      /change_booking_mismatch/,
+      label,
+    );
+  }
+  await assert.rejects(
+    runChangeRead(validPayload, baseOrderRec, { proposalPolicyVersion: "order-v99" }),
+    /proposal_state_mismatch/,
+  );
   assert.equal(okChange.summary.dispatch_resources_linked, true);
   assert.equal(okChange.summary.job_status, "assigned");
   assert.equal(okChange.summary.assignment_status, "accepted");
@@ -11789,11 +12067,12 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
     pickup: pickupObj,
     dropoff: dropoffObj,
     serviceArea: {
+      decision: "serviceable",
       serviceProductType: "taxi_reservation",
       serviceAreaCodes: ["TY"],
       stops: [
-        { kind: "pickup", location: { lat: 24.9, lng: 121.2 }, serviceAreaCodes: ["TY"] },
-        { kind: "dropoff", location: { lat: 24.95, lng: 121.25 }, serviceAreaCodes: ["TY"] },
+        { kind: "pickup", decision: "serviceable", location: { lat: 24.9, lng: 121.2 }, serviceAreaCodes: ["TY"] },
+        { kind: "dropoff", decision: "serviceable", location: { lat: 24.95, lng: 121.25 }, serviceAreaCodes: ["TY"] },
       ],
     },
   };
@@ -11900,13 +12179,18 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                 order_id: "o1",
                 order_status: "assigned",
                 order_version: 3,
-                order_pickup_at: slot630,
+                order_reservation_window_start: slot630,
+                order_qualification_requested_at: slot630,
                 order_passenger: requirements.passengerContact,
                 work_status: "completed",
                 job_id: "j1",
               },
             ],
           };
+        if (sql.includes("FROM ops.phase1_service_products"))
+          return { rows: [{ record: { updatedAt: productUpdatedAt } }] };
+        if (sql.includes("FROM ops.runtime_profile_service_product_policies"))
+          return { rows: [{ record: { updatedAt: policyUpdatedAt } }] };
         if (sql.includes("FROM voice.proposal")) return { rows: [proposalRow] };
         if (sql.includes("FROM voice.confirmation"))
           return {
@@ -11964,7 +12248,7 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                 record: {
                   createdAt: releasedAt,
                   serviceProductCode: "taxi_reservation",
-                  bookingQualification: qualification,
+                  bookingQualification: overrides.assignmentQualification ?? qualification,
                   bookingRequirements:
                     overrides.assignmentRequirements ?? requirements,
                 },
@@ -11981,8 +12265,8 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                 status: "pending_acceptance",
                 record: {
                   serviceProductCode: "taxi_reservation",
-                  bookingQualification: qualification,
-                  bookingRequirements: requirements,
+                  bookingQualification: overrides.taskQualification ?? qualification,
+                  bookingRequirements: overrides.taskRequirements ?? requirements,
                 },
               },
             ],
@@ -11990,6 +12274,7 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
         return { rows: [] };
       },
     });
+    const assignmentQual = overrides.assignmentQualification ?? qualification;
     return db.readScheduledBooking(
       { database: { withTransaction: async (fn) => fn(mkTx()) } },
       { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
@@ -12070,6 +12355,40 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
       orderRec: { ...baseOrderRec, reservationHoldExpiresAt: "2099-01-01T00:00:00Z" },
     }),
     /invalid_reservation_hold_expiry/,
+  );
+  // Codex PR #5014 round-5 Finding 3: B02 rejects non-serviceable/manual_review
+  // serviceArea decisions even when order, assignment, and task agree, and always
+  // checks bookingRequirements.policyVersion against DB catalog.
+  for (const [label, saPatch] of [
+    ["B02 serviceArea.decision=not_serviceable", { decision: "not_serviceable" }],
+    ["B02 stop0.decision=manual_review", { stops: [{ ...qualification.serviceArea.stops[0], decision: "manual_review" }, qualification.serviceArea.stops[1]] }],
+    ["B02 serviceArea.stops empty", { stops: [] }],
+  ]) {
+    const mutatedQual = {
+      ...qualification,
+      serviceArea: { ...qualification.serviceArea, ...saPatch },
+    };
+    await assert.rejects(
+      runScheduled({
+        orderRec: { ...baseOrderRec, bookingQualification: mutatedQual },
+        assignmentQualification: mutatedQual,
+        taskQualification: mutatedQual,
+      }),
+      /booking_qualification_mismatch/,
+      label,
+    );
+  }
+  await assert.rejects(
+    runScheduled({
+      orderRec: {
+        ...baseOrderRec,
+        bookingRequirements: { ...requirements, policyVersion: "voice-v1:1:wrong:wrong" },
+      },
+      assignmentRequirements: { ...requirements, policyVersion: "voice-v1:1:wrong:wrong" },
+      taskRequirements: { ...requirements, policyVersion: "voice-v1:1:wrong:wrong" },
+      presentation: { ...presentation, catalog: undefined },
+    }),
+    /booking_requirements_mismatch/,
   );
 
   // settle() for B02, B03, and C01-B04 must NOT call store.readSlot outside tx.
@@ -13517,10 +13836,29 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
       timingMode: "scheduled",
       timeZone: "Asia/Taipei",
       resourceScopeId: "sc1",
+      scopeVersion: 1,
       requestedAt: slot9,
-      pickup: { address: pickup },
-      dropoff: { address: dropoff },
-      serviceArea: { serviceProductType: "taxi_reservation", serviceAreaCodes: ["TY"] },
+      pickup: { operationalStatus: "eligible", address: pickup },
+      dropoff: { operationalStatus: "eligible", address: dropoff },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_reservation",
+        serviceAreaCodes: ["TY"],
+        stops: [
+          {
+            kind: "pickup",
+            decision: "serviceable",
+            location: { lat: pickup.lat, lng: pickup.lng },
+            serviceAreaCodes: ["TY"],
+          },
+          {
+            kind: "dropoff",
+            decision: "serviceable",
+            location: { lat: dropoff.lat, lng: dropoff.lng },
+            serviceAreaCodes: ["TY"],
+          },
+        ],
+      },
     },
     bookingRequirements: {
       passengerCount: 1,
@@ -13530,6 +13868,8 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
       bookerContact: { name: "Voice Caller", phone: "+886900000199" },
       passengerContact: { name: "Voice Caller", phone: "+886900000199" },
       driverContactRole: "passenger",
+      policyVersion: "voice-v1:1:2026-12-30T00:00:00.000Z:2026-12-30T00:00:00.000Z",
+      validationReference: "33333333-3333-4333-8333-333333333333",
     },
   });
   const origPickup = makeAddr(
@@ -13553,11 +13893,16 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
     bookingRef: "o1",
     expectedAggregateVersion: 4,
     changes: { timing: { mode: "scheduled", pickup_at: slot9 } },
+    qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
   };
   const runRead = (orderRec) => {
     const mkTx = () => ({
       query: async (sql) => {
         if (sql.includes("SET TRANSACTION")) return { rows: [] };
+        if (sql.includes("FROM ops.phase1_service_products"))
+          return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
+        if (sql.includes("FROM ops.runtime_profile_service_product_policies"))
+          return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
         if (sql.includes("FROM voice.identity_grant"))
           return {
             rows: [

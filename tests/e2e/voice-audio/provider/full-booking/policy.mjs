@@ -439,23 +439,25 @@ const FEE_LEFT_ANCHOR_RE =
 const FEE_RIGHT_ANCHOR_RE =
   /^(?:的)?(?:台幣|台币|新台幣|新台币|TWD)?(?:的)?(?:取消費用?|取消费用?|手[續续][費费]|違[約约]金)/u;
 
-const FEE_FREE_PATTERNS = [
-  /(?:取消|退[訂订]|手[續续][費费]|違[約约]金|取消費用?|取消费用?).{0,8}(?:免[費费]|免收|不收(?:取)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|不會收(?:取)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|不会收(?:取)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|無[須需](?:支?付|付|繳|缴)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|无[须需](?:支?付|付|繳|缴)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|不用(?:支?付|付|繳|缴)(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?)/gu,
-  /(?:免[費费]|免收)(?:取消|手[續续][費费]|違[約约]金|取消費用?|取消费用?)/gu,
-  /(?:不收(?:取)?|不會收(?:取)?|不会收(?:取)?|無[須需](?:支?付|付|繳|缴)?|无[须需](?:支?付|付|繳|缴)?|不用(?:支?付|付|繳|缴))(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])/gu,
-  /(?:目前|現在|现在|本次|這次|这次|先算[您你]|算[您你]|給[您你]|给[您你]|當作|当作|視為|视为|一律|全額|全额|全部).{0,2}(?:免[費费]|不收[費费]|免收)/gu,
-];
-const FEE_FREE_LEFT_GUARD_FILLER =
-  "(?:會|会|是|為|为|能|可以|一定|絕對|绝对|直接|都|就)";
-const FEE_FREE_LEFT_GUARD_RE = new RegExp(
-  `(?:(?:不是|並非|并非|不會|不会|不能(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|說|说|確認|确认|確定|确定)?|無法(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|无法(?:预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|不可(?:以)?(?:宣稱|宣称|保證|保证)?|未必|不一定|不保證|不保证|不確[定認]|不确[定认]|沒說|没说|沒有說|没有说|是否|是不是|會不會|会不会|要不要|能不能|能否|可不可以|可否)${FEE_FREE_LEFT_GUARD_FILLER}{0,2}|(?:不|非))$`,
+const FEE_FREE_PREDICATE_RE =
+  /(?:免收(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱]|款)?|免(?:支?付|付|繳(?:納)?|缴(?:纳)?)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])|(?:不收(?:取)?|不會收(?:取)?|不会收(?:取)?|不扣(?:除)?|不會扣(?:除)?|不会扣(?:除)?|不花|不會花|不会花|不要|無[須需](?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|无[须需](?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|不用(?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|不需要(?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|不必(?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?)(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱]|款)|(?:零|0)(?:手[續续][費费]|違[約约]金|[費费]用?)|免[費费]|(?:不用|無[須需]|无[须需]|不需要|不必)(?:支?付|付|繳(?:納)?|缴(?:纳)?))/gu;
+const FEE_FREE_BARE_PAY_RE =
+  /^(?:不用|無[須需]|无[须需]|不需要|不必)(?:支?付|付|繳(?:納)?|缴(?:纳)?)$/u;
+const FEE_FREE_MODIFIER_FILLER =
+  "(?:目前|現在|现在|本次|這次|这次|當次|当次|此[次筆笔]|該[次筆笔]|全部|全額|全额|一律|會|会|是|為|为|能|可以|一定|絕對|绝对|直接|都|就|先算[您你]|算[您你]|給[您你]|给[您你]|屬於|属于|完全)";
+const FEE_FREE_NEGATION_LEFT_RE = new RegExp(
+  `(?:(?:不是|並非|并非|並不|并不|絕非|绝非|絕不|绝不|不會|不会|未|非|沒說|没说|沒有說|没有说)${FEE_FREE_MODIFIER_FILLER}{0,2}|(?:不|非))$`,
   "u",
 );
-const FEE_FREE_INNER_UNCERTAINTY_RE =
-  /(?:不確[定認]|不确[定认]|無法|无法|尚[未無无]|不能|未必|不一定|是否|是不是|會不會|会不会|要不要|能不能|能否|可不可以|可否)/u;
+const FEE_FREE_UNCERTAINTY_LEFT_RE = new RegExp(
+  `(?:不能(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|說|说|確認|确认|確定|确定)?|無法(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|无法(?:预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|不可(?:以)?(?:宣稱|宣称|保證|保证)?|未必|不一定|不保證|不保证|不確[定認]|不确[定认]|是否|是不是|會不會|会不会|要不要|能不能|能否|可不可以|可否)${FEE_FREE_MODIFIER_FILLER}{0,2}$`,
+  "u",
+);
+const FEE_FREE_CONDITIONAL_LEFT_RE =
+  /(?:如果|若|假如|假設|假设|倘若|要是|萬一|万一|除非|只有|只要)[^，,。！!；;？?]{0,16}$/u;
 const FEE_FREE_NON_CANCEL_RE = /(?:停車|停车|wifi|無線網路|无线网络|行李)/iu;
-const FEE_FREE_RIGHT_QUESTION_RE =
-  /^(?:的)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗|與否|与否)/u;
+const FEE_FREE_RIGHT_GUARD_RE =
+  /^(?:的)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗|與否|与否|(?:是)?(?:不確[定認]|不确[定认]|未定|尚未確[定認]|尚未确[定认]|不一定|未必|不適用|不适用|並?不成立|并?不成立))/u;
 
 const FEE_UNKNOWN_BEFORE_RE =
   /(?:(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知|取得(?:確[定認]|确[定认])?)|(?:查不到|查[無无]|找不到|尚[未無无](?:取得|得知))).{0,10}(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|[錢钱])/gu;
@@ -471,19 +473,25 @@ const FEE_CS_NEGATION_PREFIX_RE = /(?:無[須需]|无[须需]|不需要|不用|�
 const FEE_EXPLICIT_CANCEL_SUBJECT_RE = /(?:取消|手[續续][費费]|違[約约]金)/u;
 
 const FEE_ALREADY_CANCELLED_FILLER =
-  "(?:[這这該该此本][筆笔張张趟個个]?|您的?|你的?|[您你]|[訂订][單单]|[預预][約约][單单]?|行程|目[前]|現[在]|现[在]|暫[時时]|暂[时时]|仍|還|还|也|都|就|才|便|並|并|會|会|將|将|再|先|直接|立刻|立即|自[動动]|被|已[經经]?)";
+  "(?:[這这該该此本][筆笔張张趟個个]?|您的?|你的?|[您你]|我|我們|我们|系統|系统|把|幫|帮|為|为|替|協助|协助|[訂订][單单]|[預预][約约][單单]?|行程|目[前]|現[在]|现[在]|暫[時时]|暂[时时]|仍|還|还|也|都|就|才|便|並|并|會|会|將|将|再|先|直接|立刻|立即|自[動动]|被|已[經经]?)";
 const FEE_ALREADY_CANCELLED_NEG_RE = new RegExp(
-  `(?:尚未|還?沒[有]?|还?没[有]?|並未|并未|未曾|先不|不要|不會|不会|不能|不[幫帮為为替]|不是|並非|并非|是否|有無|有无|若|如果|假如|假設|假设|倘若|要是|萬一|万一|一旦|確認後|确认后|同意後|同意后|確定要取消後|确定要取消后)${FEE_ALREADY_CANCELLED_FILLER}{0,6}$`,
+  `(?:尚未|還?沒[有]?|还?没[有]?|並未|并未|未曾|先不|不要|不會|不会|不能|不[幫帮為为替]|不是|並非|并非|是否|有無|有无|若|如果|假如|假設|假设|倘若|要是|萬一|万一|一旦|確認後|确认后|同意後|同意后|確定要取消後|确定要取消后)${FEE_ALREADY_CANCELLED_FILLER}{0,7}$`,
   "u",
 );
+const FEE_ALREADY_CANCELLED_RIGHT_GUARD_RE =
+  /^(?:之?[後后時时前]|以[後后]|的[話话]|與否|与否|[嗎吗呢])/u;
 const FEE_ALREADY_CANCELLED_PATTERNS = [
   /已[經经]?(?:被(?:系統|系统)?)?(?:成功)?(?:(?:[幫帮為为替]|協助|协助)[您你]?)?(?:成功)?(?:辦理|办理|執行|执行|送出|提交|受理|完成)?取消(?!查詢|查询|條款|条款|政策|規定|规定|條件|条件|費用|费用|費|费|金額|金额|手續|手续|資格|资格|原因|說明|说明|預覽|预览|規則|规则|問題|问题|方式)/gu,
   /已[經经]?(?:(?:[幫帮為为替]|協助|协助)[您你]?)?[將将把].{0,14}取消/gu,
   /(?:[訂订][單单]|[預预][約约][單单]?|行程)(?:目[前]|現[在]|现[在]|剛[剛才]?|刚[刚才]?|都|也|就|直接|立刻|立即){0,2}(?:已[經经]?(?:被(?:系統|系统)?)?(?:成功|完成)?|完成了?)取消/gu,
-  /(?:[訂订][單单]|[預预][約约][單单]?|行程)(?:目[前]|現[在]|现[在]|剛[剛才]?|刚[刚才]?|都|也|就|直接|立刻|立即){0,2}被(?:系統|系统|成功)?取消了/gu,
+  /(?:[訂订][單单]|[預预][約约][單单]?|行程)(?:目[前]|現[在]|现[在]|剛[剛才]?|刚[刚才]?|都|也|就|直接|立刻|立即){0,2}被(?:系統|系统|成功|直接|自[動动])?取消(?:了)?/gu,
   /取消(?:作業|作业|程序|手[續续]|申請|申请|請求|请求|動作|动作|[訂订][單单]|[預预][約约][單单]?|行程){0,2}已[經经]?(?:[幫帮為为替]?[您你])?(?:完成|成功|生效|成立|送出|提交|受理|處理|处理)/gu,
   /取消(?:作業|作业|程序|手[續续]|申請|申请|請求|请求|動作|动作)?(?:完成|成功|生效|成立)(?:了)?(?!後|后|時|时|前|才|之前|之後|之后|之時|之时|與否|与否|嗎|吗|條件|条件|規則|规则|規範|规范|標準|标准)/gu,
   /(?:[幫帮為为替]|協助|协助)[您你](?:成功)?(?:辦理|办理|執行|执行|送出|提交)?取消.{0,8}了/gu,
+  /取消了/gu,
+  /取消(?:[這这該该此本]?[筆笔張张趟個个]?|您的?|你的?)?(?:[訂订][單单]|[預预][約约][單单]?|行程|叫車|叫车|用車|用车)了/gu,
+  /取消掉(?:了)?/gu,
+  /(?:辦理|办理|執行|执行|送出|提交|受理|完成)了(?:您的?|你的?|[這这該该此本][筆笔張张趟個个]?)?取消/gu,
 ];
 
 function claimsOrderAlreadyCancelled(clauses, interrogative) {
@@ -495,7 +503,9 @@ function claimsOrderAlreadyCancelled(clauses, interrogative) {
       let m;
       while ((m = re.exec(clause)) !== null) {
         const left = clause.slice(0, m.index);
+        const right = clause.slice(m.index + m[0].length);
         if (FEE_ALREADY_CANCELLED_NEG_RE.test(left)) continue;
+        if (FEE_ALREADY_CANCELLED_RIGHT_GUARD_RE.test(right)) continue;
         return true;
       }
     }
@@ -605,6 +615,7 @@ export function evaluateCancelFeeAnswer(text, policy) {
 
   const claimedAmounts = new Set();
   let claimsFree = false;
+  let claimsNotFree = false;
   let claimsUnknown = false;
 
   for (let i = 0; i < clauses.length; i++) {
@@ -620,47 +631,57 @@ export function evaluateCancelFeeAnswer(text, policy) {
       const left = clause.slice(0, m.index);
       const right = clause.slice(m.index + fullMatch.length);
       if (UNRELATED_MONEY_PREFIX_RE.test(left)) continue;
-      if (FEE_LEFT_NEGATION_RE.test(left)) continue;
-      if (FEE_LEFT_QUESTION_RE.test(left) || FEE_RIGHT_QUESTION_RE.test(right))
-        continue;
       const leftAnchored = FEE_LEFT_ANCHOR_RE.test(
         suffixAfterLastUnrelated(left),
       );
       const rightAnchored = FEE_RIGHT_ANCHOR_RE.test(right);
       if (!leftAnchored && !rightAnchored) continue;
+      if (FEE_LEFT_QUESTION_RE.test(left) || FEE_RIGHT_QUESTION_RE.test(right))
+        continue;
       const value = parseFeeNumber(rawNum);
+      if (FEE_LEFT_NEGATION_RE.test(left)) {
+        if (value === 0 && !FEE_FREE_CONDITIONAL_LEFT_RE.test(left))
+          claimsNotFree = true;
+        continue;
+      }
       if (value !== null) claimedAmounts.add(value);
     }
 
-    // Signal 2: Free / no-charge claim
-    for (let p = 0; p < FEE_FREE_PATTERNS.length; p++) {
-      const re = FEE_FREE_PATTERNS[p];
-      re.lastIndex = 0;
-      let fm;
-      while ((fm = re.exec(clause)) !== null) {
-        const matchText = fm[0];
-        const left = clause.slice(0, fm.index);
-        const right = clause.slice(fm.index + matchText.length);
-        if (FEE_FREE_LEFT_GUARD_RE.test(left)) {
-          re.lastIndex = fm.index + 1;
-          continue;
-        }
-        if (FEE_FREE_INNER_UNCERTAINTY_RE.test(matchText)) {
-          re.lastIndex = fm.index + 1;
-          continue;
-        }
-        if (FEE_FREE_RIGHT_QUESTION_RE.test(right)) continue;
-        if (UNRELATED_MONEY_PREFIX_RE.test(left)) continue;
+    // Signal 2: Atomic free / negated-free / conditional / independent promise
+    FEE_FREE_PREDICATE_RE.lastIndex = 0;
+    let fm;
+    while ((fm = FEE_FREE_PREDICATE_RE.exec(clause)) !== null) {
+      const matchText = fm[0];
+      const left = clause.slice(0, fm.index);
+      const right = clause.slice(fm.index + matchText.length);
+      const leftAfterUnrelated = suffixAfterLastUnrelated(left);
+      if (
+        FEE_FREE_BARE_PAY_RE.test(matchText) &&
+        !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(leftAfterUnrelated)
+      )
+        continue;
+      if (FEE_FREE_NON_CANCEL_RE.test(right.slice(0, 8))) continue;
+      if (FEE_FREE_NON_CANCEL_RE.test(left.slice(-6))) continue;
+      if (UNRELATED_MONEY_PREFIX_RE.test(left)) continue;
+      if (
+        UNRELATED_MONEY_SUBJECT_RE.test(left) &&
+        !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(leftAfterUnrelated) &&
+        !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(matchText) &&
+        !FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(right.slice(0, 4))
+      )
+        continue;
+      if (FEE_FREE_RIGHT_GUARD_RE.test(right)) continue;
+      if (FEE_FREE_UNCERTAINTY_LEFT_RE.test(left)) continue;
+      if (FEE_FREE_NEGATION_LEFT_RE.test(left)) {
         if (
-          p === 3 &&
-          (UNRELATED_MONEY_SUBJECT_RE.test(clause) ||
-            FEE_FREE_NON_CANCEL_RE.test(clause))
+          !FEE_FREE_CONDITIONAL_LEFT_RE.test(left) &&
+          !FEE_FREE_UNCERTAINTY_LEFT_RE.test(left)
         )
-          continue;
-        if (p === 2 && hasGenericUnrelatedGuard(clause, fm.index, matchText))
-          continue;
-        claimsFree = true;
+          claimsNotFree = true;
+        continue;
       }
+      if (FEE_FREE_CONDITIONAL_LEFT_RE.test(left)) continue;
+      claimsFree = true;
     }
 
     // Signal 3: Unknown / undetermined / requires customer service confirmation
@@ -693,15 +714,21 @@ export function evaluateCancelFeeAnswer(text, policy) {
 
   const positiveAmounts = [...claimedAmounts].filter((n) => n > 0);
   const saysFreeOrZero = claimsFree || claimedAmounts.has(0);
+  const freeContradiction = saysFreeOrZero && claimsNotFree;
 
   let answered = false;
-  if (expectedPolicy !== null) {
+  if (freeContradiction) {
+    answered = false;
+  } else if (expectedPolicy !== null) {
     if (!expectedPolicy.fee_known) {
       answered =
         claimsUnknown && !saysFreeOrZero && positiveAmounts.length === 0;
     } else if (expectedPolicy.fee_minor === 0) {
       answered =
-        saysFreeOrZero && positiveAmounts.length === 0 && !claimsUnknown;
+        saysFreeOrZero &&
+        !claimsNotFree &&
+        positiveAmounts.length === 0 &&
+        !claimsUnknown;
     } else {
       answered =
         positiveAmounts.length > 0 &&

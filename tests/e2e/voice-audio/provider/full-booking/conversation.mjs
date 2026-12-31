@@ -101,15 +101,28 @@ export function classifyPreConfirmationDrift({
   lifecycle,
 }) {
   if (!session) return null;
+  const hasPickupMutation =
+    !!lifecycle?.pickupAt &&
+    (!session.order_reservation_window_start ||
+      !matchesTaipeiSlot(
+        session.order_reservation_window_start,
+        lifecycle.pickupAt,
+      ) ||
+      !session.order_qualification_requested_at ||
+      !matchesTaipeiSlot(
+        session.order_qualification_requested_at,
+        lifecycle.pickupAt,
+      ) ||
+      (session.order_pickup_at !== undefined &&
+        (!session.order_pickup_at ||
+          !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt))));
   const hasUnauthorizedOrderChange =
     session.call_has_commit_receipt === true ||
     session.receipt_status === "succeeded" ||
     (lifecycle?.orderStatus != null &&
       lifecycle.orderStatus !== "cancelled" &&
       session.order_status === "cancelled") ||
-    (!!lifecycle?.pickupAt &&
-      (!session.order_pickup_at ||
-        !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt))) ||
+    hasPickupMutation ||
     (!!lifecycle?.passengerHash &&
       (!session.order_passenger_sha256 ||
         session.order_passenger_sha256 !== lifecycle.passengerHash));

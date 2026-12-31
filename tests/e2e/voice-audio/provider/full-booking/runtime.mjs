@@ -778,7 +778,17 @@ export async function exercise({
       const unauthorizedBaselineDrift =
         baseline.orderStatus === "cancelled" ||
         (lifecycle.pickupAt &&
-          (!baseline.pickupAt ||
+          (!baseline.reservationWindowStart ||
+            !matchesTaipeiSlot(
+              baseline.reservationWindowStart,
+              lifecycle.pickupAt,
+            ) ||
+            !baseline.qualificationRequestedAt ||
+            !matchesTaipeiSlot(
+              baseline.qualificationRequestedAt,
+              lifecycle.pickupAt,
+            ) ||
+            !baseline.pickupAt ||
             !matchesTaipeiSlot(baseline.pickupAt, lifecycle.pickupAt))) ||
         (lifecycle.passengerHash &&
           baseline.passengerHash !== lifecycle.passengerHash);
@@ -1017,6 +1027,17 @@ export async function exercise({
         !matchesTaipeiSlot(
           acceptedBaseline.holdExpiresAt,
           lifecycleDelta.holdExpiresAt,
+        ) ||
+        !acceptedBaseline.reservationWindowStart ||
+        !acceptedBaseline.qualificationRequestedAt ||
+        !acceptedBaseline.pickupAt ||
+        !matchesTaipeiSlot(
+          acceptedBaseline.reservationWindowStart,
+          lifecycleDelta.pickupAt,
+        ) ||
+        !matchesTaipeiSlot(
+          acceptedBaseline.qualificationRequestedAt,
+          lifecycleDelta.pickupAt,
         )
       )
         throw Error("driver_acceptance_mismatch");
