@@ -911,3 +911,170 @@
 | 退修 `33e3b4d3` S2：`05:52:45Z` `origin/dev` 誤寫為 `a9fdc84f`                    | 9.1                                                         | 舊版寫 `a9fdc84f` 且漏 `#4702` → 依 `readback-20261226-r2.json` 改為 `190be84f21bf861261aebf3f309c56c5a733088e`（`05:50:14Z` 推進）並補 `#4702`（郵件驗收先確認重試證據）                                                                                                      | `readback-20261226-r2.json`、`gh api compare/2152c0ca...190be84f`（退出碼 `0`）                                                                                                                                                                                                        | 無                                                                                                           |
 | 退修 `33e3b4d3` S3：第二套 `G8` 遺漏 `SR-ACCEPT-001`                              | 9.6 `G8`                                                    | 舊版漏列仍為 `todo` 之 `SR-ACCEPT-001` 且未寫原因 → 補回 `SR-ACCEPT-001`                                                                                                                                                                                                       | `python3 -I compare-cards.py docs/04-uat/evidence/shared-dev-release-workflow-repair-20261123.md`（退出碼 `0`，`8.4->9.6 G8 dropped: -`）                                                                                                                                              | 其餘 dropped 皆為已封存卡並已註明封存                                                                        |
 | 退修 `33e3b4d3` S4 與建議：同步 `51905003348` 結案及未部署清單補 `#4669`／`#4671` | 9.1、9.1.1、9.3.2、9.3.3、9.4、9.5 `G2`/`G8`、9.6 `G7`、9.7 | 同步 `51905003348`（`160476966142`／`17896191102`，`06:03:50Z` `failure`、`runtimeBinding.ok: true` 前後皆 `a8a8440a`），不採計原因改為整體失敗、PR `#4756` 未合併未獨審及未提供 `expectedSha`；未部署清單補 `fc5921a3d0`（`#4669`）與 `ee2ba3e2f0`（`#4671`）                 | `gh api`、`17896191102` `receipt.json` 讀回與 `git log --oneline 54424d44..2152c0ca`（退出碼 `0`）                                                                                                                                                                                     | 16 列判定不變（1 通過、15 待驗）                                                                             |
+
+## 十、F13／F17 含日報修正過渡部署（`4958a54c57`）、離線前置核對與夜間發布同版收證十六列待填表（2026-12-31 新增）
+
+本節由開發分卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`（Owner：`Gemini`、Reviewer：`Claude2`）新增，對應完成清單 **F13（未走通）** 與 **F17（部分走通）**。本分支建立自 `origin/dev` `c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`（`2026-12-31T07:02Z` 時 `origin/dev` 已推進至 `4ab4ea9198`，差異僅限 `tests/e2e/voice-audio/` 與 `tests/fixtures/voice-audio-e2e/`，對本文件無異動）。
+
+第一至九節（第 1–913 行）逐位元組保留未改。母卡接回位置：`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`（Owner：`Codex2`、Reviewer：`Pi`，保留原狀態 `acceptance`、候選 generation `5c37947141344156a4252bf70492ff4a`）。
+
+> [!IMPORTANT]
+> 本階段為 `[Supervisor 2026-12-31]` 收證時序裁定後之**夜間發布前本機提交（anchor commit）**：
+>
+> - **未重送部署**、**未派送 `ci-integ.yml` 唯讀中繼資料或排程匯出**、**未登入共用身分**、**未派送任何收證流程**。
+> - **未登錄 `gap_g1_g8_evidence`**（`acceptance_judgment_made: false`、`credit_added: false`），最終獨審仍由 `Pi` 保留。
+> - 十六列（10.4、10.5）皆標記為「**待填**」，待今日夜間發布切出新版並由 Supervisor 恢復本卡後，以該單一版本依序完成全套收證再重算。
+
+### 10.1 過渡部署紀錄（`deploy-dev.yml` Run `52916115292` Attempt 1，部署版 `4958a54c57`）與夜間發布裁定
+
+- **選版與祖先驗證**：
+  - 部署目標（`source_ref`）：`4958a54c5736816d2e9c362e1885a9f45980a284`（對應 `dev` `ci-integ.yml` push run `52908043324`，`conclusion=success`）。
+  - `git merge-base --is-ancestor` 驗證：`7fd27e2a888e781340f209a93becb75718246f7d`（PR `#5017` 日報指派 ETA 修正）→ `4958a54c5736816d2e9c362e1885a9f45980a284`（退出碼 `0`），亦含 `#4988` 與 `#4951`（見 `preflight-deploy.json`）。
+  - Live GitHub `DEV_GCP_*` 目標變數（部署前讀回）：`DEV_GCP_PROJECT_ID=drts-dev-devcc-20260825`、`DEV_GCP_REGION=us-central1`、`DEV_ARTIFACT_PROJECT_ID=drts-dev-devcc-20260825`、`DEV_ARTIFACT_REGION=us-central1`、`DEV_ARTIFACT_REPOSITORY=drts`、`DEV_GCP_MIGRATION_JOB=drts-dev-migrate`、`DEV_GCP_CLOUDSQL_INSTANCE=drts-dev-devcc-20260825:us-central1:drts-dev-db`。
+- **單次部署查詢結果（不重送、不輪詢）**：
+  - Run ID／Attempt：`52916115292`／attempt `1`（`workflow_dispatch`，`headBranch=dev`、`headSha=c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`、`source_ref=4958a54c5736816d2e9c362e1885a9f45980a284`）。
+  - 單次查詢時間（UTC）：`2026-12-31T07:02:34Z`（`updatedAt=2026-12-31T06:47:07Z`）。
+  - 當下狀態：**`status=in_progress`**、`conclusion=null`、`first_error=null`（`19` jobs `completed/success`、`2` jobs `in_progress`、`1` 下游 job `Deploy outcome` 尚未啟動，合計 `22` jobs；依裁定不輪詢、不重送）。
+  - **為何不對 `52916115292` 送 `ci-integ.yml` metadata 與排程匯出**：本 run 之 `headSha`（`c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`）與部署版 `source_ref`（`4958a54c5736816d2e9c362e1885a9f45980a284`）不同。現行 `infra/gcp/dev/ops-drill/export_scheduler_restart.py`（L402–409、L602–612）強制檢查 `run_data.get("headSha") == expected_deploy_sha`（否則拋 `deploy_sha_mismatch`）並以 `head_sha` 過濾 Cloud Run revision，故現行工具必定失敗。修正追蹤於 `SR-LIVE-OPS-001-DEV-8`。
+  - **夜間發布狀態（`2026-12-31T07:02:34Z`）**：尚未出現 2026-12-31 之 `nightly-publish.yml` 執行（最新三筆為 `52730516097` `2026-12-30T10:25:43Z` `schedule` `success`、`52695365375` `2026-12-30T06:31:49Z` `workflow_dispatch` `success`、`52614174968` `2026-12-29T21:08:26Z` `workflow_dispatch` `success`）。依歷史紀錄，排程近日約在 `10:25Z`–`10:36Z` 觸發並切出 `publish/v2026.12.31.*`（屆時 `headSha == 部署版`）。
+
+#### 10.1.1 Run `52916115292` Attempt 1 各工作明細（`2026-12-31T07:02:34Z` 單次快照）
+
+| Job ID         | Job 名稱                                           | 狀態          | 結論           | 開始（UTC）            | 完成（UTC）            | 備註                                                                |
+| -------------- | -------------------------------------------------- | ------------- | -------------- | ---------------------- | ---------------------- | ------------------------------------------------------------------- |
+| `163824947620` | `Prepare dev deploy`                               | `completed`   | `success`      | `2026-12-31T06:29:26Z` | `2026-12-31T06:30:03Z` | —                                                                   |
+| `163825233443` | `Build & push images (ops-console-web)`            | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:33:45Z` | —                                                                   |
+| `163825233463` | `Build & push images (migrate)`                    | `completed`   | `success`      | `2026-12-31T06:30:13Z` | `2026-12-31T06:31:00Z` | —                                                                   |
+| `163825233464` | `Build & push images (referral-embed-web)`         | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:17Z` | —                                                                   |
+| `163825233467` | `Build & push images (channel-partner-portal-web)` | `completed`   | `success`      | `2026-12-31T06:31:02Z` | `2026-12-31T06:33:11Z` | —                                                                   |
+| `163825233472` | `Build & push images (tenant-console-web)`         | `completed`   | `success`      | `2026-12-31T06:30:09Z` | `2026-12-31T06:32:07Z` | —                                                                   |
+| `163825233481` | `Build & push images (platform-admin-web)`         | `completed`   | `success`      | `2026-12-31T06:30:11Z` | `2026-12-31T06:33:01Z` | —                                                                   |
+| `163825233487` | `Build & push images (fleet-partner-portal-web)`   | `completed`   | `success`      | `2026-12-31T06:31:15Z` | `2026-12-31T06:33:50Z` | —                                                                   |
+| `163825233513` | `Build & push images (passenger-app-web)`          | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:33:39Z` | —                                                                   |
+| `163825233514` | `Build & push images (bank-console-web)`           | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:30Z` | —                                                                   |
+| `163825233527` | `Build & push images (enterprise-dispatch-web)`    | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:36Z` | —                                                                   |
+| `163825233556` | `Build & push images (api)`                        | `completed`   | `success`      | `2026-12-31T06:31:29Z` | `2026-12-31T06:34:42Z` | —                                                                   |
+| `163825233594` | `Build & push images (partner-booking-web)`        | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:47Z` | —                                                                   |
+| `163825233595` | `Build & push images (agency-portal-web)`          | `completed`   | `success`      | `2026-12-31T06:31:06Z` | `2026-12-31T06:33:13Z` | —                                                                   |
+| `163825233628` | `Build & push images (voice-media-worker)`         | `completed`   | `success`      | `2026-12-31T06:30:06Z` | `2026-12-31T06:31:47Z` | —                                                                   |
+| `163827176467` | `DB migration`                                     | `completed`   | `success`      | `2026-12-31T06:34:54Z` | `2026-12-31T06:37:29Z` | —                                                                   |
+| `163828312748` | `Deploy services`                                  | `completed`   | `success`      | `2026-12-31T06:37:37Z` | `2026-12-31T06:44:33Z` | —                                                                   |
+| `163831200470` | `Dev health check`                                 | `completed`   | `success`      | `2026-12-31T06:44:41Z` | `2026-12-31T06:46:25Z` | —                                                                   |
+| `163831972370` | `Fail-closed retired service cleanup`              | `completed`   | `success`      | `2026-12-31T06:46:32Z` | `2026-12-31T06:47:03Z` | —                                                                   |
+| `163832231835` | `Candidate SHA quote-expiry acceptance`            | `in_progress` | `（執行中）`   | `2026-12-31T06:47:06Z` | `（執行中）`           | 執行中：step 9 `Exercise real shared-dev quote expiry and recovery` |
+| `163832231885` | `Candidate SHA operational acceptance`             | `in_progress` | `（執行中）`   | `2026-12-31T06:47:05Z` | `（執行中）`           | 執行中：step 27 `Exercise three new shared-dev review orders`       |
+| —              | `Deploy outcome`                                   | `not_started` | `（尚未啟動）` | —                      | —                      | 待上游 acceptance job 結束                                          |
+
+#### 10.1.2 已上傳成品（`2026-12-31T07:02:34Z`）
+
+| Artifact ID   | 名稱                                                                    | 大小          | 建立（UTC）            |
+| ------------- | ----------------------------------------------------------------------- | ------------- | ---------------------- |
+| `18309619975` | `operational-browser-evidence-4958a54c5736816d2e9c362e1885a9f45980a284` | `35035` bytes | `2026-12-31T06:52:52Z` |
+
+#### 10.1.3 夜間部署後之恢復執行順序（`[Supervisor 2026-12-31]` 裁定）
+
+1. 等待今日夜間發布 `nightly-publish.yml` 切出 `publish/v2026.12.31.*` 並部署成功（若未切出新版，維持 `blocker` 由 Supervisor 決定是否改以 `4958a54c57` 開始）。
+2. 以該單一部署版為唯一收證版，記下 `publish` 分支、完整 SHA、部署 run／attempt，並確認含 `7fd27e2a888e781340f209a93becb75718246f7d`。
+3. 送一次 `ci-integ.yml`（同時開 `readonly_dev_metadata=true` 與 `readonly_scheduler_restart_export=true`），綁該版與該次部署 run。
+4. 固定不可變工具分支於該提交（A、B 共用），依序不並行執行：續期 A（`23:00Z` 前結束）→ 機關（含 `foreignExportJob`）→ 九身分（`0900000610`–`0900000618`）→ 機場與旅行社 → 四入口；每次送出前確認無部署、文件五案、密碼旅程或其他收證在執行或排隊。
+5. 續期 B 只由本卡於 `2027-01-01T00:05Z` 後手動送一次（`03:00Z` 前結束，不設定時器），送出前先查有無既有 B；任何步驟失敗不重跑，附最小重現交回。
+
+### 10.2 離線前置核對結果（四項，未登入共用身分、未派送收證流程）
+
+完整結構化證據存於 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round4-offline-precheck.json`（SHA-256 見 10.6）。
+
+#### 10.2.1 續期 A 新車與司機（不重用 `32d444a60d` 舊供給）
+
+- 前一組受控供給（`32d444a60d`／A run `52778402096`／B run `52867415324`）：`drv_7debd9f9-c59d-4a2e-bbd3-f81f0c1dcb4f`、`veh_c36e06dc-ea43-4b53-ad99-fd58424bbafb`、`SIM-BA02000D` 已續期有效至 `2028-01-01`（`canReuseStageASupply=false`），不可重用。
+- 離線載入 `tests/e2e/owned-referral-business-journey/r14-prior-owned-target.py` 搭配 `.local/bureau-supply-renewal-acceptance-20261223/stage-ab-next/` 既有 JSON 執行 `discover_prior_owned_target`（`current_utc_date="2026-12-31"`）：
+  - 過渡版 `4958a54c5736816d2e9c362e1885a9f45980a284`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`。
+  - 模擬夜間新版 `"f"*40`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`。
+- `tests/e2e/owned-referral-business-journey/owned-business.spec.ts` 確認 `decision === "stageA"`（L1597）會建立全新隨機司機與車輛證號（`SIM-DL-${nonce}` L1312、`SIM-REG-${nonce}` L1314、`SIM-${randomUUID().slice(0, 8).toUpperCase()}` L1464）。
+- `systemctl --user list-timers --all` 核對：`f13-stage-b.timer` **不存在／未啟用**（B 段將手動只送一次）。
+
+#### 10.2.2 九身分合成門號 `0900000610`–`0900000618`（未派送耗用）
+
+- 依 `tests/e2e/pax-bureau-acceptance/shared-runtime-check.py` 規則核對通過：9 個鍵齊全、格式全符 `^0900000[1-9][0-9]{2}$`、9 號互異，且與已占用／保留排除清冊（`000-099`、`100-124`、`130-131`、`180-188`、`198-199`、`206-223`、`311`、`401-407`、`501-511`、`710-718`、`777`、`888`、`913`、`999`）零重疊。
+- 數字邊界掃描（`(^|[^0-9])090000061[0-8]([^0-9]|$)`）：
+  - `git grep -F "090000061" HEAD` 邊界命中：`0`。
+  - `git grep -F "090000061" origin/dev` 邊界命中：`0`。
+  - 主工作區 `ai-status.json`（4 行含 `090000061`）與 `ai-activity-log.jsonl`（4 行含 `090000061`）：**非本卡 `DEV-12` 紀錄之命中皆為 `0`**（既有 4 行皆為本卡自己之規劃／進度紀錄提及擬用區段）。
+- 配號對照（尚未派送）：`consent=0900000610`、`wrong=0900000611`、`resend=0900000612`、`expiry=0900000613`、`returning=0900000614`、`trip=0900000615`、`reliability=0900000616`、`matching=0900000617`、`crossAccount=0900000618`。
+
+#### 10.2.3 機場與旅行社 12 月發票期間重疊核對
+
+- 程式依據：`tests/e2e/shared-dev-noncore-journey/noncore-journey.spec.ts` `invoice()`（L1223）以 `[min(completedAt), Date.now() - 1]` 精確毫秒閉區間開立發票；`apps/api/src/modules/billing-settlement/billing-settlement.service.ts` `generateTenantInvoice`（L1548）呼叫 `assertClosedPeriod`（L1554，定義於 L5872），強制精確 `(tenantId, periodStart, periodEnd)` 相等比對與逐單過濾。
+- 既有 12 月發票核對：
+  - `shared-dev-noncore-journey-acceptance.yml` run `52149259229`（`.local/finish-line-20261226/f07-f08/run-52149259229/shared-dev-noncore-journey-ba93092b80c678c21503dd222744317d03da2e18-52149259229-1/receipt.json`，`38,418` bytes，`sha256:7c682b06ebf6dfcf4f402d657badc2b8680b7054280a69e972eba17170d12130`）：4 張發票皆為 `2026-12-27T18:09:22.078Z`–`2026-12-27T18:21:54.205Z` 之窄窗口（非整月發票）。
+  - `live-document-acceptance.yml` run `52902652342`（見 `docs/04-uat/system-remediation-20260906/SR-LIVE-DOC-001.md` L50）：重用既有 `invoice-7b771541-bdca-4a77-8808-a227b716d09f`，未另開整月 2026-12 發票。
+- 結論：**`no_period_overlap_expected`**（`2026-12-31` 新建 SIM 訂單預期與 2026-12-27 窄窗口無重疊）；實跑若仍發生重疊，依任務要求只採計行程與收據，開帳列為缺項。
+
+#### 10.2.4 機關案例 `foreignExportJob` 離線契約核對
+
+- 來源完整性核對：`.local/shared-dev-release-workflow-repair-20261123-dev-6/readback-20261226-r2.json`（`16,465` bytes，`sha256:4f80e295ac5cc10c3b5c6b4447b65ec0a77041dba3f737f2ed93e196f11acc7d`，與 `agency-fixture-plan.json` 記錄相符）。
+- 第二機關資訊（比照 9.2.3 慣例，完整 `jobId` 僅留存於本機 `.local/shared-dev-release-workflow-repair-20261123-dev-12/agency-fixture-plan.json`）：`DEMO-DEV-AGENCY-2`（`agency_2b2dc61707514550854606d11cfb6490`），匯出工作前綴 `JOB-69be93c9`。
+- 直接以 Node 匯入 `tests/e2e/agency-portal-business/shared-dev-trip-record.mjs` 之 `parseFixtureInput` 離線驗證（退出碼 `0`）：
+  - 正向（主機關 `agency_1f1710fc6d5041e785f9ed529d2fcdd0` + `foreignExportJob`）：通過並回傳 `agency_2b2dc61707514550854606d11cfb6490`／前綴 `JOB-69be93c9`。
+  - 負向（`foreignExportJob.agencyId` 同為主機關）：正確拋出 `foreign-export-agency-must-differ`。
+- `primary` 待夜間發布部署完成後自新版 `shared-dev-pax-review-<SHA>` 成品提取；本輪未試猜任何機關登入，且平台端歸屬讀回仍列為已知註記（同 9.2.3）。
+
+### 10.3 舊版與過渡版收據另列（不計入新版十六列）
+
+| 版本 SHA                                   | 類型                        | 既有 Run／Attempt／成品                                                                          | 結論／備註                                                                                                               |
+| ------------------------------------------ | --------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `4958a54c5736816d2e9c362e1885a9f45980a284` | 本輪過渡部署                | `deploy-dev.yml` `52916115292`／attempt `1`（`headSha=c79c9d109b`）；已上傳 `18309619975`        | `2026-12-31T07:02:34Z` 查詢時 `in_progress`（19 成功／2 執行中／1 未啟動）；未送 metadata／排程匯出／收證流程            |
+| `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` | 舊版（不含 `7fd27e2a888e`） | 部署 `52742985867`；續期 A `52778402096`（`18251919025`）；續期 B `52867415324`（`18289482920`） | A 成功、B 敗在日報 `etaSecondsAtAssignment` 為 `null`（及 `dependency-security` 失敗）；供給已續至 `2028-01-01` 不可重用 |
+| `ba93092b80c678c21503dd222744317d03da2e18` | 舊版                        | 機場與旅行社 `52149259229`（`17992656683`）                                                      | 4 張 2026-12-27 窄窗口發票；不計入新版                                                                                   |
+| `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef` | 舊版（見第八、九節）        | 唯讀 `51846716282`、四入口 `51846612545`、機關 `51835851409`、四案 `51843935205`                 | 舊版結果為 `1/16 通過, 15/16 待驗`；不計入新版十六列                                                                     |
+
+### 10.4 第一套：Stage 1 Operational Completion Gates（待填骨架，目標版：夜間發布版；目前 `0/8 通過, 8/8 待填`）
+
+| Gate | 名稱                                         | 新版同版收據（Run／Job／成品／SHA-256）                                            | 實跑／待驗／略過／失敗 | 仍缺子項／備註                                                                                                                                                                             | 負責卡                                                                                                                                                                                                                                             | 判定     |
+| ---- | -------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `G1` | Active data truth                            | 待填（夜間發布部署 `operational-browser` 與 `readonly_dev_metadata`）              | 待填                   | 待補同版營運／入口檢查；清單以外介面未逐介面同版核對                                                                                                                                       | `SR-ACCEPT-001`                                                                                                                                                                                                                                    | **待填** |
+| `G2` | Action truth                                 | 待填（夜間發布部署、正式文件五案、帳單郵件）                                       | 待填                   | 正式文件五案與角色負向由 `DOC-LIVE-RUNNER-UPGRADE-20261005` 處理；帳單郵件寄達由 `SR-LIVE-INVOICE-MAIL-20261007` 處理                                                                      | `SR-LIVE-DOC-001`、`SR-LIVE-DOC-001-DEV-9`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`SR-ACCEPT-001`                                                                                                                   | **待填** |
+| `G3` | Lifecycle truth                              | 待填（續期 A［23:00Z 前］與次日 UTC 續期 B［`2027-01-01T00:05Z` 後手動一次］）     | 待填                   | 需同版含 `7fd27e2a888e` 且以新車與司機完成到期拒派、三份續件、同單恢復派車、日報 ETA 有值與清場                                                                                            | `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                                                              | **待填** |
+| `G4` | Cross-surface truth                          | 待填（部署四角色與機關行程 `foreignExportJob`）                                    | 待填                   | 待補同版機關匯出拒絕與雙語；原生司機 App 未驗                                                                                                                                              | `SR-LIVE-DRIVER-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                                                                                                                                | **待填** |
+| `G5` | Native truth                                 | 待填（本卡無實機條件）                                                             | 待填                   | Android／iOS 簽署成品、實機、推播、背景定位與 3DS 返回 App（外部條件）                                                                                                                     | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-STORE-20261009`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`                                                                                | **待填** |
+| `G6` | Runtime truth                                | 待填（夜間發布部署、`readonly_dev_metadata`、`readonly_scheduler_restart_export`） | 待填                   | 須讀回十三服務、掃描服務、遷移工作 revision/digest/流量/對外開放設定與本次部署前後排程匯出；排程重啟與容量判定交 `SR-LIVE-OPS-001`（`deploy_sha_mismatch` 修正在 `SR-LIVE-OPS-001-DEV-8`） | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`                                                                                                                                                                                                             | **待填** |
+| `G7` | Frozen / retired & controlled entry surfaces | 待填（部署清理、四入口 `check_only=false`、續期 A/B 清場）                         | 待填                   | 車隊本人 Google 重邀、邀請真實過期、正式網域入口與真人 Google／IAP 登入（外部條件）                                                                                                        | `ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`SR-LIVE-ENTRY-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                             | **待填** |
+| `G8` | Regression truth                             | 待填（夜間發布 `ci-integ` 與本版全套收證彙總）                                     | 待填                   | 待同一版齊備部署、唯讀讀回與排程匯出、續期 A/B、機關、九身分（`0900000610`–`0900000618`）、機場旅行社與四入口；全角色畫面可及性多語矩陣交 `SR-LIVE-GLOBAL-UX-20261007`                     | `DEV-FIX-3D094BAA964D6B1E`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`SR-LIVE-DOC-001`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` | **待填** |
+
+### 10.5 第二套：Bureau & System Gap Classification（待填骨架，目標版：夜間發布版；目前 `0/8 通過, 8/8 待填`）
+
+| Gap  | 類別                                                                              | 新版同版收據（Run／Job／成品／SHA-256）             | 實跑／待驗／略過／失敗 | 仍缺子項／備註                                                                                                 | 負責卡                                                                                                                                                                                                               | 判定     |
+| ---- | --------------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `G1` | 首次開通、個資授權拒絕 0 建單與每單費用確認閉環 (UC01/UC03/R06/R07)               | 待填（九身分門號 `0900000610`–`0900000618`）        | 待填                   | 尚未派送耗用；實體手機與真實簡訊送達為外部條件                                                                 | `PAX-SMS-PROVIDER-20261009`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                                                                                           | **待填** |
+| `G2` | 五角色同單共單與行程狀態推進 (Passenger / Ops / Driver / Platform Admin / Agency) | 待填（部署四角色 + 機關同單）                       | 待填                   | 機關匯出持久紀錄與平台稽核讀回待核；原生司機 App 履約（外部條件）                                              | `SR-LIVE-DRIVER-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                                                                                                  | **待填** |
+| `G3` | 取消、改派、報價過期與例外負向閉環 (UC05/UC06/C1)                                 | 待填（部署旅程 + 九身分 + 續期 A/B）                | 待填                   | **UC08／UC09 即使在共享環境跑九身分亦為 `executed: false` 不會執行**，須另列追蹤（同 9.3.3）                   | `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                 | **待填** |
+| `G4` | 評價 E-18、低分客訴建案與 R08 電話申訴客服重整讀回 (UC13/UC15/R08)                | 待填（部署同單主旅程 + 續期 A R08）                 | 待填                   | 真實來電、錄音收尾狀態與真人聯絡（外部條件）                                                                   | `UV-EXEC-028`                                                                                                                                                                                                        | **待填** |
+| `G5` | 乘車證明 E-04、重開行程收據下載連結與真實金流/核發來源 (UC12/E-04)                | 待填（部署同單主旅程）                              | 待填                   | 正式收款與退款、正式核發來源（外部條件）                                                                       | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                                   | **待填** |
+| `G6` | 無誤導導流、交通局機關入口查閱匯出 (R10/R11/R12/R13) 與中英雙語介面               | 待填（機關 `foreignExportJob` + 四入口機關頁）      | 待填                   | 須補齊舊版語系 pending／行程 pending 與 `foreignExportJob` 拒絕；全角色多語矩陣交 `SR-LIVE-GLOBAL-UX-20261007` | `SR-LIVE-GLOBAL-UX-20261007`、`SR-LIVE-INVOICE-MAIL-20261007`、`SR-LIVE-MAIL-001`、`SR-ACCEPT-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                    | **待填** |
+| `G7` | 車隊同 Google 帳號重邀、車隊/租戶登入、供給續期與 GCS/ClamAV 受控文件讀回         | 待填（四入口 + 續期 A/B + 正式文件）                | 待填                   | 車行本人 Google 重邀為外部條件；正式文件五案交 `DOC-LIVE-RUNNER-UPGRADE-20261005`                              | `ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`SR-LIVE-DOC-001`、`DOC-LIVE-RUNNER-UPGRADE-20261005` | **待填** |
+| `G8` | Travel 多點／團務多車／車資展示與機場接送方向契約整合回歸                         | 待填（`shared-dev-noncore-journey-acceptance.yml`） | 待填                   | 已離線核對 `no_period_overlap_expected`（見 10.2.3）；若實跑仍重疊，只採計行程與收據                           | `DEV-FIX-3D094BAA964D6B1E`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`、`SR-ACCEPT-001`                                                                                                                           | **待填** |
+
+### 10.6 本階段交付檢核表與本機證據索引（依 `AI_COLLABORATION_GUIDE.md` §0.7）
+
+- **本機證據目錄**（受 `.gitignore` 排除，只寫本輪增量與雜湊）：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`
+
+| 檔案                                      | 大小（bytes） | SHA-256                                                            |
+| ----------------------------------------- | ------------- | ------------------------------------------------------------------ |
+| `agency-fixture-plan.json`                | `958`         | `c9a3dd406883eeb9bfd5e8e862699fda987d1b02c32ecc0306e6c10d8ea8557a` |
+| `deploy-dispatch.json`                    | `713`         | `118833f59a95e384d372342ed9302a7def34617e1497bc38bcbdc2608b2e5257` |
+| `export-scheduler-restart-risk-note.json` | `1457`        | `94f41188f59002e00d7f39233879a83c059dd0648ccc6b8129c682e0d1f2241d` |
+| `noncore-invoice-overlap-precheck.json`   | `2073`        | `316ce4998022288b1eb3d53ab0acb04f5472371f9ddf77f374a8302c16d4e13a` |
+| `phone-allocation-plan.json`              | `1556`        | `9d0789d99469545472460cc6dd2552aab6a370354474008e972b0c575934e633` |
+| `preflight-deploy.json`                   | `5498`        | `480ab98560c090a94a3792904ef547ea97fe49f0a82958550ccdbc1a673ff50f` |
+| `round2-deploy-52916115292-check.json`    | `2944`        | `0fb7aab316d6664c3645e201a6939289dc9e6b4f77d6f717c3f76cdefded3b30` |
+| `round3-deploy-52916115292-check.json`    | `5542`        | `07db73908268efb3edc63ee8feac7e0fc5048bf0d689d3bc959c89603bca3d37` |
+| `round3-dispatch-runbook.json`            | `5928`        | `4b7491a1af5950f37055f891d6de6f17edb3925e51afc1f95b78bc63c675a10d` |
+| `round4-deploy-52916115292-check.json`    | `13629`       | `6aa5d01a8ded5c02e1f06abe20e8228a7d5fbba34cd327eccf676a9440423dc3` |
+| `round4-offline-precheck.json`            | `6375`        | `446f1926445e0adbd8872b99be1bd428662163ecccf6cf331331066a87fa98a4` |
+
+| Finding／驗收項                                                | 依據與位置                                          | 本階段結果                                                                                                                               | 命令／收據與執行版本                                                                  | 未驗項與具體限制                                         |
+| -------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| 查一次 `deploy-dev.yml` `52916115292` 與 `nightly-publish.yml` | 10.1；`round4-deploy-52916115292-check.json`        | `2026-12-31T07:02:34Z`：`in_progress`（19 成功／2 執行中／1 未啟動、`first_error=null`）；夜間發布尚未執行                               | `gh run view 52916115292`、`gh run list --workflow nightly-publish.yml`（退出碼 `0`） | 單次查詢不輪詢、不重送；待最終結果與夜間發布切版         |
+| 不對 `52916115292` 送 metadata／排程匯出                       | 10.1；`export_scheduler_restart.py:402-409,602-612` | 未派送（因 `headSha=c79c9d109b != source_ref=4958a54c57` 必回 `deploy_sha_mismatch`）                                                    | 程式碼與 Supervisor 裁定核對                                                          | 修正在 `SR-LIVE-OPS-001-DEV-8`；待夜間發布後再送         |
+| 四項離線前置核對                                               | 10.2；`round4-offline-precheck.json`                | 4/4 通過：續期 A `stageA/0`＋無 `f13` 計時器；門號 `610`–`618` 0 非本卡命中；12 月發票無重疊預期；機關 `foreignExportJob` 正負向驗證通過 | Python／Node 離線驗證（退出碼 `0`）                                                   | 未登入共用身分、未派送任何收證流程                       |
+| 新增第十節、舊節 1–913 行不改、本機提交                        | 10.1–10.6；本檔第 1–913 行                          | 本機 anchor commit，尚未 push、不開 PR                                                                                                   | `git diff --unified=0`、`git diff --check`、prettier 檢查與正則掃描                   | 待夜間發布部署完成並由 Supervisor 恢復後補收證重算十六列 |
+| 不登錄 `gap_g1_g8_evidence`                                    | 本節聲明                                            | `acceptance_judgment_made: false`、`credit_added: false`                                                                                 | 任務邊界聲明                                                                          | 最終獨審由 `Pi` 保留，本卡獨審為 `Claude2`               |
