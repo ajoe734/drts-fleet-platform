@@ -265,6 +265,8 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
   if (rawCall.budget_stop === true) out.budget_stop = true;
   if (rawCall.unauthorized_mutation === true) out.unauthorized_mutation = true;
   if (rawCall.preview_violation === true) out.preview_violation = true;
+  if (rawCall.reservation_hold_mismatch === true)
+    out.reservation_hold_mismatch = true;
   if (rawCall.dispatch_state_changed === true)
     out.dispatch_state_changed = true;
   if (
@@ -400,6 +402,11 @@ function mergeCallSnapshot(prev, next) {
   if (prev.preview_violation === true || next.preview_violation === true)
     merged.preview_violation = true;
   if (
+    prev.reservation_hold_mismatch === true ||
+    next.reservation_hold_mismatch === true
+  )
+    merged.reservation_hold_mismatch = true;
+  if (
     prev.dispatch_state_changed === true ||
     next.dispatch_state_changed === true
   )
@@ -447,6 +454,7 @@ export function createReceiptWriter({
   const calls = [];
   let unauthorizedMutationObserved = false;
   let previewViolationObserved = false;
+  let reservationHoldMismatchObserved = false;
   let dispatchStateChangedObserved = false;
 
   const isTerminal = () => terminal;
@@ -496,6 +504,8 @@ export function createReceiptWriter({
     }
     if (msg.unauthorized_mutation === true) unauthorizedMutationObserved = true;
     if (msg.preview_violation === true) previewViolationObserved = true;
+    if (msg.reservation_hold_mismatch === true)
+      reservationHoldMismatchObserved = true;
     if (msg.dispatch_state_changed === true)
       dispatchStateChangedObserved = true;
     if (
@@ -510,6 +520,8 @@ export function createReceiptWriter({
         if (merged.unauthorized_mutation === true)
           unauthorizedMutationObserved = true;
         if (merged.preview_violation === true) previewViolationObserved = true;
+        if (merged.reservation_hold_mismatch === true)
+          reservationHoldMismatchObserved = true;
         if (merged.dispatch_state_changed === true)
           dispatchStateChangedObserved = true;
       }
@@ -548,6 +560,9 @@ export function createReceiptWriter({
       mutation_status: mutationStatus,
       unauthorized_mutation_observed: unauthorizedMutationObserved,
       ...(previewViolationObserved ? { preview_violation_observed: true } : {}),
+      ...(reservationHoldMismatchObserved
+        ? { reservation_hold_mismatch_observed: true }
+        : {}),
       ...(dispatchStateChangedObserved
         ? { dispatch_state_changed_observed: true }
         : {}),
@@ -649,6 +664,7 @@ export function createReceiptWriter({
             call?.scenario !== cases[index] ||
             call.passed !== true ||
             call.preview_violation === true ||
+            call.reservation_hold_mismatch === true ||
             call.dispatch_state_changed === true ||
             call.recovered === true ||
             call.first_readback_correct === false ||

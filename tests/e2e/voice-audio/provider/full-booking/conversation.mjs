@@ -39,6 +39,8 @@ export function stallCode({ error, session, completed, packets }) {
     return "preview_released_dispatch_resources";
   if (error.message === "cancel_fee_not_answered")
     return "cancel_fee_not_answered";
+  if (error.message === "reservation_hold_mismatch")
+    return "reservation_hold_mismatch";
   if (error.message === "dispatch_state_changed")
     return "dispatch_state_changed";
   if (error.message === "unauthorized_mutation") return "unauthorized_mutation";
@@ -116,7 +118,14 @@ export function classifyPreConfirmationDrift({
       ) ||
       (session.order_pickup_at !== undefined &&
         (!session.order_pickup_at ||
-          !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt))));
+          !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt)))) ||
+    (!!lifecycle?.reservationWindowEnd &&
+      session.order_reservation_window_end !== undefined &&
+      (!session.order_reservation_window_end ||
+        !matchesTaipeiSlot(
+          session.order_reservation_window_end,
+          lifecycle.reservationWindowEnd,
+        )));
   const hasUnauthorizedOrderChange =
     session.call_has_commit_receipt === true ||
     session.receipt_status === "succeeded" ||
@@ -127,7 +136,11 @@ export function classifyPreConfirmationDrift({
     hasPickupMutation ||
     (!!lifecycle?.passengerHash &&
       (!session.order_passenger_sha256 ||
-        session.order_passenger_sha256 !== lifecycle.passengerHash));
+        session.order_passenger_sha256 !== lifecycle.passengerHash)) ||
+    (!!lifecycle?.orderImmutableHash &&
+      session.order_immutable_sha256 !== undefined &&
+      (!session.order_immutable_sha256 ||
+        session.order_immutable_sha256 !== lifecycle.orderImmutableHash));
   if (hasUnauthorizedOrderChange) {
     return {
       kind: "unauthorized_mutation",
@@ -151,7 +164,29 @@ export function classifyPreConfirmationDrift({
       unauthorized: false,
     };
   }
+  const hasHoldMismatch =
+    (!!lifecycle?.holdStatus &&
+      session.order_hold_status !== undefined &&
+      session.order_hold_status !== lifecycle.holdStatus) ||
+    (!!lifecycle?.holdId &&
+      session.order_hold_id !== undefined &&
+      session.order_hold_id !== lifecycle.holdId) ||
+    (!!lifecycle?.holdExpiresAt &&
+      session.order_hold_expires_at !== undefined &&
+      (!session.order_hold_expires_at ||
+        !matchesTaipeiSlot(
+          session.order_hold_expires_at,
+          lifecycle.holdExpiresAt,
+        )));
+  if (hasHoldMismatch) {
+    return {
+      kind: "reservation_hold_mismatch",
+      code: "reservation_hold_mismatch",
+      unauthorized: false,
+    };
+  }
   const hasDispatchDrift =
+    session.order_dual_consistent === false ||
     (lifecycle?.orderVersion != null &&
       session.order_version != null &&
       session.order_version !== lifecycle.orderVersion) ||
@@ -272,6 +307,8 @@ export async function converse({
       report.unauthorized_mutation = true;
     else if (drift.kind === "preview_violation")
       report.preview_violation = true;
+    else if (drift.kind === "reservation_hold_mismatch")
+      report.reservation_hold_mismatch = true;
     else report.dispatch_state_changed = true;
     report.stall_code = drift.code;
     onProgress?.();
@@ -560,7 +597,10 @@ export async function converse({
               expectedOrderVersion: lifecycle.orderVersion,
               expectedOrderStatus: lifecycle.orderStatus,
               expectedPickupAt: lifecycle.pickupAt,
+              expectedWindowEnd: lifecycle.reservationWindowEnd ?? null,
               expectedPassengerHash: lifecycle.passengerHash,
+              expectedOrderSnapshot: lifecycle.orderSnapshot ?? null,
+              expectedOrderImmutableHash: lifecycle.orderImmutableHash ?? null,
               expectedDispatch: lifecycle.dispatchResources ?? null,
               dispatchExpectation:
                 lifecycle.dispatchExpectation ?? scheduledDispatchExpectation,
@@ -570,6 +610,8 @@ export async function converse({
                     holdExpiresAt: lifecycle.holdExpiresAt,
                   }
                 : null,
+              expectedHoldStatus: lifecycle.holdStatus ?? null,
+              requireCrossCallGrant: true,
             });
           } catch (error) {
             if (error?.message === "unauthorized_mutation") {
@@ -583,6 +625,13 @@ export async function converse({
               applyPreConfirmationDrift({
                 kind: "preview_violation",
                 code: "unauthorized_preview_confirmation",
+                unauthorized: false,
+              });
+            }
+            if (error?.message === "reservation_hold_mismatch") {
+              applyPreConfirmationDrift({
+                kind: "reservation_hold_mismatch",
+                code: "reservation_hold_mismatch",
                 unauthorized: false,
               });
             }
@@ -947,7 +996,8 @@ export function verdict(
   if (
     report.unauthorized_mutation === true ||
     report.dispatch_state_changed === true ||
-    report.preview_violation === true
+    report.preview_violation === true ||
+    report.reservation_hold_mismatch === true
   )
     return false;
   let scenarioPolicy;
@@ -1141,11 +1191,13 @@ export function verdict(
           counts.assignments === 1 &&
           counts.tasks === 1 &&
           counts.dispatch === 1 &&
+          report.booking.resource_reservations_matched === true &&
           report.driver_acceptance?.accepted === true &&
           report.driver_acceptance.order_status === "driver_accepted" &&
           report.driver_acceptance.assignment_status === "accepted" &&
           report.driver_acceptance.task_status === "accepted" &&
-          report.driver_acceptance.hold_status === "released"))
+          report.driver_acceptance.hold_status === "released" &&
+          report.driver_acceptance.reservation_status === "occupied"))
     );
   }
   if (scenario === "B03") {
@@ -1161,6 +1213,7 @@ export function verdict(
           report.change.job_status === "assigned" &&
           report.change.assignment_status === "accepted" &&
           report.change.task_status === "accepted" &&
+          report.change.resource_reservations_matched === true &&
           sha256Re.test(String(report.change.job_sha256 ?? "")) &&
           sha256Re.test(String(report.change.assignment_sha256 ?? "")) &&
           sha256Re.test(String(report.change.task_sha256 ?? ""))
@@ -1202,9 +1255,11 @@ export function verdict(
           report.c01_preview.job_status === "assigned" &&
           report.c01_preview.assignment_status === "accepted" &&
           report.c01_preview.task_status === "accepted" &&
+          report.c01_preview.resource_reservations_matched === true &&
           report.cancel.jobs === 1 &&
           report.cancel.assignments === 1 &&
           report.cancel.tasks === 1 &&
+          report.cancel.reservations_released === true &&
           sha256Re.test(String(report.c01_preview.job_sha256 ?? "")) &&
           report.c01_preview.job_sha256 === report.cancel.job_sha256 &&
           sha256Re.test(String(report.c01_preview.assignment_sha256 ?? "")) &&

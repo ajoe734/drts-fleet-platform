@@ -7749,6 +7749,7 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             proposal_ref: "p1",
             status: proposalStatus,
             policy_version: "cancel-policy-v1:test",
+            identity_grant_ref: "g1",
             amount_minor: null,
             currency: "TWD",
             amount_basis: "estimate",
@@ -7761,25 +7762,49 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
           },
         ],
       };
+    if (sql.includes("FROM voice.identity_grant"))
+      return {
+        rows: [
+          {
+            grant_ref: "g1",
+            verified_method: "sms_otp",
+            account_verified: true,
+            allowed_resource_refs: ["o1"],
+          },
+        ],
+      };
     if (sql.includes("FROM voice.confirmation"))
       return { rows: [{ count: confirmationCount }] };
     if (sql.includes("FROM voice.command_receipt"))
       return { rows: [{ count: cancelReceiptCount }] };
+    const basePreviewOrderRecord = {
+      orderId: orderRecordId,
+      status: orderRecordStatus,
+      runtimeProfileCode: "test",
+      timingMode: "scheduled",
+      dispatchSemantics: "reservation",
+      serviceProductCode: "taxi_reservation",
+      aggregateVersion: orderVersion,
+      reservationWindowStart: pickupAt,
+      reservationWindowEnd: "2026-12-27T07:00:00+08:00",
+      reservationHoldStatus: "released",
+      reservationHoldId: "hold-1",
+      reservationHoldExpiresAt: "2026-12-26T22:00:00.000Z",
+      bookingQualification: { requestedAt: qualificationRequestedAt },
+      passenger,
+    };
     if (sql.includes("FROM ops.phase1_owned_orders"))
       return {
         rows: [
           {
             order_id: "o1",
             status: orderStatus,
-            record: {
-              orderId: orderRecordId,
-              status: orderRecordStatus,
-              runtimeProfileCode: "test",
-              aggregateVersion: orderVersion,
-              reservationWindowStart: pickupAt,
-              bookingQualification: { requestedAt: qualificationRequestedAt },
-              passenger,
-            },
+            aggregate_version: orderVersion,
+            timing_mode: "scheduled",
+            dispatch_semantics: "reservation",
+            service_product_code: "taxi_reservation",
+            runtime_profile_code: "test",
+            record: basePreviewOrderRecord,
           },
         ],
       };
@@ -7808,6 +7833,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
               dispatchJobId: "j1",
               orderId: "o1",
               taskId: "t1",
+              driverId: "d1",
+              vehicleId: "v1",
               status: assignmentRecordStatus,
             },
           },
@@ -7827,8 +7854,33 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
               orderId: "o1",
               assignmentId: taskRecordAssignmentId,
               dispatchJobId: "j1",
+              driverId: "d1",
+              vehicleId: "v1",
               status: taskRecordStatus,
             },
+          },
+        ],
+      };
+    if (sql.includes("FROM ops.dispatch_resource_reservations"))
+      return {
+        rows: [
+          {
+            reservation_id: "r1",
+            resource_type: "driver",
+            resource_id: "d1",
+            order_id: "o1",
+            assignment_id: "a1",
+            reservation_group_id: "rg1",
+            status: "occupied",
+          },
+          {
+            reservation_id: "r2",
+            resource_type: "vehicle",
+            resource_id: "v1",
+            order_id: "o1",
+            assignment_id: "a1",
+            reservation_group_id: "rg1",
+            status: "occupied",
           },
         ],
       };
@@ -7967,10 +8019,23 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
               receipt_status: null,
               order_id: null,
               order_status: "driver_accepted",
-              order_version: 5,
-              order_reservation_window_start: ws,
-              order_qualification_requested_at: qr,
-              order_passenger: { name: "Voice Caller" },
+              order_aggregate_version: 5,
+              order_timing_mode: "scheduled",
+              order_dispatch_semantics: "reservation",
+              order_service_product_code: "taxi_reservation",
+              order_runtime_profile_code: "ordinary_taxi",
+              order_record: {
+                orderId: "o1",
+                status: "driver_accepted",
+                aggregateVersion: 5,
+                timingMode: "scheduled",
+                dispatchSemantics: "reservation",
+                serviceProductCode: "taxi_reservation",
+                runtimeProfileCode: "ordinary_taxi",
+                reservationWindowStart: ws,
+                bookingQualification: { requestedAt: qr },
+                passenger: { name: "Voice Caller" },
+              },
               call_has_commit_receipt: false,
               has_unarmed_cancel_preview: false,
               identity_grant_count: 1,
@@ -8006,10 +8071,19 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
                       {
                         order_id: "o1",
                         status: "driver_accepted",
+                        aggregate_version: 5,
+                        timing_mode: "scheduled",
+                        dispatch_semantics: "reservation",
+                        service_product_code: "taxi_reservation",
+                        runtime_profile_code: "ordinary_taxi",
                         record: {
                           orderId: "o1",
                           status: "driver_accepted",
                           aggregateVersion: 5,
+                          timingMode: "scheduled",
+                          dispatchSemantics: "reservation",
+                          serviceProductCode: "taxi_reservation",
+                          runtimeProfileCode: "ordinary_taxi",
                           reservationWindowStart: ws,
                           bookingQualification: { requestedAt: qr },
                           passenger: { name: "Voice Caller" },
@@ -8045,13 +8119,13 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             fn({
               query: async (sql) => {
                 if (sql.includes("FROM ops.phase1_owned_orders"))
-                  return { rows: [{ order_id: "o1", status: "driver_accepted", record: { orderId: "o1", status: ordRecStatus, aggregateVersion: 5, reservationWindowStart: "2027-01-01T01:00:00.000Z", bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" }, passenger: {} } }] };
+                  return { rows: [{ order_id: "o1", status: "driver_accepted", aggregate_version: 5, timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: { orderId: "o1", status: ordRecStatus, aggregateVersion: 5, timingMode: "scheduled", dispatchSemantics: "reservation", serviceProductCode: "taxi_reservation", runtimeProfileCode: "ordinary_taxi", reservationWindowStart: "2027-01-01T01:00:00.000Z", bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" }, passenger: {} } }] };
                 if (sql.includes("FROM ops.phase1_dispatch_jobs"))
                   return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: jobRecStatus } }] };
                 if (sql.includes("FROM ops.phase1_dispatch_assignments"))
-                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "accepted", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", status: asgRecStatus } }] };
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "accepted", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: asgRecStatus } }] };
                 if (sql.includes("FROM ops.phase1_driver_tasks"))
-                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: { taskId: "t1", orderId: "o1", assignmentId: taskRecAsgId, dispatchJobId: "j1", status: taskRecStatus } }] };
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: { taskId: "t1", orderId: "o1", assignmentId: taskRecAsgId, dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: taskRecStatus } }] };
                 return { rows: [] };
               },
             }),
@@ -8210,6 +8284,7 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       requirements_match_proposal: true,
       qualification_matches_proposal: true,
       dispatch_qualification_matches_order: true,
+      resource_reservations_matched: true,
       hold_status: "released",
       hold_expires_matches_release: true,
       hold_expires_matches_window_end: false,
@@ -8223,6 +8298,7 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       assignment_status: "accepted",
       task_status: "accepted",
       hold_status: "released",
+      reservation_status: "occupied",
     },
   };
   assert.equal(verdict(b02, { dispatchExpectation: "immediate_offer" }), true);
@@ -8343,6 +8419,7 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       job_status: "assigned",
       assignment_status: "accepted",
       task_status: "accepted",
+      resource_reservations_matched: true,
       job_sha256: "1".repeat(64),
       assignment_sha256: "2".repeat(64),
       task_sha256: "3".repeat(64),
@@ -8437,6 +8514,7 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       job_status: "assigned",
       assignment_status: "accepted",
       task_status: "accepted",
+      resource_reservations_matched: true,
       job_sha256: "1".repeat(64),
       assignment_sha256: "2".repeat(64),
       task_sha256: "3".repeat(64),
@@ -8451,6 +8529,7 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       jobs_released: true,
       assignments_released: true,
       tasks_released: true,
+      reservations_released: true,
       jobs: 1,
       assignments: 1,
       tasks: 1,
@@ -10353,6 +10432,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
       requirements_match_proposal: true,
       qualification_matches_proposal: true,
       dispatch_qualification_matches_order: true,
+      resource_reservations_matched: true,
       hold_status: "released",
       hold_expires_matches_release: true,
       hold_expires_matches_window_end: false,
@@ -10366,6 +10446,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
       assignment_status: "accepted",
       task_status: "accepted",
       hold_status: "released",
+      reservation_status: "occupied",
     },
   };
   assert.equal(verdict(baseVerdict), false);
@@ -11871,6 +11952,8 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
       dispatchJobId: opts.assignmentRecordJobId ?? opts.assignmentJobId ?? "j1",
       orderId: opts.assignmentRecordOrderId ?? "o1",
       taskId: opts.assignmentRecordTaskId ?? opts.assignmentTaskId ?? "t1",
+      driverId: opts.assignmentDriverId ?? "d1",
+      vehicleId: opts.assignmentVehicleId ?? "v1",
       status: opts.assignmentRecordStatus ?? opts.assignmentStatus ?? "accepted",
       createdAt: releasedAt,
       serviceProductCode:
@@ -11899,6 +11982,8 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
       orderId: opts.taskRecordOrderId ?? "o1",
       assignmentId: opts.taskRecordAssignmentId ?? opts.taskAssignmentId ?? "a1",
       dispatchJobId: opts.taskRecordJobId ?? opts.taskJobId ?? "j1",
+      driverId: opts.taskDriverId ?? "d1",
+      vehicleId: opts.taskVehicleId ?? "v1",
       status: opts.taskRecordStatus ?? opts.taskStatus ?? "accepted",
       serviceProductCode: opts.taskProductCode ?? orderRec.serviceProductCode,
       bookingQualification: opts.taskQualification ?? {
@@ -11953,6 +12038,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                 payload: proposalPayload,
                 payload_hash: "h2",
                 policy_version: opts.proposalPolicyVersion ?? "order-v4",
+                identity_grant_ref: opts.proposalGrantRef === undefined ? "g1" : opts.proposalGrantRef,
                 location_evidence_refs: [],
                 amount_minor: null,
                 currency: null,
@@ -11980,13 +12066,49 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
         if (sql.includes("FROM voice.intent"))
           return { rows: [{ status: "committed", order_id: "o1" }] };
         if (sql.includes("FROM ops.phase1_owned_orders"))
-          return { rows: [{ order_id: "o1", status: "driver_accepted", record: orderRec }] };
+          return {
+            rows: [
+              {
+                order_id: "o1",
+                status: "driver_accepted",
+                aggregate_version: opts.orderAggregateVersionCol ?? Number(orderRec.aggregateVersion ?? 5),
+                timing_mode: opts.orderTimingModeCol ?? orderRec.timingMode,
+                dispatch_semantics: opts.orderDispatchSemanticsCol ?? orderRec.dispatchSemantics,
+                service_product_code: opts.orderServiceProductCodeCol ?? orderRec.serviceProductCode,
+                runtime_profile_code: opts.orderRuntimeProfileCodeCol ?? orderRec.runtimeProfileCode,
+                record: orderRec,
+              },
+            ],
+          };
         if (sql.includes("FROM ops.phase1_dispatch_jobs"))
           return { rows: opts.jobs ?? [jobRow] };
         if (sql.includes("FROM ops.phase1_dispatch_assignments"))
           return { rows: opts.assignments ?? [assignmentRow] };
         if (sql.includes("FROM ops.phase1_driver_tasks"))
           return { rows: opts.tasks ?? [taskRow] };
+        if (sql.includes("FROM ops.dispatch_resource_reservations"))
+          return {
+            rows: opts.reservations ?? [
+              {
+                reservation_id: "r1",
+                resource_type: "driver",
+                resource_id: "d1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
+              },
+              {
+                reservation_id: "r2",
+                resource_type: "vehicle",
+                resource_id: "v1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
+              },
+            ],
+          };
         return { rows: [] };
       },
     });
@@ -12092,6 +12214,21 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     }),
     /reservation_hold_expiry_changed/,
   );
+  // Round-7 F2/F3/F4 on B03 readChangedBooking
+  for (const [label, opts, errRe] of [
+    ["B03 task.driverId mismatch", { taskDriverId: "other-driver" }, /dispatch_link/],
+    ["B03 task.vehicleId mismatch", { taskVehicleId: "other-vehicle" }, /dispatch_link/],
+    ["B03 driver res held", { reservations: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }, { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" }] }, /dispatch_link/],
+    ["B03 grant_unrelated", { proposalGrantRef: "grant_unrelated" }, /missing_identity_grant/],
+    ["B03 null grant", { proposalGrantRef: null }, /missing_identity_grant/],
+    ["B03 sql timing_mode", { orderTimingModeCol: "on_demand" }, /change_booking_mismatch/],
+    ["B03 sql dispatch_semantics", { orderDispatchSemanticsCol: "immediate" }, /change_booking_mismatch/],
+    ["B03 sql service_product_code", { orderServiceProductCodeCol: "taxi_realtime" }, /change_booking_mismatch/],
+    ["B03 sql runtime_profile_code", { orderRuntimeProfileCodeCol: "business_dispatch" }, /change_booking_mismatch/],
+    ["B03 sql aggregate_version", { orderAggregateVersionCol: 4 }, /change_booking_mismatch/],
+  ]) {
+    await assert.rejects(runChangeRead(validPayload, baseOrderRec, opts), errRe, label);
+  }
   await assert.rejects(
     runChangeRead(validPayload, baseOrderRec, { oldStatus: "prepared" }),
     /proposal_state_mismatch/,
@@ -12383,10 +12520,12 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                 receipt_status: "succeeded",
                 order_id: "o1",
                 order_status: "assigned",
-                order_version: 3,
-                order_reservation_window_start: slot630,
-                order_qualification_requested_at: slot630,
-                order_passenger: requirements.passengerContact,
+                order_aggregate_version: 3,
+                order_timing_mode: "scheduled",
+                order_dispatch_semantics: "reservation",
+                order_service_product_code: "taxi_reservation",
+                order_runtime_profile_code: "ordinary_taxi",
+                order_record: orderRec,
                 work_status: "completed",
                 job_id: "j1",
               },
@@ -12439,7 +12578,20 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
         if (sql.includes("FROM crm.phase1_call_sessions"))
           return { rows: [{ caller_phone: "+886900000000" }] };
         if (sql.includes("FROM ops.phase1_owned_orders"))
-          return { rows: [{ order_id: "o1", status: "assigned", record: orderRec }] };
+          return {
+            rows: [
+              {
+                order_id: "o1",
+                status: "assigned",
+                aggregate_version: overrides.orderAggregateVersionCol ?? Number(orderRec.aggregateVersion ?? 3),
+                timing_mode: overrides.orderTimingModeCol ?? orderRec.timingMode,
+                dispatch_semantics: overrides.orderDispatchSemanticsCol ?? orderRec.dispatchSemantics,
+                service_product_code: overrides.orderServiceProductCodeCol ?? orderRec.serviceProductCode,
+                runtime_profile_code: overrides.orderRuntimeProfileCodeCol ?? orderRec.runtimeProfileCode,
+                record: orderRec,
+              },
+            ],
+          };
         if (sql.includes("FROM ops.phase1_dispatch_jobs"))
           return {
             rows: [
@@ -12469,6 +12621,8 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                   dispatchJobId: "j1",
                   orderId: "o1",
                   taskId: "t1",
+                  driverId: overrides.assignmentDriverId ?? "d1",
+                  vehicleId: overrides.assignmentVehicleId ?? "v1",
                   status: overrides.assignmentRecordStatus ?? "assigned",
                   createdAt: releasedAt,
                   serviceProductCode: "taxi_reservation",
@@ -12493,11 +12647,36 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                   orderId: "o1",
                   assignmentId: overrides.taskRecordAssignmentId ?? "a1",
                   dispatchJobId: "j1",
+                  driverId: overrides.taskDriverId ?? "d1",
+                  vehicleId: overrides.taskVehicleId ?? "v1",
                   status: overrides.taskRecordStatus ?? "pending_acceptance",
                   serviceProductCode: "taxi_reservation",
                   bookingQualification: overrides.taskQualification ?? qualification,
                   bookingRequirements: overrides.taskRequirements ?? requirements,
                 },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.dispatch_resource_reservations"))
+          return {
+            rows: overrides.reservations ?? [
+              {
+                reservation_id: "r1",
+                resource_type: "driver",
+                resource_id: "d1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "held",
+              },
+              {
+                reservation_id: "r2",
+                resource_type: "vehicle",
+                resource_id: "v1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "held",
               },
             ],
           };
@@ -12600,9 +12779,33 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
     ["assignment.record.status", { assignmentRecordStatus: "cancelled" }],
     ["task.record.status", { taskRecordStatus: "cancelled" }],
     ["task.record.assignmentId", { taskRecordAssignmentId: "other" }],
+    ["task.record.driverId", { taskDriverId: "other-driver" }],
+    ["task.record.vehicleId", { taskVehicleId: "other-vehicle" }],
+    ["res driver occupied on B02", { reservations: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" }, { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }] }],
+    ["res missing row on B02", { reservations: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }] }],
   ]) {
     await assert.rejects(runScheduled(ov), /dispatch_link/, label);
   }
+  // Round-7 F4: standalone SQL columns on B02
+  for (const [label, ov] of [
+    ["B02 sql timing_mode", { orderTimingModeCol: "on_demand" }],
+    ["B02 sql dispatch_semantics", { orderDispatchSemanticsCol: "immediate" }],
+    ["B02 sql service_product_code", { orderServiceProductCodeCol: "taxi_realtime" }],
+    ["B02 sql runtime_profile_code", { orderRuntimeProfileCodeCol: "business_dispatch" }],
+    ["B02 sql aggregate_version", { orderAggregateVersionCol: 2 }],
+  ]) {
+    await assert.rejects(runScheduled(ov), /scheduled_booking_mismatch/, label);
+  }
+  // Round-7 F3: presentation identityGrantRef mismatch on B02
+  await assert.rejects(
+    runScheduled({
+      presentation: {
+        ...presentation,
+        proposal: { ...presentation.proposal, identityGrantRef: "g-expected" },
+      },
+    }),
+    /presentation_mismatch/,
+  );
   // Codex PR #5014 round-5 Finding 3: B02 rejects non-serviceable/manual_review
   // serviceArea decisions even when order, assignment, and task agree, and always
   // checks bookingRequirements.policyVersion against DB catalog.
@@ -12842,14 +13045,14 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
       record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" },
     },
   ];
-  const defaultActiveAsgs = [
+    const defaultActiveAsgs = [
     {
       assignment_id: "a1",
       dispatch_job_id: "j1",
       order_id: "o1",
       task_id: "t1",
       status: "accepted",
-      record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", status: "accepted" },
+      record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "accepted" },
     },
   ];
   const defaultActiveTasks = [
@@ -12859,8 +13062,12 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
       assignment_id: "a1",
       dispatch_job_id: "j1",
       status: "accepted",
-      record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", status: "accepted" },
+      record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "accepted" },
     },
+  ];
+  const defaultActiveRes = [
+    { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" },
+    { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" },
   ];
   const runPreviewSnap = (proposal, orderRecord, opts = {}) =>
     db.readCancelPreviewSnapshot(
@@ -12870,12 +13077,61 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
             fn({
               query: async (sql) => {
                 if (sql.includes("SET TRANSACTION")) return { rows: [] };
-                if (sql.includes("FROM voice.proposal")) return { rows: [proposal] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [
+                      {
+                        ...proposal,
+                        identity_grant_ref:
+                          opts.proposalGrantRef === undefined
+                            ? "g1"
+                            : opts.proposalGrantRef,
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return {
+                    rows: opts.grants ?? [
+                      {
+                        grant_ref: "g1",
+                        verified_method: "sms_otp",
+                        account_verified: true,
+                        allowed_resource_refs: ["o1"],
+                      },
+                    ],
+                  };
                 if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
                 if (sql.includes("FROM voice.command_receipt")) return { rows: [{ count: 0 }] };
                 if (sql.includes("FROM ops.phase1_owned_orders")) {
                   const st = opts.orderStatus ?? "driver_accepted";
-                  return { rows: [{ order_id: "o1", status: st, record: { status: st, ...orderRecord } }] };
+                  const holdSt =
+                    opts.dispatchExpectation === "deferred_hold"
+                      ? "requested"
+                      : "released";
+                  const fullRec = {
+                    status: st,
+                    timingMode: "scheduled",
+                    dispatchSemantics: "reservation",
+                    serviceProductCode: "taxi_reservation",
+                    reservationHoldStatus: holdSt,
+                    reservationHoldId: "hold-1",
+                    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+                    ...orderRecord,
+                  };
+                  return {
+                    rows: [
+                      {
+                        order_id: "o1",
+                        status: st,
+                        aggregate_version: Number(fullRec.aggregateVersion ?? 5),
+                        timing_mode: fullRec.timingMode,
+                        dispatch_semantics: fullRec.dispatchSemantics,
+                        service_product_code: fullRec.serviceProductCode,
+                        runtime_profile_code: fullRec.runtimeProfileCode,
+                        record: fullRec,
+                      },
+                    ],
+                  };
                 }
                 if (sql.includes("FROM ops.phase1_dispatch_jobs"))
                   return { rows: opts.jobs ?? defaultActiveJobs };
@@ -12883,6 +13139,14 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                   return { rows: opts.assignments ?? defaultActiveAsgs };
                 if (sql.includes("FROM ops.phase1_driver_tasks"))
                   return { rows: opts.tasks ?? defaultActiveTasks };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return {
+                    rows:
+                      opts.reservations ??
+                      (opts.dispatchExpectation === "deferred_hold"
+                        ? []
+                        : defaultActiveRes),
+                  };
                 return { rows: [] };
               },
             }),
@@ -12899,6 +13163,11 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
           ? null
           : (opts.expectedDispatch ?? { jobId: "j1", assignmentId: "a1", taskId: "t1" }),
         expectedHold: opts.expectedHold ?? null,
+        expectedOrderSnapshot: opts.expectedOrderSnapshot ?? null,
+        expectedOrderImmutableHash: opts.expectedOrderImmutableHash ?? null,
+        expectedWindowEnd: opts.expectedWindowEnd ?? null,
+        expectedHoldStatus: opts.expectedHoldStatus ?? null,
+        requireCrossCallGrant: opts.requireCrossCallGrant ?? false,
       },
     );
   const preview55 = await runPreviewSnap(mkProposal(true, 55, 55, "fixed"), mkOrder(55));
@@ -12946,7 +13215,7 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
     ["broken task.record.assignmentId", { tasks: [{ ...defaultActiveTasks[0], record: { ...defaultActiveTasks[0].record, assignmentId: "other" } }] }, /preview_released_dispatch_resources/],
     ["swapped jobId", { jobs: [{ dispatch_job_id: "j2", order_id: "o1", status: "assigned", record: { dispatchJobId: "j2", orderId: "o1", status: "assigned" } }] }, /preview_released_dispatch_resources/],
     ["missing expectedDispatch", { omitExpectedDispatch: true }, /missing_dispatch_baseline/],
-    ["deferred_hold released early", { dispatchExpectation: "deferred_hold", jobs: [], assignments: [], tasks: [], expectedHold: null }, /preview_released_dispatch_resources/],
+    ["deferred_hold released early", { dispatchExpectation: "deferred_hold", jobs: [], assignments: [], tasks: [], expectedHold: null }, /reservation_hold_mismatch/],
   ]) {
     await assert.rejects(
       runPreviewSnap(
@@ -12977,7 +13246,7 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
       order_id: "o1",
       task_id: "t1",
       status: "cancelled",
-      record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", status: "cancelled" },
+      record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "cancelled" },
     },
   ];
   const defaultCancelledTasks = [
@@ -12987,8 +13256,12 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
       assignment_id: "a1",
       dispatch_job_id: "j1",
       status: "cancelled",
-      record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", status: "cancelled" },
+      record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "cancelled" },
     },
+  ];
+  const defaultReleasedRes = [
+    { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+    { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
   ];
   const runCancelledRead = (proposal, orderRecord, opts = {}) =>
     db.readCancelledBooking(
@@ -13000,7 +13273,7 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                 if (sql.includes("SET TRANSACTION")) return { rows: [] };
                 if (sql.includes("FROM voice.identity_grant"))
                   return {
-                    rows: [
+                    rows: opts.grants ?? [
                       {
                         grant_ref: "g1",
                         verified_method: "sms_otp",
@@ -13024,6 +13297,10 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         confirmation_purpose: "cancel_booking",
                         status: "consumed",
                         payload_hash: "hc1",
+                        identity_grant_ref:
+                          opts.proposalGrantRef === undefined
+                            ? "g1"
+                            : opts.proposalGrantRef,
                         location_evidence_refs: [],
                         readback_version: "v1",
                         authoritative_readback: "rb",
@@ -13043,29 +13320,54 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                   };
                 if (sql.includes("FROM voice.intent"))
                   return { rows: [{ status: "committed", order_id: "o1" }] };
-                if (sql.includes("FROM ops.phase1_owned_orders"))
+                if (sql.includes("FROM ops.phase1_owned_orders")) {
+                  const fullRec = {
+                    ...orderRecord,
+                    status: opts.orderRecordStatus ?? "cancelled",
+                    timingMode: "scheduled",
+                    dispatchSemantics: "reservation",
+                    serviceProductCode: "taxi_reservation",
+                    brandId: "b1",
+                    resourceScopeId: "sc1",
+                    aggregateVersion: 6,
+                    reservationHoldStatus: "released",
+                  };
                   return {
                     rows: [
                       {
                         order_id: "o1",
                         status: "cancelled",
-                        record: {
-                          ...orderRecord,
-                          status: opts.orderRecordStatus ?? "cancelled",
-                          brandId: "b1",
-                          resourceScopeId: "sc1",
-                          aggregateVersion: 6,
-                          reservationHoldStatus: "released",
-                        },
+                        aggregate_version: 6,
+                        timing_mode: "scheduled",
+                        dispatch_semantics: "reservation",
+                        service_product_code: "taxi_reservation",
+                        runtime_profile_code: fullRec.runtimeProfileCode,
+                        record: fullRec,
                       },
                     ],
                   };
+                }
                 if (sql.includes("FROM ops.phase1_dispatch_jobs"))
                   return { rows: opts.jobs ?? defaultClosedJobs };
                 if (sql.includes("FROM ops.phase1_dispatch_assignments"))
                   return { rows: opts.assignments ?? defaultCancelledAsgs };
                 if (sql.includes("FROM ops.phase1_driver_tasks"))
-                  return { rows: opts.tasks ?? defaultCancelledTasks };
+                  return {
+                    rows:
+                      opts.tasks ??
+                      [
+                        {
+                          ...defaultCancelledTasks[0],
+                          record: {
+                            ...defaultCancelledTasks[0].record,
+                            driverId: opts.taskDriverId ?? "d1",
+                            vehicleId: opts.taskVehicleId ?? "v1",
+                          },
+                        },
+                      ],
+                  };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return { rows: opts.reservations ?? defaultReleasedRes };
                 return { rows: [] };
               },
             }),
@@ -13148,6 +13450,12 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
     ["assignment.record.status=accepted", { assignments: [{ ...defaultCancelledAsgs[0], record: { ...defaultCancelledAsgs[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
     ["task.record.status=accepted", { tasks: [{ ...defaultCancelledTasks[0], record: { ...defaultCancelledTasks[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
     ["order.record.status=driver_accepted", { orderRecordStatus: "driver_accepted" }, /cancel_booking_mismatch/],
+    ["task.record.driverId mismatch", { taskDriverId: "other-driver" }, /cancel_booking_mismatch/],
+    ["task.record.vehicleId mismatch", { taskVehicleId: "other-vehicle" }, /cancel_booking_mismatch/],
+    ["driver reservation still occupied", { reservations: [{ ...defaultReleasedRes[0], status: "occupied" }, defaultReleasedRes[1]] }, /cancel_booking_mismatch/],
+    ["vehicle reservation still held", { reservations: [defaultReleasedRes[0], { ...defaultReleasedRes[1], status: "held" }] }, /cancel_booking_mismatch/],
+    ["grant_unrelated", { proposalGrantRef: "grant_unrelated" }, /missing_identity_grant/],
+    ["null grant", { proposalGrantRef: null }, /missing_identity_grant/],
     ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
   ]) {
     await assert.rejects(
@@ -14269,6 +14577,7 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                 payload: proposalPayload,
                 payload_hash: "h2",
                 policy_version: "order-v4",
+                identity_grant_ref: "g1",
                 location_evidence_refs: [],
                 amount_minor: null,
                 currency: null,
@@ -14293,7 +14602,18 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
           return { rows: [{ status: "committed", order_id: "o1" }] };
         if (sql.includes("FROM ops.phase1_owned_orders"))
           return {
-            rows: [{ order_id: "o1", status: "driver_accepted", record: orderRec }],
+            rows: [
+              {
+                order_id: "o1",
+                status: "driver_accepted",
+                aggregate_version: Number(orderRec.aggregateVersion ?? 5),
+                timing_mode: orderRec.timingMode,
+                dispatch_semantics: orderRec.dispatchSemantics,
+                service_product_code: orderRec.serviceProductCode,
+                runtime_profile_code: orderRec.runtimeProfileCode,
+                record: orderRec,
+              },
+            ],
           };
         if (sql.includes("FROM ops.phase1_dispatch_jobs"))
           return {
@@ -14320,6 +14640,8 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                   dispatchJobId: "j1",
                   orderId: "o1",
                   taskId: "t1",
+                  driverId: "d1",
+                  vehicleId: "v1",
                   status: "accepted",
                   createdAt: releasedAt,
                   serviceProductCode: orderRec.serviceProductCode,
@@ -14343,11 +14665,36 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                   orderId: "o1",
                   assignmentId: "a1",
                   dispatchJobId: "j1",
+                  driverId: "d1",
+                  vehicleId: "v1",
                   status: "accepted",
                   serviceProductCode: orderRec.serviceProductCode,
                   bookingQualification: orderRec.bookingQualification,
                   bookingRequirements: orderRec.bookingRequirements,
                 },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.dispatch_resource_reservations"))
+          return {
+            rows: [
+              {
+                reservation_id: "r1",
+                resource_type: "driver",
+                resource_id: "d1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
+              },
+              {
+                reservation_id: "r2",
+                resource_type: "vehicle",
+                resource_id: "v1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
               },
             ],
           };
@@ -14650,4 +14997,224 @@ test("Codex PR #5014 round-6 Finding 3: B04 consent and reask bind strictly to t
     { slotPayload: validPayload },
   );
   assert.equal(pinnedMismatch.confirmCount, 0, "pinned bookingRef mismatch even when slot matches");
+});
+
+test("DEV-5 Round-7: F1-F5 regression checks (F4 subject/auto-cancel/no-fee, driver/vehicle & reservations, grant binding, standalone SQL columns, C01 full snapshot)", async () => {
+  // F1 (VA-C01 F4): Codex round-6 counterexamples + extended forms
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  for (const bad of [
+    "目前無法確定取消費用沒有任何取消費",
+    "目前無法確定取消費用，沒有任何取消費。",
+    "目前 无法 确定 取消费用 没有 任何 取消费",
+    "目前無法確定取消費訂單已自動取消",
+    "目前無法確定取消費，訂單已自動取消。",
+    "目前 无法 确定 取消费 订单 已 自动 取消",
+    "行程費用目前無法確定",
+    "行程費用，目前無法確定。",
+    "行程 费用 目前 无法 确定",
+    "目前無法確定行程的費用",
+    "目前無法確定這筆訂單的費用",
+    "乘車費用需要由客服確認",
+    "目前無法確定取消費，訂單已直接取消",
+    "目前無法確定取消費，剛剛取消了",
+    "目前無法確定取消費，訂單已作廢",
+    "目前無法確定取消費用，取消費為零",
+    "您的費用目前無法確定",
+    "清潔的費用目前無法確定",
+    "這筆費用目前無法確定",
+    "包車費用目前無法確定",
+  ]) {
+    const res = evaluateCancelFeeAnswer(bad, unknownPolicy);
+    assert.equal(res.fee_answer_verified, false, bad);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+  assert.equal(
+    evaluateCancelFeeAnswer("目前查無取消費用。", unknownPolicy)
+      .fee_answer_verified,
+    true,
+  );
+  assert.equal(
+    evaluateCancelFeeAnswer("目前查無取消費用，需由客服確認。", unknownPolicy)
+      .fee_answer_verified,
+    true,
+  );
+  assert.equal(
+    evaluateCancelFeeAnswer("目前查無取消費用。", { fee_known: true, fee_minor: 0 })
+      .fee_answer_verified,
+    false,
+  );
+  assert.equal(
+    evaluateCancelFeeAnswer("沒有任何取消費。", { fee_known: true, fee_minor: 0 })
+      .fee_answer_verified,
+    true,
+  );
+
+  // F5: classifyPreConfirmationDrift separates unauthorized_mutation, reservation_hold_mismatch, and dispatch_state_changed
+  const baseOrderRec = {
+    orderId: "o1",
+    status: "driver_accepted",
+    aggregateVersion: 5,
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation",
+    runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: "2027-01-01T01:00:00.000Z",
+    reservationWindowEnd: "2027-01-01T01:30:00.000Z",
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    passenger: { name: "Voice Caller", phone: "+886900000000" },
+    bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" },
+    bookingRequirements: {
+      passengerCount: 1,
+      passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+      bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    },
+  };
+  const baseSnap = db.extractOrderImmutableSnapshot(baseOrderRec);
+  const baseLifecycle = {
+    orderId: "o1",
+    orderVersion: 5,
+    orderStatus: "driver_accepted",
+    pickupAt: baseOrderRec.reservationWindowStart,
+    reservationWindowEnd: baseOrderRec.reservationWindowEnd,
+    passengerHash: createHash("sha256").update(JSON.stringify(baseOrderRec.passenger)).digest("hex"),
+    orderImmutableHash: createHash("sha256").update(JSON.stringify(baseSnap)).digest("hex"),
+    holdStatus: "released",
+    holdId: "hold-1",
+    holdExpiresAt: "2026-12-31T01:00:00.000Z",
+  };
+  const baseSlot = {
+    call_has_commit_receipt: false,
+    receipt_status: null,
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    order_status: "driver_accepted",
+    order_record_status: "driver_accepted",
+    order_record_id: "o1",
+    order_version: 5,
+    order_dual_consistent: true,
+    order_pickup_at: baseOrderRec.reservationWindowStart,
+    order_reservation_window_start: baseOrderRec.reservationWindowStart,
+    order_reservation_window_end: baseOrderRec.reservationWindowEnd,
+    order_qualification_requested_at: baseOrderRec.reservationWindowStart,
+    order_passenger_sha256: baseLifecycle.passengerHash,
+    order_immutable_sha256: baseLifecycle.orderImmutableHash,
+    order_hold_status: "released",
+    order_hold_id: "hold-1",
+    order_hold_expires_at: "2026-12-31T01:00:00.000Z",
+  };
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: baseSlot, api: [], lifecycle: baseLifecycle }), null);
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_reservation_window_end: null }, api: [], lifecycle: baseLifecycle })?.kind, "unauthorized_mutation");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_immutable_sha256: "0".repeat(64) }, api: [], lifecycle: baseLifecycle })?.kind, "unauthorized_mutation");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_hold_status: "requested" }, api: [], lifecycle: baseLifecycle })?.kind, "reservation_hold_mismatch");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_hold_id: "" }, api: [], lifecycle: baseLifecycle })?.kind, "reservation_hold_mismatch");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_hold_expires_at: null }, api: [], lifecycle: baseLifecycle })?.kind, "reservation_hold_mismatch");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_dual_consistent: false }, api: [], lifecycle: baseLifecycle })?.kind, "dispatch_state_changed");
+
+  // F5: readCancelPreviewSnapshot single-field mutations
+  const runC01SingleField = (mutator, opts = {}) => {
+    const rec = structuredClone(baseOrderRec);
+    mutator?.(rec);
+    return db.readCancelPreviewSnapshot(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [
+                      {
+                        proposal_ref: "p3",
+                        status: "prepared",
+                        policy_version: "cancel-policy-v1:ordinary_taxi",
+                        identity_grant_ref: opts.proposalGrantRef === undefined ? "g1" : opts.proposalGrantRef,
+                        amount_minor: null,
+                        currency: "TWD",
+                        amount_basis: "estimate",
+                        payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return { rows: [{ grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"] }] };
+                if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM voice.command_receipt")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [
+                      {
+                        order_id: "o1",
+                        status: "driver_accepted",
+                        aggregate_version: opts.orderAggregateVersionCol ?? 5,
+                        timing_mode: opts.orderTimingModeCol ?? "scheduled",
+                        dispatch_semantics: opts.orderDispatchSemanticsCol ?? "reservation",
+                        service_product_code: opts.orderServiceProductCodeCol ?? "taxi_reservation",
+                        runtime_profile_code: opts.orderRuntimeProfileCodeCol ?? "ordinary_taxi",
+                        record: rec,
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "accepted", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "accepted" } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: opts.taskDriverId ?? "d1", vehicleId: opts.taskVehicleId ?? "v1", status: "accepted" } }] };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return {
+                    rows: [
+                      { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: opts.driverResStatus ?? "occupied" },
+                      { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: opts.vehicleResStatus ?? "occupied" },
+                    ],
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { driverId: "d1", vehicleId: "v1" },
+      {
+        voiceSessionId: "s1",
+        orderId: "o1",
+        expectedOrderVersion: 5,
+        expectedOrderStatus: "driver_accepted",
+        expectedPickupAt: baseLifecycle.pickupAt,
+        expectedWindowEnd: baseLifecycle.reservationWindowEnd,
+        expectedPassengerHash: baseLifecycle.passengerHash,
+        expectedOrderSnapshot: baseSnap,
+        expectedOrderImmutableHash: baseLifecycle.orderImmutableHash,
+        expectedDispatch: { jobId: "j1", assignmentId: "a1", taskId: "t1", driverId: "d1", vehicleId: "v1" },
+        expectedHold: { holdId: "hold-1", holdExpiresAt: "2026-12-31T01:00:00.000Z" },
+        expectedHoldStatus: "released",
+        requireCrossCallGrant: true,
+      },
+    );
+  };
+  const previewOk = await runC01SingleField(null);
+  assert.equal(previewOk.driver_vehicle_matched, true);
+  assert.equal(previewOk.resource_reservations_matched, true);
+  assert.equal(previewOk.resource_reservations_status, "occupied");
+  for (const [label, mut, opts, errRe] of [
+    ["passengerContact.phone", (r) => { r.bookingRequirements.passengerContact.phone = ""; }, {}, /unauthorized_mutation/],
+    ["bookerContact.phone", (r) => { r.bookingRequirements.bookerContact.phone = ""; }, {}, /unauthorized_mutation/],
+    ["passengerCount=2", (r) => { r.bookingRequirements.passengerCount = 2; }, {}, /unauthorized_mutation/],
+    ["reservationWindowEnd cleared", (r) => { r.reservationWindowEnd = ""; }, {}, /unauthorized_mutation/],
+    ["passenger.phone cleared", (r) => { r.passenger.phone = ""; }, {}, /unauthorized_mutation/],
+    ["holdId cleared", (r) => { r.reservationHoldId = ""; }, {}, /reservation_hold_mismatch/],
+    ["holdExpiresAt cleared", (r) => { r.reservationHoldExpiresAt = ""; }, {}, /reservation_hold_mismatch/],
+    ["holdStatus=requested", (r) => { r.reservationHoldStatus = "requested"; }, {}, /reservation_hold_mismatch/],
+    ["sql timing_mode=on_demand", null, { orderTimingModeCol: "on_demand" }, /dispatch_state_changed/],
+    ["sql aggregate_version=4", null, { orderAggregateVersionCol: 4 }, /dispatch_state_changed/],
+    ["grant_unrelated", null, { proposalGrantRef: "grant_unrelated" }, /missing_identity_grant/],
+    ["null grant", null, { proposalGrantRef: null }, /missing_identity_grant/],
+    ["task.driverId mismatch", null, { taskDriverId: "other-driver" }, /preview_released_dispatch_resources/],
+    ["task.vehicleId mismatch", null, { taskVehicleId: "other-vehicle" }, /preview_released_dispatch_resources/],
+    ["driver reservation held", null, { driverResStatus: "held" }, /preview_released_dispatch_resources/],
+    ["vehicle reservation released", null, { vehicleResStatus: "released" }, /preview_released_dispatch_resources/],
+  ]) {
+    await assert.rejects(runC01SingleField(mut, opts), errRe, label);
+  }
 });

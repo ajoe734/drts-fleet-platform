@@ -2547,6 +2547,15 @@ test("outer supervisor rejects missing cost, wrong call sets, unclosed helpers, 
           : {}),
       })),
     },
+    {
+      calls: ["B02", "B03", "C01-B04"].map((scenario, idx) => ({
+        scenario,
+        candidate_sha: SYNTHETIC_SHA,
+        media_path: "ari_loopback",
+        passed: true,
+        ...(idx === 2 ? { reservation_hold_mismatch: true } : {}),
+      })),
+    },
   ]) {
     await entryFailure(
       { spawnHarness: syntheticHarness(fields) },
@@ -2770,6 +2779,7 @@ process.exit(0);
       hold_status: "released",
       hold_expires_matches_release: true,
       hold_expires_matches_window_end: false,
+      resource_reservations_matched: true,
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
@@ -2780,6 +2790,7 @@ process.exit(0);
       assignment_status: "accepted",
       task_status: "accepted",
       hold_status: "released",
+      reservation_status: "occupied",
     },
   };
   assert.equal(

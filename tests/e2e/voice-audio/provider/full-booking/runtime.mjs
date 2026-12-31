@@ -791,14 +791,43 @@ export async function exercise({
             ) ||
             !baseline.pickupAt ||
             !matchesTaipeiSlot(baseline.pickupAt, lifecycle.pickupAt))) ||
+        (lifecycle.reservationWindowEnd &&
+          (!baseline.reservationWindowEnd ||
+            !matchesTaipeiSlot(
+              baseline.reservationWindowEnd,
+              lifecycle.reservationWindowEnd,
+            ))) ||
         (lifecycle.passengerHash &&
-          baseline.passengerHash !== lifecycle.passengerHash);
+          baseline.passengerHash !== lifecycle.passengerHash) ||
+        (lifecycle.orderImmutableHash &&
+          baseline.orderImmutableHash !== lifecycle.orderImmutableHash);
       if (unauthorizedBaselineDrift) {
         report.unauthorized_mutation = true;
         report.stall_code = "unauthorized_mutation";
         onProgress?.();
         throw Error("unauthorized_mutation");
       }
+      const holdBaselineDrift =
+        (!!lifecycle.holdStatus && baseline.holdStatus !== lifecycle.holdStatus) ||
+        (!!lifecycle.holdId && baseline.holdId !== lifecycle.holdId) ||
+        (!!lifecycle.holdExpiresAt &&
+          (!baseline.holdExpiresAt ||
+            !matchesTaipeiSlot(
+              baseline.holdExpiresAt,
+              lifecycle.holdExpiresAt,
+            )));
+      if (holdBaselineDrift) {
+        report.reservation_hold_mismatch = true;
+        report.stall_code = "reservation_hold_mismatch";
+        onProgress?.();
+        throw Error("reservation_hold_mismatch");
+      }
+      const expectedResStatus =
+        lifecycle.orderStatus === "driver_accepted"
+          ? "occupied"
+          : lifecycle.orderStatus === "assigned"
+            ? "held"
+            : null;
       const dispatchBaselineDrift =
         baseline.orderStatusConsistent !== true ||
         (lifecycle.orderStatus != null &&
@@ -811,7 +840,14 @@ export async function exercise({
               lifecycle.dispatchResources.assignmentId ||
             baseline.activeAssignmentStatus !== "accepted" ||
             baseline.taskId !== lifecycle.dispatchResources.taskId ||
-            baseline.activeTaskStatus !== "accepted"));
+            baseline.activeTaskStatus !== "accepted" ||
+            (!!lifecycle.dispatchResources.driverId &&
+              baseline.driverId !== lifecycle.dispatchResources.driverId) ||
+            (!!lifecycle.dispatchResources.vehicleId &&
+              baseline.vehicleId !== lifecycle.dispatchResources.vehicleId) ||
+            baseline.reservationsValid !== true ||
+            (!!expectedResStatus &&
+              baseline.reservationStatus !== expectedResStatus)));
       if (
         (lifecycle.orderVersion != null &&
           baseline.orderVersion !== lifecycle.orderVersion) ||
@@ -824,19 +860,7 @@ export async function exercise({
         onProgress?.();
         throw Error("dispatch_state_changed");
       }
-      activeLifecycle = {
-        ...lifecycle,
-        orderVersion: baseline.orderVersion,
-        orderStatus: baseline.orderStatus,
-        dispatchResources: lifecycle.dispatchResources ?? null,
-        dispatchExpectation:
-          lifecycle.dispatchExpectation ?? scheduledDispatchExpectation,
-        pickupAt: baseline.pickupAt,
-        passengerHash: baseline.passengerHash,
-        holdId: baseline.holdId,
-        holdExpiresAt: baseline.holdExpiresAt,
-        orderSnapshot: baseline.orderSnapshot,
-      };
+      activeLifecycle = { ...lifecycle };
     }
     report.stage = "driver_app";
     phone = await startDriverApp({
@@ -1028,6 +1052,10 @@ export async function exercise({
         acceptedBaseline.assignmentId !==
           lifecycleDelta.dispatchResources.assignmentId ||
         acceptedBaseline.taskId !== lifecycleDelta.dispatchResources.taskId ||
+        acceptedBaseline.driverId !== fixture.driverId ||
+        acceptedBaseline.vehicleId !== fixture.vehicleId ||
+        acceptedBaseline.reservationsValid !== true ||
+        acceptedBaseline.reservationStatus !== "occupied" ||
         acceptedBaseline.orderStatus !== "driver_accepted" ||
         acceptedBaseline.orderVersion !== lifecycleDelta.orderVersion + 1 ||
         acceptedBaseline.activeAssignmentStatus !== "accepted" ||
@@ -1040,16 +1068,25 @@ export async function exercise({
           lifecycleDelta.holdExpiresAt,
         ) ||
         !acceptedBaseline.reservationWindowStart ||
+        !acceptedBaseline.reservationWindowEnd ||
         !acceptedBaseline.qualificationRequestedAt ||
         !acceptedBaseline.pickupAt ||
         !matchesTaipeiSlot(
           acceptedBaseline.reservationWindowStart,
           lifecycleDelta.pickupAt,
         ) ||
+        (!!lifecycleDelta.reservationWindowEnd &&
+          !matchesTaipeiSlot(
+            acceptedBaseline.reservationWindowEnd,
+            lifecycleDelta.reservationWindowEnd,
+          )) ||
         !matchesTaipeiSlot(
           acceptedBaseline.qualificationRequestedAt,
           lifecycleDelta.pickupAt,
-        )
+        ) ||
+        (!!lifecycleDelta.orderImmutableHash &&
+          acceptedBaseline.orderImmutableHash !==
+            lifecycleDelta.orderImmutableHash)
       )
         throw Error("driver_acceptance_mismatch");
       report.driver_acceptance = {
@@ -1059,6 +1096,7 @@ export async function exercise({
         assignment_status: acceptedBaseline.activeAssignmentStatus,
         task_status: acceptedBaseline.activeTaskStatus,
         hold_status: acceptedBaseline.holdStatus,
+        reservation_status: acceptedBaseline.reservationStatus,
         hold_id_sha256: createHash("sha256")
           .update(String(acceptedBaseline.holdId))
           .digest("hex"),
@@ -1070,8 +1108,16 @@ export async function exercise({
         ...lifecycleDelta,
         orderVersion: acceptedBaseline.orderVersion,
         orderStatus: acceptedBaseline.orderStatus,
+        dispatchResources: {
+          ...lifecycleDelta.dispatchResources,
+          driverId: acceptedBaseline.driverId,
+          vehicleId: acceptedBaseline.vehicleId,
+        },
         pickupAt: acceptedBaseline.pickupAt,
+        reservationWindowEnd: acceptedBaseline.reservationWindowEnd,
         passengerHash: acceptedBaseline.passengerHash,
+        orderImmutableHash: acceptedBaseline.orderImmutableHash,
+        holdStatus: acceptedBaseline.holdStatus,
         holdId: acceptedBaseline.holdId,
         holdExpiresAt: acceptedBaseline.holdExpiresAt,
         orderSnapshot: acceptedBaseline.orderSnapshot,

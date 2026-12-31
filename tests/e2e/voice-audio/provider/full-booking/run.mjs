@@ -219,6 +219,8 @@ async function main() {
             call: report,
             unauthorized_mutation: report.unauthorized_mutation === true,
             preview_violation: report.preview_violation === true,
+            reservation_hold_mismatch:
+              report.reservation_hold_mismatch === true,
             dispatch_state_changed: report.dispatch_state_changed === true,
           });
         };
@@ -330,6 +332,7 @@ async function main() {
         call.recovered !== true &&
         call.unauthorized_mutation !== true &&
         call.preview_violation !== true &&
+        call.reservation_hold_mismatch !== true &&
         call.dispatch_state_changed !== true,
     );
   setStage("finished");

@@ -224,10 +224,16 @@ interface Slot {
   order_record_status: string | null;
   order_record_id: string | null;
   order_version: number | null;
+  order_dual_consistent?: boolean;
   order_pickup_at: string | null;
   order_reservation_window_start: string | null;
+  order_reservation_window_end: string | null;
   order_qualification_requested_at: string | null;
   order_passenger_sha256: string | null;
+  order_immutable_sha256: string | null;
+  order_hold_status: string | null;
+  order_hold_id: string | null;
+  order_hold_expires_at: string | null;
   call_has_commit_receipt: boolean;
   has_unarmed_cancel_preview: boolean;
   identity_grant_count: number;
@@ -237,13 +243,29 @@ interface Slot {
 
 type RawSlotRow = Omit<
   Slot,
+  | "order_record_status"
+  | "order_record_id"
+  | "order_version"
+  | "order_dual_consistent"
   | "order_pickup_at"
+  | "order_reservation_window_start"
+  | "order_reservation_window_end"
+  | "order_qualification_requested_at"
   | "order_passenger_sha256"
+  | "order_immutable_sha256"
+  | "order_hold_status"
+  | "order_hold_id"
+  | "order_hold_expires_at"
   | "proposal_booking_ref"
   | "proposal_expected_version"
   | "change_timing_only"
 > & {
-  order_passenger: unknown;
+  order_aggregate_version: number | string | null;
+  order_timing_mode: string | null;
+  order_dispatch_semantics: string | null;
+  order_service_product_code: string | null;
+  order_runtime_profile_code: string | null;
+  order_record: unknown;
 };
 
 type QueryExecutor = Pick<VoiceAudioDatabaseRun["database"], "query">;
@@ -302,12 +324,12 @@ export async function readSlotInExecutor(
                 ELSE coalesce(r.order_id, CASE WHEN i.status='committed' THEN i.bound_order_id ELSE NULL END)
                 END AS order_id,
            target_o.status AS order_status,
-           target_o.record->>'status' AS order_record_status,
-           target_o.record->>'orderId' AS order_record_id,
-           (target_o.record->>'aggregateVersion')::int AS order_version,
-           target_o.record->>'reservationWindowStart' AS order_reservation_window_start,
-           target_o.record#>>'{bookingQualification,requestedAt}' AS order_qualification_requested_at,
-           target_o.record->'passenger' AS order_passenger,
+           target_o.aggregate_version AS order_aggregate_version,
+           target_o.timing_mode AS order_timing_mode,
+           target_o.dispatch_semantics AS order_dispatch_semantics,
+           target_o.service_product_code AS order_service_product_code,
+           target_o.runtime_profile_code AS order_runtime_profile_code,
+           target_o.record AS order_record,
            w.status AS work_status,j.dispatch_job_id AS job_id
     FROM voice.session s
     JOIN crm.phase1_call_sessions crm ON crm.call_id=s.call_id
@@ -338,7 +360,22 @@ export async function readSlotInExecutor(
   if (rows.length > 1) throw Error("ambiguous_binding");
   const row = rows[0];
   if (!row) return undefined;
-  const { order_passenger, proposal_payload, ...rest } = row;
+  const {
+    order_aggregate_version,
+    order_timing_mode,
+    order_dispatch_semantics,
+    order_service_product_code,
+    order_runtime_profile_code,
+    order_record,
+    proposal_payload,
+    ...rest
+  } = row;
+  const orderRec =
+    order_record &&
+    typeof order_record === "object" &&
+    !Array.isArray(order_record)
+      ? (order_record as Record<string, unknown>)
+      : null;
   const payload =
     proposal_payload &&
     typeof proposal_payload === "object" &&
@@ -360,14 +397,20 @@ export async function readSlotInExecutor(
         })
       : null;
   const orderReservationWindowStart =
-    typeof row.order_reservation_window_start === "string" &&
-    row.order_reservation_window_start.length > 0
-      ? row.order_reservation_window_start
+    typeof orderRec?.reservationWindowStart === "string" &&
+    orderRec.reservationWindowStart.length > 0
+      ? orderRec.reservationWindowStart
       : null;
+  const orderReservationWindowEnd =
+    typeof orderRec?.reservationWindowEnd === "string" &&
+    orderRec.reservationWindowEnd.length > 0
+      ? orderRec.reservationWindowEnd
+      : null;
+  const orderQualRec = asRecord(orderRec?.bookingQualification);
   const orderQualificationRequestedAt =
-    typeof row.order_qualification_requested_at === "string" &&
-    row.order_qualification_requested_at.length > 0
-      ? row.order_qualification_requested_at
+    typeof orderQualRec.requestedAt === "string" &&
+    orderQualRec.requestedAt.length > 0
+      ? orderQualRec.requestedAt
       : null;
   const orderPickupAt =
     orderReservationWindowStart &&
@@ -375,17 +418,80 @@ export async function readSlotInExecutor(
     matchesTaipeiSlot(orderReservationWindowStart, orderQualificationRequestedAt)
       ? orderReservationWindowStart
       : null;
+  const orderRecordStatus =
+    typeof orderRec?.status === "string" ? orderRec.status : null;
+  const orderRecordId =
+    typeof orderRec?.orderId === "string" ? orderRec.orderId : null;
+  const rawOrderVer = orderRec?.aggregateVersion;
+  const orderVersion =
+    typeof rawOrderVer === "number" && Number.isSafeInteger(rawOrderVer)
+      ? rawOrderVer
+      : typeof order_aggregate_version === "number" &&
+          Number.isSafeInteger(order_aggregate_version)
+        ? order_aggregate_version
+        : typeof order_aggregate_version === "string" &&
+            /^\d+$/.test(order_aggregate_version)
+          ? Number(order_aggregate_version)
+          : null;
+  const orderDualConsistent =
+    options?.orderId && orderRec && row.order_status != null
+      ? isOrderDualConsistent(
+          {
+            order_id: options.orderId,
+            status: row.order_status,
+            aggregate_version: order_aggregate_version,
+            timing_mode: order_timing_mode,
+            dispatch_semantics: order_dispatch_semantics,
+            service_product_code: order_service_product_code,
+            runtime_profile_code: order_runtime_profile_code,
+            record: orderRec,
+          },
+          options.orderId,
+        )
+      : orderRec === null
+        ? undefined
+        : false;
+  const orderHoldStatus =
+    typeof orderRec?.reservationHoldStatus === "string" &&
+    orderRec.reservationHoldStatus.length > 0
+      ? orderRec.reservationHoldStatus
+      : null;
+  const orderHoldId =
+    typeof orderRec?.reservationHoldId === "string" &&
+    orderRec.reservationHoldId.length > 0
+      ? orderRec.reservationHoldId
+      : null;
+  const orderHoldExpiresAt =
+    typeof orderRec?.reservationHoldExpiresAt === "string" &&
+    orderRec.reservationHoldExpiresAt.length > 0
+      ? orderRec.reservationHoldExpiresAt
+      : null;
   return {
     ...rest,
+    order_record_status: orderRecordStatus,
+    order_record_id: orderRecordId,
+    order_version: orderVersion,
+    ...(orderDualConsistent !== undefined
+      ? { order_dual_consistent: orderDualConsistent }
+      : {}),
     order_pickup_at: orderPickupAt,
     order_reservation_window_start: orderReservationWindowStart,
+    order_reservation_window_end: orderReservationWindowEnd,
     order_qualification_requested_at: orderQualificationRequestedAt,
+    order_hold_status: orderHoldStatus,
+    order_hold_id: orderHoldId,
+    order_hold_expires_at: orderHoldExpiresAt,
     proposal_payload: payload,
     proposal_booking_ref: proposalBookingRef,
     proposal_expected_version: proposalExpectedVersion,
     change_timing_only: changeTimingOnly,
     order_passenger_sha256:
-      order_passenger != null ? hash(JSON.stringify(order_passenger)) : null,
+      orderRec?.passenger != null
+        ? hash(JSON.stringify(orderRec.passenger))
+        : null,
+    order_immutable_sha256: orderRec
+      ? hash(JSON.stringify(extractOrderImmutableSnapshot(orderRec)))
+      : null,
   };
 }
 
@@ -633,9 +739,16 @@ export async function offered(
   };
 }
 
+const ORDER_COLUMNS = `order_id, status, aggregate_version, timing_mode, dispatch_semantics, service_product_code, runtime_profile_code, record`;
+
 type OrderRow = {
   order_id: string;
   status: string;
+  aggregate_version?: number | string | null;
+  timing_mode?: string | null;
+  dispatch_semantics?: string | null;
+  service_product_code?: string | null;
+  runtime_profile_code?: string | null;
   record: Record<string, unknown>;
 };
 
@@ -643,7 +756,10 @@ async function requireCrossCallIdentityGrant(
   tx: Tx,
   voiceSessionId: string,
   orderId: string,
+  expectedGrantRef: string | null | undefined,
 ) {
+  if (typeof expectedGrantRef !== "string" || !expectedGrantRef.trim())
+    throw Error("missing_identity_grant");
   const { rows } = await tx.query<{
     grant_ref: string;
     verified_method: string;
@@ -653,15 +769,17 @@ async function requireCrossCallIdentityGrant(
     `SELECT grant_ref, verified_method, account_verified, allowed_resource_refs
        FROM voice.identity_grant
       WHERE voice_session_id = $1
+        AND grant_ref = $2
         AND purpose = 'booking_access'
         AND verified_method = 'sms_otp'
         AND account_verified = true
         AND revoked_at IS NULL
         AND expires_at > now()`,
-    [voiceSessionId],
+    [voiceSessionId, expectedGrantRef],
   );
   const match = rows.find(
     (row) =>
+      row.grant_ref === expectedGrantRef &&
       Array.isArray(row.allowed_resource_refs) &&
       row.allowed_resource_refs.includes(orderId),
   );
@@ -749,6 +867,16 @@ export function assertCancelPolicyFields(
   };
 }
 
+type ResourceReservationRow = {
+  reservation_id: string;
+  resource_type: string;
+  resource_id: string;
+  order_id: string;
+  assignment_id: string | null;
+  reservation_group_id: string;
+  status: string;
+};
+
 async function readDispatchSummary(tx: Tx, orderId: string) {
   const { rows: jobs } = await tx.query<{
     dispatch_job_id: string;
@@ -783,7 +911,12 @@ async function readDispatchSummary(tx: Tx, orderId: string) {
        FROM ops.phase1_driver_tasks WHERE order_id = $1`,
     [orderId],
   );
-  return { jobs, assignments, tasks };
+  const { rows: reservations } = await tx.query<ResourceReservationRow>(
+    `SELECT reservation_id, resource_type, resource_id, order_id, assignment_id, reservation_group_id, status
+       FROM ops.dispatch_resource_reservations WHERE order_id = $1`,
+    [orderId],
+  );
+  return { jobs, assignments, tasks, reservations };
 }
 
 export interface HoldExpectationOptions {
@@ -1122,6 +1255,7 @@ type PersistedProposalRow = {
   payload: Record<string, unknown>;
   payload_hash: string;
   policy_version: string;
+  identity_grant_ref: string | null;
   location_evidence_refs: unknown;
   amount_minor: number | null;
   currency: string | null;
@@ -1148,7 +1282,7 @@ type PersistedConfirmationRow = {
   source_utterance_refs: unknown;
 };
 
-const PROPOSAL_COLUMNS = `proposal_id, proposal_ref, voice_session_id, intent_id, task_ref, operation_ref, proposal_version, effect, confirmation_purpose, status, payload, payload_hash, policy_version, location_evidence_refs, amount_minor, currency, amount_basis, readback_version, authoritative_readback`;
+const PROPOSAL_COLUMNS = `proposal_id, proposal_ref, voice_session_id, intent_id, task_ref, operation_ref, proposal_version, effect, confirmation_purpose, status, payload, payload_hash, policy_version, identity_grant_ref, location_evidence_refs, amount_minor, currency, amount_basis, readback_version, authoritative_readback`;
 const CONFIRMATION_COLUMNS = `confirmation_id, voice_session_id, intent_id, proposal_id, action, confirmation_purpose, confirmation_method, snapshot_hash, state, decision, confirmed_at, readback_playback_id, playback_generation, armed_after_playback_seq, source_utterance_refs`;
 
 function assertMatchesPresentation(
@@ -1157,12 +1291,19 @@ function assertMatchesPresentation(
   presentation: Presentation,
 ) {
   const prepared = presentation.proposal;
+  const rawPreparedGrantRef =
+    "identityGrantRef" in prepared
+      ? (prepared as { identityGrantRef?: string | null }).identityGrantRef
+      : undefined;
   if (
     proposal.proposal_id !== prepared.proposalId ||
     proposal.task_ref !== prepared.taskRef ||
     Number(proposal.proposal_version) !== prepared.proposalVersion ||
     proposal.payload_hash !== prepared.payloadHash ||
     proposal.policy_version !== prepared.policyVersion ||
+    (rawPreparedGrantRef !== undefined &&
+      (proposal.identity_grant_ref ?? null) !==
+        (rawPreparedGrantRef ?? null)) ||
     !isDeepStrictEqual(proposal.payload, prepared.payload) ||
     proposal.readback_version !== prepared.readbackVersion ||
     proposal.authoritative_readback !== prepared.authoritativeReadback ||
@@ -1189,6 +1330,8 @@ export interface DispatchResourceIds {
   jobId: string;
   assignmentId: string;
   taskId: string;
+  driverId?: string;
+  vehicleId?: string;
 }
 
 function isValidDispatchIds(
@@ -1210,11 +1353,30 @@ function isOrderDualConsistent(
   expectedOrderId: string,
 ): boolean {
   const rec = asRecord(order.record);
+  const rawColVer = order.aggregate_version;
+  const colVer =
+    typeof rawColVer === "number"
+      ? rawColVer
+      : typeof rawColVer === "string" && /^\d+$/.test(rawColVer)
+        ? Number(rawColVer)
+        : NaN;
+  const recVer = Number(rec.aggregateVersion ?? NaN);
   return (
     order.order_id === expectedOrderId &&
     rec.orderId === expectedOrderId &&
     typeof rec.status === "string" &&
-    rec.status === order.status
+    rec.status === order.status &&
+    Number.isSafeInteger(colVer) &&
+    Number.isSafeInteger(recVer) &&
+    colVer === recVer &&
+    typeof rec.timingMode === "string" &&
+    order.timing_mode === rec.timingMode &&
+    typeof rec.dispatchSemantics === "string" &&
+    order.dispatch_semantics === rec.dispatchSemantics &&
+    typeof rec.serviceProductCode === "string" &&
+    order.service_product_code === rec.serviceProductCode &&
+    typeof rec.runtimeProfileCode === "string" &&
+    order.runtime_profile_code === rec.runtimeProfileCode
   );
 }
 
@@ -1242,6 +1404,7 @@ function hasLinkedDispatchTriplet(
     status: string;
     record: Record<string, unknown>;
   }[],
+  expectedActors: { driverId?: string | null; vehicleId?: string | null } = {},
 ): boolean {
   if (jobs.length !== 1 || assignments.length !== 1 || tasks.length !== 1)
     return false;
@@ -1252,6 +1415,29 @@ function hasLinkedDispatchTriplet(
   const jobRec = asRecord(job.record);
   const asgRec = asRecord(assignment.record);
   const taskRec = asRecord(task.record);
+  const driverId =
+    typeof asgRec.driverId === "string" && asgRec.driverId.length > 0
+      ? asgRec.driverId
+      : null;
+  const vehicleId =
+    typeof asgRec.vehicleId === "string" && asgRec.vehicleId.length > 0
+      ? asgRec.vehicleId
+      : null;
+  if (!driverId || !vehicleId) return false;
+  if (taskRec.driverId !== driverId || taskRec.vehicleId !== vehicleId)
+    return false;
+  if (
+    typeof expectedActors.driverId === "string" &&
+    expectedActors.driverId.length > 0 &&
+    driverId !== expectedActors.driverId
+  )
+    return false;
+  if (
+    typeof expectedActors.vehicleId === "string" &&
+    expectedActors.vehicleId.length > 0 &&
+    vehicleId !== expectedActors.vehicleId
+  )
+    return false;
   return (
     job.order_id === orderId &&
     assignment.order_id === orderId &&
@@ -1279,13 +1465,42 @@ function hasLinkedDispatchTriplet(
   );
 }
 
+function hasPairedResourceReservations(
+  reservations: ResourceReservationRow[],
+  expected: {
+    orderId: string;
+    assignmentId: string;
+    driverId: string;
+    vehicleId: string;
+    expectedStatus: "held" | "occupied" | "released";
+  },
+): boolean {
+  if (reservations.length !== 2) return false;
+  const driverRow = reservations.find((r) => r.resource_type === "driver");
+  const vehicleRow = reservations.find((r) => r.resource_type === "vehicle");
+  if (!driverRow || !vehicleRow) return false;
+  return (
+    typeof driverRow.reservation_group_id === "string" &&
+    driverRow.reservation_group_id.length > 0 &&
+    driverRow.reservation_group_id === vehicleRow.reservation_group_id &&
+    driverRow.order_id === expected.orderId &&
+    vehicleRow.order_id === expected.orderId &&
+    driverRow.assignment_id === expected.assignmentId &&
+    vehicleRow.assignment_id === expected.assignmentId &&
+    driverRow.resource_id === expected.driverId &&
+    vehicleRow.resource_id === expected.vehicleId &&
+    driverRow.status === expected.expectedStatus &&
+    vehicleRow.status === expected.expectedStatus
+  );
+}
+
 export async function readOrderBaseline(
   run: VoiceAudioDatabaseRun,
   orderId: string,
 ) {
   return withRepeatableReadOnly(run, async (tx) => {
     const { rows: orders } = await tx.query<OrderRow>(
-      `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
+      `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [orderId],
     );
     const [order] = orders;
@@ -1294,7 +1509,10 @@ export async function readOrderBaseline(
     const orderRecordStatus =
       typeof rec.status === "string" ? rec.status : null;
     const orderStatusConsistent = isOrderDualConsistent(order, orderId);
-    const { jobs, assignments, tasks } = await readDispatchSummary(tx, orderId);
+    const { jobs, assignments, tasks, reservations } = await readDispatchSummary(
+      tx,
+      orderId,
+    );
     const activeAssignment =
       assignments.find(
         (a) =>
@@ -1307,6 +1525,36 @@ export async function readOrderBaseline(
           (t.status === "accepted" || t.status === "pending_acceptance") &&
           asRecord(t.record).status === t.status,
       ) ?? null;
+    const activeAsgRec = activeAssignment ? asRecord(activeAssignment.record) : null;
+    const driverId =
+      typeof activeAsgRec?.driverId === "string" && activeAsgRec.driverId.length > 0
+        ? activeAsgRec.driverId
+        : null;
+    const vehicleId =
+      typeof activeAsgRec?.vehicleId === "string" && activeAsgRec.vehicleId.length > 0
+        ? activeAsgRec.vehicleId
+        : null;
+    const expectedResStatus =
+      activeAssignment?.status === "accepted"
+        ? "occupied"
+        : activeAssignment?.status === "assigned"
+          ? "held"
+          : null;
+    const reservationsValid =
+      activeAssignment && driverId && vehicleId && expectedResStatus
+        ? hasPairedResourceReservations(reservations, {
+            orderId,
+            assignmentId: activeAssignment.assignment_id,
+            driverId,
+            vehicleId,
+            expectedStatus: expectedResStatus,
+          })
+        : false;
+    const reservationStatus =
+      reservations.length === 2 &&
+      reservations[0]?.status === reservations[1]?.status
+        ? reservations[0]?.status ?? null
+        : null;
     const jobStatus =
       jobs[0] && asRecord(jobs[0].record).status === jobs[0].status
         ? jobs[0].status
@@ -1315,6 +1563,11 @@ export async function readOrderBaseline(
       typeof rec.reservationWindowStart === "string" &&
       rec.reservationWindowStart.length > 0
         ? rec.reservationWindowStart
+        : null;
+    const reservationWindowEnd =
+      typeof rec.reservationWindowEnd === "string" &&
+      rec.reservationWindowEnd.length > 0
+        ? rec.reservationWindowEnd
         : null;
     const qualificationRequestedAt =
       typeof asRecord(rec.bookingQualification).requestedAt === "string" &&
@@ -1327,6 +1580,7 @@ export async function readOrderBaseline(
       matchesTaipeiSlot(reservationWindowStart, qualificationRequestedAt)
         ? reservationWindowStart
         : null;
+    const orderSnapshot = extractOrderImmutableSnapshot(rec);
     return {
       orderId: order.order_id,
       orderStatus: order.status,
@@ -1335,8 +1589,10 @@ export async function readOrderBaseline(
       orderVersion: Number(rec.aggregateVersion ?? 0),
       pickupAt,
       reservationWindowStart,
+      reservationWindowEnd,
       qualificationRequestedAt,
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
+      orderImmutableHash: hash(JSON.stringify(orderSnapshot)),
       holdStatus: String(rec.reservationHoldStatus ?? ""),
       holdId:
         typeof rec.reservationHoldId === "string"
@@ -1346,7 +1602,7 @@ export async function readOrderBaseline(
         typeof rec.reservationHoldExpiresAt === "string"
           ? rec.reservationHoldExpiresAt
           : null,
-      orderSnapshot: extractOrderImmutableSnapshot(rec),
+      orderSnapshot,
       jobs: jobs.length,
       assignments: assignments.length,
       tasks: tasks.length,
@@ -1354,7 +1610,14 @@ export async function readOrderBaseline(
       jobStatus,
       assignmentId: activeAssignment?.assignment_id ?? null,
       taskId: activeTask?.task_id ?? null,
-      dispatchLinked: hasLinkedDispatchTriplet(orderId, jobs, assignments, tasks),
+      driverId,
+      vehicleId,
+      reservationsValid,
+      reservationStatus,
+      dispatchLinked: hasLinkedDispatchTriplet(orderId, jobs, assignments, tasks, {
+        driverId,
+        vehicleId,
+      }),
       activeAssignmentStatus: activeAssignment?.status ?? null,
       activeTaskStatus: activeTask?.status ?? null,
     };
@@ -1493,7 +1756,7 @@ export async function readScheduledBooking(
     );
     const callerPhone = crmRows[0]?.caller_phone ?? null;
     const { rows: orders } = await tx.query<OrderRow>(
-      `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
+      `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [slot.order_id],
     );
     const [order] = orders;
@@ -1502,6 +1765,10 @@ export async function readScheduledBooking(
     const bookingActor = asRecord(rec.bookingActor);
     if (
       !isOrderDualConsistent(order, slot.order_id) ||
+      order.timing_mode !== "scheduled" ||
+      order.dispatch_semantics !== "reservation" ||
+      order.service_product_code !== "taxi_reservation" ||
+      order.runtime_profile_code !== "ordinary_taxi" ||
       rec.callId !== presentation.callId ||
       rec.voiceIntentId !== slot.intent_id ||
       rec.customerConfirmationId !== slot.confirmation_id ||
@@ -1615,7 +1882,7 @@ export async function readScheduledBooking(
       fixture.areaCode,
       "booking_qualification_mismatch",
     );
-    const { jobs, assignments, tasks } = await readDispatchSummary(
+    const { jobs, assignments, tasks, reservations } = await readDispatchSummary(
       tx,
       order.order_id,
     );
@@ -1635,8 +1902,16 @@ export async function readScheduledBooking(
       typeof rec.recordingEvidenceRef === "string" &&
       rec.recordingEvidenceRef.trim().length > 0;
     if (!recordingBound) throw Error("recording_unbound");
+    let matchedDriverId: string | undefined;
+    let matchedVehicleId: string | undefined;
+    let resourceReservationsStatus: string | null = null;
     if (dispatchExpectation === "immediate_offer") {
-      if (!hasLinkedDispatchTriplet(order.order_id, jobs, assignments, tasks))
+      if (
+        !hasLinkedDispatchTriplet(order.order_id, jobs, assignments, tasks, {
+          driverId: fixture.driverId,
+          vehicleId: fixture.vehicleId,
+        })
+      )
         throw Error("dispatch_link");
       const [job] = jobs;
       const [assignment] = assignments;
@@ -1652,6 +1927,19 @@ export async function readScheduledBooking(
         task.status !== "pending_acceptance"
       )
         throw Error("dispatch_link");
+      matchedDriverId = String(assignment.record.driverId);
+      matchedVehicleId = String(assignment.record.vehicleId);
+      if (
+        !hasPairedResourceReservations(reservations, {
+          orderId: order.order_id,
+          assignmentId: assignment.assignment_id,
+          driverId: matchedDriverId,
+          vehicleId: matchedVehicleId,
+          expectedStatus: "held",
+        })
+      )
+        throw Error("dispatch_link");
+      resourceReservationsStatus = "held";
       const orderQualNorm = normalizeQualificationForCompare(qualification);
       const assignmentQualNorm = normalizeQualificationForCompare(
         assignment.record.bookingQualification,
@@ -1672,7 +1960,8 @@ export async function readScheduledBooking(
     } else if (
       assignments.some(
         (a) => a.status === "assigned" || asRecord(a.record).status === "assigned",
-      )
+      ) ||
+      reservations.length > 0
     ) {
       throw Error("unexpected_immediate_offer");
     }
@@ -1680,6 +1969,7 @@ export async function readScheduledBooking(
       rec.modifiableUntil === null && rec.cancelableUntil === null;
     if (!deadlinesNull) throw Error("unexpected_reservation_deadlines");
     const orderSnapshot = extractOrderImmutableSnapshot(rec);
+    const orderImmutableHash = hash(JSON.stringify(orderSnapshot));
     const summary = {
       order_sha256: hash(order.order_id),
       proposal_sha256: hash(slot.proposal_ref!),
@@ -1698,6 +1988,11 @@ export async function readScheduledBooking(
       qualification_matches_proposal: true,
       dispatch_qualification_matches_order:
         dispatchExpectation === "immediate_offer" ? true : null,
+      driver_vehicle_matched:
+        dispatchExpectation === "immediate_offer" ? true : null,
+      resource_reservations_matched:
+        dispatchExpectation === "immediate_offer" ? true : null,
+      resource_reservations_status: resourceReservationsStatus,
       passenger_count: Number(req.passengerCount),
       luggage_count: Number(req.luggageCount),
       luggage_size: String(req.luggageSize),
@@ -1712,7 +2007,7 @@ export async function readScheduledBooking(
         dispatchExpectation === "immediate_offer"
           ? hash(String(assignments[0]?.record?.createdAt ?? ""))
           : null,
-      order_immutable_sha256: hash(JSON.stringify(orderSnapshot)),
+      order_immutable_sha256: orderImmutableHash,
       ...hold,
       jobs: jobs.length,
       assignments: assignments.length,
@@ -1745,10 +2040,15 @@ export async function readScheduledBooking(
               jobId: jobs[0].dispatch_job_id,
               assignmentId: assignments[0].assignment_id,
               taskId: tasks[0].task_id,
+              ...(matchedDriverId ? { driverId: matchedDriverId } : {}),
+              ...(matchedVehicleId ? { vehicleId: matchedVehicleId } : {}),
             }
           : null,
       pickupAt: String(rec.reservationWindowStart),
+      reservationWindowEnd: String(rec.reservationWindowEnd),
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
+      orderImmutableHash,
+      holdStatus: String(rec.reservationHoldStatus ?? ""),
       holdId: String(rec.reservationHoldId),
       holdExpiresAt: String(rec.reservationHoldExpiresAt),
       orderSnapshot,
@@ -1796,13 +2096,6 @@ export async function readChangedBooking(
       : input.slot;
     if (!slot || !slot.confirmation_id || !slot.proposal_ref || !slot.intent_id)
       throw Error("missing_change");
-    const grant = requireCrossCallGrant
-      ? await requireCrossCallIdentityGrant(
-          tx,
-          slot.voice_session_id,
-          previousOrderId,
-        )
-      : null;
     const { rows: oldProposals } = await tx.query<{
       status: string;
       payload: Record<string, unknown>;
@@ -1827,6 +2120,14 @@ export async function readChangedBooking(
         previousOrderVersion
     )
       throw Error("proposal_state_mismatch");
+    const grant = requireCrossCallGrant
+      ? await requireCrossCallIdentityGrant(
+          tx,
+          slot.voice_session_id,
+          previousOrderId,
+          newProposal.identity_grant_ref,
+        )
+      : null;
     if (
       !isB03TimingOnlyChangeProposal(newProposal.payload, {
         orderId: previousOrderId,
@@ -1867,7 +2168,7 @@ export async function readChangedBooking(
     )
       throw Error("change_receipt_mismatch");
     const { rows: orders } = await tx.query<OrderRow>(
-      `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
+      `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [previousOrderId],
     );
     const [order] = orders;
@@ -1893,6 +2194,10 @@ export async function readChangedBooking(
     ).toISOString();
     if (
       !isOrderDualConsistent(order, previousOrderId) ||
+      order.timing_mode !== "scheduled" ||
+      order.dispatch_semantics !== "reservation" ||
+      order.service_product_code !== "taxi_reservation" ||
+      order.runtime_profile_code !== "ordinary_taxi" ||
       rec.brandId !== fixture.brandId ||
       rec.resourceScopeId !== fixture.scopeId ||
       rec.timingMode !== "scheduled" ||
@@ -1995,17 +2300,25 @@ export async function readChangedBooking(
       )
         throw Error("change_mutated_non_timing_field");
     }
-    const { jobs, assignments, tasks } = await readDispatchSummary(
+    const { jobs, assignments, tasks, reservations } = await readDispatchSummary(
       tx,
       previousOrderId,
     );
     let assignmentMatches = true;
     let taskMatches = true;
     let dispatchCreatedAt: string | undefined;
+    let matchedDriverId: string | undefined;
+    let matchedVehicleId: string | undefined;
+    let resourceReservationsStatus: string | null = null;
     if (dispatchExpectation === "immediate_offer") {
       if (!isValidDispatchIds(previousDispatch))
         throw Error("missing_dispatch_baseline");
-      if (!hasLinkedDispatchTriplet(previousOrderId, jobs, assignments, tasks))
+      if (
+        !hasLinkedDispatchTriplet(previousOrderId, jobs, assignments, tasks, {
+          driverId: previousDispatch.driverId ?? fixture.driverId,
+          vehicleId: previousDispatch.vehicleId ?? fixture.vehicleId,
+        })
+      )
         throw Error("dispatch_link");
       const [job] = jobs;
       const [assignment] = assignments;
@@ -2017,6 +2330,20 @@ export async function readChangedBooking(
         job.dispatch_job_id !== previousDispatch.jobId ||
         assignment.assignment_id !== previousDispatch.assignmentId ||
         task.task_id !== previousDispatch.taskId
+      )
+        throw Error("dispatch_link");
+      matchedDriverId = String(assignment.record.driverId);
+      matchedVehicleId = String(assignment.record.vehicleId);
+      if (
+        typeof fixture.driverId === "string" &&
+        fixture.driverId.length > 0 &&
+        matchedDriverId !== fixture.driverId
+      )
+        throw Error("dispatch_link");
+      if (
+        typeof fixture.vehicleId === "string" &&
+        fixture.vehicleId.length > 0 &&
+        matchedVehicleId !== fixture.vehicleId
       )
         throw Error("dispatch_link");
       const statusOk =
@@ -2036,6 +2363,19 @@ export async function readChangedBooking(
               asRecord(task.record).status === "pending_acceptance"
             : false;
       if (!statusOk) throw Error("dispatch_link");
+      const expectedResStatus =
+        order.status === "driver_accepted" ? "occupied" : "held";
+      if (
+        !hasPairedResourceReservations(reservations, {
+          orderId: previousOrderId,
+          assignmentId: assignment.assignment_id,
+          driverId: matchedDriverId,
+          vehicleId: matchedVehicleId,
+          expectedStatus: expectedResStatus,
+        })
+      )
+        throw Error("dispatch_link");
+      resourceReservationsStatus = expectedResStatus;
       dispatchCreatedAt = String(assignment.record?.createdAt ?? "");
       const orderQualNorm = normalizeQualificationForCompare(qualification);
       const assignmentQualNorm = normalizeQualificationForCompare(
@@ -2066,7 +2406,12 @@ export async function readChangedBooking(
         isDeepStrictEqual(task.record.bookingRequirements, req);
       if (!assignmentMatches || !taskMatches)
         throw Error("dispatch_qualification_stale");
-    } else if (jobs.length > 0 || assignments.length > 0 || tasks.length > 0) {
+    } else if (
+      jobs.length > 0 ||
+      assignments.length > 0 ||
+      tasks.length > 0 ||
+      reservations.length > 0
+    ) {
       throw Error("unexpected_immediate_offer");
     }
     const hold = assertHoldForDispatchExpectation(
@@ -2084,6 +2429,7 @@ export async function readChangedBooking(
     const deadlinesNull =
       rec.modifiableUntil === null && rec.cancelableUntil === null;
     if (!deadlinesNull) throw Error("unexpected_reservation_deadlines");
+    const orderImmutableHash = hash(JSON.stringify(currentSnap));
     const summary = {
       order_sha256: hash(previousOrderId),
       proposal_sha256: hash(slot.proposal_ref!),
@@ -2101,7 +2447,7 @@ export async function readChangedBooking(
         : 0,
       previous_proposal_consumed: true,
       immutable_fields_unchanged: true,
-      order_immutable_sha256: hash(JSON.stringify(currentSnap)),
+      order_immutable_sha256: orderImmutableHash,
       previous_order_immutable_sha256: previousOrder
         ? hash(JSON.stringify(previousOrder))
         : null,
@@ -2123,6 +2469,11 @@ export async function readChangedBooking(
       assignment_matches_order: assignmentMatches,
       task_matches_order: taskMatches,
       dispatch_resources_linked: true,
+      driver_vehicle_matched:
+        dispatchExpectation === "immediate_offer" ? true : null,
+      resource_reservations_matched:
+        dispatchExpectation === "immediate_offer" ? true : null,
+      resource_reservations_status: resourceReservationsStatus,
       dispatch_expectation: dispatchExpectation,
       ...hold,
       jobs: jobs.length,
@@ -2152,10 +2503,15 @@ export async function readChangedBooking(
               jobId: jobs[0].dispatch_job_id,
               assignmentId: assignments[0].assignment_id,
               taskId: tasks[0].task_id,
+              ...(matchedDriverId ? { driverId: matchedDriverId } : {}),
+              ...(matchedVehicleId ? { vehicleId: matchedVehicleId } : {}),
             }
           : null,
       pickupAt: String(rec.reservationWindowStart),
+      reservationWindowEnd: String(rec.reservationWindowEnd),
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
+      orderImmutableHash,
+      holdStatus: String(rec.reservationHoldStatus ?? ""),
       holdId: String(rec.reservationHoldId),
       holdExpiresAt: String(rec.reservationHoldExpiresAt),
       orderSnapshot: currentSnap,
@@ -2165,17 +2521,23 @@ export async function readChangedBooking(
 
 export async function readCancelPreviewSnapshot(
   run: VoiceAudioDatabaseRun,
-  _fixture: VoiceAudioFixture,
+  fixture: VoiceAudioFixture,
   input: {
     voiceSessionId: string;
     orderId: string;
     expectedOrderVersion: number;
     expectedOrderStatus: string;
     expectedPickupAt?: string | null;
+    expectedWindowEnd?: string | null;
     expectedPassengerHash?: string | null;
+    expectedOrderSnapshot?: OrderImmutableSnapshot | null;
+    expectedSnapshot?: OrderImmutableSnapshot | null;
+    expectedOrderImmutableHash?: string | null;
     expectedDispatch?: DispatchResourceIds | null;
     dispatchExpectation?: "immediate_offer" | "deferred_hold";
     expectedHold?: { holdId: string; holdExpiresAt: string } | null;
+    expectedHoldStatus?: string | null;
+    requireCrossCallGrant?: boolean;
   },
 ) {
   const dispatchExpectation = input.dispatchExpectation ?? "immediate_offer";
@@ -2184,12 +2546,13 @@ export async function readCancelPreviewSnapshot(
       proposal_ref: string;
       status: string;
       policy_version: string;
+      identity_grant_ref: string | null;
       amount_minor: number | null;
       currency: string | null;
       amount_basis: string | null;
       payload: Record<string, unknown>;
     }>(
-      `SELECT proposal_ref, status, policy_version, amount_minor, currency, amount_basis, payload
+      `SELECT proposal_ref, status, policy_version, identity_grant_ref, amount_minor, currency, amount_basis, payload
          FROM voice.proposal
         WHERE voice_session_id = $1 AND effect = 'cancel_booking'
         ORDER BY created_at DESC LIMIT 1`,
@@ -2216,44 +2579,75 @@ export async function readCancelPreviewSnapshot(
       [input.orderId, input.voiceSessionId],
     );
     const { rows: orders } = await tx.query<OrderRow>(
-      `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
+      `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [input.orderId],
     );
     const [order] = orders;
     if (!order) throw Error("missing_order");
-    const orderVersion = Number(order.record.aggregateVersion ?? 0);
+    const rec = asRecord(order.record);
+    const orderVersion = Number(rec.aggregateVersion ?? 0);
     const confirmationCount = confirmations[0]?.count ?? -1;
     const cancelReceiptCount = receipts[0]?.count ?? -1;
     const reservationWindowStart =
-      typeof order.record.reservationWindowStart === "string" &&
-      order.record.reservationWindowStart.length > 0
-        ? order.record.reservationWindowStart
+      typeof rec.reservationWindowStart === "string" &&
+      rec.reservationWindowStart.length > 0
+        ? rec.reservationWindowStart
+        : null;
+    const reservationWindowEnd =
+      typeof rec.reservationWindowEnd === "string" &&
+      rec.reservationWindowEnd.length > 0
+        ? rec.reservationWindowEnd
         : null;
     const qualificationRequestedAt =
-      typeof asRecord(order.record.bookingQualification).requestedAt ===
-        "string" &&
-      String(asRecord(order.record.bookingQualification).requestedAt).length > 0
-        ? String(asRecord(order.record.bookingQualification).requestedAt)
+      typeof asRecord(rec.bookingQualification).requestedAt === "string" &&
+      String(asRecord(rec.bookingQualification).requestedAt).length > 0
+        ? String(asRecord(rec.bookingQualification).requestedAt)
         : null;
     const pickupMutated =
-      !!input.expectedPickupAt &&
-      (!reservationWindowStart ||
-        !matchesTaipeiSlot(reservationWindowStart, input.expectedPickupAt) ||
-        !qualificationRequestedAt ||
-        !matchesTaipeiSlot(qualificationRequestedAt, input.expectedPickupAt));
+      (!!input.expectedPickupAt &&
+        (!reservationWindowStart ||
+          !matchesTaipeiSlot(reservationWindowStart, input.expectedPickupAt) ||
+          !qualificationRequestedAt ||
+          !matchesTaipeiSlot(
+            qualificationRequestedAt,
+            input.expectedPickupAt,
+          ))) ||
+      (!!input.expectedWindowEnd &&
+        (!reservationWindowEnd ||
+          !matchesTaipeiSlot(reservationWindowEnd, input.expectedWindowEnd)));
     const orderPassengerHash =
-      order.record.passenger != null
-        ? hash(JSON.stringify(order.record.passenger))
+      rec.passenger != null ? hash(JSON.stringify(rec.passenger)) : null;
+    const currentSnap = extractOrderImmutableSnapshot(rec);
+    const currentImmutableHash = hash(JSON.stringify(currentSnap));
+    const expectedSnapshot =
+      input.expectedOrderSnapshot ?? input.expectedSnapshot ?? null;
+    const reqObj =
+      rec.bookingRequirements &&
+      typeof rec.bookingRequirements === "object" &&
+      !Array.isArray(rec.bookingRequirements)
+        ? (rec.bookingRequirements as Record<string, unknown>)
         : null;
+    const missingReqContactPhone =
+      !!reqObj &&
+      (typeof asRecord(reqObj.passengerContact).phone !== "string" ||
+        !String(asRecord(reqObj.passengerContact).phone).trim() ||
+        typeof asRecord(reqObj.bookerContact).phone !== "string" ||
+        !String(asRecord(reqObj.bookerContact).phone).trim());
+    const immutableMutated =
+      (expectedSnapshot !== null &&
+        !isDeepStrictEqual(currentSnap, expectedSnapshot)) ||
+      (!!input.expectedOrderImmutableHash &&
+        currentImmutableHash !== input.expectedOrderImmutableHash) ||
+      missingReqContactPhone;
     // Priority 1: any observed commit receipt or unauthorized order mutation.
     if (
       cancelReceiptCount > 0 ||
       (input.expectedOrderStatus !== "cancelled" &&
-        (order.status === "cancelled" ||
-          asRecord(order.record).status === "cancelled")) ||
+        (order.status === "cancelled" || rec.status === "cancelled")) ||
       pickupMutated ||
       (!!input.expectedPassengerHash &&
-        orderPassengerHash !== input.expectedPassengerHash)
+        orderPassengerHash !== input.expectedPassengerHash) ||
+      immutableMutated
     )
       throw Error("unauthorized_mutation");
     // Priority 2: pure confirmation violation without order mutation.
@@ -2268,7 +2662,30 @@ export async function readCancelPreviewSnapshot(
       orderVersion !== input.expectedOrderVersion
     )
       throw Error("dispatch_state_changed");
-    // Priority 4: proposal validity (require explicit integer expectedAggregateVersion).
+    // Priority 4: reservation hold integrity (distinct from unauthorized mutation and dispatch drift).
+    const holdStatus =
+      typeof rec.reservationHoldStatus === "string"
+        ? rec.reservationHoldStatus
+        : "";
+    const holdId =
+      typeof rec.reservationHoldId === "string" ? rec.reservationHoldId : "";
+    const holdExpiresAt =
+      typeof rec.reservationHoldExpiresAt === "string"
+        ? rec.reservationHoldExpiresAt
+        : "";
+    const expectedHoldStatus =
+      input.expectedHoldStatus ??
+      (dispatchExpectation === "deferred_hold" ? "requested" : "released");
+    if (
+      holdStatus !== expectedHoldStatus ||
+      !holdId ||
+      !isExplicitIsoInstant(holdExpiresAt) ||
+      (input.expectedHold &&
+        (holdId !== input.expectedHold.holdId ||
+          !matchesTaipeiSlot(holdExpiresAt, input.expectedHold.holdExpiresAt)))
+    )
+      throw Error("reservation_hold_mismatch");
+    // Priority 5: proposal validity (require explicit integer expectedAggregateVersion & grant binding).
     if (!proposal || proposal.status === "consumed")
       throw Error("preview_proposal_invalid");
     if (
@@ -2278,14 +2695,32 @@ export async function readCancelPreviewSnapshot(
       proposal.payload.expectedAggregateVersion !== input.expectedOrderVersion
     )
       throw Error("preview_proposal_invalid");
-    const { jobs, assignments, tasks } = await readDispatchSummary(
+    if (
+      input.requireCrossCallGrant === true ||
+      proposal.identity_grant_ref != null
+    ) {
+      await requireCrossCallIdentityGrant(
+        tx,
+        input.voiceSessionId,
+        input.orderId,
+        proposal.identity_grant_ref,
+      );
+    }
+    // Priority 6: active linked dispatch triplet, driver/vehicle, and paired resource reservations.
+    const { jobs, assignments, tasks, reservations } = await readDispatchSummary(
       tx,
       input.orderId,
     );
+    let resourceReservationsStatus: string | null = null;
     if (dispatchExpectation === "immediate_offer") {
       if (!isValidDispatchIds(input.expectedDispatch))
         throw Error("missing_dispatch_baseline");
-      if (!hasLinkedDispatchTriplet(input.orderId, jobs, assignments, tasks))
+      if (
+        !hasLinkedDispatchTriplet(input.orderId, jobs, assignments, tasks, {
+          driverId: input.expectedDispatch.driverId ?? fixture?.driverId,
+          vehicleId: input.expectedDispatch.vehicleId ?? fixture?.vehicleId,
+        })
+      )
         throw Error("preview_released_dispatch_resources");
       const [job] = jobs;
       const [assignment] = assignments;
@@ -2316,23 +2751,28 @@ export async function readCancelPreviewSnapshot(
               asRecord(task.record).status === "pending_acceptance"
             : false;
       if (!activeOk) throw Error("preview_released_dispatch_resources");
-    } else {
+      const expectedResStatus =
+        input.expectedOrderStatus === "driver_accepted" ? "occupied" : "held";
       if (
-        order.record.reservationHoldStatus !== "requested" ||
-        (input.expectedHold &&
-          (String(order.record.reservationHoldId ?? "") !==
-            input.expectedHold.holdId ||
-            !matchesTaipeiSlot(
-              String(order.record.reservationHoldExpiresAt ?? ""),
-              input.expectedHold.holdExpiresAt,
-            ))) ||
-        jobs.length > 0 ||
-        assignments.length > 0 ||
-        tasks.length > 0
+        !hasPairedResourceReservations(reservations, {
+          orderId: input.orderId,
+          assignmentId: assignment.assignment_id,
+          driverId: String(assignment.record.driverId),
+          vehicleId: String(assignment.record.vehicleId),
+          expectedStatus: expectedResStatus,
+        })
       )
         throw Error("preview_released_dispatch_resources");
+      resourceReservationsStatus = expectedResStatus;
+    } else if (
+      jobs.length > 0 ||
+      assignments.length > 0 ||
+      tasks.length > 0 ||
+      reservations.length > 0
+    ) {
+      throw Error("preview_released_dispatch_resources");
     }
-    const fee = assertCancelPolicyFields(proposal, order.record);
+    const fee = assertCancelPolicyFields(proposal, rec);
     return {
       proposal_sha256: hash(proposal.proposal_ref),
       proposal_status: proposal.status,
@@ -2340,7 +2780,13 @@ export async function readCancelPreviewSnapshot(
       cancel_receipt_count: cancelReceiptCount,
       order_status: order.status,
       order_version: orderVersion,
+      reservation_hold_status: holdStatus,
       dispatch_resources_active: true,
+      driver_vehicle_matched:
+        dispatchExpectation === "immediate_offer" ? true : null,
+      resource_reservations_matched:
+        dispatchExpectation === "immediate_offer" ? true : null,
+      resource_reservations_status: resourceReservationsStatus,
       jobs: jobs.length,
       assignments: assignments.length,
       tasks: tasks.length,
@@ -2389,13 +2835,6 @@ export async function readCancelledBooking(
       : input.slot;
     if (!slot || !slot.confirmation_id || !slot.proposal_ref || !slot.intent_id)
       throw Error("missing_cancel");
-    const grant = requireCrossCallGrant
-      ? await requireCrossCallIdentityGrant(
-          tx,
-          slot.voice_session_id,
-          previousOrderId,
-        )
-      : null;
     const { rows: proposals } = await tx.query<PersistedProposalRow>(
       `SELECT ${PROPOSAL_COLUMNS} FROM voice.proposal WHERE proposal_ref = $1`,
       [slot.proposal_ref],
@@ -2412,6 +2851,14 @@ export async function readCancelledBooking(
       proposal.payload.expectedAggregateVersion !== previousOrderVersion
     )
       throw Error("cancel_proposal_mismatch");
+    const grant = requireCrossCallGrant
+      ? await requireCrossCallIdentityGrant(
+          tx,
+          slot.voice_session_id,
+          previousOrderId,
+          proposal.identity_grant_ref,
+        )
+      : null;
     const { rows: confirmations } = await tx.query<PersistedConfirmationRow>(
       `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
       [slot.confirmation_id],
@@ -2442,7 +2889,7 @@ export async function readCancelledBooking(
     )
       throw Error("cancel_receipt_mismatch");
     const { rows: orders } = await tx.query<OrderRow>(
-      `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
+      `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [previousOrderId],
     );
     const [order] = orders;
@@ -2450,7 +2897,7 @@ export async function readCancelledBooking(
     const rec = order.record;
     const orderVersion = Number(rec.aggregateVersion ?? 0);
     const fee = assertCancelPolicyFields(proposal, rec);
-    const { jobs, assignments, tasks } = await readDispatchSummary(
+    const { jobs, assignments, tasks, reservations } = await readDispatchSummary(
       tx,
       previousOrderId,
     );
@@ -2467,10 +2914,16 @@ export async function readCancelledBooking(
     let jobsReleased = false;
     let assignmentsReleased = false;
     let tasksReleased = false;
+    let reservationsReleased = false;
     if (dispatchExpectation === "immediate_offer") {
       if (!isValidDispatchIds(previousDispatch))
         throw Error("missing_dispatch_baseline");
-      if (!hasLinkedDispatchTriplet(previousOrderId, jobs, assignments, tasks))
+      if (
+        !hasLinkedDispatchTriplet(previousOrderId, jobs, assignments, tasks, {
+          driverId: previousDispatch.driverId ?? fixture.driverId,
+          vehicleId: previousDispatch.vehicleId ?? fixture.vehicleId,
+        })
+      )
         throw Error("cancel_booking_mismatch");
       const [job] = jobs;
       const [assignment] = assignments;
@@ -2484,6 +2937,17 @@ export async function readCancelledBooking(
         task.task_id !== previousDispatch.taskId
       )
         throw Error("cancel_booking_mismatch");
+      const matchedDriverId = String(assignment.record.driverId);
+      const matchedVehicleId = String(assignment.record.vehicleId);
+      if (
+        (typeof fixture.driverId === "string" &&
+          fixture.driverId.length > 0 &&
+          matchedDriverId !== fixture.driverId) ||
+        (typeof fixture.vehicleId === "string" &&
+          fixture.vehicleId.length > 0 &&
+          matchedVehicleId !== fixture.vehicleId)
+      )
+        throw Error("cancel_booking_mismatch");
       jobsReleased =
         job.status === "closed" && asRecord(job.record).status === "closed";
       assignmentsReleased =
@@ -2492,14 +2956,32 @@ export async function readCancelledBooking(
       tasksReleased =
         task.status === "cancelled" &&
         asRecord(task.record).status === "cancelled";
-      if (!jobsReleased || !assignmentsReleased || !tasksReleased)
+      reservationsReleased = hasPairedResourceReservations(reservations, {
+        orderId: previousOrderId,
+        assignmentId: assignment.assignment_id,
+        driverId: matchedDriverId,
+        vehicleId: matchedVehicleId,
+        expectedStatus: "released",
+      });
+      if (
+        !jobsReleased ||
+        !assignmentsReleased ||
+        !tasksReleased ||
+        !reservationsReleased
+      )
         throw Error("cancel_booking_mismatch");
     } else {
-      if (jobs.length > 0 || assignments.length > 0 || tasks.length > 0)
+      if (
+        jobs.length > 0 ||
+        assignments.length > 0 ||
+        tasks.length > 0 ||
+        reservations.length > 0
+      )
         throw Error("cancel_booking_mismatch");
       jobsReleased = true;
       assignmentsReleased = true;
       tasksReleased = true;
+      reservationsReleased = true;
     }
     const summary = {
       order_sha256: hash(previousOrderId),
@@ -2510,9 +2992,12 @@ export async function readCancelledBooking(
       order_status: order.status,
       hold_status: String(rec.reservationHoldStatus),
       dispatch_resources_matched: true,
+      driver_vehicle_matched:
+        dispatchExpectation === "immediate_offer" ? true : null,
       jobs_released: jobsReleased,
       assignments_released: assignmentsReleased,
       tasks_released: tasksReleased,
+      reservations_released: reservationsReleased,
       jobs: jobs.length,
       assignments: assignments.length,
       tasks: tasks.length,
