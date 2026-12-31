@@ -1297,10 +1297,6 @@ export class StasisCallController extends EventEmitter {
       return;
     }
     const dnis = event.args[0];
-    const isReplay = () =>
-      this.isEndedCarrierChannelReplay(event) ||
-      this.isUntrustedReentryAfterDestroyedCarrier(event) ||
-      this.isPendingCarrierRejectionReplay(event);
     /** PBX's last answer whether it still has him. */
     let answer: ReadbackAnswer | undefined;
     // While PBX is asked, the one who has his place can leave it, and another one
@@ -1322,7 +1318,7 @@ export class StasisCallController extends EventEmitter {
             ? this.isStillInDoubt(caller, answer)
             : this.hasNextKnown(caller, true) ||
               this.hasEndInDoubt(caller) ||
-              (this.isLate(caller) && !isReplay()));
+              this.isLate(caller));
         if (!hasEndToJudge && !isInDoubt) break;
         answer = await this.whileHeld(caller, () => this.lookUp(caller));
       } else if (!this.canClaimIdOfLiveCaller(holder, event)) {
@@ -1352,7 +1348,12 @@ export class StasisCallController extends EventEmitter {
       destroyedCarrierToEvict = existing;
     }
 
-    if (!destroyedCarrierToEvict && isReplay()) {
+    if (
+      !destroyedCarrierToEvict &&
+      (this.isEndedCarrierChannelReplay(event) ||
+        this.isUntrustedReentryAfterDestroyedCarrier(event) ||
+        this.isPendingCarrierRejectionReplay(event))
+    ) {
       this.emit("call.replay_ignored", { channelId });
       return;
     }
@@ -5833,8 +5834,8 @@ export class StasisCallController extends EventEmitter {
    * channel then, to be hung up, but nothing is begun for it. The creation time
    * tells whose end it was. If either is unknown, the order in which PBX sent the
    * two events does: whoever has this id and name at the later one is this
-   * channel or came after it. But PBX's answer who has the id goes first if it
-   * can still tell the creation time, or refute an end without one. */
+   * channel or came after it. But PBX's answer who has the id goes first if both
+   * were sent in one millisecond, or if it can refute an end without that time. */
   private hasLeft(held: HeldChannel): boolean {
     const own = asAnswered(held).channel.creationtime;
     return (held.toldEnds ?? []).some((end) => {
