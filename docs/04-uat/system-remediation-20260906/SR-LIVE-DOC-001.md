@@ -1,5 +1,126 @@
 # SR-LIVE-DOC-001 銀行對帳單下載與獨立驗簽
 
+## SR-LIVE-DOC-001-DEV-10 首次正式五案實跑收據與驗收工具三項修正（2026-12-31）
+
+**本卡唯一一次共享 dev 正式模式送出為 run `52902652342`（無重跑、無部署、無額外寄信），首次實跑五個正式案例結果為 2 過、3 敗、0 略過。** 三項失敗皆源自驗收工具自身缺陷，而非已確認的產品缺陷；本 PR 已在同一分支一併修正該三項缺陷，並在本機以正式條件重現修正前失敗、驗證修正後五案全過（`local_dev_vm`，不計入正式驗收）。**原卡 `SR-LIVE-DOC-001` 的四項 `required_acceptance` 皆仍缺完整共享 dev 證據，本卡不登錄任何原卡驗收鍵，也不以舊執行或本機結果補缺項。**
+
+- Owner：`Gemini2`
+- Reviewer：`Claude`
+- 分支：`gemini2/sr-live-doc-001-dev-10`（併入最新 `origin/dev` 完整基準 SHA：`7fd27e2a888e781340f209a93becb75718246f7d`）
+
+### 首次正式執行（run `52902652342`）版本與成品
+
+| 項目 | 紀錄值 |
+| --- | --- |
+| Workflow / Ref | `live-document-acceptance.yml` / `dev` |
+| Run / Job | `52902652342`（第 1 次執行，無重跑） / `163780889128` |
+| 時間（UTC） | 送出 `2026-12-31T04:37:45Z`；建立 `04:37:47Z`；開始 `04:37:55Z`；結束 `04:55:29Z` |
+| 結論 | `failure` |
+| 工具版本（`workflow_sha` / `tool_sha`） | `63ab657a659641af2bf43e5c4813f3dce28637df` |
+| 部署版本（`candidate_sha`） | `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` |
+| 成品 | ID `18304749518`（`live-document-acceptance-32d444a60dc1db331bd2e1295c9a88a9146f6d7a`，29,732 bytes） |
+| 成品 zip SHA-256 | `c163042236bc60f22c3f75f25c0b292b3b8a5903ada7fcbec18612d85a81c875` |
+| `verify_artifact.py` SHA-256 | `a9d0cd24b937eeeac2b548f48bc7f32501368952852b439d1545f4c10d833dde` |
+| 銀行登入來源 / 銀行代碼 / 對帳單 | `shared_dev_demo_login` / `acme` / `/artifacts/statements/settlement-statement-tenant-demo-001-2026-03.pdf` |
+| 檔案往返步驟 | `skipped`（未寫入測試資料） |
+
+### 執行前後四服務快照與無衝突窗口
+
+| 快照 | `ci-integ` run / job | 觀測時間（UTC） | 成品 ID | zip SHA-256 | `snapshot.json` SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| 執行前 | `52902278932` / `163779664185` | `2026-12-31T04:36:20.255654+00:00` | `18304430862` | `92a3266f887fce79ec6fa75cc3f31d411714e401d1a9930777664889cbec7d27` | `e5205492960c7e2746189821dc10c93708e98d4be599c4be5415355f1264f65b` |
+| 執行後 | `52905165886` / `163789151697` | `2026-12-31T05:00:49.325114+00:00` | `18303939402` | `be72fd760655c1c374c124a2c533fdb5f9adbbcdb5bdcdb5ae1f31bc7dea51c3` | `2aa5549c150cd7d8fdd166a04cbe0c846be7f385b05a88ddf39075dd886704fa` |
+
+執行前後四個服務版本與版次完全一致，期間未發生部署或其他衝突共享驗收：
+
+| 服務 | 執行前版次 | 執行後版次 | 部署版本 SHA |
+| --- | --- | --- | --- |
+| `drts-dev-api` | `drts-dev-api-00427-pgz` | `drts-dev-api-00427-pgz` | `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` |
+| `drts-dev-tenant-console-web` | `drts-dev-tenant-console-web-00268-2k9` | `drts-dev-tenant-console-web-00268-2k9` | `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` |
+| `drts-dev-platform-admin-web` | `drts-dev-platform-admin-web-00268-zzf` | `drts-dev-platform-admin-web-00268-zzf` | `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` |
+| `drts-dev-bank-console-web` | `drts-dev-bank-console-web-00268-hzc` | `drts-dev-bank-console-web-00268-hzc` | `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` |
+
+窗口核對：最近一次 `deploy-dev` 為 run `52742985867`（`2026-12-30T12:59:24Z` 結束）；最近一次 `nightly-publish` 為 run `52730516097`（`2026-12-30T10:27:13Z` 結束）；執行期間衝突執行清單為空（`[]`）。
+
+### 既有發票與樣本紀錄
+
+| 項目 | 紀錄 |
+| --- | --- |
+| 租戶 | `10000000-0000-0000-0000-000000000201` |
+| 發票編號（重用既有，未觸發開立） | `invoice-7b771541-bdca-4a77-8808-a227b716d09f` |
+| 是否來自 run `52149259229` | **是**，吻合 `52149259229` 的 `travel_group` 案例 |
+| 發票期間 | `2026-12-27T18:19:22.086Z` 至 `2026-12-27T18:21:54.205Z` |
+| 發票金額與內容摘要 | `TWD 0.00`（`amountMinor: 0`），6 列明細；非草稿（由 `live-document-samples.mjs` 的 `isUsableInvoice()` 驗證，取樣日誌未另記精確狀態字串） |
+| 標章樣本 | `placard_0f2dca3b-bde5-44e9-9fea-b59997743029` |
+| 報表樣本 | `JOB-b4793d57-74f5-4ee5-8b8d-896a03e5ffb1`（`six_month_operations_summary`，PDF） |
+| 簽章連結到期時間（UTC） | `2026-12-31T04:54:27.304Z`（已自然逾期後才進入五案） |
+
+### 清理收據與既有已知限制
+
+| 項目 | 結果與收據 |
+| --- | --- |
+| 租戶驗收登入 | `tenant-session.json`：`issued=true`、`verified=true`、`revoked=true`、`errors=[]` |
+| 第二租戶臨時成員與登入（執行內清理） | `receipt.json`（租戶 `tenant-sr-live-doc-second-tenant`，角色 `tenant_viewer`）：`session=revoked`、`member=suspended`、`adminSessions=closed`、`confirmed=true` |
+| 第二租戶清理作業（額外確認） | `cleanup.json`：`session=not_checked`、`member=suspended`、`adminSessions=closed`、`confirmed=true` |
+| 銀行示範登入兩份（`bank_finance`、`bank_ops_viewer`） | **無法撤銷**：共享 dev 示範登入產品無撤銷機制，且不會核對身分，不能證明正式登入會核發正確角色 |
+| 報表案例範圍限制 | 所選為不屬於任一租戶的平台層級報表，僅能證明租戶讀不到平台報表，不能證明甲租戶讀不到乙租戶自己的報表 |
+| 機密掃描 | 解壓成品目錄掃描零洩漏（`unpacked_artifacts_hits: 0`）；`job.log` 僅出現既有的服務帳戶網域文字（無 JWT、無簽章 hex、無原始 cookie） |
+
+### 五個正式案例逐案結果（run `52902652342`）
+
+全套測試 424 項中 **421 passed / 3 failed / 0 skipped**；五個正式案例結果為 **2 passed / 3 failed / 0 skipped**：
+
+| # | 正式案例名稱（不可更名） | 狀態 | 耗時 | 實際結果與未執行到之子步驟 |
+| --- | --- | --- | --- | --- |
+| 1 | `checks for missing evidence sessions and requires non-zero exit if any are missing without injecting identity` | `passed` | 0.13 ms | 通過 |
+| 2 | `downloads a real bank statement and requires SIGNED status and candidate SHA match` | `failed` | 5003.90 ms | **逾時**（`Test timed out in 5000ms`），**驗簽結果未知**；不得推論為通過或以舊 run 折抵 |
+| 3 | `rejects bank_ops_viewer from accessing bank statements with business denial and rejects forged sessions` | `passed` | 311.16 ms | 通過（採 `shared_dev_demo_login`，限制見上） |
+| 4 | `tenant invoice download/reissue via authorized metadata` | `failed` | 72.33 ms | 失敗：`AssertionError: expected 401 to be 410`。受控下載連結 `/api/downloads/...` 將 Google ID token 放入 `authorization: Bearer`，被 `BootstrapAuthGuard.populateOpenRouteIdentity` 誤驗回 `401 JWT_INVALID`。重發下載、`TWD 0.00` PDF 金額與租戶文字核對、跨租戶 `404 NOT_FOUND` **均未執行到** |
+| 5 | `placard and report download via authorized metadata` | `failed` | 2130.09 ms | 失敗：`report-validator.ts:58` 的 `six_month_operations_summary — JOB-b4793d57-74f5-4ee5-8b8d-896a03e5ffb1` PDF 文字不符。`deepToCamelCase` 將 `complaints_by_category` 內原始鍵（`fare_dispute`、`driver_service`、`lost_and_found`）改寫為 camelCase，導致重繪 PDF 文字與原檔不一致。標章過期 `410`、重發下載與六項拒絕檢查 **均未執行到** |
+
+### 驗收工具三項修正與同目錄直連 API 清查
+
+不改產品程式、不改 `.github/workflows/live-document-acceptance.yml`、不改五個正式案例名稱、不改 `deepToCamelCase` 共用規則：
+
+1. **明確案例時限（90 秒）**：在 `live-document-runner.ts` 匯出 `LIVE_CASE_TIMEOUT_MS = 90_000`（4 × 90 s = 360 s ≤ 工作流程 `SECOND_TENANT_TIME_LIMIT_SECONDS=480`），並傳入 `live-document-acceptance.test.ts` 四個會連線的正式案例；移除 `local-stack-acceptance.mjs` 的 `--testTimeout=30000`（外層 watchdog 同步調為 `480000` ms），讓兩個入口使用同一組時限。
+2. **受控下載 Google 身分標頭**：在 `live-document-runner.ts` 新增共用 `buildControlledDownloadHeaders(apiIdToken)`，只將 Google ID token 放入 `x-serverless-authorization`，絕不放 `authorization`。套用於案例 4（發票 `apiHeaders`）、案例 5（標章 `apiHeaders`），並作為 `verifyPlacardAndReportRejections` 內竄改 `subjectId`／`sig` 兩項檢查的預設標頭。後台網站（租戶／平台／銀行主控台）標頭維持不變。
+3. **報表解碼保留 `complaintsByCategory` 原始鍵**：在 `live-document-runner.ts` 新增內部函式 `decodeReportWireValue`，僅在 `decodeReportJobDetailWire` 內遇到 `complaintsByCategory` 純物件時淺拷貝保留原始鍵與鍵序，其餘欄位照舊轉 camelCase；`deepToCamelCase` 與 `snakeToCamelCase` 維持不變。
+
+**同目錄直連 API 標頭清查結果**（`tests/e2e/system-remediation/sr-live-doc-001/`）：
+
+- `live-document-acceptance.test.ts`：案例 4 與案例 5 的 `/api/downloads/` 直連已改用 `buildControlledDownloadHeaders(apiIdToken)`；四處銀行後台、兩處租戶後台與一處平台後台標頭屬 Web BFF 呼叫，維持原狀。
+- `live-document-runner.ts`：`/api/auth/token` 使用 `x-drts-google-id-token`；`/api/auth/session` 與 `/api/auth/logout` 使用租戶 bearer token；`/api/platform-admin/placards` 使用 `buildDirectApiSessionHeaders`；兩處竄改標章下載檢查改預設使用 `buildControlledDownloadHeaders(apiIdToken)`。
+- `live-document-samples.mjs`：直連 API 發票清單與開立使用 `buildDirectApiSessionHeaders`（`x-serverless-authorization` + `authorization: Bearer <tenantSession>`）；Web BFF 清單維持 `consoleHeaders`。
+- `shared-dev-artifact-roundtrip.mjs`：已有註解與 `buildApiHeaders` 規定 `@OpenRoute()` 下載只送 `X-Serverless-Authorization`，無誤放。
+- `shared-dev-bank-check.mjs`：僅呼叫銀行後台 Web origin，無直連 API `/api/downloads/`。
+
+### 本機正式條件重現與修正後驗證（`§0.7` 交付驗證對照）
+
+本機驗證環境為 `local_dev_vm`（基準 SHA `7fd27e2a888e781340f209a93becb75718246f7d`，`official_acceptance_satisfied: false`）。`local-stack-acceptance.mjs` 已同步補上合成 `SR_LIVE_DOC_ID_TOKEN_API`、`2026-02` 零元發票（`TWD 0.00`）、含底線投訴類別（`fare_dispute`、`driver_service`）的 `six_month_operations_summary` PDF，並移除 `--testTimeout=30000`；原有 CSV 負例保留於單元測試。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 案例 2 時限逾時 | `live-document-runner.ts`（`LIVE_CASE_TIMEOUT_MS`）、`live-document-acceptance.test.ts`、`local-stack-acceptance.mjs` | 本機 `dev10-pre-fix-repro` 於 `5064.87 ms` 逾時（`5000ms`）→ `dev10-post-fix-verify` 通過（`2885.50 ms`，時限 `90_000 ms`） | `node tests/e2e/system-remediation/sr-live-doc-001/local-stack-acceptance.mjs`（SHA `7fd27e2a888e781340f209a93becb75718246f7d`）：前 exit `1`（2 過 3 敗 0 略過）→ 後 exit `0`（5 過 0 敗 0 略過）；主工作區 `.local/sr-live-doc-001-dev-10/local-repro/` | 共享 dev `52902652342` 驗簽結果仍未知，待第二次正式執行 |
+| 案例 4／5 直連 API `401` | `live-document-runner.ts`（`buildControlledDownloadHeaders`、`verifyPlacardAndReportRejections`）、`live-document-acceptance.test.ts` | 本機 `dev10-pre-fix-repro` 案例 4 回 `401`（預期 `410`）且 `BootstrapAuthGuard` 單測拋 `JWT_INVALID` → `dev10-post-fix-verify` 案例 4 通過（`410`、重發下載、`TWD 0.00` PDF 金額與租戶文字、跨租戶 `404`） | 同上；單測 `live-document-runner.test.ts`（exit `0`） | 共享 dev 實際重發下載與跨租戶 `404` 待第二次正式執行 |
+| 案例 5 報表類別鍵名改寫 | `live-document-runner.ts`（`decodeReportWireValue`、`decodeReportJobDetailWire`；未動 `deepToCamelCase`） | 本機 `dev10-pre-fix-repro` 與單測皆重現 `fare_dispute`/`driver_service` 被轉成 `fareDispute`/`driverService` 導致 PDF 文字不符 → `dev10-post-fix-verify` 案例 5 通過（含 `six_month_operations_summary` PDF、標章到期 `410`、重發下載與六項拒絕檢查） | 同上；單測 `local-stack-acceptance.test.ts` 保留全部 CSV 負例並新增 PDF 正反例（exit `0`） | 共享 dev 實際標章到期、拒絕檢查與 PDF 比對待第二次正式執行 |
+| 本機整套秘密掃描與環境清理 | `local-stack-acceptance.mjs`（`secrets` 含合成 `SR_LIVE_DOC_ID_TOKEN_API`） | `local-repro/` 四份輸出經正規式掃描零命中；執行後無殘留容器與本機服務；`git` 追蹤檔 `next-env.d.ts` 已自動還原 | `SHA256SUMS` 記錄於主工作區 `.local/sr-live-doc-001-dev-10/local-repro/SHA256SUMS`：`pre-fix-evidence.json`（`4d2dfc25192a4933840d03dafa4c6e150fa0cda11d05d39c4470466ee184651e`）、`post-fix-evidence.json`（`2348ee8a2ec142287ffbb0fb839a7f81c229c1df58dbed241482255cf99218ad`） | 本機 `platform-admin-web` 關閉 IAP，不能證明正式 IAP 登入 |
+| `52902652342` 原始收據與前後快照 | 主工作區 `.local/sr-live-doc-001-dev-10/` | 完整保存 `run-meta.json`、`failure-diagnosis.json`、`repro/`、`metadata/pre-52902278932/`、`metadata/post-52905165886/`、`unpacked/` 與 `SHA256SUMS` | 見上方 run `52902652342` 各表 | 只記摘要與雜湊，原始檔不進版本庫 |
+
+### 對照原卡 `SR-LIVE-DOC-001` 四個 `required_acceptance`
+
+**四項皆仍缺完整正式證據，本卡不登錄任何原卡驗收鍵。**
+
+| 原卡驗收鍵 | 已取得（run `52902652342`） | 仍缺（需第二次正式執行） |
+| --- | --- | --- |
+| `authorized_storage_and_signer` | 執行前後四服務版本與版次固定為 `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` | 銀行對帳單逾時未取得 `SIGNED` 證據；發票與標章未下載成功；報表未通過文字比對；檔案往返步驟略過 |
+| `role_scoped_artifact_download` | 案例 3 通過（銀行檢視者、竄改角色、偽造與空白登入皆拒，但使用示範登入） | 跨租戶發票 `404` 未執行到；報表兩個租戶 `403`／未登入 `401`／平台標章清單 `403`／竄改標章連結 `403` 均未執行到 |
+| `independent_signature_verification` | 無（案例 2 在 `5003.90 ms` 逾時，**驗簽結果未知**） | 正式案例執行 `verify_artifact.py` 與指定公鑰驗簽並回傳 `SIGNED` 通過；不以舊 run `51870902718` 或本機結果折抵 |
+| `live_candidate_sha` | 快照 `52902278932` 與 `52905165886` 確認四服務前後同為 `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` | 案例 2 逾時、案例 4／5 未跑完，缺五案全部回應的 `x-drts-candidate-sha` 完整核對 |
+
+### 接回位置
+
+本 PR 經 `Claude` 獨立審查與同版必要 CI 通過並合併 `dev` 後，交回 Supervisor，由原卡 `SR-LIVE-DOC-001` 以合併後的新工具版本進行第二次共享 dev 正式執行；收據由 `DOC-LIVE-RUNNER-UPGRADE-20261005` 共用。
+
 ## SR-LIVE-DOC-001-DEV-9 正式文件驗收失敗原因核實（2026-12-26）
 
 **run `51895070684` 失敗，原因是驗收租戶在 12 個已結束的月份都沒有可開票行程，不是取樣程式的缺陷。** 五個正式案例都沒有執行，四個驗收鍵仍缺正式證據。這次執行沒有建立發票，臨時登入也已撤銷。本卡沒有改程式，也沒有補跑：在 2027-01-01 00:00 UTC 之前，同一版本補跑只會得到相同結果。Owner `Claude`，Reviewer `Pi`。

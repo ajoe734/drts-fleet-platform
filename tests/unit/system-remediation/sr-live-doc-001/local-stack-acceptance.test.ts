@@ -10,6 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { recordsToCsv } from "../../../../apps/api/src/common/csv";
+import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
+import { recordsToPdf } from "../../../../apps/api/src/modules/reporting-filing/report-renderers";
 import {
   assertLoopbackDatabaseUrl,
   assertLoopbackOrigin,
@@ -57,6 +59,7 @@ const VALID_LIVE_ENV = {
   SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: "bank_ops_viewer:acme.sig2",
   SR_LIVE_DOC_TENANT_SESSION_TOKEN: "header.payload.sig3",
   SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: "header.payload.sig4",
+  SR_LIVE_DOC_ID_TOKEN_API: "header.payload.local-synthetic-api-id-token",
 };
 
 function makeVitestReport(statusesByTitle: Record<string, string>) {
@@ -130,6 +133,12 @@ describe("SR-LIVE-DOC-001-DEV-3: local-stack-acceptance helpers", () => {
           SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: "",
         }),
       ).toThrow(/SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH is required/);
+      expect(() =>
+        validateLocalAcceptanceInputs({
+          ...VALID_LIVE_ENV,
+          SR_LIVE_DOC_ID_TOKEN_API: "",
+        }),
+      ).toThrow(/SR_LIVE_DOC_ID_TOKEN_API is required/);
     });
 
     it("rejects shared-dev and non-loopback origins", () => {
@@ -806,5 +815,157 @@ describe("SR-LIVE-DOC-001-DEV-3: local-stack-acceptance helpers", () => {
         logOut: "/tmp/run.log",
       });
     });
+
+    it("does not override vitest per-case timeout with --testTimeout in local-stack-acceptance.mjs", () => {
+      const scriptSource = readFileSync(
+        join(
+          process.cwd(),
+          "tests/e2e/system-remediation/sr-live-doc-001/local-stack-acceptance.mjs",
+        ),
+        "utf8",
+      );
+      expect(scriptSource).not.toContain("--testTimeout=");
+      expect(scriptSource).not.toContain('"--testTimeout"');
+    });
+  });
+
+  describe("SR-LIVE-DOC-001-DEV-10: six_month_operations_summary PDF preserves complaintsByCategory raw keys", () => {
+    const serverRow = {
+      from: "2026-07-01",
+      to: "2026-12-31",
+      businessArea: "taipei",
+      serviceProductCode: "enterprise_dispatch",
+      demandRequestCount: 12,
+      actualDispatchCount: 10,
+      completedTripCount: 9,
+      cancelledOrderCount: 1,
+      averageDispatchableVehicleCount: null,
+      validSnapshotCount: 0,
+      expectedSnapshotCount: 180,
+      snapshotCoverageRate: 0,
+      complaintCount: 239,
+      complaintsByCategory: {
+        fare_dispute: 6,
+        driver_service: 203,
+        lost_and_found: 30,
+      },
+    };
+
+    it("keeps deepToCamelCase unchanged while decodeReportJobDetailWire preserves raw complaintsByCategory keys and key order", () => {
+      // Shared helper contract must remain untouched.
+      expect(
+        deepToCamelCase({
+          complaints_by_category: {
+            fare_dispute: 6,
+            driver_service: 203,
+            lost_and_found: 30,
+          },
+        }),
+      ).toEqual({
+        complaintsByCategory: {
+          fareDispute: 6,
+          driverService: 203,
+          lostAndFound: 30,
+        },
+      });
+
+      const wireDetail = deepToSnakeCase({
+        jobId: "JOB-SUM-1",
+        jobType: "six_month_operations_summary",
+        format: "pdf",
+        status: "completed",
+        rows: [serverRow],
+      });
+      const decoded = decodeReportJobDetailWire(wireDetail);
+      const decodedRows = decoded.rows as Array<Record<string, unknown>>;
+      expect(decodedRows).toHaveLength(1);
+      expect(Object.keys(decodedRows[0]!)).toEqual(Object.keys(serverRow));
+      expect(decodedRows[0]!.serviceProductCode).toBe("enterprise_dispatch");
+      expect(decodedRows[0]!.complaintsByCategory).toEqual({
+        fare_dispute: 6,
+        driver_service: 203,
+        lost_and_found: 30,
+      });
+      expect(
+        Object.keys(
+          decodedRows[0]!.complaintsByCategory as Record<string, unknown>,
+        ),
+      ).toEqual(["fare_dispute", "driver_service", "lost_and_found"]);
+    });
+
+    it(
+      "passes six_month_operations_summary PDF comparison and rejects altered category keys or counts",
+      async () => {
+        const jobId = "JOB-SUM-PDF-1";
+        const pdfBytes = await recordsToPdf(
+          [serverRow],
+          `six_month_operations_summary — ${jobId}`,
+        );
+        const wireBody = {
+          data: deepToSnakeCase({
+            jobId,
+            jobType: "six_month_operations_summary",
+            format: "pdf",
+            status: "completed",
+            rows: [serverRow],
+          }),
+        };
+
+        const makePdfFetch = (bytes: Buffer): typeof fetch =>
+          (async (input: RequestInfo | URL) => {
+            const url = String(input);
+            if (url.includes("/artifact")) {
+              return new Response(new Uint8Array(bytes), {
+                status: 200,
+                headers: {
+                  "content-type": "application/pdf",
+                  "x-drts-candidate-sha": SAMPLE_SHA,
+                },
+              });
+            }
+            return new Response(JSON.stringify(wireBody), {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "x-drts-candidate-sha": SAMPLE_SHA,
+              },
+            });
+          }) as typeof fetch;
+
+        await expect(
+          fetchAndValidateReport(
+            `/control-plane-proxy/reports/${jobId}/artifact`,
+            "http://127.0.0.1:3002",
+            {},
+            SAMPLE_SHA,
+            createDecodedReportFetch(makePdfFetch(pdfBytes)),
+          ),
+        ).resolves.toBeUndefined();
+
+        const tamperedPdf = await recordsToPdf(
+          [
+            {
+              ...serverRow,
+              complaintsByCategory: {
+                fare_dispute: 7,
+                driver_service: 203,
+                lost_and_found: 30,
+              },
+            },
+          ],
+          `six_month_operations_summary — ${jobId}`,
+        );
+        await expect(
+          fetchAndValidateReport(
+            `/control-plane-proxy/reports/${jobId}/artifact`,
+            "http://127.0.0.1:3002",
+            {},
+            SAMPLE_SHA,
+            createDecodedReportFetch(makePdfFetch(tamperedPdf)),
+          ),
+        ).rejects.toThrow();
+      },
+      30_000,
+    );
   });
 });
