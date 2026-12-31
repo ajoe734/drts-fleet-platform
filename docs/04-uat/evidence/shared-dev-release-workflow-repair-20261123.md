@@ -1581,3 +1581,76 @@
 - **處置**：依裁定第一段之交回條件（確認為 API／資源上限導致穩定重現的 `> 15s` 中斷），停在此處並以 **`blocker`** 交回 **`Supervisor`** 派發修正，再決定是否等待修正後部署與執行第二段。本卡不改產品碼、不延長 15 秒、不加重試、不部署、不重跑 `52956880846`。
 - **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round11-daily-report-timeout-root-cause-audit.json`（`14,596` bytes，SHA-256 `d72fd87fb090c43bc3463b6f69bc9b0f3395b13759ec155b6a5a4e2a491b435b`，已登錄於同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）。
 - **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.14 2026-12-31 `9090f47333` 合併、`ci-integ` `53032751477` 失敗查證與下一版四項前置準備完成（不部署、不送 A，以 blocker 交回）
+
+本小節接續 §10.13，依復工裁定完成 `origin/dev`（**`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**）一般合併、祖先驗證、`dev` 整合檢查 **`53032751477`** 單次快照查證、部署耗時反推與四項前置準備。舊節（第一至九節與 10.1–10.13）零改動。本輪**未執行部署**、**未建立工具分支**、**未送出續期 A**、**未重跑 `53032751477`**、**未修改任何產品／測試／工作流程檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.14.1 分支合併與候選版本祖先核對
+
+- **沿用原分支與一般合併（不改寫歷史）**：
+  - 合併前工作樹乾淨（`git status --porcelain` 為空），原分支 `gemini/shared-dev-release-workflow-repair-20261123-dev-12` 指向 `69af5f211d56e942d8cfdfb63f76c6367fdc5ea3`。
+  - 已以 `git merge --no-ff origin/dev` 併入 **`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**（PR `#5036` `DEV-FIX-728DEC031F239D3A`），無衝突；**合併提交 SHA：`8645ffa322280895da3dee4af1a6f1cf9ecb5173`**（parents：`69af5f211d56e942d8cfdfb63f76c6367fdc5ea3`、`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`）。
+- **祖先檢查（`git merge-base --is-ancestor`）**：
+  - `7fd27e2a888e781340f209a93becb75718246f7d` ∈ `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`：退出碼 **`0`**（通過）
+  - `d832f0f60405c947b18d1e69f43ab85f31a54e3c` ∈ `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`：退出碼 **`0`**（通過）
+
+#### 10.14.2 `dev` 整合檢查 Run `53032751477` 失敗查證與夜間發布風險
+
+- **單次快照（`2026-12-31T20:34:50Z`，未輪詢、未 `gh run watch`）**：
+  - Run：`ci-integ.yml` **`53032751477`**（`headBranch=dev`、`headSha=9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`、`createdAt=2026-12-31T20:23:20Z`、`updatedAt=2026-12-31T20:29:41Z`），狀態 **`in_progress`**。
+  - 共 `34` 個 jobs：**`11`** `completed/success`、**`13`** `completed/skipped`、**`1`** `completed/failure`、**`9`** `in_progress`（`integration`、四項 `ui-*-e2e`、`Unit tests (shard 1/4..4/4)`）。
+- **第一個失敗工作、步驟與錯誤**：
+  - **工作**：**`orchestrator-tests`**（Job **`164213770670`**，`2026-12-31T20:25:15Z → 2026-12-31T20:27:00Z`，`conclusion=failure`）。
+  - **失敗步驟**：步驟 **`4`** `Run orchestrator unit tests`（`2026-12-31T20:25:27Z → 2026-12-31T20:26:58Z`，退出碼 **`1`**；`Ran 2336 tests in 90.056s`、`FAILED (failures=1, skipped=1)`）。
+  - **失敗測試**：`test_run_once_re_stamps_current_pid_after_watch_reload`（`tools/development-orchestrator/test_supervisor.py:2400`）
+  - **確切錯誤**：**`AssertionError: '2026-12-31T20:26:40Z' != '2026-12-31T20:26:41Z'`**（`started_at` 與 `last_heartbeat_at` 跨過 1 秒牆鐘邊界的競態）。
+  - **彙總門檻影響**：因 `needs.changes.outputs.orchestrator == 'true'`，`.github/workflows/ci-integ.yml:3783-3784` 會強制讓 `ci-integ` Aggregate 失敗（`Orchestrator tests failed`）。依裁定結論不為 `success` 則**不部署**。
+- **夜間發布（`2027-01-01T03:00Z`）風險提示**：
+  - 依 `docs/ops/branch-strategy.md` §5 Gate 2，`nightly-publish.yml` 會選取最新具備 **`ci-integ` 綠燈** 的 `dev` 提交切版。
+  - 若 `53032751477` 的 `orchestrator-tests` 未在 `03:00Z` 前重跑轉綠（或未有含 `9090f47333` 之更新 `dev` 提交取得 `ci-integ` 綠燈），夜間發布將會退回切出 **`2f51c45404e84e5b2b8552674c61880a12d16138`**（Run **`53029189973`**，`completed / success`，`updatedAt: 2026-12-31T20:30:58Z`），**漏掉 `DEV-FIX-728DEC031F239D3A`（`9090f47333`）的日報與 API 記憶體修正**。
+
+#### 10.14.3 今日時間窗反推與改期計畫（不部署、不送 A）
+
+| 最近三次成功 `deploy-dev.yml` | 提交 SHA | 建立 → 完成（UTC） | 實際耗時 |
+| --- | --- | --- | --- |
+| **`52742985867`**（最新成功） | `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` | `2026-12-30T11:44:11Z → 2026-12-30T12:59:24Z` | **`4,513 s`（`75m 13s`）** |
+| `52695754738` | `15cbfa9f8de0a519fb43342abc077418be7ed1d4` | `2026-12-30T06:34:42Z → 2026-12-30T08:00:33Z` | `5,151 s`（`85m 51s`） |
+| `52614251604` | `1c8ec53cdcfb79cd9a149f439d9d5eebfcc784e1` | `2026-12-29T21:08:53Z → 2026-12-29T22:17:00Z` | `4,087 s`（`68m 07s`） |
+
+- **反推結論：趕不上今日 `22:20Z` 送出 A 之截止線**。`53032751477` 已確認 `orchestrator-tests` 失敗且其餘工作仍在執行，疊加重跑或新提交時間、最近一次成功部署耗時（**`75m 13s`**）以及部署後唯讀讀回與排程匯出（約 `5–10m`），無法在 `22:20Z` 前送出 A 並於 `23:00Z` 前完成。
+- **處置**：今日**不部署、不建立工具分支、不送出續期 A**；改等 **`2027-01-01T03:00Z`** 夜間發布部署完成。屆時須先確認夜間版**包含 `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**，A 與全部收證皆使用該同一版，B 改為 **`2027-01-02T00:05Z`** 後只送一次（`03:00Z` 前結束）。
+
+#### 10.14.4 四項前置準備完成紀錄與歷史不採計清冊
+
+1. **並行工作流程唯讀核對（`2026-12-31T20:34:18Z`）**：
+   - `deploy-dev.yml`：`0`、`nightly-publish.yml`：`0`、`ci-integ.yml`（`workflow_dispatch`）：`0`、`shared-dev-noncore-journey-acceptance.yml`：`0`、`shared-dev-password-journey.yml`：`0`、`shared-dev-demo-supply-renewal.yml`：`0`、`shared-dev-finish-line-acceptance.yml`：`0`、`live-document-acceptance.yml`：`0`、`passenger-interrupted-rehearsal-recovery.yml`：`0`（僅有 `ci-integ.yml` `push/dev` `53032751477` `in_progress`）。
+2. **受控車／司機確認與 `52956880846` 清場核實**：
+   - `52956880846`（`684f24d8`）已於 §10.12 確認完全清場：`5/5` 訂單 `ownerTerminal: true`、`7/7` 最終化步驟 `cleaned`、`cleanupErrors: []`、`wholeRunPassed: false`、`r14StageA: null`；該組 `drv_c3407ce2-9055-489b-88ae-302c4fe71787`／`veh_a554577e-714e-4ee4-914c-b94ca1192495`／`drvbind_8471c08546a64ac18856a4cce8a87c3d` 已離線並撤銷綁定，不可作 B 候選。原本續至 `2028-01-01` 的 `32d444a60d` 舊組亦排除不可再用。
+   - 以 `tests/e2e/owned-referral-business-journey/r14-prior-owned-target.py` 之 `discover_prior_owned_target` 唯讀預演（目標 `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`，僅於第 1 頁注入虛擬 `current_run_id` 以滿足 `r14-run-listing-incomplete` 檢核，未跳過任何真實 run）：
+     - `2026-12-31`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`（`seenRealRuns=80`、`apiTotalCount=80`）
+     - `2027-01-01`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`（`seenRealRuns=79`、`apiTotalCount=79`）
+     - 確認下一次續期 A 將建立全新受控車與司機。
+3. **未用合成門號重新盤點（`0900000610`–`0900000618`）**：
+   - 已排除 `000–099`、`100–124`、`130–131`、`180–188`、`198–199`、`206–223`、`311`、`401–407`、`501–511`、`710–718`、`777`、`888`、`913`、`999`。
+   - 以數字邊界正則 `(^|[^0-9])090000061[0-8]([^0-9]|$)` 複掃：
+     - `git grep`（`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`）：**`0`** 筆
+     - `ai-status.json`：他卡命中 **`0`** 筆（僅本卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12` 歷史紀錄）
+     - `ai-activity-log.jsonl`：他卡命中 **`0`** 筆（僅本卡 `12` 行歷史紀錄）
+     - `.local/` 自 `2026-12-31T06:33:00Z` 後異動且 `< 20 MB` 檔案（不含本卡目錄與 `_archive*`）：掃描 `3,352` 檔與 `90` `.jsonl` 檔，他卡命中 **`0`** 筆
+     - `2026-12-31` 手動派送 `ci-integ.yml` 之 `shared-bureau-acceptance` 執行數：**`0`** 筆
+   - 結論：`0900000610`–`0900000618` 仍保持未使用，留待下一版統一收證。
+4. **收據核對腳本與歷史不採計清冊**：
+   - 已建立 `/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/verify-release-receipts.py`（模式 `0755`，僅使用 Python 標準函式庫），支援 `--self-test`、`verify-stage-a`、`verify-stage-b`、`verify-16-rows`；`python3 -m py_compile` 與 `--self-test` 皆退出碼 **`0`**（輸出：`SELF_TEST_OK: stage-a(+/-), stage-b(+/- null ETA), verify-16-rows(+/- historical exclusion)`）。
+   - **歷史執行不計入 16 列重算**：腳本強制將 **`52920803233`**、**`52956880846`**（以及 `52916115292`、`52921831291`、`52947550071`、`52867415324`）列於 `HISTORICAL_EXCLUDED_RUN_IDS`，僅留作歷史紀錄，不得計入 16 列。
+
+#### 10.14.5 本機增量證據索引與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `verify-release-receipts.py` | `20,382` | `641b2c322fa01479a191649671a362de7d090f09f96fbd227bd6db1106d06f7b` |
+| `round12-9090f473-preflight-and-ci-53032751477-audit.json` | `19,714` | `cf111eb726596eb97550fd0557909321478fba3f1f5f47c812367e4d3e66ce7d` |
+
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
