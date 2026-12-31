@@ -1483,3 +1483,101 @@ and fake `gh`. Logs are in `.local/sr-live-ops-001-dev-6/` in the main checkout.
 After merge, return the full merge SHA to `SR-LIVE-OPS-001`. This card does not
 register `scheduled_job_restart_proof`; it stays pending until Claude2 judges a
 new export. The registry update and both deployments are operator work.
+
+## Scheduler export for a deployment of a chosen commit (SR-LIVE-OPS-001-DEV-8)
+
+Owner **Claude**, reviewer **Gemini2**, parent task **SR-LIVE-OPS-001**, finish-list
+items F13 and F17. Branch `claude/sr-live-ops-001-dev-8`, `origin/dev` base SHA
+`c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`. No open pull request had already
+changed the exporter for this.
+
+**Result:** `export_scheduler_restart.py` now works for a deployment that was
+given an older commit. It checks the commit that is actually running, not the
+commit the deployment workflow was started from. Checked offline only: no export
+was sent, nothing in the cloud was read or changed, and
+`scheduled_job_restart_proof` is still open.
+
+### Cause
+
+`deploy-dev.yml` accepts a full commit SHA as `source_ref` and builds that commit.
+GitHub still records the commit the workflow was started from as the run's
+`headSha`. The exporter treated `headSha` as the deployed commit, so for such a run
+no value of `--expected-deploy-sha` could work:
+
+| Value given                  | Old result                          |
+| ---------------------------- | ----------------------------------- |
+| The commit that was deployed | `deploy_sha_mismatch`               |
+| The workflow's `headSha`     | `missing_after_revision_for_deploy` |
+
+Deployment run `52916115292` is this case, as recorded in the task: `headSha`
+starts with `c79c9d109b` and `source_ref` with `4958a54c57`.
+
+### The three inputs of the hosted export
+
+`ci-integ.yml` itself did not change. Its three inputs mean three different things:
+
+| Input                     | What to enter                                                                                                                                  |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ref`                     | Version of the export tool: the full SHA at the tip of the branch the workflow is started from. It must contain this change.                   |
+| `expected_runtime_sha`    | Version that was deployed: the full SHA the deployment built, which the API revision carries as `DRTS_CANDIDATE_SHA`. Not the run's `headSha`. |
+| `scheduler_deploy_run_id` | Number of the `Deploy — Dev` run that made the deployment.                                                                                     |
+
+```bash
+gh workflow run ci-integ.yml \
+  --ref dev \
+  -f ref=<TOOL_FULL_SHA> \
+  -f readonly_scheduler_restart_export=true \
+  -f expected_runtime_sha=<DEPLOYED_FULL_SHA> \
+  -f scheduler_deploy_run_id=<DEPLOY_RUN_ID>
+```
+
+### What the exporter checks now
+
+- `--expected-deploy-sha` is required. Without it the command stops with exit code
+  `2`. An empty, short or otherwise malformed value gives
+  `invalid_expected_deploy_sha` before any command is run.
+- A Ready API revision created in the deployment's time window must carry exactly
+  that SHA. If the SHA differs or is missing, or the revision is outside the window
+  or not Ready, the export stops with `missing_after_revision_for_deploy`, removes
+  old data files and writes no receipt.
+- When the revision list leaves out the image digest, the exporter reads that
+  revision again. The second answer must now carry the expected SHA too. The old
+  version did not check this and still produced a receipt.
+- `headSha` must still be a full SHA, but it is only recorded.
+- The checks on the run, the deploy job, the `Deploy — api` step, the time window,
+  the Ready time and the previous revision are unchanged. So are the read-only
+  commands and the cloud permissions.
+
+### Changed names
+
+| Old                                      | New                                                                |
+| ---------------------------------------- | ------------------------------------------------------------------ |
+| `deploy_head_sha` in the export manifest | `deploy_definition_sha`: commit the workflow was started from      |
+| Not recorded                             | `deployed_candidate_sha`: SHA read from the new revision           |
+| Failure code `missing_deploy_head_sha`   | `missing_deploy_definition_sha`                                    |
+| Failure code `deploy_sha_mismatch`       | Removed; a wrong version gives `missing_after_revision_for_deploy` |
+
+Nothing else in the repository reads the old names. Manifests exported earlier keep
+them.
+
+### Verification ledger (AI_COLLABORATION_GUIDE.md §0.7)
+
+All checks ran on the development VM with a fake `gcloud` and a fake `gh`. Logs and
+the scripts that produced them are in `.local/sr-live-ops-001-dev-8/` in the main
+checkout.
+
+| Acceptance item                             | Before → after                                                                                                                                                                             | Check, exit code                                                                          | Remaining                         |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- | --------------------------------- |
+| Different `headSha` and deployed SHA        | `deploy_sha_mismatch` → all five files exported                                                                                                                                            | `red-probe-old.log`, `probe-new.log`; `test_deploy_by_source_ref_...`                     | Real export, by DEV-12            |
+| Definition SHA and deployed SHA kept apart  | One field → two fields. With the same or a different `headSha`, the five files, the assessment and the commands are identical                                                              | Same test                                                                                 | None                              |
+| Wrong version still refused                 | 10 cases, each with the same and a different `headSha`: other, missing or short SHA, wrong expected SHA, outside the window, not Ready, wrong SHA on the second read. No data file is left | `test_wrong_deployed_sha_...`; `sha_mismatch`, `rev_sha_mismatch` and the other old cases | None                              |
+| Existing cases unchanged; whole file passes | 91 → 94 tests passed, 0 skipped                                                                                                                                                            | Base: one run, `0`. This change: four parallel parts of 24, 24, 23 and 23 tests, all `0`  | Hosted CI runs the file in one go |
+| New tests fail on the old exporter          | 15 failures and 3 errors                                                                                                                                                                   | `red-new-tests-old-exporter.log`, `1`                                                     | None                              |
+| Tests notice a weakened check               | 13 of 13 weakened versions of the exporter fail; the unweakened one passes                                                                                                                 | `mutants.py`, `0`; `mutants.log`                                                          | None                              |
+| Same-SHA review, CI and merge               | Pending                                                                                                                                                                                    | Gemini2 review and hosted CI                                                              | Pending                           |
+
+### Handoff back to SR-LIVE-OPS-001
+
+After merge, return the full merge SHA. The Supervisor then tells
+`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12` to send one read-only export for
+deployment `52916115292` with the new tool, and `SR-LIVE-OPS-001` judges the result.
