@@ -6628,8 +6628,11 @@ export class StasisCallController extends EventEmitter {
         ) &&
         !notes.some(
           (note) =>
-            // His, or that of one who had the id after him.
-            isEnd(note) && !isEarlier(note.startedAt, since(one)),
+            // His, or that of one who had the id after him. Another one who left
+            // in the millisecond in which PBX named him had it before.
+            isEnd(note) &&
+            (isEarlier(since(one), note.startedAt) ||
+              (!isEarlier(note.startedAt, since(one)) && canBeSame(note, one))),
         ),
     );
   }

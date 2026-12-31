@@ -39308,6 +39308,7 @@ describe("paired carrier media start phase", () => {
               "by its answer",
               "that another one had the id in between",
               "that another one had the id in between and left",
+              "that another one had the id in between and left when he came",
             ] as const
           ).map((told) => ({ late, told })),
         ),
@@ -39340,14 +39341,15 @@ describe("paired carrier media start phase", () => {
                 api.asked.length = 0;
               } else if (told === "by an event")
                 await f.fireAri(newsOf(he!.held));
-              else
-                for (const { held, inbound } of [before!, he!]) {
-                  await f.fireAri(
-                    sentAt(held, later(inbound.timestamp, -10), false),
-                  );
-                  if (held === before!.held && told.endsWith("and left"))
-                    await c.tell(1);
-                }
+              else {
+                const namedAt = later(he!.inbound.timestamp, -10);
+                if (told.endsWith("when he came")) before!.endedAt = namedAt;
+                await f.fireAri(
+                  sentAt(before!.held, before!.inbound.timestamp, false),
+                );
+                if (told.includes("left")) await c.tell(1);
+                await f.fireAri(sentAt(he!.held, namedAt, false));
+              }
               pbx.held.set("chan-1", timedOrNot(he!.held, false));
               if (isDown) f.gateway.controller.beginDrain();
               if (how === "has no DNIS") late!.inbound.args = ["", ""];
