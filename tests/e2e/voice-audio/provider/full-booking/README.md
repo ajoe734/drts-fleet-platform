@@ -1758,6 +1758,7 @@ GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/
 - 執行時這 6 句只讀固定音檔，核對 `manifest.json` 與 `policy.mjs`（台詞、人聲、語速、`edges`、模型與 voices 雜湊、音檔位元組與 SHA-256），且完全移除它們的即時合成路徑（無備用分支）。每次執行仍對同一份音檔重跑切音與雙辨識，`maxTakes=3` 只用於重新切音；任一句不通過即在連線前以 `caller_check` 停止。
 - 診斷：`checkClips` 每次嘗試皆只記錄數字（`take`、`cut_bytes`，未切出記 `0`；以及雙辨識各自編輯距離 `vosk_ed`、`sense_ed`，雙路徑另記 `cut_*` 與 `main_*`），不記錄任何辨識文字。`supervise.mjs#sanitizeCallerSummary` 僅保留白名單非負整數／`null` 與 `fixed_clips_manifest_sha256`。
 - 送出位元組核對：`run.mjs`、`runtime.mjs`、`conversation.mjs` 與 `media.mjs` 強制核對送入佇列及經 RTP 送出之實際位元組雜湊等於 `checkClips` 檢查過之 `wireSha256`，任一位元組不符即以 `clip_bytes_mismatch` 停止。
+- B03 不可變欄位比較：`database.ts#extractOrderImmutableSnapshot` 僅忽略 `VOICE-CHANGE-REVALIDATE-EXISTING-LOCATION-20261226`（#4789）於 120 秒 TTL 過期後重驗地點所更新的 `resolvedAt` 時間戳，其餘座標、`placeId`、地址、`pinnedAt` 與預約需求欄位仍嚴格逐欄比對。
 
 #### 固定音檔產生紀錄（快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，`--rm --network none --cpus 2 --memory 4g`，每句最多 20 份，取第一份連續 3 次雙辨識整句通過者）
 

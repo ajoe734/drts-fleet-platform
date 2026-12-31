@@ -12632,3 +12632,226 @@ test("DEV-5 2026-12-31 Option 3: converse enforces wire byte-equality against ch
   assert.equal(clean.report.turns.length, 1);
   assert.equal(clean.report.turns[0].clip_sha256, goodDigest);
 });
+
+test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while rejecting any substantive address change", async () => {
+  const slot9 = "2027-01-01T09:00:00+08:00";
+  const windowEnd9 = "2027-01-01T09:30:00+08:00";
+  const releasedAt = "2026-12-31T03:31:12.501Z";
+  const makeAddr = (label, placeId, lat, lng, resolvedAt) => ({
+    address: label,
+    addressName: label,
+    normalizedAddress: label,
+    placeId,
+    lat,
+    lng,
+    surface: "callcenter",
+    pinnedAt: "2026-12-31T03:30:41.002Z",
+    selectedAt: "2026-12-31T03:30:41.002Z",
+    resolvedAt,
+  });
+  const makeOrder = (pickup, dropoff) => ({
+    orderId: "o1",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    aggregateVersion: 5,
+    pickup,
+    dropoff,
+    passenger: { name: "Voice Caller", phone: "+886900000199" },
+    luggageCount: 0,
+    notes: null,
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_reservation",
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    reservationWindowStart: slot9,
+    reservationWindowEnd: windowEnd9,
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: releasedAt,
+    modifiableUntil: null,
+    cancelableUntil: null,
+    bookingQualification: {
+      requestedAt: slot9,
+      pickup: { address: pickup },
+      dropoff: { address: dropoff },
+      serviceArea: { serviceAreaCodes: ["TY"] },
+    },
+    bookingRequirements: {
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      bookerContact: { name: "Voice Caller", phone: "+886900000199" },
+      passengerContact: { name: "Voice Caller", phone: "+886900000199" },
+      driverContactRole: "passenger",
+    },
+  });
+  const origPickup = makeAddr(
+    "A",
+    "audio-pickup",
+    24.92,
+    121.23,
+    "2026-12-31T03:30:41.002Z",
+  );
+  const origDropoff = makeAddr(
+    "B",
+    "audio-dropoff",
+    24.921,
+    121.231,
+    "2026-12-31T03:30:51.107Z",
+  );
+  const previousOrder = db.extractOrderImmutableSnapshot(
+    makeOrder(origPickup, origDropoff),
+  );
+  const proposalPayload = {
+    bookingRef: "o1",
+    expectedAggregateVersion: 4,
+    changes: { timing: { mode: "scheduled", pickup_at: slot9 } },
+  };
+  const runRead = (orderRec) => {
+    const mkTx = () => ({
+      query: async (sql) => {
+        if (sql.includes("SET TRANSACTION")) return { rows: [] };
+        if (sql.includes("FROM voice.identity_grant"))
+          return {
+            rows: [
+              {
+                grant_ref: "g1",
+                verified_method: "sms_otp",
+                account_verified: true,
+                allowed_resource_refs: ["o1"],
+              },
+            ],
+          };
+        if (sql.includes("SELECT status, payload FROM voice.proposal"))
+          return { rows: [{ status: "consumed", payload: { passengerCount: 1 } }] };
+        if (sql.includes("FROM voice.proposal WHERE proposal_ref"))
+          return {
+            rows: [
+              {
+                proposal_id: "pid2",
+                proposal_ref: "p2",
+                voice_session_id: "s1",
+                intent_id: "i2",
+                task_ref: "t2",
+                operation_ref: "op2",
+                proposal_version: 1,
+                effect: "change_booking",
+                confirmation_purpose: "change_booking",
+                status: "consumed",
+                payload: proposalPayload,
+                payload_hash: "h2",
+                policy_version: "order-v4",
+                location_evidence_refs: [],
+                amount_minor: null,
+                currency: null,
+                amount_basis: null,
+                readback_version: "v1",
+                authoritative_readback: "rb",
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.confirmation"))
+          return {
+            rows: [
+              {
+                confirmation_id: "c1",
+                state: "consumed",
+                decision: "confirm",
+                snapshot_hash: "h2",
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.intent"))
+          return { rows: [{ status: "committed", order_id: "o1" }] };
+        if (sql.includes("FROM ops.phase1_owned_orders"))
+          return {
+            rows: [{ order_id: "o1", status: "driver_accepted", record: orderRec }],
+          };
+        if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+          return { rows: [{ dispatch_job_id: "j1", status: "assigned" }] };
+        if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+          return {
+            rows: [
+              {
+                assignment_id: "a1",
+                dispatch_job_id: "j1",
+                task_id: "t1",
+                status: "accepted",
+                record: {
+                  createdAt: releasedAt,
+                  bookingQualification: { requestedAt: slot9 },
+                  bookingRequirements: orderRec.bookingRequirements,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_driver_tasks"))
+          return {
+            rows: [
+              {
+                task_id: "t1",
+                assignment_id: "a1",
+                dispatch_job_id: "j1",
+                status: "accepted",
+                record: {
+                  bookingQualification: { requestedAt: slot9 },
+                  bookingRequirements: orderRec.bookingRequirements,
+                },
+              },
+            ],
+          };
+        return { rows: [] };
+      },
+    });
+    return db.readChangedBooking(
+      { database: { withTransaction: async (fn) => fn(mkTx()) } },
+      { brandId: "b1", scopeId: "sc1" },
+      {
+        slot: {
+          voice_session_id: "s1",
+          confirmation_id: "c1",
+          proposal_ref: "p2",
+          intent_id: "i2",
+        },
+        previousOrderId: "o1",
+        previousOrderVersion: 4,
+        previousProposalRef: "p1",
+        previousHold: { holdId: "hold-1", holdExpiresAt: releasedAt },
+        previousOrder,
+        expectedPickupAt: slot9,
+        dispatchExpectation: "immediate_offer",
+        requireCrossCallGrant: true,
+      },
+    );
+  };
+
+  // Refreshing ONLY resolvedAt (from #4789 120s TTL revalidation) succeeds.
+  const revalidatedAt = "2026-12-31T03:33:55.827Z";
+  const refreshed = await runRead(
+    makeOrder(
+      { ...origPickup, resolvedAt: revalidatedAt },
+      { ...origDropoff, resolvedAt: revalidatedAt },
+    ),
+  );
+  assert.equal(refreshed.summary.immutable_fields_unchanged, true);
+  assert.equal(
+    refreshed.summary.order_immutable_sha256,
+    refreshed.summary.previous_order_immutable_sha256,
+  );
+
+  // Changing ANY substantive address field still fails closed.
+  for (const patch of [
+    { address: "A-changed" },
+    { lat: 24.99 },
+    { lng: 121.29 },
+    { placeId: "other-place" },
+    { normalizedAddress: "A-norm-changed" },
+    { pinnedAt: "2026-12-31T03:33:55.827Z" },
+  ]) {
+    await assert.rejects(
+      runRead(makeOrder({ ...origPickup, ...patch }, origDropoff)),
+      /change_mutated_non_timing_field/,
+    );
+  }
+});

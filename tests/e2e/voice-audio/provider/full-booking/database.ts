@@ -848,6 +848,17 @@ export interface OrderImmutableSnapshot {
   serviceAreaCodes: unknown;
 }
 
+function normalizeImmutableAddress(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return value ?? null;
+  const copy = { ...(value as Record<string, unknown>) };
+  // VOICE-CHANGE-REVALIDATE-EXISTING-LOCATION-20261226 (#4789) refreshes
+  // resolvedAt when a committed stop is revalidated after its 120 s TTL
+  // without changing coordinates, placeId, or address.
+  delete copy.resolvedAt;
+  return copy;
+}
+
 export function extractOrderImmutableSnapshot(
   rec: Record<string, unknown>,
 ): OrderImmutableSnapshot {
@@ -876,8 +887,8 @@ export function extractOrderImmutableSnapshot(
       ? (qual.serviceArea as Record<string, unknown>)
       : null;
   return {
-    pickup: rec.pickup ?? null,
-    dropoff: rec.dropoff ?? null,
+    pickup: normalizeImmutableAddress(rec.pickup),
+    dropoff: normalizeImmutableAddress(rec.dropoff),
     passenger: rec.passenger ?? null,
     luggageCount:
       typeof rec.luggageCount === "number" ? rec.luggageCount : null,
@@ -904,8 +915,10 @@ export function extractOrderImmutableSnapshot(
           driverContactRole: req.driverContactRole ?? null,
         }
       : null,
-    qualificationPickupAddress: qualPickup?.address ?? null,
-    qualificationDropoffAddress: qualDropoff?.address ?? null,
+    qualificationPickupAddress: normalizeImmutableAddress(qualPickup?.address),
+    qualificationDropoffAddress: normalizeImmutableAddress(
+      qualDropoff?.address,
+    ),
     serviceAreaCodes: qualArea?.serviceAreaCodes ?? null,
   };
 }
