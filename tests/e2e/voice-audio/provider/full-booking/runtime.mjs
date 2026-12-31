@@ -696,6 +696,7 @@ export async function exercise({
   principal,
   lifecycle = null,
   synthesizeOtp = null,
+  senseRecognizer = null,
   externalSignal = null,
   onProgress = null,
 }) {
@@ -958,6 +959,16 @@ export async function exercise({
     await until(AbortSignal.any([signal, AbortSignal.timeout(10000)]), () =>
       bridge.isAriConnected(),
     );
+    if (report.scenario === "C01-B04") {
+      try {
+        if (!senseRecognizer) throw Error("recognition");
+        await senseRecognizer.warm();
+      } catch (error) {
+        report.stall_code = "recognizer_error";
+        onProgress?.();
+        throw error?.message === "recognition" ? error : Error("recognition");
+      }
+    }
     report.stage = "invite";
     onProgress?.();
     const callStart = Date.now();
@@ -998,6 +1009,10 @@ export async function exercise({
             signal,
             lifecycle: activeLifecycle,
             synthesizeOtp,
+            recognizeCancelFee:
+              report.scenario === "C01-B04"
+                ? (ulaw) => senseRecognizer.recognize(ulaw)
+                : undefined,
             onProgress,
           });
         },

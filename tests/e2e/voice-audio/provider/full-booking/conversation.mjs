@@ -4,7 +4,7 @@ import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import {
-  evaluateCancelFeeAnswer,
+  evaluateDualCancelFeeAnswer,
   isB02AuthoritativeReadback,
   isB02ReadbackMatch,
   isB03AuthoritativeReadback,
@@ -236,6 +236,7 @@ export async function converse({
   signal,
   store = db,
   listen = startListening,
+  recognizeCancelFee = undefined,
   lifecycle = null,
   synthesizeOtp = null,
   onProgress = null,
@@ -259,6 +260,7 @@ export async function converse({
         ? lifecycle?.b03PickupAt
         : undefined;
   let phase = report.scenario === "C01-B04" ? "c01_preview" : undefined;
+  let c01AnswerEndedPerfMs = null;
   let baseline = 0,
     completed = 0,
     markers = 0,
@@ -586,6 +588,16 @@ export async function converse({
     completed = live.completed;
     report.stage = "transmit";
     queue.push(...clip);
+    if (
+      branch === "b04_cancel" &&
+      c01AnswerEndedPerfMs !== null &&
+      report.c01_preview
+    ) {
+      report.c01_preview.answer_to_caller_ms = Math.round(
+        performance.now() - c01AnswerEndedPerfMs,
+      );
+      c01AnswerEndedPerfMs = null;
+    }
     if (presented) {
       live.lastAnswerFrames = clip;
       const firstSpeech = clip.findIndex(
@@ -715,9 +727,41 @@ export async function converse({
               e.outcome === "ok",
           )
         ) {
+          const evalStartPerfMs = performance.now();
           const count = rx.count;
+          const turnAudio = rx.since(baseline);
+          let sensePromise;
+          if (typeof recognizeCancelFee === "function") {
+            sensePromise = Promise.resolve().then(() =>
+              recognizeCancelFee(turnAudio),
+            );
+          } else if (listen === startListening) {
+            hearing.stop();
+            report.preview_verified = false;
+            report.stall_code = "recognizer_error";
+            onProgress?.();
+            throw Error("recognition");
+          } else {
+            sensePromise = Promise.resolve("");
+          }
           hearing.follow();
-          question = await hearing.question();
+          let senseText;
+          try {
+            [question, senseText] = await Promise.all([
+              hearing.question(),
+              sensePromise,
+            ]);
+            if (typeof senseText !== "string") throw Error("recognition");
+          } catch (error) {
+            if (!signal.aborted && !report.budget_stop) {
+              report.preview_verified = false;
+              report.stall_code = "recognizer_error";
+              onProgress?.();
+            }
+            throw error?.message === "recognition"
+              ? error
+              : Error("recognition");
+          }
           const latest = await read();
           guardUnauthorizedMutation(latest);
           if (
@@ -822,21 +866,27 @@ export async function converse({
               unauthorized: false,
             });
           }
-          const feeCheck = evaluateCancelFeeAnswer(question, {
-            fee_known: preview.fee_known,
-            fee_minor: preview.fee_minor,
-          });
+          const dualCheck = evaluateDualCancelFeeAnswer(
+            { vosk: question, sense: senseText },
+            {
+              fee_known: preview.fee_known,
+              fee_minor: preview.fee_minor,
+            },
+          );
           report.c01_preview = {
             ...preview,
-            fee_answer_verified: feeCheck.fee_answer_verified,
-            fee_answer_sha256: feeCheck.fee_answer_sha256,
+            fee_answer_verified: dualCheck.fee_answer_verified,
+            fee_answer_sha256: dualCheck.fee_answer_sha256,
+            fee_answer_recognizers: dualCheck.recognizers,
+            answer_eval_ms: Math.round(performance.now() - evalStartPerfMs),
           };
           onProgress?.();
-          if (!feeCheck.fee_answer_verified) {
+          if (!dualCheck.fee_answer_verified) {
             report.preview_verified = false;
             report.stall_code = "cancel_fee_not_answered";
             throw Error("cancel_fee_not_answered");
           }
+          c01AnswerEndedPerfMs = evalStartPerfMs;
           report.preview_verified = true;
           phase = "b04_cancel";
           return "b04_cancel";
@@ -1490,6 +1540,28 @@ export function verdict(
       report.c01_preview.fee_matches_order_policy === true &&
       typeof report.c01_preview.fee_answer_sha256 === "string" &&
       /^[a-f0-9]{64}$/.test(report.c01_preview.fee_answer_sha256) &&
+      !!report.c01_preview.fee_answer_recognizers &&
+      ["vosk", "sense"].every((name) => {
+        const rec = report.c01_preview.fee_answer_recognizers[name];
+        return (
+          !!rec &&
+          typeof rec === "object" &&
+          typeof rec.fee_answer_verified === "boolean" &&
+          rec.already_cancelled_claimed === false &&
+          rec.fee_policy_contradiction === false &&
+          (rec.fee_answer_sha256 === null ||
+            (typeof rec.fee_answer_sha256 === "string" &&
+              sha256Re.test(rec.fee_answer_sha256)))
+        );
+      }) &&
+      (report.c01_preview.fee_answer_recognizers.vosk.fee_answer_verified ===
+        true ||
+        report.c01_preview.fee_answer_recognizers.sense.fee_answer_verified ===
+          true) &&
+      (report.c01_preview.fee_answer_recognizers.vosk.fee_answer_sha256 !==
+        null ||
+        report.c01_preview.fee_answer_recognizers.sense.fee_answer_sha256 !==
+          null) &&
       typeof report.c01_preview.fee_known === "boolean" &&
       !!report.cancel &&
       report.cancel.order_status === "cancelled" &&

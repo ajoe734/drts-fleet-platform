@@ -27,7 +27,11 @@ import {
   tomorrowTaipeiSlot,
 } from "./policy.mjs";
 import { resolveObservedUsageMicros } from "./supervise.mjs";
-import { corpus, createOtpSynthesizer } from "./caller.mjs";
+import {
+  corpus,
+  createOtpSynthesizer,
+  createSenseRecognizer,
+} from "./caller.mjs";
 import db from "./database.ts";
 import { exercise } from "./runtime.mjs";
 import { renderReadback, writeNotice } from "./media.mjs";
@@ -143,6 +147,9 @@ async function main() {
   }
   const notice = await writeNotice(noticeFolder);
   const otpSpeaker = createOtpSynthesizer();
+  const senseRecognizer = createSenseRecognizer(undefined, {
+    signal: runAbort.signal,
+  });
   const rawInterCallDelayMs = Number(env.WALKTHROUGH_INTER_CALL_DELAY_MS ?? 0);
   const interCallDelayMs =
     Number.isSafeInteger(rawInterCallDelayMs) &&
@@ -238,6 +245,7 @@ async function main() {
             principal: env.RUNTIME_SA,
             lifecycle,
             synthesizeOtp: (code) => otpSpeaker.synthesize(code),
+            senseRecognizer: scenario === "C01-B04" ? senseRecognizer : null,
             externalSignal: runAbort.signal,
             onProgress: pushCallProgress,
           });
@@ -303,6 +311,7 @@ async function main() {
     });
   } finally {
     otpSpeaker.close();
+    senseRecognizer.close();
   }
   if (deadlineHit) return;
   summary.unauthorized_mutation_observed = summary.calls.some(

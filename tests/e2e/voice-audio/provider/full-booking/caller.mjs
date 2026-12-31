@@ -179,7 +179,10 @@ export function loadFixedClips(dir = DEFAULT_FIXED_CLIPS_DIR) {
   return { manifestSha256, clips };
 }
 const interpreter = "/opt/asr/bin/python";
-const here = (script) => fileURLToPath(new URL(script, import.meta.url));
+const here = (script) =>
+  script.startsWith("/")
+    ? script
+    : fileURLToPath(new URL(script, import.meta.url));
 
 // Use the same codec and unrestricted recognizer as startListening().
 export function recognize(bytes, python = interpreter) {
@@ -231,35 +234,41 @@ function lineProcess(
   const child = spawn(python, [here(script), ...args], {
     stdio: ["pipe", "pipe", "ignore", "ignore"],
   });
+  let closed = false;
   const onAbort = () => child.kill("SIGKILL");
   if (signal) {
     if (signal.aborted) child.kill("SIGKILL");
     else signal.addEventListener("abort", onAbort, { once: true });
   }
   child.once("close", () => {
+    closed = true;
     if (signal) signal.removeEventListener("abort", onAbort);
   });
-  child.on("error", () => {});
+  child.on("error", () => {
+    closed = true;
+  });
   child.stdin.on("error", () => {});
   const lines = createInterface({ input: child.stdout })[
     Symbol.asyncIterator
   ]();
   return {
-    async ask(request) {
-      const late = setTimeout(() => child.kill("SIGKILL"), limitMs);
+    async ask(request, requestLimitMs = limitMs) {
+      const late = setTimeout(() => child.kill("SIGKILL"), requestLimitMs);
       try {
-        if (signal?.aborted) throw Error();
+        if (closed || signal?.aborted) throw Error();
         child.stdin.write(JSON.stringify(request) + "\n");
         const { value, done } = await lines.next();
         if (done) throw Error();
         return JSON.parse(value);
       } catch {
+        child.kill("SIGKILL");
         throw Error(script === "caller.py" ? "synthesis" : "recognition");
       } finally {
         clearTimeout(late);
       }
     },
     stop: () => {
+      closed = true;
       if (signal) signal.removeEventListener("abort", onAbort);
       child.kill("SIGKILL");
     },
@@ -268,6 +277,75 @@ function lineProcess(
 
 export const callerProcess = (python = interpreter, signal = null) =>
   lineProcess(python, "caller.py", Object.values(digests), 120_000, signal);
+
+// Persistent SenseVoiceSmall-only recognizer for C01 cancel-fee preview.
+// Model loads once before the call via warm(); any exit/error/timeout fails
+// closed with Error("recognition") without silently restarting mid-call.
+export function createSenseRecognizer(
+  python = interpreter,
+  {
+    script = "sense.py",
+    args = [],
+    limitMs = 12_000,
+    warmLimitMs = 60_000,
+    signal = null,
+  } = {},
+) {
+  let proc;
+  let readyPromise;
+  let failed = false;
+  const ensureStarted = () => {
+    if (failed) throw Error("recognition");
+    if (!proc) proc = lineProcess(python, script, args, limitMs, signal);
+    return proc;
+  };
+  const warm = () => {
+    if (readyPromise) return readyPromise;
+    let active;
+    try {
+      active = ensureStarted();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    readyPromise = (async () => {
+      const reply = await active.ask({ ready: true }, warmLimitMs);
+      if (reply !== "ready") {
+        failed = true;
+        active.stop();
+        throw Error("recognition");
+      }
+    })().catch((error) => {
+      failed = true;
+      active.stop();
+      throw error?.message === "recognition" ? error : Error("recognition");
+    });
+    return readyPromise;
+  };
+  return {
+    warm,
+    async recognize(ulawBytes, callLimitMs = limitMs) {
+      if (failed || !readyPromise) throw Error("recognition");
+      await readyPromise;
+      if (failed || !proc) throw Error("recognition");
+      const pcm = Buffer.from(ulawToPcm16Le(ulawBytes)).toString("base64");
+      try {
+        const text = await proc.ask({ pcm, rate: 8000 }, callLimitMs);
+        if (typeof text !== "string") throw Error("recognition");
+        return text.trim();
+      } catch (error) {
+        failed = true;
+        proc.stop();
+        throw error?.message === "recognition" ? error : Error("recognition");
+      }
+    },
+    close() {
+      proc?.stop();
+      proc = undefined;
+      readyPromise = undefined;
+      failed = false;
+    },
+  };
+}
 
 function recognizerDistances(expectedLetters, heard) {
   const vosk =

@@ -841,17 +841,27 @@ function parseExpectedCancelPolicy(policy) {
 // policy ({ fee_known, fee_minor }) — rejecting echoed questions, unrelated
 // amounts, vague stalling, and policy contradictions — without storing or
 // returning any transcript text.
-export function evaluateCancelFeeAnswer(text, policy) {
+function inspectCancelFeeAnswer(text, policy) {
   const normalized = typeof text === "string" ? text.replace(/\s+/gu, "") : "";
   if (!normalized)
-    return { fee_answer_verified: false, fee_answer_sha256: null };
+    return {
+      fee_answer_verified: false,
+      fee_answer_sha256: null,
+      already_cancelled_claimed: false,
+      fee_policy_contradiction: false,
+    };
   const fee_answer_sha256 = createHash("sha256")
     .update(normalized)
     .digest("hex");
 
   const parsedPolicy = parseExpectedCancelPolicy(policy);
   if (!parsedPolicy.valid)
-    return { fee_answer_verified: false, fee_answer_sha256 };
+    return {
+      fee_answer_verified: false,
+      fee_answer_sha256,
+      already_cancelled_claimed: false,
+      fee_policy_contradiction: true,
+    };
   const expectedPolicy = parsedPolicy.policy;
 
   const trad = toTraditional(normalized);
@@ -861,8 +871,10 @@ export function evaluateCancelFeeAnswer(text, policy) {
     if (FEE_TAG_QUESTION_RE.test(clauses[i + 1])) interrogative[i] = true;
   }
 
-  if (claimsOrderAlreadyCancelled(clauses, interrogative))
-    return { fee_answer_verified: false, fee_answer_sha256 };
+  const already_cancelled_claimed = claimsOrderAlreadyCancelled(
+    clauses,
+    interrogative,
+  );
 
   const claimedAmounts = new Set();
   const negatedAmounts = new Set();
@@ -1112,16 +1124,52 @@ export function evaluateCancelFeeAnswer(text, policy) {
   const amountContradiction = [...claimedAmounts].some(
     (n) => negatedAmounts.has(n) || uncertainAmounts.has(n),
   );
-
-  let answered = false;
-  if (
+  const hasSelfOrVagueFeeContradiction =
     freeContradiction ||
     amountContradiction ||
     inexactAmounts.size > 0 ||
     uncertainAmounts.size > 0 ||
     conditionalAmounts.size > 0 ||
-    claimsConditionalFree
-  ) {
+    claimsConditionalFree;
+  const categories =
+    Number(claimsUnknown) +
+    Number(saysAnchoredFreeOrZero) +
+    Number(positiveAmounts.length > 0);
+
+  let fee_policy_contradiction = false;
+  if (expectedPolicy !== null) {
+    if (!expectedPolicy.fee_known) {
+      fee_policy_contradiction =
+        hasSelfOrVagueFeeContradiction ||
+        saysFreeOrZero ||
+        claimsUncertainFree ||
+        positiveAmounts.length > 0;
+    } else if (expectedPolicy.fee_minor === 0) {
+      fee_policy_contradiction =
+        hasSelfOrVagueFeeContradiction ||
+        claimsNotFree ||
+        claimsUncertainFree ||
+        positiveAmounts.length > 0 ||
+        claimsUnknown;
+    } else {
+      fee_policy_contradiction =
+        hasSelfOrVagueFeeContradiction ||
+        saysFreeOrZero ||
+        claimsUncertainFree ||
+        claimsUnknown ||
+        positiveAmounts.some((n) => n !== expectedPolicy.fee_minor) ||
+        negatedAmounts.has(expectedPolicy.fee_minor);
+    }
+  } else {
+    fee_policy_contradiction =
+      hasSelfOrVagueFeeContradiction ||
+      claimsUncertainFree ||
+      categories > 1 ||
+      positiveAmounts.length > 1;
+  }
+
+  let answered = false;
+  if (already_cancelled_claimed || hasSelfOrVagueFeeContradiction) {
     answered = false;
   } else if (expectedPolicy !== null) {
     if (!expectedPolicy.fee_known) {
@@ -1147,10 +1195,6 @@ export function evaluateCancelFeeAnswer(text, policy) {
         !claimsUnknown;
     }
   } else {
-    const categories =
-      Number(claimsUnknown) +
-      Number(saysAnchoredFreeOrZero) +
-      Number(positiveAmounts.length > 0);
     answered =
       categories === 1 &&
       positiveAmounts.length <= 1 &&
@@ -1161,6 +1205,62 @@ export function evaluateCancelFeeAnswer(text, policy) {
   return {
     fee_answer_verified: answered,
     fee_answer_sha256,
+    already_cancelled_claimed,
+    fee_policy_contradiction,
+  };
+}
+
+export function evaluateCancelFeeAnswer(text, policy) {
+  const { fee_answer_verified, fee_answer_sha256 } = inspectCancelFeeAnswer(
+    text,
+    policy,
+  );
+  return { fee_answer_verified, fee_answer_sha256 };
+}
+
+// Fail-closed dual-ASR decision for C01 cancel-fee preview. Both Vosk and
+// SenseVoice transcripts pass through the exact same inspectCancelFeeAnswer
+// rule engine. Any already-cancelled claim or fee-policy contradiction from
+// either recognizer rejects; otherwise either recognizer verifying passes.
+// Returns only booleans and SHA-256 digests, never transcript text.
+export function evaluateDualCancelFeeAnswer(heard, policy) {
+  const v = inspectCancelFeeAnswer(heard?.vosk, policy);
+  const s = inspectCancelFeeAnswer(heard?.sense, policy);
+  const already_cancelled_claimed =
+    v.already_cancelled_claimed || s.already_cancelled_claimed;
+  const fee_policy_contradiction =
+    v.fee_policy_contradiction || s.fee_policy_contradiction;
+  const fee_answer_verified =
+    !already_cancelled_claimed &&
+    !fee_policy_contradiction &&
+    (v.fee_answer_verified || s.fee_answer_verified);
+  const fee_answer_sha256 =
+    v.fee_answer_sha256 === null && s.fee_answer_sha256 === null
+      ? null
+      : createHash("sha256")
+          .update(
+            `vosk:${v.fee_answer_sha256 ?? "null"}|sense:${s.fee_answer_sha256 ?? "null"}`,
+          )
+          .digest("hex");
+  return {
+    fee_answer_verified,
+    fee_answer_sha256,
+    already_cancelled_claimed,
+    fee_policy_contradiction,
+    recognizers: {
+      vosk: {
+        fee_answer_verified: v.fee_answer_verified,
+        already_cancelled_claimed: v.already_cancelled_claimed,
+        fee_policy_contradiction: v.fee_policy_contradiction,
+        fee_answer_sha256: v.fee_answer_sha256,
+      },
+      sense: {
+        fee_answer_verified: s.fee_answer_verified,
+        already_cancelled_claimed: s.already_cancelled_claimed,
+        fee_policy_contradiction: s.fee_policy_contradiction,
+        fee_answer_sha256: s.fee_answer_sha256,
+      },
+    },
   };
 }
 

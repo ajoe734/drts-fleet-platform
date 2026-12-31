@@ -92,6 +92,7 @@ RUN test -s "/usr/share/postgresql/$PG_MAJOR/extension/postgis.control" && \
     node --version && \
     /opt/asr/bin/python -c 'import numpy, sherpa_onnx, opencc' && \
     /opt/asr/bin/python tests/e2e/voice-audio/provider/full-booking/listen.py </dev/null >/dev/null && \
+    /opt/asr/bin/python tests/e2e/voice-audio/provider/full-booking/sense.py </dev/null >/dev/null && \
     /opt/asr/bin/python tests/e2e/voice-audio/provider/full-booking/clarity.py </dev/null >/dev/null && \
     /opt/asr/bin/python tests/e2e/voice-audio/provider/full-booking/caller.py \
       99db0bc8fd0c5033d249fe922db16768b71b4a6b26cfd93d206fbf66c76efb5f \

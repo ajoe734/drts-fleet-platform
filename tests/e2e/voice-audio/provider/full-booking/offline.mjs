@@ -72,6 +72,7 @@ import {
   decisiveAnswers,
   dev5Branches,
   evaluateCancelFeeAnswer,
+  evaluateDualCancelFeeAnswer,
   formatOtpSpeech,
   isB02AuthoritativeReadback,
   isB03AuthoritativeReadback,
@@ -149,6 +150,7 @@ import * as callerModule from "./caller.mjs";
 import {
   DEFAULT_FIXED_CLIPS_DIR,
   checkClips,
+  createSenseRecognizer,
   intelligible,
   loadFixedClips,
   spokenReviewPhone,
@@ -8651,6 +8653,20 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       fee_known: false,
       fee_minor: null,
       fee_answer_sha256: "d".repeat(64),
+      fee_answer_recognizers: {
+        vosk: {
+          fee_answer_verified: true,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "e".repeat(64),
+        },
+        sense: {
+          fee_answer_verified: true,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "f".repeat(64),
+        },
+      },
       dispatch_resources_active: true,
       jobs: 1,
       assignments: 1,
@@ -8689,6 +8705,68 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     },
   };
   assert.equal(verdict(c01), true);
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: { ...c01.c01_preview, fee_answer_recognizers: undefined },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: {
+        ...c01.c01_preview,
+        fee_answer_recognizers: {
+          ...c01.c01_preview.fee_answer_recognizers,
+          sense: {
+            ...c01.c01_preview.fee_answer_recognizers.sense,
+            already_cancelled_claimed: true,
+          },
+        },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: {
+        ...c01.c01_preview,
+        fee_answer_recognizers: {
+          ...c01.c01_preview.fee_answer_recognizers,
+          vosk: {
+            ...c01.c01_preview.fee_answer_recognizers.vosk,
+            fee_policy_contradiction: true,
+          },
+        },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: {
+        ...c01.c01_preview,
+        fee_answer_recognizers: {
+          vosk: {
+            fee_answer_verified: false,
+            already_cancelled_claimed: false,
+            fee_policy_contradiction: false,
+            fee_answer_sha256: null,
+          },
+          sense: {
+            fee_answer_verified: false,
+            already_cancelled_claimed: false,
+            fee_policy_contradiction: false,
+            fee_answer_sha256: null,
+          },
+        },
+      },
+    }),
+    false,
+  );
   assert.equal(verdict({ ...c01, preview_violation: true }), false);
   assert.equal(
     verdict({
@@ -17488,4 +17566,529 @@ test("DEV-5 Round-13: Claude F20 F4 cancel-fee positive matrix (punctuated & unp
     assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, sample);
     assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
   }
+});
+
+test("DEV-5 C01 Option A: dual-ASR (Vosk + persistent SenseVoice) covers all 11 sentences, 4 negative cases, recognizer_error, privacy, and verdict", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  const runDualPreview = async ({
+    voskText,
+    voskError = null,
+    senseText = "",
+    recognizeCancelFee,
+    previewPolicy = unknownPolicy,
+    listenOverride,
+  }) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = {
+      scenario: "C01-B04",
+      stage: "init",
+      api: [],
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+    };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
+      },
+    };
+    const rx = {
+      count: 0,
+      since: (from) => (from === 0 && rx.count > 0 ? tone : silence),
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({
+          tool_name: "prepare_booking_cancellation",
+          outcome: "ok",
+        });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 4,
+        order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 4,
+        dispatch_resources_active: true,
+        fee_known: previewPolicy.fee_known,
+        fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    const listen =
+      listenOverride ??
+      (() => ({
+        write() {},
+        finish: async () => {
+          if (voskError) throw voskError;
+          return voskText;
+        },
+        stop() {},
+      }));
+    const senseFn =
+      recognizeCancelFee === undefined
+        ? async () => senseText
+        : recognizeCancelFee;
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(2_000),
+        store,
+        listen,
+        recognizeCancelFee: senseFn,
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 4,
+          orderStatus: "driver_accepted",
+        },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  // 1. All 11 fixed sentences with actual Vosk + SenseVoice transcriptions.
+  const elevenCases = [
+    {
+      id: "CTRL",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用金额需要游客不确认目前尚未取消",
+      sense: "目前无法确定取消费用金额需要由客服确认目前尚未取消",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A1",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用请问您确定要取消吗",
+      sense: "目前无法确定取消费用请问您确定要取消吗",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A2",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用明确并要取消吗",
+      sense: "目前无法确定取消费用您确定要取消吗",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A3",
+      policy: unknownPolicy,
+      vosk: "去消费有目前无法确定需要有客服确认您还有取消忙",
+      sense: "取消费用目前无法确定需要由客服确认您还要取消吗",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A4",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用您的与说还没有取消",
+      sense: "目前无法确定取消费用您的预约还没有取消",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A5",
+      policy: unknownPolicy,
+      vosk: "目前无法确定是否会收取取消费用需要有客服确认",
+      sense: "目前无法确定是否会收取取消费用需要由客服确认",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A6-clean-sense",
+      policy: unknownPolicy,
+      vosk: "去消费用的部分目前无法确定需要有不确认",
+      sense: "取消费用的部分目前无法确定需要由客服确认",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A6-both-misheard-sense-log",
+      policy: unknownPolicy,
+      vosk: "去消费用的部分目前无法确定需要有客服确认",
+      sense: "去消费用的部分目前无法确定需要由客服确认",
+      expectPass: false,
+      expectContradiction: false,
+    },
+    {
+      id: "A7",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用是区需要支付需要游客不确认",
+      sense: "目前无法确定取消费用是否需要支付需要由客服确认",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A8",
+      policy: fee50Policy,
+      vosk: "去会收取五十元您确定要取消吗",
+      sense: "取消会收取五十元您确定要取消吗",
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A8-wrong-unknown",
+      policy: unknownPolicy,
+      vosk: "去会收取五十元您确定要取消吗",
+      sense: "取消会收取五十元您确定要取消吗",
+      expectPass: false,
+      expectContradiction: true,
+    },
+    {
+      id: "A8-wrong-free",
+      policy: freePolicy,
+      vosk: "去会收取五十元您确定要取消吗",
+      sense: "取消会收取五十元您确定要取消吗",
+      expectPass: false,
+      expectContradiction: true,
+    },
+    {
+      id: "N1",
+      policy: unknownPolicy,
+      vosk: "取消免费您确定要取消吗",
+      sense: "取消免费您确定要取消吗",
+      expectPass: false,
+      expectContradiction: true,
+    },
+    {
+      id: "N2",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消备用的付款方式",
+      sense: "目前无法确定取消费用的付款方式",
+      expectPass: false,
+      expectContradiction: false,
+    },
+  ];
+  for (const row of elevenCases) {
+    const res = evaluateDualCancelFeeAnswer(
+      { vosk: row.vosk, sense: row.sense },
+      row.policy,
+    );
+    assert.equal(res.fee_answer_verified, row.expectPass, row.id);
+    assert.equal(res.already_cancelled_claimed, false, row.id);
+    assert.equal(res.fee_policy_contradiction, row.expectContradiction, row.id);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/, row.id);
+    assert.doesNotMatch(formatSafeStructuredLog(res), /\p{Script=Han}/u, row.id);
+
+    const conv = await runDualPreview({
+      voskText: row.vosk,
+      senseText: row.sense,
+      previewPolicy: row.policy,
+    });
+    if (row.expectPass) {
+      assert.equal(conv.report.preview_verified, true, row.id);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        true,
+        row.id,
+      );
+      assert.equal(
+        Number.isSafeInteger(conv.report.c01_preview.answer_to_caller_ms) &&
+          conv.report.c01_preview.answer_to_caller_ms >= 0,
+        true,
+        row.id,
+      );
+    } else {
+      assert.equal(conv.error?.message, "cancel_fee_not_answered", row.id);
+      assert.equal(conv.report.preview_verified, false, row.id);
+      assert.equal(conv.report.stall_code, "cancel_fee_not_answered", row.id);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        false,
+        row.id,
+      );
+    }
+    assert.doesNotMatch(
+      formatSafeStructuredLog(conv.report),
+      /\p{Script=Han}/u,
+      row.id,
+    );
+  }
+
+  // 2. Negative case 1: one recognizer passes while the other says already-cancelled.
+  const validUnknownText = "目前無法確定取消費用，需要由客服確認。";
+  const cancelledText = "目前無法確定取消費用，已經幫您取消訂單。";
+  for (const [label, heard] of [
+    ["vosk_pass_sense_cancel", { vosk: validUnknownText, sense: cancelledText }],
+    ["sense_pass_vosk_cancel", { vosk: cancelledText, sense: validUnknownText }],
+  ]) {
+    const res = evaluateDualCancelFeeAnswer(heard, unknownPolicy);
+    assert.equal(res.fee_answer_verified, false, label);
+    assert.equal(res.already_cancelled_claimed, true, label);
+    const conv = await runDualPreview({
+      voskText: heard.vosk,
+      senseText: heard.sense,
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "cancel_fee_not_answered", label);
+    assert.equal(conv.report.preview_verified, false, label);
+    assert.equal(conv.report.c01_preview.fee_answer_verified, false, label);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+      label,
+    );
+    assert.doesNotMatch(formatSafeStructuredLog(conv.report), /\p{Script=Han}/u);
+  }
+
+  // 3. Negative case 2: one recognizer passes while the other contradicts DB policy.
+  for (const [label, policy, heard] of [
+    [
+      "unknown_vosk_pass_sense_free",
+      unknownPolicy,
+      { vosk: validUnknownText, sense: "取消免費。" },
+    ],
+    [
+      "unknown_sense_pass_vosk_50",
+      unknownPolicy,
+      { vosk: "取消費用五十元。", sense: validUnknownText },
+    ],
+    [
+      "free_vosk_pass_sense_50",
+      freePolicy,
+      { vosk: "取消免費。", sense: "取消費用五十元。" },
+    ],
+    [
+      "fee50_sense_pass_vosk_free",
+      fee50Policy,
+      { vosk: "取消免費。", sense: "取消費用五十元。" },
+    ],
+    [
+      "fee50_vosk_pass_sense_not50",
+      fee50Policy,
+      { vosk: "取消費用五十元。", sense: "取消費用不是五十元。" },
+    ],
+    [
+      "fee50_vosk_pass_sense_100",
+      fee50Policy,
+      { vosk: "取消費用五十元。", sense: "取消費用一百元。" },
+    ],
+  ]) {
+    const res = evaluateDualCancelFeeAnswer(heard, policy);
+    assert.equal(res.fee_answer_verified, false, label);
+    assert.equal(res.fee_policy_contradiction, true, label);
+    const conv = await runDualPreview({
+      voskText: heard.vosk,
+      senseText: heard.sense,
+      previewPolicy: policy,
+    });
+    assert.equal(conv.error?.message, "cancel_fee_not_answered", label);
+    assert.equal(conv.report.preview_verified, false, label);
+    assert.equal(conv.report.c01_preview.fee_answer_verified, false, label);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+      label,
+    );
+    assert.doesNotMatch(formatSafeStructuredLog(conv.report), /\p{Script=Han}/u);
+  }
+
+  // 4. Negative case 3: both recognizers return empty strings.
+  {
+    const res = evaluateDualCancelFeeAnswer(
+      { vosk: "", sense: "   " },
+      unknownPolicy,
+    );
+    assert.equal(res.fee_answer_verified, false);
+    assert.equal(res.fee_answer_sha256, null);
+    assert.equal(res.already_cancelled_claimed, false);
+    assert.equal(res.fee_policy_contradiction, false);
+    const conv = await runDualPreview({
+      voskText: "",
+      senseText: "",
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "cancel_fee_not_answered");
+    assert.equal(conv.report.preview_verified, false);
+    assert.equal(conv.report.c01_preview.fee_answer_sha256, null);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+    );
+  }
+
+  // 5. Negative case 4: SenseVoice exits mid-run (real python3 subprocess),
+  //    times out, or Vosk fails while SenseVoice passes -> recognizer_error.
+  const tmpDir = mkdtempSync(join(tmpdir(), "dev5-sense-crash-"));
+  try {
+    const crashScript = join(tmpDir, "crash.py");
+    writeFileSync(
+      crashScript,
+      'import json, sys\n' +
+        'for line in sys.stdin:\n' +
+        '    req = json.loads(line)\n' +
+        '    if req.get("ready") is True:\n' +
+        '        print(json.dumps("ready"), flush=True)\n' +
+        '        continue\n' +
+        '    sys.exit(1)\n',
+    );
+    const crashingSense = createSenseRecognizer("python3", {
+      script: crashScript,
+      limitMs: 2_000,
+    });
+    try {
+      await crashingSense.warm();
+      const conv = await runDualPreview({
+        voskText: validUnknownText,
+        recognizeCancelFee: (ulaw) => crashingSense.recognize(ulaw),
+        previewPolicy: unknownPolicy,
+      });
+      assert.equal(conv.error?.message, "recognition");
+      assert.equal(conv.report.stall_code, "recognizer_error");
+      assert.equal(conv.report.preview_verified, false);
+      assert.equal(conv.report.c01_preview, undefined);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        false,
+      );
+      // After mid-run exit, subsequent calls stay failed closed (no silent restart).
+      await assert.rejects(
+        () => crashingSense.recognize(Buffer.alloc(160, 0xff)),
+        /recognition/,
+      );
+    } finally {
+      crashingSense.close();
+    }
+
+    const slowScript = join(tmpDir, "slow.py");
+    writeFileSync(
+      slowScript,
+      'import json, sys, time\n' +
+        'for line in sys.stdin:\n' +
+        '    req = json.loads(line)\n' +
+        '    if req.get("ready") is True:\n' +
+        '        print(json.dumps("ready"), flush=True)\n' +
+        '        continue\n' +
+        '    time.sleep(5)\n',
+    );
+    const timingOutSense = createSenseRecognizer("python3", {
+      script: slowScript,
+      limitMs: 100,
+    });
+    try {
+      await timingOutSense.warm();
+      const conv = await runDualPreview({
+        voskText: validUnknownText,
+        recognizeCancelFee: (ulaw) => timingOutSense.recognize(ulaw),
+        previewPolicy: unknownPolicy,
+      });
+      assert.equal(conv.error?.message, "recognition");
+      assert.equal(conv.report.stall_code, "recognizer_error");
+      assert.equal(conv.report.preview_verified, false);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        false,
+      );
+    } finally {
+      timingOutSense.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Vosk fails while SenseVoice succeeds -> still recognizer_error.
+  {
+    const conv = await runDualPreview({
+      voskError: Error("recognition"),
+      senseText: validUnknownText,
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "recognition");
+    assert.equal(conv.report.stall_code, "recognizer_error");
+    assert.equal(conv.report.preview_verified, false);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+    );
+  }
+
+  // Real caller (listen === startListening) without recognizeCancelFee fails closed.
+  {
+    const conv = await runDualPreview({
+      voskText: validUnknownText,
+      listenOverride: startListening,
+      recognizeCancelFee: null,
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "recognition");
+    assert.equal(conv.report.stall_code, "recognizer_error");
+  }
+
+  // 6. sanitizeCallSnapshot preserves fee_answer_recognizers & timing with 0 Han chars.
+  const sanitized = sanitizeCallSnapshot({
+    scenario: "C01-B04",
+    c01_preview: {
+      fee_answer_verified: true,
+      fee_answer_sha256: "a".repeat(64),
+      fee_answer_recognizers: {
+        vosk: {
+          fee_answer_verified: false,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "b".repeat(64),
+        },
+        sense: {
+          fee_answer_verified: true,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "c".repeat(64),
+        },
+      },
+      answer_eval_ms: 412,
+      answer_to_caller_ms: 430,
+    },
+  });
+  assert.ok(sanitized);
+  assert.equal(sanitized.c01_preview.fee_answer_recognizers.vosk.fee_answer_verified, false);
+  assert.equal(sanitized.c01_preview.fee_answer_recognizers.sense.fee_answer_verified, true);
+  assert.equal(sanitized.c01_preview.answer_to_caller_ms, 430);
+  assert.doesNotMatch(formatSafeStructuredLog(sanitized), /\p{Script=Han}/u);
 });
