@@ -1610,6 +1610,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       "closed_by_driver",
     ] as const) {
       let snapshots = 0;
+      let terminated: Promise<void> | undefined;
       const hook = interceptChildSends(() => undefined);
       const offline = await startOfflineDriver({
         db: {
@@ -1623,6 +1624,12 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
             }
             // Last step of the call, before the disconnect event is emitted.
             if (mode === "at_call_end" && snapshots === 2) worker.disconnect();
+            // A slow worker can outlive the call. Close the channel here at the
+            // latest, so that the call always ends without it.
+            if (mode === "closed_by_driver" && snapshots === 2) {
+              terminated ??= offline.driver.forceTerminate();
+              if (worker.connected) worker.disconnect();
+            }
             return [];
           },
         },
@@ -1639,12 +1646,16 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
           await offline.driver.close();
         } else if (mode === "closed_by_driver") {
+          const exited = new Promise((resolve) => first!.once("exit", resolve));
           first!.on("message", (msg: { kind?: string }) => {
             if (msg.kind === "provider_usage") {
-              void offline.driver.forceTerminate();
+              terminated ??= offline.driver.forceTerminate();
             }
           });
           await offline.runCall("CALL_4_S5");
+          // The call does not wait for this shutdown.
+          await terminated;
+          await exited;
           expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
           await offline.driver.close();
         } else {
