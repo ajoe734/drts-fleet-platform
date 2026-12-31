@@ -859,6 +859,11 @@ async function call(t, caseId, scenario, options = {}) {
     /** What happens until `goOn` happens in one millisecond. */
     standStill: () => (stoppedAt = running.now()),
     goOn: () => (stoppedAt = undefined),
+    /** One millisecond has no order in it, so what is later needs another one. */
+    async nextMillisecond() {
+      const atMs = clock.now();
+      while (clock.now() === atMs) await new Promise(setImmediate);
+    },
     dialed: () => dialed,
     /** Every promise of the adapter and the executor has run by then. */
     async settle() {
@@ -7922,6 +7927,7 @@ const NOT_ANSWERED = {
     {},
     async (h) => {
       h.model("get_booking", "early");
+      await h.nextMillisecond();
       await h.lists();
       await h.reads({}, { asked: "early" });
     },
