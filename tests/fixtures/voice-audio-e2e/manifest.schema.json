@@ -385,7 +385,7 @@
       "properties": {
         "command": {
           "type": "string",
-          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt(,zh-tw-(location|b06-boundary)\\.txt)?( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
+          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt(,zh-tw-(location|b06-boundary|c10-before)\\.txt)?( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
         },
         "version": {
           "const": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1"
@@ -428,6 +428,16 @@
               "properties": {
                 "zh-tw-b06-boundary.txt": {
                   "const": "6a26fcaec1eaf59ab3baca7dfc7126fefb2c9ba15a1687406eb41947a642eaa3"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-c10-before.txt"],
+              "properties": {
+                "zh-tw-c10-before.txt": {
+                  "const": "d549e920993dccefcb9ff2ba284ebdcefa31038b3552080e704dc4ba223dee2f"
                 }
               }
             }

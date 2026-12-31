@@ -447,6 +447,7 @@ export async function validateCorpus(
   }
 
   const readLocal = localReader(assetRoot);
+  const usedSeeds = new Set();
   for (const [index, entry] of utterances.entries()) {
     try {
       const human = entry.source_type === "human_consented";
@@ -467,21 +468,22 @@ export async function validateCorpus(
       check(bytes.equals(target), "transcode_bytes_mismatch");
       if (entry.source_type === "synthetic_tts") {
         // The verified script, recipe, WAV and PCMU must match one approved seed.
-        check(
-          ttsSeeds.some(
-            (seed) =>
-              seed.caseId === entry.case_id &&
-              seed.turnId === entry.turn_id &&
-              seed.source === entry.source_ref &&
-              isDeepStrictEqual(entry.synthesis, {
-                ...synthesisRecipe(seed),
-                input_sha256: seed.inputSha256,
-              }) &&
-              seed.wavSha256 === entry.original.sha256 &&
-              seed.pcmuSha256 === entry.transcoded.sha256,
-          ),
-          "tts_recipe_audio_mismatch",
+        const approved = ttsSeeds.find(
+          (seed) =>
+            seed.caseId === entry.case_id &&
+            seed.turnId === entry.turn_id &&
+            seed.source === entry.source_ref &&
+            isDeepStrictEqual(entry.synthesis, {
+              ...synthesisRecipe(seed),
+              input_sha256: seed.inputSha256,
+            }) &&
+            seed.wavSha256 === entry.original.sha256 &&
+            seed.pcmuSha256 === entry.transcoded.sha256,
         );
+        check(approved, "tts_recipe_audio_mismatch");
+        // A second row under another ID would count one recording twice.
+        check(!usedSeeds.has(approved), "duplicate_synthetic_audio");
+        usedSeeds.add(approved);
         const { source_ref, case_id, turn_id, segment, synthesis } = entry;
         check(
           readsNumbers(

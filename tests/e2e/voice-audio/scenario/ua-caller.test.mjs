@@ -202,6 +202,25 @@ test("the caller reports what it heard and sends the clip mixed with its noise",
   assert.deepEqual(find(sentSamples(directory), mixed), mixed);
 });
 
+test("the C10 question leaves the caller as its registered PCMU and nothing else", async (t) => {
+  const { ua, directory, arrival } = start(t);
+  const spoke = arrival("speech_ended");
+  ua.dial("call@test");
+  await spoke;
+  const question = clipFor("utt_c10_01");
+  ua.play({ transcoded_sha256: question.transcoded.sha256, overlays: [] });
+  await ua.spoken();
+  ua.hangup();
+  assert.equal((await ua.exited).code, 0);
+  const voice = decode(bytesOf(question));
+  assert.equal(voice.length, question.transcoded.frame_count);
+  const sent = sentSamples(directory);
+  assert.deepEqual(find(sent, voice), voice);
+  // No other sound went out before or after it.
+  const count = (samples) => samples.filter((value) => value !== 0).length;
+  assert.equal(count(sent), count(voice));
+});
+
 test("with snapshots the caller also reports speech that is still going on", async (t) => {
   const { ua, frames, arrival } = start(t);
   const spoke = arrival("speech_ended");
