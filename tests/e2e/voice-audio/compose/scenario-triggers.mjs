@@ -990,6 +990,10 @@ export function checkTriggerPlayback(plan, trace) {
       "trigger_transfer_mismatch",
     );
   }
+  check(
+    plan.ending || hash(trace.recording?.manifestSha256),
+    "trigger_unsealed_recording",
+  );
   if (plan.ending)
     check(
       trace.audit?.missing.length === 0 &&

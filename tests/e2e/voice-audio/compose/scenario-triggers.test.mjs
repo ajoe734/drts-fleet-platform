@@ -921,6 +921,31 @@ test("isolated acceptance rejects a spliced H06 attempt, different session, swap
   }
 });
 
+test("a call is complete only once its own recording is sealed", async () => {
+  const h = await phone("VA-A01");
+  await h.admit();
+  h.step();
+  h.frame("ended", { status: 200 });
+  const result = await h.trigger.done;
+  h.dialog.played(result);
+  const { trace, plan } = h.ctx;
+  Object.assign(trace, {
+    reason: result.reason,
+    released: true,
+    sessionIdHash: trace.commands[0].sessionIdHash,
+    channel: digestBytes("ch"),
+    bridge: digestBytes("br"),
+    consent: { digit: "1" },
+    recording: { manifestSha256: digestBytes("archive") },
+  });
+  checkTriggerPlayback(plan, trace);
+  for (const recording of [undefined, {}, { manifestSha256: "archive" }])
+    assert.throws(
+      () => checkTriggerPlayback(plan, { ...trace, recording }),
+      /trigger_unsealed_recording/u,
+    );
+});
+
 test("only the operator channel reserved for this caller can be separated from inbound ARI events", () => {
   const event = {
     type: "StasisStart",

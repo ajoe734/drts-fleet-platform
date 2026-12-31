@@ -2920,7 +2920,9 @@ async function runTriggerDialog({
         );
       return { callIdHash: line.callIdHash, archived: true };
     }
-    if (transfer) await readRecording();
+    // The Worker seals a recording after the hangup. Dial the next case only
+    // once this one is sealed, or its late requests reach the wrong call.
+    if (!plan.ending) await readRecording();
     if (callback) {
       callback.pairedRecording(trace.recording, {
         ends: events.filter(
