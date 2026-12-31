@@ -19,6 +19,7 @@ const {
   THROTTLER_BLOCK_DURATION,
   THROTTLER_LIMIT,
   THROTTLER_SKIP,
+  THROTTLER_TRACKER,
   THROTTLER_TTL,
 } = apiRequire(
   "@nestjs/throttler/dist/throttler.constants",
@@ -28,6 +29,8 @@ const { BootstrapAuthGuard } =
   await import("../../../apps/api/src/common/auth/bootstrap-auth.guard");
 const { JwtAuthService } =
   await import("../../../apps/api/src/common/auth/jwt-auth.service");
+const { VoiceCapabilityService } =
+  await import("../../../apps/api/src/common/auth/voice-capability.service");
 const { BootstrapThrottlerGuard } =
   await import("../../../apps/api/src/common/throttling/bootstrap-throttler.guard");
 const { KeyScopedThrottlerStorage } =
@@ -71,6 +74,19 @@ const VOICE_OPS_HANDLERS = [
   "returnHandoffToAi",
   "getContacts",
   "writeContacts",
+] as const;
+
+const VOICE_CAPABILITY_HANDLERS = [
+  "createRecordingCheckpoint",
+  "resolveInput",
+  "recordControlEvent",
+  "readPbxRecordingConfirmation",
+  "readPbxBookingReceipt",
+  "executeToolCall",
+  "markConfirmationReadbackCompleted",
+  "persistDialogueSnapshot",
+  "resolveDialogueSnapshotOutcome",
+  "getDialogueSnapshot",
 ] as const;
 
 type ThrottleConstantsModule = typeof rateLimitConstants & {
@@ -199,6 +215,28 @@ describe("voice internal throttle metadata and untouched global/public policies"
         RegulatoryRegistryController.prototype.listVehicles,
       ),
     ).toBeUndefined();
+  });
+
+  it("wires dynamic signature-verified throttle metadata on all 10 @VoiceCapabilityRoute() handlers", () => {
+    for (const methodName of VOICE_CAPABILITY_HANDLERS) {
+      const handler = VoiceBookingController.prototype[methodName];
+      expect(
+        typeof readHandlerMeta(THROTTLER_LIMIT + "default", handler),
+        `VoiceBookingController.${methodName} limit resolver`,
+      ).toBe("function");
+      expect(
+        typeof readHandlerMeta(THROTTLER_BLOCK_DURATION + "default", handler),
+        `VoiceBookingController.${methodName} blockDuration resolver`,
+      ).toBe("function");
+      expect(
+        typeof readHandlerMeta(THROTTLER_TRACKER + "default", handler),
+        `VoiceBookingController.${methodName} getTracker resolver`,
+      ).toBe("function");
+      expect(
+        readHandlerMeta(THROTTLER_TTL + "default", handler),
+        `VoiceBookingController.${methodName} ttl`,
+      ).toBe(EXPECTED_VOICE_INTERNAL.ttl);
+    }
   });
 });
 
@@ -488,6 +526,67 @@ describe("voice internal throttling through real guards, storage, and structured
         ip: opts.ip,
       });
 
+    const callCapabilityToolExecution = (
+      sessionId: string,
+      opts: {
+        token?: string | null;
+        headers?: Record<string, string>;
+        ip?: string;
+      } = {},
+    ) =>
+      invoke({
+        controller: VoiceBookingController as never,
+        handler: VoiceBookingController.prototype.executeToolCall as never,
+        method: "POST",
+        originalUrl: `/api/callcenter/voice/sessions/${sessionId}/tool-executions`,
+        token: opts.token,
+        headers: opts.headers,
+        ip: opts.ip,
+      });
+
+    const issueCapabilityToken = (opts?: {
+      sessionId?: string;
+      ttlSeconds?: number;
+      signingSecretOverride?: string;
+    }) => {
+      const capabilityService = new VoiceCapabilityService();
+      const previousSecret = process.env.JWT_SECRET;
+      if (opts?.signingSecretOverride !== undefined) {
+        process.env.JWT_SECRET = opts.signingSecretOverride;
+      }
+      try {
+        return capabilityService.issue(
+          {
+            authMode: "jwt_bearer",
+            actorType: "system",
+            actorId: voiceWorker.principal.principalId,
+            principalId: voiceWorker.principal.principalId,
+            realm: "system",
+            tenantId: null,
+            roles: ["system"],
+            roleFamilies: [],
+            scopes: ["voice:capability:issue"],
+          },
+          {
+            voiceSessionId: opts?.sessionId ?? SESSION_A_ID,
+            resourceScopeId: RESOURCE_SCOPE_ID,
+            routeProfileVersion: 1,
+            leaseEpoch: 1,
+            scopes: ["session_execute"],
+            ttlSeconds: opts?.ttlSeconds ?? 120,
+          },
+        ).token;
+      } finally {
+        if (opts?.signingSecretOverride !== undefined) {
+          if (previousSecret === undefined) {
+            delete process.env.JWT_SECRET;
+          } else {
+            process.env.JWT_SECRET = previousSecret;
+          }
+        }
+      }
+    };
+
     const callCohortMetrics = (
       opts: {
         token?: string | null;
@@ -564,6 +663,8 @@ describe("voice internal throttling through real guards, storage, and structured
       voiceSessionService,
       callGetSession,
       callCapabilityEvent,
+      callCapabilityToolExecution,
+      issueCapabilityToken,
       callCohortMetrics,
       callCallbacksList,
       callGovernanceKillSwitches,
@@ -607,13 +708,17 @@ describe("voice internal throttling through real guards, storage, and structured
     expect(h.voiceSessionService.getSession).toHaveBeenCalledTimes(780);
   });
 
-  it("allows authenticated capability-bearer voice routes above 60/min (200 req/min) without 429", async () => {
+  it("allows genuinely signed capability-bearer voice routes up to 1200/min with 1s block and logs voice_capability tracker without leaks", async () => {
     const h = await createHarness();
-    const capabilityToken = "voice-cap-test-opaque-token-for-throttler";
-    for (let i = 1; i <= 200; i++) {
+    const warnSpy = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const clientIp = "198.51.100.210";
+    const capabilityToken = h.issueCapabilityToken({ ttlSeconds: 300 });
+
+    for (let i = 1; i <= EXPECTED_VOICE_INTERNAL.limit; i++) {
       expect(
         await h.callCapabilityEvent(SESSION_A_ID, {
           headers: { authorization: `Bearer ${capabilityToken}` },
+          ip: clientIp,
         }),
         `capability event #${i}`,
       ).toMatchObject({
@@ -621,6 +726,56 @@ describe("voice internal throttling through real guards, storage, and structured
         headers: { "X-RateLimit-Limit": EXPECTED_VOICE_INTERNAL.limit },
       });
     }
+
+    expect(
+      await h.callCapabilityEvent(SESSION_A_ID, {
+        headers: { authorization: `Bearer ${capabilityToken}` },
+        ip: clientIp,
+      }),
+    ).toMatchObject({
+      status: 429,
+      headers: { "Retry-After": 1 },
+    });
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const rawLog = String(warnSpy.mock.calls[0]?.[0] ?? "");
+    const parsed = JSON.parse(rawLog) as Record<string, unknown>;
+    expect(parsed).toMatchObject({
+      event: "api_rate_limit_exceeded",
+      voiceRoute: true,
+      controller: "VoiceBookingController",
+      handler: "recordControlEvent",
+      realm: "voice_capability",
+      trackerKind: "voice_capability",
+      limit: EXPECTED_VOICE_INTERNAL.limit,
+      retryAfterSeconds: 1,
+    });
+    for (const forbidden of [
+      capabilityToken,
+      h.voiceWorker.principal.principalId,
+      clientIp,
+      SESSION_A_ID,
+    ]) {
+      expect(rawLog).not.toContain(forbidden);
+    }
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(
+      await h.callCapabilityEvent(SESSION_A_ID, {
+        headers: { authorization: `Bearer ${capabilityToken}` },
+        ip: clientIp,
+      }),
+    ).toMatchObject({ status: 429 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(
+      await h.callCapabilityEvent(SESSION_A_ID, {
+        headers: { authorization: `Bearer ${capabilityToken}` },
+        ip: clientIp,
+      }),
+    ).toMatchObject({
+      status: 200,
+      headers: { "X-RateLimit-Limit": EXPECTED_VOICE_INTERNAL.limit },
+    });
   });
 
   it("enforces the VOICE_INTERNAL_RATE_LIMIT upper bound (1200/min) with a 1-second 429 block and recovery", async () => {
@@ -675,14 +830,17 @@ describe("voice internal throttling through real guards, storage, and structured
     }
   });
 
-  it("clamps unauthenticated @VoiceCapabilityRoute() requests to GLOBAL_RATE_LIMIT (60/min, 300s block) and isolates them from authenticated voice workers on the same IP", async () => {
+  it("clamps unauthenticated, forged, expired, wrong-signature, and junk-internal-key @VoiceCapabilityRoute() requests to GLOBAL_RATE_LIMIT (60/min, 300s block) and isolates them from real signed capabilities on the same IP", async () => {
     const h = await createHarness();
-    const sharedIp = "198.51.100.200";
+    const warnSpy = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+
+    // 1. No credential at all -> 60/min + 300s block
+    const noCredIp = "198.51.100.200";
     for (let i = 1; i <= 60; i++) {
       expect(
         await h.callCapabilityEvent(SESSION_A_ID, {
           token: null,
-          ip: sharedIp,
+          ip: noCredIp,
         }),
         `unauth event #${i}`,
       ).toMatchObject({
@@ -693,22 +851,176 @@ describe("voice internal throttling through real guards, storage, and structured
     expect(
       await h.callCapabilityEvent(SESSION_A_ID, {
         token: null,
-        ip: sharedIp,
+        ip: noCredIp,
       }),
     ).toMatchObject({
       status: 429,
       headers: { "Retry-After": 300 },
     });
 
-    // Authenticated voice worker from the same IP is unaffected.
+    // Real signed capability from the SAME IP is unaffected.
+    const validCapToken = h.issueCapabilityToken({ ttlSeconds: 300 });
     expect(
       await h.callCapabilityEvent(SESSION_A_ID, {
-        headers: { authorization: "Bearer valid-cap-token-shape" },
-        ip: sharedIp,
+        headers: { authorization: `Bearer ${validCapToken}` },
+        ip: noCredIp,
       }),
     ).toMatchObject({
       status: 200,
       headers: { "X-RateLimit-Limit": EXPECTED_VOICE_INTERNAL.limit },
+    });
+
+    // 2. Forged / opaque Bearer token -> 60/min + 300s block + anonymous/unauth_ip log
+    const forgedCases: ReadonlyArray<{
+      label: string;
+      token: string;
+      ip: string;
+    }> = [
+      { label: "Bearer x", token: "x", ip: "198.51.100.201" },
+      {
+        label: "opaque fake token",
+        token: "voice-cap-test-opaque-token-for-throttler",
+        ip: "198.51.100.202",
+      },
+    ];
+    for (const tc of forgedCases) {
+      warnSpy.mockClear();
+      for (let i = 1; i <= 60; i++) {
+        expect(
+          await h.callCapabilityEvent(SESSION_A_ID, {
+            headers: { authorization: `Bearer ${tc.token}` },
+            ip: tc.ip,
+          }),
+          `${tc.label} #${i}`,
+        ).toMatchObject({
+          status: 200,
+          headers: { "X-RateLimit-Limit": 60 },
+        });
+      }
+      expect(
+        await h.callCapabilityEvent(SESSION_A_ID, {
+          headers: { authorization: `Bearer ${tc.token}` },
+          ip: tc.ip,
+        }),
+        `${tc.label} #61`,
+      ).toMatchObject({
+        status: 429,
+        headers: { "Retry-After": 300 },
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const rawLog = String(warnSpy.mock.calls[0]?.[0] ?? "");
+      expect(JSON.parse(rawLog)).toMatchObject({
+        event: "api_rate_limit_exceeded",
+        voiceRoute: true,
+        controller: "VoiceBookingController",
+        handler: "recordControlEvent",
+        realm: "anonymous",
+        trackerKind: "unauth_ip",
+        limit: 60,
+        retryAfterSeconds: 300,
+      });
+      expect(rawLog).not.toContain(tc.ip);
+      if (tc.token.length > 4) {
+        expect(rawLog).not.toContain(tc.token);
+      }
+    }
+
+    // 3. Forged Bearer + rotating junk x-drts-internal-key on executeToolCall -> 60/min + 300s block
+    const junkKeyIp = "198.51.100.203";
+    const forgedBearer = "forged-bearer-with-junk-key";
+    warnSpy.mockClear();
+    for (let i = 1; i <= 60; i++) {
+      expect(
+        await h.callCapabilityToolExecution(SESSION_A_ID, {
+          headers: {
+            authorization: `Bearer ${forgedBearer}`,
+            "x-drts-internal-key": `junk-${i}`,
+          },
+          ip: junkKeyIp,
+        }),
+        `forged+junk #${i}`,
+      ).toMatchObject({
+        status: 200,
+        headers: { "X-RateLimit-Limit": 60 },
+      });
+    }
+    expect(
+      await h.callCapabilityToolExecution(SESSION_A_ID, {
+        headers: {
+          authorization: `Bearer ${forgedBearer}`,
+          "x-drts-internal-key": "junk-61",
+        },
+        ip: junkKeyIp,
+      }),
+    ).toMatchObject({
+      status: 429,
+      headers: { "Retry-After": 300 },
+    });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const junkLog = String(warnSpy.mock.calls[0]?.[0] ?? "");
+    expect(JSON.parse(junkLog)).toMatchObject({
+      controller: "VoiceBookingController",
+      handler: "executeToolCall",
+      realm: "anonymous",
+      trackerKind: "unauth_ip",
+      limit: 60,
+      retryAfterSeconds: 300,
+    });
+    expect(junkLog).not.toContain(forgedBearer);
+    expect(junkLog).not.toContain("junk-61");
+
+    // 4. Expired signed capability token -> 60/min + 300s block
+    const expiredToken = h.issueCapabilityToken({ ttlSeconds: 30 });
+    await vi.advanceTimersByTimeAsync(31_000);
+    const expiredIp = "198.51.100.204";
+    for (let i = 1; i <= 60; i++) {
+      expect(
+        await h.callCapabilityEvent(SESSION_A_ID, {
+          headers: { authorization: `Bearer ${expiredToken}` },
+          ip: expiredIp,
+        }),
+        `expired cap #${i}`,
+      ).toMatchObject({
+        status: 200,
+        headers: { "X-RateLimit-Limit": 60 },
+      });
+    }
+    expect(
+      await h.callCapabilityEvent(SESSION_A_ID, {
+        headers: { authorization: `Bearer ${expiredToken}` },
+        ip: expiredIp,
+      }),
+    ).toMatchObject({
+      status: 429,
+      headers: { "Retry-After": 300 },
+    });
+
+    // 5. Wrong-signature signed capability token -> 60/min + 300s block
+    const wrongSigToken = h.issueCapabilityToken({
+      ttlSeconds: 300,
+      signingSecretOverride: "wrong-signing-key-for-negative-test",
+    });
+    const wrongSigIp = "198.51.100.205";
+    for (let i = 1; i <= 60; i++) {
+      expect(
+        await h.callCapabilityEvent(SESSION_A_ID, {
+          headers: { authorization: `Bearer ${wrongSigToken}` },
+          ip: wrongSigIp,
+        }),
+        `wrong-sig cap #${i}`,
+      ).toMatchObject({
+        status: 200,
+        headers: { "X-RateLimit-Limit": 60 },
+      });
+    }
+    expect(
+      await h.callCapabilityEvent(SESSION_A_ID, {
+        headers: { authorization: `Bearer ${wrongSigToken}` },
+        ip: wrongSigIp,
+      }),
+    ).toMatchObject({
+      status: 429,
+      headers: { "Retry-After": 300 },
     });
   });
 

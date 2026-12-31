@@ -4,7 +4,6 @@ import { type ExecutionContext, Injectable, Logger } from "@nestjs/common";
 import {
   ThrottlerGuard,
   type ThrottlerLimitDetail,
-  type ThrottlerRequest,
 } from "@nestjs/throttler";
 
 // Kept local instead of importing from ../auth/auth.constants so standalone
@@ -43,40 +42,6 @@ function hashValue(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
 
-function hasBearerHeader(headers: Record<string, unknown> | undefined): boolean {
-  if (!headers) {
-    return false;
-  }
-  for (const name of ["authorization", "Authorization", "x-drts-authorization"]) {
-    const value = firstHeaderValue(headers[name]);
-    if (value && /^Bearer\s+\S+/i.test(value)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hasAuthenticatedVoiceSignal(req: Record<string, any> | undefined): boolean {
-  if (!req) {
-    return false;
-  }
-  const identity = req.identity as
-    | { actorId?: unknown; principalId?: unknown }
-    | undefined;
-  if (
-    (typeof identity?.actorId === "string" && identity.actorId.trim().length > 0) ||
-    (typeof identity?.principalId === "string" &&
-      identity.principalId.trim().length > 0)
-  ) {
-    return true;
-  }
-  const headers = req.headers as Record<string, unknown> | undefined;
-  if (firstHeaderValue(headers?.["x-drts-internal-key"])) {
-    return true;
-  }
-  return hasBearerHeader(headers);
-}
-
 function sanitizeRoutePath(req: Record<string, any> | undefined): string {
   const routePath =
     typeof req?.route?.path === "string" && req.route.path.trim().length > 0
@@ -110,6 +75,9 @@ function sanitizeRequestId(raw: string | null): string | null {
 }
 
 function extractTrackerKind(tracker: string): string {
+  if (tracker.startsWith("voice-capability:")) {
+    return "voice_capability";
+  }
   if (tracker.startsWith("unauth:ip:")) {
     return "unauth_ip";
   }
@@ -137,13 +105,6 @@ function isVoiceControllerOrPath(
   return /^(?:callcenter\/voice(?:\/|$)|voice(?:\/|$)|admin\/voice\/governance(?:\/|$))/.test(
     normalized,
   );
-}
-
-async function resolveNumberOption(
-  context: ExecutionContext,
-  value: number | ((ctx: ExecutionContext) => number | Promise<number>),
-): Promise<number> {
-  return typeof value === "function" ? value(context) : value;
 }
 
 @Injectable()
@@ -199,48 +160,6 @@ export class BootstrapThrottlerGuard extends ThrottlerGuard {
     return "ip:unknown";
   }
 
-  protected override async handleRequest(
-    requestProps: ThrottlerRequest,
-  ): Promise<boolean> {
-    const handler = requestProps.context.getHandler();
-    const isVoiceCapabilityRoute =
-      this.reflector?.getAllAndOverride<boolean>(
-        AUTH_VOICE_CAPABILITY_ROUTE_KEY,
-        [handler],
-      ) === true;
-
-    if (isVoiceCapabilityRoute) {
-      const { req } = this.getRequestResponse(requestProps.context);
-      if (!hasAuthenticatedVoiceSignal(req)) {
-        const baseLimit = await resolveNumberOption(
-          requestProps.context,
-          requestProps.throttler.limit,
-        );
-        const baseTtl = await resolveNumberOption(
-          requestProps.context,
-          requestProps.throttler.ttl,
-        );
-        const baseBlockDuration =
-          requestProps.throttler.blockDuration !== undefined
-            ? await resolveNumberOption(
-                requestProps.context,
-                requestProps.throttler.blockDuration,
-              )
-            : baseTtl;
-        const baseGetTracker = requestProps.getTracker;
-        return super.handleRequest({
-          ...requestProps,
-          limit: baseLimit,
-          ttl: baseTtl,
-          blockDuration: baseBlockDuration,
-          getTracker: async (r, ctx) => `unauth:${await baseGetTracker(r, ctx)}`,
-        });
-      }
-    }
-
-    return super.handleRequest(requestProps);
-  }
-
   protected override async throwThrottlingException(
     context: ExecutionContext,
     throttlerLimitDetail: ThrottlerLimitDetail,
@@ -264,11 +183,12 @@ export class BootstrapThrottlerGuard extends ThrottlerGuard {
         typeof throttlerLimitDetail.tracker === "string"
           ? throttlerLimitDetail.tracker
           : "unknown";
+      const trackerKind = extractTrackerKind(tracker);
       const realm =
         typeof req?.identity?.realm === "string" &&
         req.identity.realm.trim().length > 0
           ? req.identity.realm.trim()
-          : isVoiceCapabilityRoute && hasBearerHeader(headers)
+          : trackerKind === "voice_capability"
             ? "voice_capability"
             : "anonymous";
       const actorType =
@@ -294,7 +214,7 @@ export class BootstrapThrottlerGuard extends ThrottlerGuard {
           ),
           realm,
           actorType,
-          trackerKind: extractTrackerKind(tracker),
+          trackerKind,
           trackerHash: hashValue(tracker),
           keyHash:
             typeof throttlerLimitDetail.key === "string"
