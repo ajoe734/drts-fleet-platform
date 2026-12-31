@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   describe,
   it,
@@ -15,11 +16,21 @@ import type {
   VerifyOtpResponse,
 } from "@drts/contracts";
 import { PassengerClient } from "../../../packages/passenger-client/src/client.js";
-import {
-  GET,
-  POST,
-} from "../../../apps/passenger-app-web/app/api/passenger-app/[...path]/route";
 import { apiWireResponse, fares, me } from "./api-wire-fixtures";
+
+type PassengerRoute =
+  typeof import("../../../apps/passenger-app-web/app/api/passenger-app/[...path]/route");
+
+// Refresh results live in module memory, so every case gets a fresh route.
+let GET: PassengerRoute["GET"];
+let POST: PassengerRoute["POST"];
+let DELETE: PassengerRoute["DELETE"];
+
+beforeEach(async () => {
+  vi.resetModules();
+  ({ GET, POST, DELETE } =
+    await import("../../../apps/passenger-app-web/app/api/passenger-app/[...path]/route"));
+});
 
 describe("Passenger BFF Route", () => {
   let originalEnv: NodeJS.ProcessEnv;
@@ -1146,5 +1157,454 @@ describe("Passenger BFF Route", () => {
     expect(res.status).toBe(403);
     const data = await res.json();
     expect(data.error).toBe("CSRF_CHECK_FAILED");
+  });
+});
+
+/**
+ * Stands in for the API's session rules (PassengerAccountService): a refresh
+ * credential works once, and presenting a spent one revokes the whole family.
+ */
+function singleUseSessionApi() {
+  type Family = { revokedFor: string | null };
+  type Credential = { family: Family; spent: boolean };
+  const credentials = new Map<string, Credential>();
+  const accessTokens = new Map<string, { family: Family; expired: boolean }>();
+  let issued = 0;
+  const refused = () =>
+    Response.json({ error: { code: "invalid_grant" } }, { status: 401 });
+
+  const api = {
+    /** Refresh credentials presented to the API, in arrival order. */
+    refreshes: [] as string[],
+    /** Runs before the API answers a call; may throw or answer instead. */
+    intercept: undefined as
+      | ((path: string, credential: string) => unknown)
+      | undefined,
+    issue(family: Family = { revokedFor: null }) {
+      issued += 1;
+      const tokens = {
+        access: `access-secret-${issued}`,
+        refresh: `refresh-secret-${issued}`,
+        family,
+      };
+      credentials.set(tokens.refresh, { family, spent: false });
+      accessTokens.set(tokens.access, { family, expired: false });
+      return tokens;
+    },
+    /** A session whose 900-second access token has run out. */
+    expiredSession() {
+      const tokens = api.issue();
+      accessTokens.get(tokens.access)!.expired = true;
+      return tokens;
+    },
+    expire(access: string) {
+      accessTokens.get(access)!.expired = true;
+    },
+    fetch: vi.fn(async (url: string, init: any): Promise<Response> => {
+      if (url.includes("metadata.google.internal"))
+        return new Response("trusted", { status: 200 });
+      const path = new URL(url).pathname.replace("/api/passenger-app/", "");
+      const credential =
+        typeof init.body === "string"
+          ? (JSON.parse(init.body).refreshToken ?? "")
+          : "";
+      if (path === "auth/refresh") api.refreshes.push(credential);
+      // Let every concurrent request reach the same point first.
+      await new Promise((resolve) => setImmediate(resolve));
+      const answer = await api.intercept?.(path, credential);
+      if (answer instanceof Response) return answer;
+
+      if (path === "auth/refresh") {
+        const known = credentials.get(credential);
+        if (!known) return refused();
+        if (known.spent) {
+          known.family.revokedFor ??= "refresh_reuse";
+          return refused();
+        }
+        if (known.family.revokedFor) return refused();
+        known.spent = true;
+        const next = api.issue(known.family);
+        return Response.json({
+          data: {
+            access_token: next.access,
+            refresh_token: next.refresh,
+            token_type: "Bearer",
+          },
+        });
+      }
+      if (path === "auth/logout") {
+        const known = credentials.get(credential);
+        if (known) known.family.revokedFor ??= "logout";
+        return Response.json({ data: { success: true } });
+      }
+      const bearer = String(init.headers.get("authorization")).slice(7);
+      const session = accessTokens.get(bearer);
+      if (!session || session.expired || session.family.revokedFor)
+        return Response.json(
+          { error: { code: "unauthorized" } },
+          { status: 401 },
+        );
+      if (path === "me" && init.method === "DELETE")
+        session.family.revokedFor = "account_deleted";
+      return Response.json({ data: { path } });
+    }),
+  };
+  return api;
+}
+
+describe("Passenger BFF shared session refresh", () => {
+  const originalEnv = process.env;
+  const originalFetch = global.fetch;
+  let api: ReturnType<typeof singleUseSessionApi>;
+  let consoleOutput: string[];
+
+  type Cookies = { access?: string; refresh: string };
+
+  function call(method: string, path: string, cookies: Cookies) {
+    const handler = { GET, POST, DELETE }[method]!;
+    const request = new NextRequest(
+      `http://localhost/api/passenger-app/${path}`,
+      {
+        method,
+        headers: {
+          Origin: "http://localhost",
+          Cookie: [
+            cookies.access && `pax_session=${cookies.access}`,
+            `pax_refresh=${cookies.refresh}`,
+          ]
+            .filter(Boolean)
+            .join("; "),
+        },
+      },
+    );
+    return handler(request, {
+      params: Promise.resolve({ path: path.split("/") }),
+    });
+  }
+
+  const cookiesOf = (response: Awaited<ReturnType<typeof call>>) => ({
+    access: response.cookies.get("pax_session")?.value,
+    refresh: response.cookies.get("pax_refresh")?.value,
+  });
+  const CLEARED = { access: "", refresh: "" };
+
+  const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
+
+  /** Expired session, refreshed once; `current` is what the browser now holds. */
+  async function refreshedSession() {
+    const old = api.expiredSession();
+    const response = await call("GET", "me", old);
+    expect(response.status).toBe(200);
+    const current = cookiesOf(response) as Required<Cookies>;
+    expect(current.refresh).not.toBe(old.refresh);
+    expect(api.refreshes).toEqual([old.refresh]);
+    return { old, current };
+  }
+
+  /** The retained result must be gone: the API sees the credential itself. */
+  async function expectNoReuseOfRetainedResult(old: Cookies) {
+    const before = api.refreshes.length;
+    const late = await call("GET", "rides/r1", old);
+    expect(api.refreshes.slice(before)).toEqual([old.refresh]);
+    expect(late.status).toBe(401);
+    expect(cookiesOf(late)).toEqual(CLEARED);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: "production",
+      DRTS_API_URL: "http://upstream.local",
+      DRTS_API_AUTH_AUDIENCE: "test-audience",
+    };
+    api = singleUseSessionApi();
+    global.fetch = api.fetch as unknown as typeof global.fetch;
+    consoleOutput = [];
+    for (const level of ["log", "info", "warn", "error", "debug"] as const)
+      vi.spyOn(console, level).mockImplementation((...args) => {
+        consoleOutput.push(args.map(String).join(" "));
+      });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    global.fetch = originalFetch;
+    process.env = originalEnv;
+    expect(consoleOutput.join("\n")).not.toMatch(/(access|refresh)-secret-/);
+  });
+
+  it.each([2, 6])(
+    "refreshes once when %i requests meet the expired access token together",
+    async (count) => {
+      const old = api.expiredSession();
+      const paths = [
+        "me",
+        "rides/r1",
+        "rides",
+        "fares",
+        "settings",
+        "rides/r2",
+      ];
+
+      const responses = await Promise.all(
+        paths.slice(0, count).map((path) => call("GET", path, old)),
+      );
+
+      expect(responses.map((response) => response.status)).toEqual(
+        Array(count).fill(200),
+      );
+      expect(api.refreshes).toEqual([old.refresh]);
+      expect(old.family.revokedFor).toBeNull();
+      for (const response of responses) {
+        expect(cookiesOf(response)).toEqual({
+          access: "access-secret-2",
+          refresh: "refresh-secret-2",
+        });
+        expect(await response.text()).not.toMatch(/(access|refresh)-secret-/);
+      }
+    },
+  );
+
+  it("shares one refresh between an explicit and an automatic refresh", async () => {
+    const old = api.expiredSession();
+    const [explicit, automatic] = await Promise.all([
+      call("POST", "auth/refresh", old),
+      call("GET", "rides/r1", old),
+    ]);
+
+    expect([explicit.status, automatic.status]).toEqual([200, 200]);
+    expect(api.refreshes).toEqual([old.refresh]);
+    expect(old.family.revokedFor).toBeNull();
+    expect(cookiesOf(explicit)).toEqual(cookiesOf(automatic));
+    expect(await explicit.json()).toEqual({ data: { token_type: "Bearer" } });
+  });
+
+  it("keeps the sessions of different passengers apart", async () => {
+    const first = api.expiredSession();
+    const second = api.expiredSession();
+    const [a, b] = await Promise.all([
+      call("GET", "me", first),
+      call("GET", "me", second),
+    ]);
+
+    expect([a.status, b.status]).toEqual([200, 200]);
+    expect(api.refreshes).toEqual([first.refresh, second.refresh]);
+    expect(cookiesOf(a)).not.toEqual(cookiesOf(b));
+  });
+
+  it("gives a late request with the old cookie the same credentials for 30 seconds", async () => {
+    const { old, current } = await refreshedSession();
+
+    advance(29_999);
+    const late = await call("GET", "rides/r1", old);
+    const lateExplicit = await call("POST", "auth/refresh", old);
+
+    expect([late.status, lateExplicit.status]).toEqual([200, 200]);
+    expect(cookiesOf(late)).toEqual(current);
+    expect(cookiesOf(lateExplicit)).toEqual(current);
+    expect(api.refreshes).toEqual([old.refresh]);
+    expect(old.family.revokedFor).toBeNull();
+  });
+
+  it("sends a credential reused after 30 seconds to the API, which revokes the session", async () => {
+    const { old, current } = await refreshedSession();
+
+    // Using the retained result must not prolong it.
+    advance(20_000);
+    expect((await call("GET", "rides/r1", old)).status).toBe(200);
+    advance(10_000);
+
+    await expectNoReuseOfRetainedResult(old);
+    expect(old.family.revokedFor).toBe("refresh_reuse");
+
+    const owner = await call("GET", "me", current);
+    expect(owner.status).toBe(401);
+    expect(cookiesOf(owner)).toEqual(CLEARED);
+  });
+
+  it("removes the credentials from an idle process after 30 seconds", async () => {
+    const { old } = await refreshedSession();
+    const key = createHash("sha256").update(old.refresh).digest("hex");
+    const remove = vi.spyOn(Map.prototype, "delete");
+
+    vi.advanceTimersByTime(29_999);
+    expect(remove).not.toHaveBeenCalledWith(key);
+    vi.advanceTimersByTime(1);
+    expect(remove).toHaveBeenCalledWith(key);
+  });
+
+  it("never puts the browser back on a credential that was rotated again", async () => {
+    const { old, current } = await refreshedSession();
+    // The second rotation is still running when the late request arrives.
+    const [second, during] = await Promise.all([
+      call("POST", "auth/refresh", current),
+      call("GET", "rides/r1", old),
+    ]);
+    const after = await call("GET", "rides/r1", old);
+
+    expect([second.status, during.status, after.status]).toEqual([
+      200, 200, 200,
+    ]);
+    expect(api.refreshes).toEqual([old.refresh, current.refresh]);
+    expect(cookiesOf(second).refresh).not.toBe(current.refresh);
+    expect(cookiesOf(during)).toEqual(cookiesOf(second));
+    expect(cookiesOf(after)).toEqual(cookiesOf(second));
+    expect(old.family.revokedFor).toBeNull();
+  });
+
+  describe("after the session ends", () => {
+    it.each([
+      ["logout with the new cookie", "POST", "auth/logout", "current"],
+      ["logout with the old cookie", "POST", "auth/logout", "old"],
+      ["account deletion with the new cookie", "DELETE", "me", "current"],
+      ["account deletion with the old cookie", "DELETE", "me", "old"],
+    ] as const)(
+      "drops the retained result: %s",
+      async (_name, method, path, holder) => {
+        const session = await refreshedSession();
+        const ended = await call(method, path, session[holder]);
+        expect(ended.status).toBe(200);
+        expect(cookiesOf(ended)).toEqual(CLEARED);
+
+        await expectNoReuseOfRetainedResult(session.old);
+      },
+    );
+
+    it("drops every retained result of a session that was rotated twice", async () => {
+      const { old, current } = await refreshedSession();
+      const newest = cookiesOf(
+        await call("POST", "auth/refresh", current),
+      ) as Required<Cookies>;
+      expect((await call("POST", "auth/logout", newest)).status).toBe(200);
+
+      await expectNoReuseOfRetainedResult(old);
+      await expectNoReuseOfRetainedResult(current);
+    });
+
+    it.each([
+      ["is refused", 400, () => new Response("", { status: 400 })],
+      [
+        "loses its connection",
+        503,
+        () => {
+          throw new Error("Network disconnect");
+        },
+      ],
+    ])(
+      "drops the retained result when logout %s",
+      async (_name, status, fail) => {
+        const { old, current } = await refreshedSession();
+        api.intercept = (path) => (path === "auth/logout" ? fail() : undefined);
+        const logout = await call("POST", "auth/logout", current);
+        expect(logout.status).toBe(status);
+        expect(cookiesOf(logout)).toEqual(CLEARED);
+
+        await expectNoReuseOfRetainedResult(old);
+      },
+    );
+
+    it("keeps the retained result when the API refuses the account deletion", async () => {
+      const { old, current } = await refreshedSession();
+      api.intercept = (path) =>
+        path === "me" ? new Response("", { status: 409 }) : undefined;
+      expect((await call("DELETE", "me", current)).status).toBe(409);
+
+      const late = await call("GET", "rides/r1", old);
+      expect(late.status).toBe(200);
+      expect(cookiesOf(late)).toEqual(current);
+      expect(old.family.revokedFor).toBeNull();
+    });
+
+    it("drops the retained result once its credential is refused", async () => {
+      const { old, current } = await refreshedSession();
+      api.expire(current.access);
+      const refused = await call("GET", "rides/r1", old);
+      expect(refused.status).toBe(401);
+      expect(cookiesOf(refused)).toEqual(CLEARED);
+      expect(api.refreshes).toEqual([old.refresh]);
+
+      await expectNoReuseOfRetainedResult(old);
+    });
+
+    it("does not hand out or retain a refresh that logout overtook", async () => {
+      const old = api.expiredSession();
+      let releaseRefresh!: () => void;
+      const held = new Promise<void>((resolve) => (releaseRefresh = resolve));
+      // The API has rotated the credential; its answer is still on the way.
+      let rotated: ReturnType<typeof api.issue> | undefined;
+      api.intercept = async (path) => {
+        if (path !== "auth/refresh" || rotated) return undefined;
+        rotated = api.issue(old.family);
+        await held;
+        return Response.json({
+          data: {
+            access_token: rotated.access,
+            refresh_token: rotated.refresh,
+          },
+        });
+      };
+      const waiting = [
+        call("GET", "rides/r1", old),
+        call("POST", "auth/refresh", old),
+      ];
+      await vi.waitFor(() => expect(rotated).toBeDefined());
+
+      expect((await call("POST", "auth/logout", old)).status).toBe(200);
+      releaseRefresh();
+
+      for (const response of await Promise.all(waiting)) {
+        expect(response.status).toBe(401);
+        expect(cookiesOf(response)).toEqual(CLEARED);
+      }
+      expect(api.refreshes).toEqual([old.refresh]);
+      await expectNoReuseOfRetainedResult(old);
+    });
+  });
+
+  it.each([
+    ["refuses it", () => new Response("", { status: 503 })],
+    ["answers without tokens", () => Response.json({ data: {} })],
+    [
+      "cannot be reached",
+      () => {
+        throw new Error("Network Error");
+      },
+    ],
+  ])("does not retain a refresh when the API %s", async (_name, fail) => {
+    const old = api.expiredSession();
+    api.intercept = (path) => (path === "auth/refresh" ? fail() : undefined);
+    const failed = await Promise.all([
+      call("GET", "me", old),
+      call("GET", "rides/r1", old),
+      call("POST", "auth/refresh", old),
+    ]);
+    for (const response of failed) {
+      expect(response.status).toBe(401);
+      expect(cookiesOf(response)).toEqual(CLEARED);
+    }
+    expect(api.refreshes).toEqual([old.refresh]);
+
+    api.intercept = undefined;
+    const retry = await call("GET", "me", old);
+    expect(retry.status).toBe(200);
+    expect(api.refreshes).toEqual([old.refresh, old.refresh]);
+  });
+
+  it("retains at most 1000 results and gives up the oldest first", async () => {
+    const sessions = [];
+    for (let index = 0; index < 1_001; index += 1) {
+      const old = api.expiredSession();
+      sessions.push({
+        old,
+        current: cookiesOf(await call("POST", "auth/refresh", old)),
+      });
+    }
+    const [oldest, second] = sessions;
+
+    const kept = await call("GET", "me", second!.old);
+    expect(cookiesOf(kept)).toEqual(second!.current);
+    await expectNoReuseOfRetainedResult(oldest!.old);
   });
 });
