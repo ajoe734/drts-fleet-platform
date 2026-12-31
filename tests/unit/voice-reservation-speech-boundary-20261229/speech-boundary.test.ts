@@ -6,6 +6,7 @@ import type {
 import {
   BookingTimingIntentTracker,
   TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+  TIMING_MODE_MISMATCH_ESCALATION_ACTION,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
 import {
   muLawToPcm16,
@@ -21,7 +22,10 @@ import type {
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import { createNativeToolCallExecutor } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
-import { NativeVoiceCallRoute } from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import {
+  NativeVoiceCallRoute,
+  type NativeConfirmationReadbackMeta,
+} from "../../../apps/voice-media-worker/src/server/native-voice-route";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 
@@ -82,14 +86,13 @@ const MODEL_20MS_SUB_ULAW_PCM = Buffer.from(
   Int16Array.from({ length: 480 }, () => 1).buffer,
 ).toString("base64");
 
-function makeQuestionPcm24k(durationMs: number): string {
+function makeQuestionPcm24kInt16(durationMs: number, seed = 0): Int16Array {
   const sampleCount = 24 * durationMs;
   const pcm = new Int16Array(sampleCount);
-  let freq = 180;
-  let phase = 0;
+  let phase = seed;
   for (let i = 0; i < sampleCount; i += 1) {
-    const t = i / 24_000;
-    freq =
+    const t = i / 24_000 + seed;
+    const freq =
       180 +
       60 * Math.sin(2 * Math.PI * 1.7 * t) +
       25 * Math.sin(2 * Math.PI * 5.3 * t);
@@ -102,7 +105,81 @@ function makeQuestionPcm24k(durationMs: number): string {
           1_500 * Math.sin(3.7 * phase)),
     );
   }
-  return Buffer.from(pcm.buffer).toString("base64");
+  return pcm;
+}
+
+function makeQuestionPcm24k(durationMs: number): string {
+  const pcm = makeQuestionPcm24kInt16(durationMs);
+  return Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString(
+    "base64",
+  );
+}
+
+function downsample24kToMuLaw8k(pcm24k: Int16Array): Uint8Array {
+  return pcm16ToMuLaw(
+    Int16Array.from(
+      { length: Math.floor(pcm24k.length / 3) },
+      (_, i) => pcm24k[i * 3]!,
+    ),
+  );
+}
+
+class CarrierEchoLoop {
+  private queue: Uint8Array[] = [];
+  private rest = new Uint8Array(0);
+  private readonly past: Array<Uint8Array | undefined> = [];
+
+  constructor(
+    private readonly h: RouteHarness,
+    public gain: number,
+    public delayFrames: number,
+  ) {
+    const origSend = h.carrier.send.bind(h.carrier);
+    h.carrier.send = (data: string | Uint8Array) => {
+      if (typeof data !== "string") {
+        this.queue.push(data.slice());
+      } else if (data.startsWith("FLUSH_MEDIA")) {
+        this.queue = [];
+        this.rest = new Uint8Array(0);
+      }
+      return origSend(data);
+    };
+  }
+
+  private next(): Uint8Array | undefined {
+    while (this.rest.length < FRAME_BYTES && this.queue.length > 0) {
+      const chunk = this.queue.shift()!;
+      const merged = new Uint8Array(this.rest.length + chunk.length);
+      merged.set(this.rest);
+      merged.set(chunk, this.rest.length);
+      this.rest = merged;
+    }
+    if (this.rest.length === 0) return undefined;
+    const frame = new Uint8Array(FRAME_BYTES).fill(0xff);
+    frame.set(this.rest.slice(0, FRAME_BYTES));
+    this.rest = this.rest.slice(FRAME_BYTES);
+    return frame;
+  }
+
+  async run(ms: number, caller?: Uint8Array | null): Promise<void> {
+    for (let elapsed = 0; elapsed < ms; elapsed += FRAME_MS) {
+      this.past.push(this.next());
+      const echoed = this.past[this.past.length - 1 - this.delayFrames];
+      const mix = new Int16Array(FRAME_BYTES);
+      if (echoed && this.gain > 0) {
+        muLawToPcm16(echoed).forEach((sample, i) => {
+          mix[i] = mix[i]! + Math.round(sample * this.gain);
+        });
+      }
+      if (caller) {
+        muLawToPcm16(caller).forEach((sample, i) => {
+          mix[i] = Math.max(-32_000, Math.min(32_000, mix[i]! + sample));
+        });
+      }
+      this.h.route.handleInboundAudio(pcm16ToMuLaw(mix));
+      await vi.advanceTimersByTimeAsync(FRAME_MS);
+    }
+  }
 }
 
 function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
@@ -310,6 +387,7 @@ function setupRoute(options: {
   enableMainDialogueInputTranscription: boolean;
   sessionId?: string;
   playConfirmationReadback?: boolean;
+  transmitReadbackFrames?: boolean;
 }): RouteHarness {
   const sessionId = options.sessionId ?? SESSION_ID;
   const carrier = new CarrierWire();
@@ -405,6 +483,8 @@ function setupRoute(options: {
             confirmation_id: `conf_${tools.length}`,
             proposal_ref: String(args.proposal_ref ?? "prop_1"),
             authoritative_readback: "確認叫車摘要",
+            effect: "create_booking",
+            expires_at: new Date(Date.now() + 300_000).toISOString(),
           },
           correlation_ref: `exec_${tools.length}`,
         };
@@ -417,9 +497,11 @@ function setupRoute(options: {
             typeof args.decision === "string"
               ? args.decision === "reject"
                 ? "rejected"
-                : args.decision === "correct"
-                  ? "corrected"
-                  : "confirmed"
+                : args.decision === "unclear"
+                  ? "unclear"
+                  : args.decision === "correct"
+                    ? "corrected"
+                    : "confirmed"
               : undefined,
         },
         correlation_ref: `exec_${tools.length}`,
@@ -468,7 +550,30 @@ function setupRoute(options: {
       : {
           playConfirmationReadback: async (
             result: VoiceToolExecutionResult,
+            signal: AbortSignal,
+            meta?: NativeConfirmationReadbackMeta,
           ) => {
+            if (options.transmitReadbackFrames) {
+              const wire = downsample24kToMuLaw8k(
+                makeQuestionPcm24kInt16(1_500, 3.3),
+              );
+              meta?.onArmed?.(1);
+              for (let i = 0; i < wire.length; i += FRAME_BYTES) {
+                const frame = wire.slice(i, i + FRAME_BYTES);
+                await new Promise<void>((resolve) => {
+                  const status = media.sendAudio(
+                    frame,
+                    () => resolve(),
+                    () => resolve(),
+                  );
+                  if (status !== "queued") resolve();
+                });
+                if (signal.aborted) return false;
+                meta?.onReadbackFrameTransmitted?.(frame);
+              }
+              await new Promise<void>((resolve) => setTimeout(resolve, 1_520));
+              if (signal.aborted) return false;
+            }
             readbacks.push(result);
             return true;
           },
@@ -578,7 +683,10 @@ function expectTimingClarification(
       ...(expected.expectedMode
         ? { expected_mode: expected.expectedMode }
         : {}),
-      action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+      action_required:
+        expected.count >= 3
+          ? TIMING_MODE_MISMATCH_ESCALATION_ACTION
+          : TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
     },
   });
 }
@@ -1545,6 +1653,330 @@ describe("VOICE-RESERVATION-SPEECH-BOUNDARY-20261229: formal NativeVoiceCallRout
       harness = undefined;
     }
   });
+
+  const POST_READBACK_CASES = [
+    { kind: "echo", gain: 0.1, delayFrames: 3 },
+    { kind: "echo", gain: 0.3, delayFrames: 10 },
+    { kind: "caller", gain: 0, delayFrames: 3 },
+  ] as const;
+
+  it("post-readback unclear keeps completedReadback: question echoes are blocked while genuine caller unlocks once", async () => {
+    for (const tc of POST_READBACK_CASES) {
+      const label = `unclear ${tc.kind} gain=${tc.gain} delayMs=${tc.delayFrames * FRAME_MS}`;
+      harness = setupRoute({
+        enableMainDialogueInputTranscription: true,
+        transmitReadbackFrames: true,
+      });
+      const air = new CarrierEchoLoop(harness, 0, tc.delayFrames);
+      await air.run(400, SPEECH_FRAME);
+      await air.run(1_000, null);
+      harness.sendTranscript(harness.primary, "馬上派車", true);
+      harness.sendToolCall(
+        harness.primary,
+        "b1",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await air.run(100, null);
+      expect(harness.responseFor(harness.primary, "b1"), label).toMatchObject({
+        outcome: "ok",
+      });
+
+      harness.sendToolCall(harness.primary, "p1", "present_confirmation", {
+        proposal_ref: "prop_1",
+      });
+      await air.run(2_200, null);
+      expect(harness.readbacks, label).toHaveLength(1);
+
+      await air.run(1_000, SPEECH_FRAME);
+      await air.run(400, null);
+      const child = harness.wires[1];
+      expect(child, label).toBeDefined();
+      child!.open("iso");
+      await air.run(20, null);
+      child!.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "rc",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_1", decision: "unclear" },
+            },
+          ],
+        },
+      });
+      harness.sendTranscript(
+        harness.primary,
+        "不對，我要預約明天早上六點半",
+        true,
+      );
+      await air.run(600, null);
+
+      const retryArgs = { ...ON_DEMAND_ARGS, passenger_count: 2 };
+      harness.sendToolCall(harness.primary, "c1", "prepare_booking", retryArgs);
+      await air.run(100, null);
+      expectTimingClarification(harness.responseFor(harness.primary, "c1"), {
+        count: 1,
+        expectedMode: "scheduled",
+      });
+      expect(
+        harness.tools.filter((name) => name === "prepare_booking"),
+        label,
+      ).toHaveLength(1);
+
+      air.gain = tc.gain;
+      harness.sendModelAudio(harness.primary, makeQuestionPcm24k(1_500));
+      if (tc.kind === "caller") {
+        await air.run(1_900, null);
+        await air.run(500, SPEECH_FRAME);
+        await air.run(400, null);
+      } else {
+        await air.run(2_800, null);
+      }
+
+      harness.sendToolCall(harness.primary, "c2", "prepare_booking", retryArgs);
+      await air.run(100, null);
+      if (tc.kind === "caller") {
+        expect(harness.responseFor(harness.primary, "c2"), label).toMatchObject(
+          { outcome: "ok" },
+        );
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(2);
+        harness.sendToolCall(harness.primary, "c3", "prepare_booking", {
+          ...ON_DEMAND_ARGS,
+          passenger_count: 3,
+        });
+        await air.run(100, null);
+        expectTimingClarification(harness.responseFor(harness.primary, "c3"), {
+          count: 2,
+          expectedMode: "scheduled",
+        });
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(2);
+      } else {
+        expectTimingClarification(harness.responseFor(harness.primary, "c2"), {
+          count: 2,
+          expectedMode: "scheduled",
+        });
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(1);
+      }
+      harness.close();
+      harness = undefined;
+    }
+  }, 30_000);
+
+  it("post-readback isolated sub-connection closed keeps completedReadback: question echoes are blocked while genuine caller unlocks once", async () => {
+    for (const tc of POST_READBACK_CASES) {
+      const label = `closed ${tc.kind} gain=${tc.gain} delayMs=${tc.delayFrames * FRAME_MS}`;
+      harness = setupRoute({
+        enableMainDialogueInputTranscription: true,
+        transmitReadbackFrames: true,
+      });
+      const air = new CarrierEchoLoop(harness, 0, tc.delayFrames);
+      await air.run(400, SPEECH_FRAME);
+      await air.run(1_000, null);
+      harness.sendTranscript(harness.primary, "馬上派車", true);
+      harness.sendToolCall(
+        harness.primary,
+        "b1",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await air.run(100, null);
+      expect(harness.responseFor(harness.primary, "b1"), label).toMatchObject({
+        outcome: "ok",
+      });
+
+      harness.sendToolCall(harness.primary, "p1", "present_confirmation", {
+        proposal_ref: "prop_1",
+      });
+      await air.run(2_200, null);
+      expect(harness.readbacks, label).toHaveLength(1);
+
+      await air.run(1_000, SPEECH_FRAME);
+      await air.run(400, null);
+      const child = harness.wires[1];
+      expect(child, label).toBeDefined();
+      child!.open("iso");
+      await air.run(20, null);
+      child!.close();
+      harness.sendTranscript(
+        harness.primary,
+        "不對，我要預約明天早上六點半",
+        true,
+      );
+      await air.run(600, null);
+
+      const retryArgs = { ...ON_DEMAND_ARGS, passenger_count: 2 };
+      harness.sendToolCall(harness.primary, "c1", "prepare_booking", retryArgs);
+      await air.run(100, null);
+      expectTimingClarification(harness.responseFor(harness.primary, "c1"), {
+        count: 1,
+        expectedMode: "scheduled",
+      });
+      expect(
+        harness.tools.filter((name) => name === "prepare_booking"),
+        label,
+      ).toHaveLength(1);
+
+      air.gain = tc.gain;
+      harness.sendModelAudio(harness.primary, makeQuestionPcm24k(1_500));
+      if (tc.kind === "caller") {
+        await air.run(1_900, null);
+        await air.run(500, SPEECH_FRAME);
+        await air.run(400, null);
+      } else {
+        await air.run(2_800, null);
+      }
+
+      harness.sendToolCall(harness.primary, "c2", "prepare_booking", retryArgs);
+      await air.run(100, null);
+      if (tc.kind === "caller") {
+        expect(harness.responseFor(harness.primary, "c2"), label).toMatchObject(
+          { outcome: "ok" },
+        );
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(2);
+        harness.sendToolCall(harness.primary, "c3", "prepare_booking", {
+          ...ON_DEMAND_ARGS,
+          passenger_count: 3,
+        });
+        await air.run(100, null);
+        expectTimingClarification(harness.responseFor(harness.primary, "c3"), {
+          count: 2,
+          expectedMode: "scheduled",
+        });
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(2);
+      } else {
+        expectTimingClarification(harness.responseFor(harness.primary, "c2"), {
+          count: 2,
+          expectedMode: "scheduled",
+        });
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(1);
+      }
+      harness.close();
+      harness = undefined;
+    }
+  }, 30_000);
+
+  it("post-readback caller silent keeps completedReadback: question echoes are blocked while genuine caller unlocks once", async () => {
+    for (const tc of POST_READBACK_CASES) {
+      const label = `silent ${tc.kind} gain=${tc.gain} delayMs=${tc.delayFrames * FRAME_MS}`;
+      harness = setupRoute({
+        enableMainDialogueInputTranscription: true,
+        transmitReadbackFrames: true,
+      });
+      const air = new CarrierEchoLoop(harness, 0, tc.delayFrames);
+      await air.run(400, SPEECH_FRAME);
+      await air.run(1_000, null);
+      harness.sendTranscript(harness.primary, "我要預約明天早上六點半", true);
+      harness.sendToolCall(
+        harness.primary,
+        "c0",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await air.run(100, null);
+      expectTimingClarification(harness.responseFor(harness.primary, "c0"), {
+        count: 1,
+        expectedMode: "scheduled",
+      });
+      harness.sendModelAudio(harness.primary, makeQuestionPcm24k(600));
+      await air.run(1_200, null);
+      await air.run(500, SPEECH_FRAME);
+      await air.run(400, null);
+
+      harness.sendToolCall(
+        harness.primary,
+        "b1",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await air.run(100, null);
+      expect(harness.responseFor(harness.primary, "b1"), label).toMatchObject({
+        outcome: "ok",
+      });
+
+      harness.sendToolCall(harness.primary, "p1", "present_confirmation", {
+        proposal_ref: "prop_1",
+      });
+      await air.run(2_200, null);
+      expect(harness.readbacks, label).toHaveLength(1);
+
+      const retryArgs = { ...ON_DEMAND_ARGS, passenger_count: 2 };
+      harness.sendToolCall(harness.primary, "c1", "prepare_booking", retryArgs);
+      await air.run(100, null);
+      expectTimingClarification(harness.responseFor(harness.primary, "c1"), {
+        count: 2,
+        expectedMode: "scheduled",
+      });
+      expect(
+        harness.tools.filter((name) => name === "prepare_booking"),
+        label,
+      ).toHaveLength(1);
+
+      air.gain = tc.gain;
+      harness.sendModelAudio(harness.primary, makeQuestionPcm24k(1_500));
+      if (tc.kind === "caller") {
+        await air.run(1_900, null);
+        await air.run(500, SPEECH_FRAME);
+        await air.run(400, null);
+      } else {
+        await air.run(2_800, null);
+      }
+
+      harness.sendToolCall(harness.primary, "c2", "prepare_booking", retryArgs);
+      await air.run(100, null);
+      if (tc.kind === "caller") {
+        expect(harness.responseFor(harness.primary, "c2"), label).toMatchObject(
+          { outcome: "ok" },
+        );
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(2);
+        harness.sendToolCall(harness.primary, "c3", "prepare_booking", {
+          ...ON_DEMAND_ARGS,
+          passenger_count: 3,
+        });
+        await air.run(100, null);
+        expectTimingClarification(harness.responseFor(harness.primary, "c3"), {
+          count: 3,
+          expectedMode: "scheduled",
+        });
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(2);
+      } else {
+        expectTimingClarification(harness.responseFor(harness.primary, "c2"), {
+          count: 3,
+          expectedMode: "scheduled",
+        });
+        expect(
+          harness.tools.filter((name) => name === "prepare_booking"),
+          label,
+        ).toHaveLength(1);
+      }
+      harness.close();
+      harness = undefined;
+    }
+  }, 30_000);
 });
 
 async function hflush(h: RouteHarness) {

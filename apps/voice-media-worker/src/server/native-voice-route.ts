@@ -285,10 +285,12 @@ const MIN_AUDIBLE_LEVEL = 64;
  * for at most 400 ms one way. The rest covers jitter buffers and clock error. */
 const ECHO_RETURN_MS = 1_000;
 /** Minimum elapsed time past the last estimated outbound playout end before
- * unchecked (no active ConfirmationEchoReference) speech can verify a Gemini
- * missing-transcript fallback turn. Blocks residual acoustic echoes up to
- * ~280 ms round-trip after flush/outputEnd while preserving genuine >=400 ms
- * caller barge-in. */
+ * non-echo speech can verify a Gemini missing-transcript fallback turn. Every
+ * turn requires this elapsed margin rather than relying on single-frame
+ * `assessment.echoChecked`, because `checkAnswerPacket` returns `false` for
+ * the first two packets before accumulating correlation evidence. Blocks
+ * residual acoustic echoes up to 300 ms after flush/outputEnd while preserving
+ * genuine >=400 ms caller barge-in. */
 const GEMINI_SPEECH_ECHO_GUARD_MS = 300;
 /** During that time the caller must exceed twice the 95th percentile of what
  * the leg returned during playback. One click must not hide the caller, and
@@ -1506,10 +1508,9 @@ export class NativeVoiceCallRoute {
       }
       if (
         this.geminiCallerSpeechActive &&
-        (assessment.echoChecked ||
-          arrivedAt >
-            Math.max(this.outputEnd, this.geminiOutputEnd) +
-              GEMINI_SPEECH_ECHO_GUARD_MS)
+        arrivedAt >
+          Math.max(this.outputEnd, this.geminiOutputEnd) +
+            GEMINI_SPEECH_ECHO_GUARD_MS
       ) {
         this.geminiSpeechVerified = true;
       }
