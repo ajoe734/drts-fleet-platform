@@ -758,6 +758,23 @@ test("the proxy stops a foreign session or an unobserved tool before forwarding 
   }
 });
 
+test("a reply refused by the API's rate limit is reported as such, never as a product result", async () => {
+  const h = await phone("VA-H06");
+  await h.admit();
+  const { api, failed } = confirmation(h);
+  await assert.rejects(
+    api.observe(
+      apiRoot + "sessions/s",
+      { method: "GET", body: "" },
+      async () => ({ statusCode: 429, body: Buffer.from("{}") }),
+    ),
+    { code: "trigger_api_rate_limited" },
+  );
+  assert.equal(failed(), true);
+  h.controller.abort();
+  await h.trigger.done;
+});
+
 test("R09 observer holds the matching commit until BYE, requires the archive and permits one replay", async (t) => {
   const h = await phone("VA-R09", { library: await fixtureLibrary(t) });
   await h.admit();

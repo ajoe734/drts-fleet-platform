@@ -931,6 +931,7 @@ export async function openCall({
         !cutReturn &&
         !system.environment.VOICE_COMPOSE_REJECTION_DIAGNOSTIC && {
           triggerScenario,
+          triggerDelay: (id) => current.observer.dialDelay?.(id) ?? 0,
         }),
       runId,
       candidateSha,
@@ -2001,6 +2002,37 @@ async function runBooking({
   }
 }
 
+// apps/api gives one service identity 60 requests to one route in any minute,
+// then refuses that route for five minutes. Every call of the Worker uses the
+// same identity, so calls dialed back to back can exhaust it together.
+export const API_LIMIT = Object.freeze({ requests: 60, windowMs: 60_000 });
+// The most requests one diagnostic call has sent to one route, with a margin.
+const CALL_REQUESTS = { "VA-H06": 25, "VA-H07": 25, "VA-H11": 40 };
+export function apiRoom(now) {
+  const routes = new Map();
+  return {
+    count(method, path) {
+      const route =
+        method +
+        " " +
+        path.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27}(?=\/|$)/giu, "/:id");
+      const times = routes.get(route) ?? [];
+      times.push(now());
+      routes.set(route, times.slice(-API_LIMIT.requests));
+    },
+    /** Milliseconds until every route has room for this case. */
+    delay(id) {
+      const taken = API_LIMIT.requests - (CALL_REQUESTS[id] ?? 15);
+      const due = [...routes.values()].map(
+        // One second covers the time between this proxy and the API.
+        (times) =>
+          (times.at(-taken - 1) ?? -Infinity) + API_LIMIT.windowMs + 1000,
+      );
+      return Math.max(0, Math.ceil(Math.max(...due) - now()));
+    },
+  };
+}
+
 // The Worker keeps the original audience. The observer only forwards API
 // requests in this network, with the existing upstream SHA check enabled.
 export async function observeBookingApi({
@@ -2017,6 +2049,7 @@ export async function observeBookingApi({
   const requests = [];
   const executions = [];
   const lifetime = new AbortController();
+  const room = apiRoom(monotonicMs);
   if (inline) {
     const target = new URL(baseUrl);
     requireCheck(
@@ -2066,6 +2099,7 @@ export async function observeBookingApi({
     const path = new URL(req.url, baseUrl).pathname;
     const endpoint = classifyVoiceApiEndpoint(req.method, path);
     const requestedMs = monotonicMs();
+    room.count(req.method, path);
     const request = {
       method: req.method,
       url: req.url,
@@ -2127,6 +2161,7 @@ export async function observeBookingApi({
     port: server ? server.address().port : Number(new URL(baseUrl).port),
     ...(inline ? { forward } : {}),
     exchanges,
+    dialDelay: room.delay,
     onVoice(observe) {
       requireCheck(
         !observeVoice && typeof observe === "function",

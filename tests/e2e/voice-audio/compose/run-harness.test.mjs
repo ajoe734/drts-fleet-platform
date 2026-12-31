@@ -1136,7 +1136,10 @@ for (const name of ["SIGTERM", "SIGINT"]) {
   });
 }
 
-async function sharedTriggerFixture(onTrigger, options = {}) {
+async function sharedTriggerFixture(
+  onTrigger,
+  { triggerDelay, ...options } = {},
+) {
   const { driveCall } = await import("./drive-call.mjs");
   const seen = [];
   const fixture = setup({
@@ -1171,6 +1174,7 @@ async function sharedTriggerFixture(onTrigger, options = {}) {
             seen.push(race ? id + "/" + race : id);
             return onTrigger(id, signal);
           },
+          triggerDelay,
         }),
       }),
     },
@@ -1208,6 +1212,64 @@ test("the shared SIP driver runs all three H11 races and each other trigger once
     })),
   );
   assertNoLiveCredit(result);
+  assert.deepEqual(fixture.released(), reverseReleases());
+});
+
+test("the wait before a trigger call spends the shared budget, not the call's own deadline", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  const manual = createManualScheduler();
+  // Time passes only during the wait before a call.
+  let waiting = false;
+  const scheduler = {
+    ...manual,
+    setTimer(ms, callback) {
+      const timer = manual.setTimer(ms, callback);
+      if (waiting) queueMicrotask(() => manual.advance(ms));
+      waiting = false;
+      return timer;
+    },
+  };
+  const dialed = [];
+  const { result, fixture } = await sharedTriggerFixture(
+    (id, signal) => {
+      assert.equal(signal.aborted, false);
+      dialed.push([id, manual.now()]);
+    },
+    {
+      scheduler,
+      triggerDelay() {
+        waiting = true;
+        return 900;
+      },
+    },
+  );
+  // Ten calls of 1000 ms are the whole budget. Eleven waits of 900 ms fit,
+  // the twelfth is cut short and the call after it is never dialed.
+  assert.deepEqual(
+    dialed.map(([, at]) => at),
+    Array.from({ length: 11 }, (_, n) => 900 * (n + 1)),
+  );
+  assert.equal(manual.now(), 10_000);
+  assert.equal(result.firstFailure.reason, "call_deadline_elapsed");
+  assert.equal(result.firstFailure.stepId, triggerRows()[9].id);
+  assert.deepEqual(fixture.released(), reverseReleases());
+});
+
+test("cancelling the run ends the wait before a trigger call at once", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  const cancellation = createLifecycleCancellation();
+  let dialed = 0;
+  const { result, fixture } = await sharedTriggerFixture(() => dialed++, {
+    cancellation,
+    scheduler: createManualScheduler(),
+    triggerDelay() {
+      queueMicrotask(() => cancellation.cancel("SIGTERM"));
+      return 900;
+    },
+  });
+  assert.equal(dialed, 0);
+  assert.equal(result.firstFailure.reason, "SIGTERM");
+  assert.equal(result.firstFailure.stepId, triggerRows()[0].id);
   assert.deepEqual(fixture.released(), reverseReleases());
 });
 

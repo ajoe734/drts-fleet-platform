@@ -575,6 +575,7 @@ export function triggerApi({
       reply = context.observations?.callback
         ? await context.observations.callback.raceBarrier(url, request, forward)
         : await forward();
+      check(reply.statusCode !== 429, "trigger_api_rate_limited");
       if (
         url.endsWith("/pbx-handoff-reservation") &&
         reply.statusCode >= 200 &&

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { digestBytes } from "../evidence/format.mjs";
 import {
+  API_LIMIT,
+  apiRoom,
   driveCall,
+  observeBookingApi,
   packetProfile,
   checkBridge,
   bookingReadback,
@@ -57,6 +63,80 @@ test("trigger routing refuses a live profile, a smoke step, the original D1 refe
     { status: "not_run" },
   );
   assert.equal(calls, 2);
+});
+
+test("the next dial waits until no API route can exceed the limit the API enforces", () => {
+  const limits = readFileSync(
+    new URL(
+      "../../../../apps/api/src/common/throttling/rate-limit.constants.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(
+    limits,
+    /GLOBAL_RATE_LIMIT = \[\s*\{\s*ttl: minutes\(1\),\s*limit: 60,/u,
+  );
+  assert.deepEqual(API_LIMIT, { requests: 60, windowMs: 60_000 });
+
+  let at = 0;
+  const room = apiRoom(() => at);
+  const session = (n) =>
+    "/api/callcenter/voice/sessions/" +
+    String(n).padStart(8, "0") +
+    "-0000-4000-8000-000000000000";
+  assert.equal(room.delay("VA-H11"), 0);
+  // One read a second, each for a different call: the limit is per route.
+  for (; at < 46_000; at += 1000) room.count("GET", session(at));
+  // Other routes and methods have limits of their own.
+  for (let n = 0; n < 40; n++) room.count("POST", session(n));
+  for (let n = 0; n < 40; n++)
+    room.count("GET", session(n) + "/recording-events");
+  assert.equal(room.delay("VA-A04"), 15_000);
+  assert.equal(room.delay("VA-H06"), 61_000);
+  assert.equal(room.delay("VA-H11"), 61_000);
+  at += 15_000;
+  assert.equal(room.delay("VA-A04"), 0);
+  assert.equal(room.delay("VA-H11"), 46_000);
+  at += 46_000;
+  assert.equal(room.delay("VA-H11"), 0);
+});
+
+test("the API observer counts every request, also one that the API refuses", async () => {
+  const candidateSha = "a".repeat(40);
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(429, {
+      "content-type": "application/json",
+      "x-drts-candidate-sha": candidateSha,
+    });
+    res.end("{}");
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const origin = "http://127.0.0.1:";
+  const observer = await observeBookingApi({
+    baseUrl: origin + upstream.address().port + "/api",
+    candidateSha,
+    port: 0,
+  });
+  try {
+    assert.equal(observer.dialDelay("VA-H11"), 0);
+    for (let n = 0; n < 21; n++) {
+      const reply = await fetch(
+        origin + observer.port + "/api/callcenter/voice/sessions/s",
+      );
+      assert.equal(reply.status, 429);
+      await reply.arrayBuffer();
+    }
+    const delay = observer.dialDelay("VA-H11");
+    assert.ok(delay > 50_000 && delay <= 61_000, String(delay));
+    assert.equal(observer.dialDelay("VA-A04"), 0);
+  } finally {
+    await observer.close();
+    upstream.close();
+    upstream.closeAllConnections();
+  }
 });
 
 function packets({
