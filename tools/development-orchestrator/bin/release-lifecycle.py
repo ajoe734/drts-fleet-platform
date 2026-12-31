@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,14 +40,34 @@ def load_manifest(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def release_dirs(releases_dir: Path) -> list[Path]:
-    return sorted(
+def survey(releases_dir: Path, worktrees: dict[Path, bool]) -> tuple[dict[Path, float], set[str] | None, dict[Path, str]]:
+    """The releases, newest first, and their times; the names that pointers lead to; what could not be read, and why.
+
+    Every entry is read once and on its own: one that failed used to end the pass
+    before any release was judged. When it may be a pointer, nobody can say which
+    release it selects, and there are no names. A registered worktree is not one.
+    """
+    releases: dict[Path, float] = {}
+    names: set[str] = set()
+    unread: dict[Path, str] = {}
+    lost_pointer, folder = False, releases_dir.resolve()
+    for entry in releases_dir.iterdir() if releases_dir.exists() else ():
         # Pointers such as `current` and `active` resolve as directories, but
         # are selectors rather than releasable worktrees.
-        (entry for entry in releases_dir.iterdir() if entry.is_dir() and not entry.is_symlink()),
-        key=lambda entry: entry.stat().st_mtime,
-        reverse=True,
-    ) if releases_dir.exists() else []
+        pointer = folder / entry.name not in worktrees
+        try:
+            pointer = entry.is_symlink()
+            if pointer:
+                names.add(entry.resolve(strict=True).name)
+            elif entry.is_dir():
+                releases[entry] = entry.stat().st_mtime
+        except FileNotFoundError:
+            pass  # A pointer to nothing, or an entry that has just gone.
+        except (OSError, RuntimeError) as exc:  # A loop of links is a RuntimeError.
+            unread[entry] = str(exc)
+            lost_pointer |= pointer
+    newest_first = sorted(releases, key=releases.__getitem__, reverse=True)
+    return {release: releases[release] for release in newest_first}, None if lost_pointer else names, unread
 
 
 def registered_worktrees(repo_root: Path) -> dict[Path, bool]:
@@ -87,6 +108,10 @@ MARKS, HEAD = re.compile(rb"[:=,'\"]"), re.compile(rb"/*([^/:=,'\"]*)")
 PROGRAM_MARKS, PROGRAM_HEAD = re.compile(rb"[^\w./-]"), re.compile(rb"/*([\w.-]*)")
 # The option that the text of a program follows, or is part of.
 PROGRAM_OPTION = re.compile(rb"-\w*[ceE]|--eval\b")
+# A list of paths may be the value of an option or a variable. Unlike the parts of
+# a sentence, an entry that does not begin as a path does is one word.
+LIST_NAME, LIST_MARKS = re.compile(rb"(?:-*[\w.-]+=|-\w)?"), re.compile(rb"[:,]")
+LIST_ENTRY = re.compile(rb"[/.~].*|\S*\s*", re.DOTALL)
 
 
 @functools.lru_cache(maxsize=None)
@@ -142,7 +167,34 @@ def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[by
     return names
 
 
-def names_used(words: bytes, cwd: Path, releases_dir: Path, known: set[bytes], links: dict[bytes, bytes | None]) -> set[bytes]:
+def paths_in_lines(text: bytes, starts: set[int], here: bytes, variable: bool) -> tuple[set[int], set[bytes]]:
+    """Where paths start in an argument or a variable of many lines, and those that are entries in a list.
+
+    A worker's prompt is one argument of many lines, and what it quotes is not a
+    use. A path whose own name has a line break is there under that name. In a
+    list of paths the break is in one entry, and the others are paths as usual.
+    """
+    found, listed = set(), set()
+    for start in starts:
+        line = text.find(b"\n", start, start + 4096)
+        if line < 0:
+            continue
+        end = re.compile(rb"[^/]{,256}").match(text, line).end()  # No name is longer.
+        ends = [end, *(mark.start() for mark in MARKS.finditer(text, line, end))]
+        if any(os.path.lexists(os.path.join(here, text[start:end])) for end in ends):
+            found.add(start)
+    start = LIST_NAME.match(text).end()
+    parts = LIST_MARKS.split(text[start:])
+    if variable or all(map(LIST_ENTRY.fullmatch, parts)):
+        for part in parts:
+            if b"\n" not in part:
+                found.add(start)
+                listed.add(part)
+            start += len(part) + 1
+    return found, listed
+
+
+def names_used(arguments: bytes, variables: bytes, cwd: Path, releases_dir: Path, known: set[bytes], links: dict[bytes, bytes | None]) -> set[bytes]:
     """The known names in the releases directory that arguments or variables lead to.
 
     A relative path is read from the process's working directory. When it leads
@@ -155,38 +207,36 @@ def names_used(words: bytes, cwd: Path, releases_dir: Path, known: set[bytes], l
         here = os.fsencode(cwd)
     folder = os.fsencode(releases_dir)
     used: set[bytes] = set()
-    before = b""
-    for word in words.split(b"\0"):
-        # A worker's prompt is one argument of many lines, and what it quotes is
-        # not a use. In a program given on the command line it is.
+    words, before = arguments.split(b"\0"), b""
+    for number, word in enumerate([*words, *variables.split(b"\0")]):
         program = PROGRAM_OPTION.fullmatch(before) or PROGRAM_OPTION.match(word)
         before = word
-        if b"\n" in word and not program:
-            continue
         marks, head = (PROGRAM_MARKS, PROGRAM_HEAD) if program else (MARKS, HEAD)
         # In a program a backslash may keep the next character from being a mark.
         for text in {word, re.sub(rb"\\(.)", rb"\1", word)} if program else {word}:
-            starts = {0, *(mark.end() for mark in marks.finditer(text))}
+            starts, paths = {0, *(mark.end() for mark in marks.finditer(text))}, {text, *MARKS.split(text)}
             if re.match(rb"-\w", text):
                 starts.add(2)  # The value of an option may follow it directly.
+            if b"\n" in text and not program:
+                starts, paths = paths_in_lines(text, starts, here, number >= len(words))
             for start in starts:
                 begins = entries(b"/" if text.startswith(b"/", start) else here, head)
                 if begins is not None and head.match(text, start)[1] not in begins:
                     continue
                 used |= known & names_followed(text[start:start + 4096], here, folder, links, marks)
-        for path in {word, *MARKS.split(word)}:
-            if path.startswith(b"/") or b"/" not in path:
-                continue
-            parts = os.path.normpath(path).split(b"/")
-            for index, part in enumerate(parts):
-                if part not in known or os.path.lexists(os.path.join(here, *parts[:index + 1])):
+            for path in paths:
+                if path.startswith(b"/") or b"/" not in path:
                     continue
-                if folder.endswith(b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")):
-                    used.add(part)
+                parts = os.path.normpath(path).split(b"/")
+                for index, part in enumerate(parts):
+                    if part not in known or os.path.lexists(os.path.join(here, *parts[:index + 1])):
+                        continue
+                    if folder.endswith(b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")):
+                        used.add(part)
     return used
 
 
-def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) -> set[str]:
+def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict) -> set[str]:
     """Releases a live process runs from, or may run from.
 
     Activation moves the pointer, not the processes already running: on
@@ -220,7 +270,7 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
                 seen.append((process / name).read_bytes())
             except OSError:
                 seen.append(b"")
-        names = names_used(b"\0".join(seen[:2]), process / "cwd", releases_dir, known, followed)
+        names = names_used(*seen[:2], process / "cwd", releases_dir, known, followed)
         try:
             links = [process / "cwd", process / "exe", *(process / "fd").iterdir()]
         except OSError:
@@ -247,16 +297,13 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
     return used
 
 
-def protected_names(manifest: dict, releases_dir: Path, keep: int) -> set[str]:
+def protected_names(manifest: dict, pointed: Iterable[str], releases: Iterable[Path], keep: int) -> set[str]:
     names = {name for name in [manifest.get("active"), *manifest.get("previous", [])] if name}
     # Preserve every pointed-to release, not just the one named in the mutable
     # manifest: the manifest is a record, the symlink is what actually runs, and
     # pruning the release a live pointer resolves to would break the service.
-    if releases_dir.exists():
-        for pointer in releases_dir.iterdir():
-            if pointer.is_symlink():
-                names.add(pointer.resolve().name)
-    names.update(entry.name for entry in release_dirs(releases_dir)[:keep])
+    names.update(pointed)
+    names.update(entry.name for entry in list(releases)[:keep])
     return names
 
 
@@ -409,18 +456,20 @@ def _audit(args: argparse.Namespace, payload: dict) -> None:
 
 def prune(args: argparse.Namespace) -> int:
     manifest = load_manifest(args.manifest)
-    protected = protected_names(manifest, args.releases_dir, args.keep)
     worktrees = registered_worktrees(args.repo_root)
-    releases = release_dirs(args.releases_dir)
+    releases, pointed, unread = survey(args.releases_dir, worktrees)
+    protected = protected_names(manifest, pointed or (), releases, args.keep)
     in_use = releases_in_use(args.releases_dir, releases, manifest)
     candidates = []
-    for release in releases:
-        reason = error = None
+    # What could not be read or checked stays, and the rest get their turn.
+    for release in [*releases, *unread]:
+        reason, error = None, unread.get(release)
         cleanup_action = "none"
-        age_seconds = 0.0
+        age_seconds = max(0, time.time() - releases.get(release, time.time()))
         try:
-            age_seconds = max(0, datetime.now(timezone.utc).timestamp() - release.stat().st_mtime)
-            if release.name in protected:
+            if error is not None:
+                reason = "check_failed"
+            elif release.name in protected:
                 reason = "retained_by_policy"
             elif age_seconds < args.min_age_hours * 3600:
                 reason = "grace_period"
@@ -428,6 +477,8 @@ def prune(args: argparse.Namespace) -> int:
                 reason = "locked"
             elif release.name in in_use:
                 reason = "in_use"
+            elif pointed is None:
+                reason = "pointer_unreadable"
             else:
                 release_path = release.resolve()
                 nested_worktrees = [path for path in worktrees if release_path in path.parents]
@@ -447,7 +498,6 @@ def prune(args: argparse.Namespace) -> int:
                 else:
                     reason = "unregistered_directory"
         except OSError as exc:
-            # What could not be checked stays, and the ones after it get their turn.
             reason, error = "check_failed", str(exc)
         candidates.append({"release": release.name, "path": str(release), "age_seconds": int(age_seconds), "eligible": reason is None, "reason": reason, "cleanup_action": cleanup_action})
         if error is not None:

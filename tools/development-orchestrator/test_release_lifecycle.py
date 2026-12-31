@@ -254,7 +254,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
             (other / "active").mkdir(parents=True)
             links = Path(tmpdir) / "links"
             links.mkdir()
-            for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README",
+            for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README", "line\nbreak": releases / old,
                                  "active": "../repo/.artifacts/releases/active", "again": "active",
                                  "elsewhere": repo, "loop": "loop"}.items():
                 (links / name).symlink_to(target)
@@ -284,7 +284,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                         for name in ("cmdline", "environ", "stat"):
                             (shown / name).symlink_to(real / name)
                     with showing(shown):
-                        used = LIFECYCLE.releases_in_use(releases, LIFECYCLE.release_dirs(releases), manifest)
+                        used = LIFECYCLE.releases_in_use(releases, LIFECYCLE.survey(releases, {})[0], manifest)
                     return used & {old, spare}
                 finally:
                     process.communicate()
@@ -303,6 +303,17 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a list of paths, first", {old}, {"paths": f"{releases / old}:{repo}"}),
                 ("a list of paths, last", {old}, {"paths": f"{repo}:{releases / old}"}),
                 ("a list of paths, relative to a release", {old}, {"paths": f"releases/{old}:/also", "cwd": artifact_root}),
+                ("a list of paths, before a line break", either, {"paths": ".artifacts/releases/active:/nowhere\n", "cwd": repo}),
+                ("a list of paths, after a line break", either, {"paths": "no where\n:.artifacts/releases/active", "cwd": repo}),
+                ("a list of paths with a line break, a link", {old}, {"paths": f"{links}/it's a:/nowhere\n:{links}/a=b"}),
+                ("a list of paths with a line break, and has left since", either, {"paths": "releases/active:/nowhere\n", "cwd": artifact_root, "moved": True}),
+                ("a list with a line break, as an option", either, {"argument": "--directories=/no where\n,.artifacts/releases/active", "cwd": repo}),
+                ("a list with a line break, of plain names", {old}, {"argument": "links/old:nowhere\n", "cwd": Path(tmpdir)}),
+                ("a list with a line break, in a short option", {old}, {"argument": f"-I{links}/old:/nowhere\n"}),
+                ("a link with a line break", {old}, {"argument": f"{links}/line\nbreak"}),
+                ("a link with a line break, on the way", {old}, {"argument": f"--set=script={links}/line\nbreak/{service}"}),
+                ("a link with a line break, in a short option", {old}, {"argument": f"-d{links}/line\nbreak"}),
+                ("a link with a line break, in a list", {old}, {"argument": f"/nowhere,{links}/line\nbreak:/also"}),
                 ("inside quotes", {old}, {"argument": f"sys.path.insert(0, '{releases / old}')"}),
                 ("a link to a release", {old}, {"argument": f"{links}/old/{service}"}),
                 ("a link to a release, relative", {old}, {"argument": f"links/old/{service}", "cwd": Path(tmpdir)}),
@@ -339,6 +350,10 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("the word alone", set(), {"argument": "active"}),
                 ("a prompt", set(), {"argument": f"argv=active/{service}\nplease check"}),
                 ("a prompt that begins with a list", set(), {"argument": f"- run_path('.artifacts/releases/active/{service}')\n- fails", "cwd": repo}),
+                ("a prompt that begins with a path", set(), {"argument": f".artifacts/releases/active/{service} fails\nplease check", "cwd": repo}),
+                ("a prompt that quotes a list", set(), {"argument": "please check\nPATH=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
+                ("a prompt with a path to a line", set(), {"argument": "--prompt=see .artifacts/releases/active:12,\n.artifacts/releases/active, and so on", "cwd": repo}),
+                ("a variable with quotes", set(), {"paths": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
                 ("a prompt with quotes", set(), {"argument": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
             ]:
                 with self.subTest(label):
@@ -459,6 +474,59 @@ class ReleaseLifecycleTests(unittest.TestCase):
             last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()[-1])
             self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
                              {release_name("first"): True, stuck.name: None, release_name("old"): True})
+
+    def test_one_entry_that_cannot_be_read_does_not_stop_the_rest(self) -> None:
+        """Reading a directory entry can fail for a moment, and this came before any release was judged."""
+        first, stuck, old = (release_name(name) for name in ("first", "stuck", "old"))
+        for method, broken, removed in [("is_symlink", stuck, {first, old}), ("is_dir", stuck, {first, old}),
+                                        ("stat", stuck, {first, old}), ("is_symlink", "current", set()),
+                                        ("resolve", "current", set())]:
+            with self.subTest(method, broken=broken), tempfile.TemporaryDirectory() as tmpdir:
+                repo, artifact_root = self._repo_with_old_releases(tmpdir, {first: None, stuck: None, old: None})
+                releases = artifact_root / "releases"
+                (releases / "current").symlink_to(old if broken == "current" else release_name("live"))
+                real, is_dir, faults = getattr(Path, method), Path.is_dir, []
+
+                def fail(path, *args, **options):
+                    if path == releases / broken and not faults and (method != "stat" or looked):
+                        faults.append(path)
+                        raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+                    return real(path, *args, **options)
+
+                def look(path):
+                    try:
+                        return is_dir(path)
+                    finally:
+                        if path == releases / broken:
+                            looked.append(path)  # The next call reads its time.
+
+                looked: list[Path] = []
+                with mock.patch.object(Path, "is_dir", look), mock.patch.object(Path, method, fail):
+                    result, entries = prune(repo, artifact_root, "--apply")
+
+                self.assertEqual(len(faults), 1)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"failed to check {broken}: [Errno 5]", result.stderr)
+                self.assertEqual(entries[broken]["reason"], "check_failed")
+                self.assertIn("[Errno 5]", entries[broken]["error"])
+                self.assertEqual({name for name in entries if entries[name].get("removed")}, removed)
+                self.assertEqual({name for name in (first, stuck, old) if not (releases / name).exists()}, removed)
+                last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()[-1])
+                self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
+                                 {broken: None, **dict.fromkeys(removed, True)})
+                if broken == "current":  # Which release it selects is not known, so it may be any of them.
+                    self.assertEqual({entries[name]["reason"] for name in (first, stuck, old)}, {"pointer_unreadable"})
+                    result, entries = prune(repo, artifact_root, "--apply")
+                    self.assertEqual(entries[old]["reason"], "retained_by_policy")
+                    self.assertTrue(entries[first]["removed"] and entries[stuck]["removed"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            loop, gone = Path(tmpdir) / "loop", Path(tmpdir) / "gone"
+            gone.symlink_to("nowhere")
+            self.assertEqual(LIFECYCLE.survey(Path(tmpdir), {}), ({}, set(), {}), "it selects nothing")
+            loop.symlink_to("loop")
+            releases, pointed, unread = LIFECYCLE.survey(Path(tmpdir), {})
+            self.assertEqual((releases, pointed, set(unread)), ({}, None, {loop}))
 
     def _repo_with_release(self, tmpdir: str, name: str, *, on_integration_branch: bool = True,
                            tests_pass: bool = True) -> tuple[Path, Path]:
