@@ -92,14 +92,43 @@ test("the next dial waits until no API route can exceed the limit the API enforc
   for (let n = 0; n < 40; n++) room.count("POST", session(n));
   for (let n = 0; n < 40; n++)
     room.count("GET", session(n) + "/recording-events");
-  assert.equal(room.delay("VA-A04"), 15_000);
-  assert.equal(room.delay("VA-H06"), 61_000);
-  assert.equal(room.delay("VA-H11"), 61_000);
-  at += 15_000;
+  // The fifteenth request of A04 is sent seven seconds after its dial or
+  // later. Only by then must the first of the 46 reads have expired.
+  assert.equal(room.delay("VA-A04"), 8_000);
+  assert.equal(room.delay("VA-H06"), 48_000);
+  assert.equal(room.delay("VA-H11"), 48_000);
+  at += 8_000;
   assert.equal(room.delay("VA-A04"), 0);
-  assert.equal(room.delay("VA-H11"), 46_000);
-  at += 46_000;
+  assert.equal(room.delay("VA-H11"), 40_000);
+  at += 40_000;
   assert.equal(room.delay("VA-H11"), 0);
+});
+
+test("ten diagnostic calls that send as fast as allowed for stay within the limit in every minute", () => {
+  const requests = { "VA-H06": 25, "VA-H07": 25, "VA-H11": 40 };
+  const ids = ["VA-H06", "VA-H07", "VA-H11", "VA-H11", "VA-H11", "VA-R01"];
+  ids.push("VA-A01", "VA-A02", "VA-A04", "VA-A05");
+  let at = 0;
+  const sent = [];
+  const room = apiRoom(() => at);
+  for (const id of ids) {
+    at += room.delay(id);
+    const dialed = at;
+    for (let n = 1; n <= (requests[id] ?? 15); n++) {
+      at = dialed + Math.max(0, n - 8) * 1000;
+      room.count("GET", "/api/callcenter/voice/sessions/s");
+      sent.push(at);
+    }
+  }
+  assert.equal(sent.length, 245);
+  for (const end of sent)
+    assert.ok(
+      sent.filter((ms) => ms > end - API_LIMIT.windowMs && ms <= end).length <=
+        API_LIMIT.requests,
+    );
+  // 245 requests need four full minutes and five requests more. The isolated
+  // check has 900 s in all, so the pacing must stay close to that.
+  assert.ok(at < 260_000, String(at));
 });
 
 test("the API observer counts every request, also one that the API refuses", async () => {
@@ -130,7 +159,7 @@ test("the API observer counts every request, also one that the API refuses", asy
       await reply.arrayBuffer();
     }
     const delay = observer.dialDelay("VA-H11");
-    assert.ok(delay > 50_000 && delay <= 61_000, String(delay));
+    assert.ok(delay > 20_000 && delay <= 29_000, String(delay));
     assert.equal(observer.dialDelay("VA-A04"), 0);
   } finally {
     await observer.close();

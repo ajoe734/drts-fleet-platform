@@ -2008,6 +2008,9 @@ async function runBooking({
 export const API_LIMIT = Object.freeze({ requests: 60, windowMs: 60_000 });
 // The most requests one diagnostic call has sent to one route, with a margin.
 const CALL_REQUESTS = { "VA-H06": 25, "VA-H07": 25, "VA-H11": 40 };
+// They are spread over the call. No call has sent a route more requests than
+// this many plus one for every second since the dial.
+const CALL_BURST = 8;
 export function apiRoom(now) {
   const routes = new Map();
   return {
@@ -2022,11 +2025,17 @@ export function apiRoom(now) {
     },
     /** Milliseconds until every route has room for this case. */
     delay(id) {
-      const taken = API_LIMIT.requests - (CALL_REQUESTS[id] ?? 15);
-      const due = [...routes.values()].map(
-        // One second covers the time between this proxy and the API.
-        (times) =>
-          (times.at(-taken - 1) ?? -Infinity) + API_LIMIT.windowMs + 1000,
+      const due = [...routes.values()].flatMap((times) =>
+        Array.from(
+          { length: CALL_REQUESTS[id] ?? 15 },
+          // An older request must have expired when this one is sent, not yet
+          // at the dial. One second covers the time from this proxy to the API.
+          (_, sent) =>
+            (times.at(sent - API_LIMIT.requests) ?? -Infinity) +
+            API_LIMIT.windowMs +
+            1000 -
+            Math.max(0, sent + 1 - CALL_BURST) * 1000,
+        ),
       );
       return Math.max(0, Math.ceil(Math.max(...due) - now()));
     },
