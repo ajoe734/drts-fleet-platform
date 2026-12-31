@@ -6,6 +6,10 @@ import {
   sessionFingerprint,
   type OAuthBinding,
 } from "../../../../lib/auth/bff-binding";
+import {
+  forgetRefreshedSession,
+  refreshSessionOnce,
+} from "../../../../lib/auth/refresh-flight";
 
 const DEFAULT_API_BASE_URL = "http://localhost:3001";
 const REQUEST_HEADER_BLOCKLIST = new Set([
@@ -648,32 +652,34 @@ async function forward(
       return null;
     }
 
-    async function doRefresh(currentRefresh: string) {
-      if (!currentRefresh) throw new Error("No refresh token");
-      const refreshTargetUrl = buildTargetUrl(request, ["auth", "refresh"]);
-      const refreshHeaders = new Headers({
-        "Content-Type": "application/json",
-      });
-      await applyUpstreamAuth(refreshHeaders, refreshTargetUrl);
+    // Every refresh, explicit or automatic, goes through the shared one.
+    function doRefresh(currentRefresh: string) {
+      return refreshSessionOnce(currentRefresh, async () => {
+        const refreshTargetUrl = buildTargetUrl(request, ["auth", "refresh"]);
+        const refreshHeaders = new Headers({
+          "Content-Type": "application/json",
+        });
+        await applyUpstreamAuth(refreshHeaders, refreshTargetUrl);
 
-      const res = await fetch(refreshTargetUrl.toString(), {
-        method: "POST",
-        headers: refreshHeaders,
-        body: JSON.stringify({ refreshToken: currentRefresh }),
+        const res = await fetch(refreshTargetUrl.toString(), {
+          method: "POST",
+          headers: refreshHeaders,
+          body: JSON.stringify({ refreshToken: currentRefresh }),
+        });
+        if (!res.ok) {
+          throw new Error(`Upstream refresh failed: ${res.status}`);
+        }
+        const data = await res.json();
+        const tokens = extractTokens(data);
+        if (tokens && tokens.accessToken && tokens.refreshToken) {
+          return {
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            redacted: tokens.redacted,
+          };
+        }
+        throw new Error("Invalid tokens received");
       });
-      if (!res.ok) {
-        throw new Error(`Upstream refresh failed: ${res.status}`);
-      }
-      const data = await res.json();
-      const tokens = extractTokens(data);
-      if (tokens && tokens.accessToken && tokens.refreshToken) {
-        return {
-          accessToken: tokens.accessToken,
-          refreshToken: tokens.refreshToken,
-          redacted: tokens.redacted,
-        };
-      }
-      throw new Error("Invalid tokens received");
     }
 
     const buildInit = async (
@@ -756,6 +762,7 @@ async function forward(
         upstream = await fetch(targetUrl.toString(), init);
 
         if (upstream.status === 401) {
+          forgetRefreshedSession(refreshToken);
           didClearTokens = true;
         } else {
           refreshedTokens = newTokens;
@@ -766,6 +773,7 @@ async function forward(
     }
 
     if (fullPath === "auth/logout" && method === "POST") {
+      forgetRefreshedSession(refreshToken);
       if (!upstream.ok) {
         const resp = NextResponse.json(
           { error: "LOGOUT_FAILED" },
@@ -895,8 +903,10 @@ async function forward(
       );
     }
 
-    if (fullPath === "me" && method === "DELETE" && upstream.ok)
+    if (fullPath === "me" && method === "DELETE" && upstream.ok) {
+      forgetRefreshedSession(refreshToken);
       deleteCookies(nextResponse);
+    }
 
     return nextResponse;
   } catch {
@@ -906,6 +916,7 @@ async function forward(
       { status: 503 },
     );
     if (isLogout) {
+      forgetRefreshedSession(request.cookies.get("pax_refresh")?.value);
       deleteCookies(resp);
     }
     if (isOAuthCallback) clearOAuthCookie(resp);
