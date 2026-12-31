@@ -379,9 +379,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.bookingTimingIntent.noteCallerSpeechStarted();
   }
 
-  noteCallerSpeechEnded(): void {
+  noteCallerSpeechEnded(verified = true): void {
     if (this.isolatedInstructions) return;
-    this.bookingTimingIntent.noteCallerSpeechEnded();
+    this.bookingTimingIntent.noteCallerSpeechEnded(verified);
   }
 
   // The provider can close an empty turn in a mid-sentence pause and then
@@ -581,15 +581,18 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       };
       if (
-        !this.options.enableMainDialogueInputTranscription &&
-        (event.proposal.args.decision === "reject" ||
-          event.proposal.args.decision === "correct")
+        event.proposal.args.decision === "reject" ||
+        event.proposal.args.decision === "correct"
       ) {
-        this.immediateBookingQuestion.clearRecord();
-        this.recordIsolatedProposalClearedConfirmation(
-          callId,
-          this.immediateBookingQuestion.getGeneration(),
-        );
+        if (this.options.enableMainDialogueInputTranscription) {
+          this.bookingTimingIntent.clearSpeechFallback();
+        } else {
+          this.immediateBookingQuestion.clearRecord();
+          this.recordIsolatedProposalClearedConfirmation(
+            callId,
+            this.immediateBookingQuestion.getGeneration(),
+          );
+        }
       }
       this.emit({
         ...event,
@@ -731,6 +734,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       result.tool === "respond_to_confirmation" &&
       isConfirmationRejectedOrCorrected(result)
     ) {
+      if (this.options.enableMainDialogueInputTranscription) {
+        this.bookingTimingIntent.clearSpeechFallback();
+      }
       this.immediateBookingQuestion.clearRecord(throughGeneration);
     }
     this.sendClientText(
@@ -777,6 +783,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       name === "respond_to_confirmation" &&
       isConfirmationRejectedOrCorrected(response)
     ) {
+      if (this.options.enableMainDialogueInputTranscription) {
+        this.bookingTimingIntent.clearSpeechFallback();
+      }
       this.immediateBookingQuestion.clearRecord(clearedAtGeneration);
     }
     this.toolCalls.set(wireId, null);

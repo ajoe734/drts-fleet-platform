@@ -311,7 +311,7 @@ export class BookingTimingIntentTracker {
     }
   }
 
-  noteCallerSpeechEnded(): void {
+  noteCallerSpeechEnded(verified = true): void {
     if (!this.externalSpeechBoundariesEnabled || !this.speechInProgress) {
       return;
     }
@@ -320,7 +320,12 @@ export class BookingTimingIntentTracker {
       this.speechFallbackPhase === "awaiting_speech_end" &&
       this.speechFallbackTurnSeq === this.speechTurnSeq
     ) {
-      this.speechFallbackPhase = "completed_without_transcript";
+      if (verified) {
+        this.speechFallbackPhase = "completed_without_transcript";
+      } else {
+        this.speechFallbackPhase = "awaiting_speech_start";
+        this.speechFallbackTurnSeq = 0;
+      }
     }
   }
 
@@ -331,7 +336,9 @@ export class BookingTimingIntentTracker {
     this.clearSpeechFallback();
   }
 
-  private clearSpeechFallback(): void {
+  /** Clears any pending or unused missing-transcript speech fallback pass while
+   * preserving the timing clarification lock and clarification count. */
+  clearSpeechFallback(): void {
     this.speechFallbackPhase = "none";
     this.speechFallbackTurnSeq = 0;
     this.speechFallbackGeneration += 1;
@@ -341,8 +348,6 @@ export class BookingTimingIntentTracker {
     return (
       this.externalSpeechBoundariesEnabled &&
       !this.speechInProgress &&
-      !this.inProgressChunkHasClue &&
-      this.currentUtterance.length === 0 &&
       this.speechFallbackPhase === "completed_without_transcript"
     );
   }
@@ -350,10 +355,11 @@ export class BookingTimingIntentTracker {
   recordChunk(text: string, finished = false): void {
     const hadPriorUtterance =
       this.prefixOverflowed || this.currentUtterance.length > 0;
-    const hasNonEmptyText =
-      typeof text === "string" && normalizeText(text).length > 0;
+    const hasSubstantiveText =
+      typeof text === "string" &&
+      normalizeText(text).replace(PUNCT_AND_SPACE_RE, "").length > 0;
     if (
-      hasNonEmptyText &&
+      hasSubstantiveText &&
       (this.speechFallbackPhase === "awaiting_speech_end" ||
         this.speechFallbackPhase === "completed_without_transcript")
     ) {

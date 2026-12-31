@@ -7,6 +7,10 @@ import {
   BookingTimingIntentTracker,
   TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
 import type { VoiceMediaOutputFence } from "../../../apps/voice-media-worker/src/media/output-fence";
 import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import type { PbxWebSocketEvent } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
@@ -77,6 +81,84 @@ const MODEL_20MS_SILENT_PCM = Buffer.from(new Int16Array(480).buffer).toString(
 const MODEL_20MS_SUB_ULAW_PCM = Buffer.from(
   Int16Array.from({ length: 480 }, () => 1).buffer,
 ).toString("base64");
+
+function makeQuestionPcm24k(durationMs: number): string {
+  const sampleCount = 24 * durationMs;
+  const pcm = new Int16Array(sampleCount);
+  let freq = 180;
+  let phase = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const t = i / 24_000;
+    freq =
+      180 +
+      60 * Math.sin(2 * Math.PI * 1.7 * t) +
+      25 * Math.sin(2 * Math.PI * 5.3 * t);
+    phase += (2 * Math.PI * freq) / 24_000;
+    const env = 0.6 + 0.4 * Math.sin(2 * Math.PI * 3.1 * t);
+    pcm[i] = Math.round(
+      env *
+        (6_000 * Math.sin(phase) +
+          3_000 * Math.sin(2.1 * phase + 1) +
+          1_500 * Math.sin(3.7 * phase)),
+    );
+  }
+  return Buffer.from(pcm.buffer).toString("base64");
+}
+
+function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+async function replayCarrierQuestionEcho(
+  h: RouteHarness,
+  options: { gain: number; delayFrames: number },
+): Promise<number> {
+  const chunkStart = h.carrier.transmittedChunks.length;
+  const flushStart = h.carrier.flushes;
+  h.sendModelAudio(h.primary, makeQuestionPcm24k(1_000));
+  const sent = concatBytes(h.carrier.transmittedChunks.slice(chunkStart)).slice(
+    0,
+    8_000,
+  );
+  let playedFrames = 0;
+  let stopped = false;
+  const delayedFrames: Uint8Array[] = [];
+  for (let frame = 0; frame < 90; frame += 1) {
+    if (h.carrier.flushes > flushStart) stopped = true;
+    const playing = !stopped && (playedFrames + 1) * FRAME_BYTES <= sent.length;
+    let heard: Uint8Array | undefined;
+    if (playing) {
+      heard = sent.slice(
+        playedFrames * FRAME_BYTES,
+        (playedFrames + 1) * FRAME_BYTES,
+      );
+      playedFrames += 1;
+    }
+    delayedFrames.push(
+      heard
+        ? pcm16ToMuLaw(
+            Int16Array.from(muLawToPcm16(heard), (sample) =>
+              Math.round(sample * options.gain),
+            ),
+          )
+        : SILENCE_FRAME,
+    );
+    h.route.handleInboundAudio(
+      frame >= options.delayFrames
+        ? delayedFrames[frame - options.delayFrames]!
+        : SILENCE_FRAME,
+    );
+    await vi.advanceTimersByTimeAsync(FRAME_MS);
+  }
+  return playedFrames * FRAME_MS;
+}
 
 type WireListener = (event: NativeVoiceTransportEvent) => void;
 
@@ -227,6 +309,7 @@ interface RouteHarness {
 function setupRoute(options: {
   enableMainDialogueInputTranscription: boolean;
   sessionId?: string;
+  playConfirmationReadback?: boolean;
 }): RouteHarness {
   const sessionId = options.sessionId ?? SESSION_ID;
   const carrier = new CarrierWire();
@@ -380,10 +463,16 @@ function setupRoute(options: {
     },
     executeToolCall: (proposal, callId, signal, meta) =>
       execute(sessionId, proposal, callId, signal, meta),
-    playConfirmationReadback: async (result) => {
-      readbacks.push(result);
-      return true;
-    },
+    ...(options.playConfirmationReadback === false
+      ? {}
+      : {
+          playConfirmationReadback: async (
+            result: VoiceToolExecutionResult,
+          ) => {
+            readbacks.push(result);
+            return true;
+          },
+        }),
   });
 
   const primary = wires[0]!;
@@ -866,41 +955,48 @@ describe("VOICE-RESERVATION-SPEECH-BOUNDARY-20261229: formal NativeVoiceCallRout
   });
 
   it("Condition 4: echo, model playback/silent/sub-ulaw/queued-dropped/bundled audio, old late tail, sink.clear, muteCurrentTurn, resend, and reconnect never unlock", async () => {
-    // 4a. Echo frames rejected by echoReference followed by 320ms silence.
+    // 4a. Real carrier-transmitted clarification question audio replayed as echo (nobody speaks),
+    // both with and without playConfirmationReadback configured.
+    for (const withReadback of [true, false]) {
+      for (const gain of [0.02, 0.1, 0.3]) {
+        for (const delayFrames of [3, 10]) {
+          harness = setupRoute({
+            enableMainDialogueInputTranscription: true,
+            playConfirmationReadback: withReadback,
+          });
+          await enterReservationClarification(harness);
+          await replayCarrierQuestionEcho(harness, { gain, delayFrames });
+          harness.sendToolCall(
+            harness.primary,
+            "c_echo",
+            "prepare_booking",
+            ON_DEMAND_ARGS,
+          );
+          await harness.flushAsync();
+          expect(
+            harness.tools,
+            `readback=${withReadback} gain=${gain} delayMs=${delayFrames * FRAME_MS}`,
+          ).toEqual([]);
+          expectTimingClarification(
+            harness.responseFor(harness.primary, "c_echo"),
+            { count: 2, expectedMode: "scheduled" },
+          );
+          harness.close();
+          harness = undefined;
+        }
+      }
+    }
+
+    // After an unverified echo burst ends and reverts to awaiting_speech_start,
+    // a genuine caller utterance unlocks once.
     harness = setupRoute({ enableMainDialogueInputTranscription: true });
     await enterReservationClarification(harness);
-    harness.sendModelAudio();
-    const routeInternal = harness.route as unknown as {
-      fence: VoiceMediaOutputFence;
-      echoReference:
-        | { isLikelyEcho: () => boolean; dispose: () => void }
-        | undefined;
-    };
-    routeInternal.echoReference = {
-      isLikelyEcho: () => true,
-      dispose: () => undefined,
-    };
+    await replayCarrierQuestionEcho(harness, { gain: 0.3, delayFrames: 10 });
     await harness.sendSpeech(400);
     await harness.sendSilence(320);
     harness.sendToolCall(
       harness.primary,
-      "c_echo",
-      "prepare_booking",
-      ON_DEMAND_ARGS,
-    );
-    await harness.flushAsync();
-    expect(harness.tools).toEqual([]);
-    // Genuine non-echo speech after a fresh clarification audio unlocks once.
-    harness.sendModelAudio();
-    routeInternal.echoReference = {
-      isLikelyEcho: () => false,
-      dispose: () => undefined,
-    };
-    await harness.sendSpeech(400);
-    await harness.sendSilence(320);
-    harness.sendToolCall(
-      harness.primary,
-      "c_real",
+      "c_real_after_echo",
       "prepare_booking",
       ON_DEMAND_ARGS,
     );
@@ -908,6 +1004,31 @@ describe("VOICE-RESERVATION-SPEECH-BOUNDARY-20261229: formal NativeVoiceCallRout
     expect(harness.tools).toEqual(["prepare_booking"]);
     harness.close();
     harness = undefined;
+
+    // Genuine caller barge-in over a 1s clarification question: 400ms and 800ms unlock;
+    // short 200ms burst conservatively stays blocked and re-asks.
+    for (const [bargeMs, expectedTools] of [
+      [200, []],
+      [400, ["prepare_booking"]],
+      [800, ["prepare_booking"]],
+    ] as const) {
+      harness = setupRoute({ enableMainDialogueInputTranscription: true });
+      await enterReservationClarification(harness);
+      harness.sendModelAudio(harness.primary, makeQuestionPcm24k(1_000));
+      await harness.sendSilence(200);
+      await harness.sendSpeech(bargeMs);
+      await harness.sendSilence(400);
+      harness.sendToolCall(
+        harness.primary,
+        "c_barge",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await harness.flushAsync();
+      expect(harness.tools, `bargeMs=${bargeMs}`).toEqual([...expectedTools]);
+      harness.close();
+      harness = undefined;
+    }
 
     // 4b. Model playback alone (no caller speech).
     harness = setupRoute({ enableMainDialogueInputTranscription: true });
@@ -1113,7 +1234,8 @@ describe("VOICE-RESERVATION-SPEECH-BOUNDARY-20261229: formal NativeVoiceCallRout
     harness.close();
     harness = undefined;
 
-    // 4k. Disconnect/reconnect during and after new speech clears fallback while preserving lock.
+    // 4k-1. Disconnect/reconnect mid-speech clears in-flight turn while preserving lock,
+    // and allows a subsequent fresh post-reconnect speech cycle to recover.
     harness = setupRoute({ enableMainDialogueInputTranscription: true });
     await enterReservationClarification(harness);
     harness.sendModelAudio();
@@ -1126,17 +1248,302 @@ describe("VOICE-RESERVATION-SPEECH-BOUNDARY-20261229: formal NativeVoiceCallRout
     harness.sendToolCall(wire2, "c2", "prepare_booking", ON_DEMAND_ARGS);
     await harness.flushAsync();
     expect(harness.tools).toEqual([]);
-
     harness.sendModelAudio(wire2);
     await harness.sendSpeech(400);
     await harness.sendSilence(320);
+    harness.sendToolCall(wire2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+    await harness.flushAsync();
+    expect(harness.tools).toEqual(["prepare_booking"]);
+    harness.close();
+    harness = undefined;
+
+    // 4k-2. Independent post-speech disconnect/reconnect clears an unconsumed fallback pass.
+    harness = setupRoute({ enableMainDialogueInputTranscription: true });
+    await enterReservationClarification(harness);
+    harness.sendModelAudio();
+    await harness.sendSpeech(400);
+    await harness.sendSilence(320);
     const r2 = harness.session.reconnect();
-    const wire3 = harness.wires[2]!;
+    const wire3 = harness.wires[1]!;
     wire3.open("sb-route-3");
     await r2;
-    harness.sendToolCall(wire3, "c3", "prepare_booking", ON_DEMAND_ARGS);
+    harness.sendToolCall(wire3, "c2", "prepare_booking", ON_DEMAND_ARGS);
     await harness.flushAsync();
     expect(harness.tools).toEqual([]);
+    expectTimingClarification(harness.responseFor(wire3, "c2"), {
+      count: 2,
+      expectedMode: "scheduled",
+    });
+  });
+
+  it("Required 2 & item (c): unfinished u1 transcripts, unfinished whitespace, and punctuation-only chunks still allow fallback while old tails stay blocked", async () => {
+    const rawChunk = (wire: ProviderWire, payload: Record<string, unknown>) =>
+      wire.message({ serverContent: { inputTranscription: payload } });
+
+    const cases: Array<{
+      name: string;
+      u1: (h: RouteHarness) => void;
+      after?: (h: RouteHarness, step: "audio" | "speech" | "end") => void;
+      expectUnlock: boolean;
+    }> = [
+      {
+        name: "no finished field ever",
+        u1: (h) => {
+          rawChunk(h.primary, { text: "我要預約" });
+          rawChunk(h.primary, { text: "明天早上六點半" });
+        },
+        expectUnlock: true,
+      },
+      {
+        name: "finished:false then stops",
+        u1: (h) => {
+          rawChunk(h.primary, { text: "我要預約明天", finished: false });
+        },
+        expectUnlock: true,
+      },
+      {
+        name: "finished arrives after question audio",
+        u1: (h) => {
+          rawChunk(h.primary, {
+            text: "我要預約明天早上六點半",
+            finished: false,
+          });
+        },
+        after: (h, step) => {
+          if (step === "audio") rawChunk(h.primary, { finished: true });
+        },
+        expectUnlock: true,
+      },
+      {
+        name: "finished arrives after new speech end",
+        u1: (h) => {
+          rawChunk(h.primary, {
+            text: "我要預約明天早上六點半",
+            finished: false,
+          });
+        },
+        after: (h, step) => {
+          if (step === "end") rawChunk(h.primary, { finished: true });
+        },
+        expectUnlock: true,
+      },
+      {
+        name: "new speech: unfinished whitespace chunk",
+        u1: (h) => {
+          rawChunk(h.primary, {
+            text: "我要預約明天早上六點半",
+            finished: true,
+          });
+        },
+        after: (h, step) => {
+          if (step === "end") rawChunk(h.primary, { text: " " });
+        },
+        expectUnlock: true,
+      },
+      {
+        name: "new speech: punctuation-only finished chunk",
+        u1: (h) => {
+          rawChunk(h.primary, {
+            text: "我要預約明天早上六點半",
+            finished: true,
+          });
+        },
+        after: (h, step) => {
+          if (step === "end")
+            rawChunk(h.primary, { text: "。", finished: true });
+        },
+        expectUnlock: true,
+      },
+      {
+        name: "new speech: punctuation-only unfinished chunk",
+        u1: (h) => {
+          rawChunk(h.primary, {
+            text: "我要預約明天早上六點半",
+            finished: true,
+          });
+        },
+        after: (h, step) => {
+          if (step === "end") rawChunk(h.primary, { text: "，" });
+        },
+        expectUnlock: true,
+      },
+      {
+        name: "old tail text during new speech revokes fallback",
+        u1: (h) => {
+          rawChunk(h.primary, { text: "我要預約", finished: false });
+        },
+        after: (h, step) => {
+          if (step === "speech")
+            rawChunk(h.primary, { text: "明天", finished: true });
+        },
+        expectUnlock: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      harness = setupRoute({ enableMainDialogueInputTranscription: true });
+      await harness.sendSpeech(400);
+      await harness.sendSilence(1040);
+      tc.u1(harness);
+      harness.sendToolCall(
+        harness.primary,
+        "c1",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await harness.flushAsync();
+      expectTimingClarification(harness.responseFor(harness.primary, "c1"), {
+        count: 1,
+        expectedMode: "scheduled",
+      });
+      harness.sendModelAudio();
+      tc.after?.(harness, "audio");
+      await harness.sendSpeech(400);
+      tc.after?.(harness, "speech");
+      await harness.sendSilence(320);
+      tc.after?.(harness, "end");
+      harness.sendToolCall(
+        harness.primary,
+        "c2",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await harness.flushAsync();
+      if (tc.expectUnlock) {
+        expect(harness.tools, tc.name).toEqual(["prepare_booking"]);
+        harness.sendToolCall(
+          harness.primary,
+          "c3",
+          "prepare_booking",
+          ON_DEMAND_ARGS,
+        );
+        await harness.flushAsync();
+        expect(harness.tools, `${tc.name} resend`).toEqual(["prepare_booking"]);
+        expectTimingClarification(harness.responseFor(harness.primary, "c3"), {
+          count: 2,
+          expectedMode: "scheduled",
+        });
+      } else {
+        expect(harness.tools, tc.name).toEqual([]);
+        expectTimingClarification(harness.responseFor(harness.primary, "c2"), {
+          count: 2,
+          expectedMode: "scheduled",
+        });
+      }
+      harness.close();
+      harness = undefined;
+    }
+
+    // Old unfinished sentence tail "馬上派車" arriving during awaiting_speech_start
+    // must NOT be treated as an independent R3 unlock.
+    harness = setupRoute({ enableMainDialogueInputTranscription: true });
+    await harness.sendSpeech(400);
+    await harness.sendSilence(1040);
+    rawChunk(harness.primary, { text: "我要預約", finished: false });
+    harness.sendToolCall(
+      harness.primary,
+      "c1",
+      "prepare_booking",
+      ON_DEMAND_ARGS,
+    );
+    await harness.flushAsync();
+    harness.sendModelAudio();
+    rawChunk(harness.primary, { text: "馬上派車", finished: true });
+    harness.sendToolCall(
+      harness.primary,
+      "c2",
+      "prepare_booking",
+      ON_DEMAND_ARGS,
+    );
+    await harness.flushAsync();
+    expect(harness.tools).toEqual([]);
+    expectTimingClarification(harness.responseFor(harness.primary, "c2"), {
+      count: 2,
+      expectedMode: "scheduled",
+    });
+  });
+
+  it("Item (d): isolated confirmation reject/correct and relayConfirmationResult clear unused fallback when transcription is ON", async () => {
+    for (const decision of ["reject", "correct"] as const) {
+      harness = setupRoute({ enableMainDialogueInputTranscription: true });
+      await enterReservationClarification(harness);
+      harness.sendModelAudio();
+      await harness.sendSpeech(400);
+      await harness.sendSilence(320);
+
+      const controller = new AbortController();
+      harness.session.requestConfirmationDecision(
+        {
+          requestId: `iso_${decision}`,
+          instructions: "confirmation only",
+          audio: SPEECH_FRAME,
+        },
+        controller.signal,
+      );
+      await Promise.resolve();
+      const childWire = harness.wires[1]!;
+      childWire.open(`iso-wire-${decision}`);
+      await Promise.resolve();
+      childWire.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: `rc_${decision}`,
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_1", decision },
+            },
+          ],
+        },
+      });
+      await harness.flushAsync();
+
+      harness.sendToolCall(
+        harness.primary,
+        "c2",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await harness.flushAsync();
+      expect(
+        harness.tools.filter((name) => name === "prepare_booking"),
+        `isolated ${decision}`,
+      ).toEqual([]);
+      expectTimingClarification(harness.responseFor(harness.primary, "c2"), {
+        count: 2,
+        expectedMode: "scheduled",
+      });
+      harness.close();
+      harness = undefined;
+    }
+
+    // relayConfirmationResult with rejected/corrected decision also clears unused fallback.
+    for (const decisionStatus of ["rejected", "corrected"] as const) {
+      harness = setupRoute({ enableMainDialogueInputTranscription: true });
+      await enterReservationClarification(harness);
+      harness.sendModelAudio();
+      await harness.sendSpeech(400);
+      await harness.sendSilence(320);
+      harness.session.relayConfirmationResult({
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: { decision_status: decisionStatus },
+        correlation_ref: `relay_${decisionStatus}`,
+      });
+      harness.sendToolCall(
+        harness.primary,
+        "c2",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      await harness.flushAsync();
+      expect(harness.tools, `relay ${decisionStatus}`).toEqual([]);
+      expectTimingClarification(harness.responseFor(harness.primary, "c2"), {
+        count: 2,
+        expectedMode: "scheduled",
+      });
+      harness.close();
+      harness = undefined;
+    }
   });
 });
 
@@ -1237,5 +1644,39 @@ describe("BookingTimingIntentTracker external speech-boundary unit tests", () =>
       "needs_input",
     );
     expect(tracker.getAwaitingSpeechFallbackAudioGeneration()).not.toBeNull();
+  });
+
+  it("handles noteCallerSpeechEnded(false), clearSpeechFallback(), unfinished prior chunks, and punctuation-only chunks", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.enableExternalSpeechBoundaries();
+
+    // Unfinished clue transcript still allows a verified speech fallback turn.
+    tracker.recordChunk("我要預約", false);
+    expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(tracker.noteModelAudioForSpeechFallback()).toBe(true);
+
+    // Unverified speech burst (e.g. echo window) reverts to awaiting_speech_start.
+    tracker.noteCallerSpeechStarted();
+    tracker.noteCallerSpeechEnded(false);
+    expect(tracker.wouldBlockToolCall(ON_DEMAND_CALL)).toBe(true);
+
+    // A subsequent verified speech turn succeeds even with an unfinished prior buffer
+    // and a punctuation-only chunk.
+    tracker.noteCallerSpeechStarted();
+    tracker.noteCallerSpeechEnded(true);
+    tracker.recordChunk("。", true);
+    expect(tracker.wouldBlockToolCall(ON_DEMAND_CALL)).toBe(false);
+
+    // Public clearSpeechFallback drops the unused pass while keeping the lock.
+    tracker.clearSpeechFallback();
+    expect(tracker.wouldBlockToolCall(ON_DEMAND_CALL)).toBe(true);
+    expect(tracker.getSnapshot().needsClarification).toBe(true);
+
+    // Unfinished clue stays in buffer when no new speech unlocks; tail "馬上派車" stays blocked.
+    tracker.recordChunk("我要預約", false);
+    tracker.recordChunk("馬上派車", true);
+    expect(tracker.wouldBlockToolCall(ON_DEMAND_CALL)).toBe(true);
   });
 });

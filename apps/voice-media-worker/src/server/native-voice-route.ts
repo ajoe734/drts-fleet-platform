@@ -284,6 +284,12 @@ const MIN_AUDIBLE_LEVEL = 64;
 /** How long after our last audio its echo may still arrive. ITU-T G.114 plans
  * for at most 400 ms one way. The rest covers jitter buffers and clock error. */
 const ECHO_RETURN_MS = 1_000;
+/** Minimum elapsed time past the last estimated outbound playout end before
+ * unchecked (no active ConfirmationEchoReference) speech can verify a Gemini
+ * missing-transcript fallback turn. Blocks residual acoustic echoes up to
+ * ~280 ms round-trip after flush/outputEnd while preserving genuine >=400 ms
+ * caller barge-in. */
+const GEMINI_SPEECH_ECHO_GUARD_MS = 300;
 /** During that time the caller must exceed twice the 95th percentile of what
  * the leg returned during playback. One click must not hide the caller, and
  * the loudest packet of a prompt stays within twice its own 95th percentile. */
@@ -841,6 +847,11 @@ export class NativeVoiceCallRoute {
   private geminiCallerSpeechActive = false;
   private geminiCallerSilenceMs = Infinity;
   private previousNonEchoSpeech = false;
+  private geminiSpeechVerified = false;
+  /** Estimated end of outbound audio handed to the carrier on `arrivedAt`'s
+   * `performance.now()` clock, tracked independently of `playConfirmationReadback`
+   * so the echo guard still holds when readback history is not configured. */
+  private geminiOutputEnd = 0;
   // Barge-in can resume after one quiet frame and ignores echo. Confirmation
   // needs a whole utterance. Only consecutive quiet frames reopen this gate,
   // even across playback, cancellation or loss of the captured segment.
@@ -1066,6 +1077,15 @@ export class NativeVoiceCallRoute {
         return;
       }
       if (
+        !this.closed &&
+        access.owner === "ai" &&
+        access.generation === this.fence.getGeneration() &&
+        access.outputEpoch === this.fence.getOutputEpoch()
+      ) {
+        this.geminiOutputEnd =
+          Math.max(performance.now(), this.geminiOutputEnd) + chunk.length / 8;
+      }
+      if (
         this.closed ||
         !responseId ||
         history !== this.recentOutput ||
@@ -1115,6 +1135,17 @@ export class NativeVoiceCallRoute {
       // leaves the actual output unknown, so require a fresh readback.
       if (!settled && result !== "queued") {
         count(true);
+        if (
+          !this.closed &&
+          !connection.aborted &&
+          access.owner === "ai" &&
+          access.generation === this.fence.getGeneration() &&
+          access.outputEpoch === this.fence.getOutputEpoch()
+        ) {
+          this.geminiOutputEnd =
+            Math.max(performance.now(), this.geminiOutputEnd) +
+            chunk.length / 8;
+        }
         this.clearConfirmationReadback();
       }
       return result;
@@ -1148,6 +1179,10 @@ export class NativeVoiceCallRoute {
           if (flushed) {
             this.recentOutput?.resetPlayoutClock();
             this.outputEnd = Math.min(this.outputEnd, performance.now());
+            this.geminiOutputEnd = Math.min(
+              this.geminiOutputEnd,
+              performance.now(),
+            );
             this.voiceEnd = Math.min(this.voiceEnd, Date.now());
           }
           // Whatever was still to be played of it is gone.
@@ -1405,6 +1440,7 @@ export class NativeVoiceCallRoute {
         this.handleBargeIn(startsUtterance);
         if (!this.geminiCallerSpeechActive) {
           this.geminiCallerSpeechActive = true;
+          this.geminiSpeechVerified = false;
           this.gemini?.noteCallerSpeechStarted();
         }
         if (readback && readback === this.completedReadback) {
@@ -1468,6 +1504,15 @@ export class NativeVoiceCallRoute {
       } else {
         this.silentSinceSpeechMs = 0;
       }
+      if (
+        this.geminiCallerSpeechActive &&
+        (assessment.echoChecked ||
+          arrivedAt >
+            Math.max(this.outputEnd, this.geminiOutputEnd) +
+              GEMINI_SPEECH_ECHO_GUARD_MS)
+      ) {
+        this.geminiSpeechVerified = true;
+      }
       if (this.nativeInput && !this.nativeInput.stopped) {
         this.nativeInput.lastSpeechFrameSeq = frameSeq;
       }
@@ -1481,7 +1526,9 @@ export class NativeVoiceCallRoute {
         this.geminiCallerSilenceMs >= turnGapMs
       ) {
         this.geminiCallerSpeechActive = false;
-        this.gemini?.noteCallerSpeechEnded();
+        const verified = this.geminiSpeechVerified;
+        this.geminiSpeechVerified = false;
+        this.gemini?.noteCallerSpeechEnded(verified);
       }
       if (this.nativeInput && !this.nativeInput.stopped) {
         delete this.nativeInput.resumedLocalSpeechAt;
@@ -2434,6 +2481,8 @@ export class NativeVoiceCallRoute {
     this.geminiCallerSpeechActive = false;
     this.geminiCallerSilenceMs = Infinity;
     this.previousNonEchoSpeech = false;
+    this.geminiSpeechVerified = false;
+    this.geminiOutputEnd = 0;
     this.pendingInboundAudio.length = 0;
     this.abortPendingNativeOutput(flush);
   }
