@@ -38151,6 +38151,38 @@ describe("paired carrier media start phase", () => {
         sessions.findAssertedCallerPhone(sessionId),
     };
   };
+  it.each(toldEnds.map((type) => ({ type })))(
+    "serves a caller in whose millisecond PBX sent the $type of the one before him, who had entered in the one in which it created him",
+    async ({ type }) => {
+      for (const paired of eitherTime) {
+        const pbx = scriptedPbx();
+        const c = callersInTurn(pbx, { paired, isTimed: true });
+        const { f } = c;
+        const [before, he] = c.callers;
+        before!.held.creationtime = before!.inbound.timestamp;
+        he!.held.creationtime = before!.endedAt = he!.inbound.timestamp;
+        try {
+          await c.start(0);
+          await until(f, () => f.getCreateSeq() === 1);
+          await c.connect();
+          before!.inbound.channel = timedOrNot(before!.held, false);
+          await c.tell(0, type);
+          await c.start(1);
+          await until(f, () => f.getCreateSeq() === 2);
+          await c.connect();
+          await pause();
+          expect({
+            paired,
+            answers: answersOf(f),
+            active: f.gateway.controller.activeCarrierCalls,
+            hangups: deletesOf(f, "chan-1"),
+          }).toEqual({ paired, answers: 2, active: 1, hangups: 0 });
+        } finally {
+          f.cleanup();
+        }
+      }
+    },
+  );
   for (const store of ["tables in memory", "PostgreSQL"] as const)
     describe.skipIf(
       store === "PostgreSQL" && !process.env.UV_BOOKING_TEST_DATABASE_URL,
@@ -38511,8 +38543,12 @@ describe("paired carrier media start phase", () => {
           await eachWay(run);
           const c = inTurn(true, [numbers.earlier, null, null]);
           try {
-            const elsewhere = newsOf(c.callers[2]!.held, type);
-            await c.f.fireAri({ ...elsewhere, asterisk_id: "node-2" });
+            const { held, inbound } = c.callers[2]!;
+            for (const event of [
+              newsOf(held, type),
+              { ...inbound, args: ["", ""] },
+            ])
+              await c.f.fireAri({ ...event, asterisk_id: "node-2" });
             if (!isReadable) c.pbx.script.rest = isBusy;
             await c.start(0);
             await until(c.f, () => c.api.asked.length === 1);
@@ -38522,9 +38558,15 @@ describe("paired carrier media start phase", () => {
         },
       );
 
-      it.each(eitherTime.map((isTimed) => ({ isTimed })))(
-        "is not that of one who left in the millisecond in which PBX created the next one, if his StasisStart comes after that one is refused (creation time: $isTimed)",
-        async ({ isTimed }) => {
+      it.each([
+        { isTimed: true, isReadable: true },
+        { isTimed: true, isReadable: false },
+        // Nothing but PBX's answer tells who came first then.
+        { isTimed: false, isReadable: true },
+        { isTimed: false, isReadable: false },
+      ])(
+        "is not that of one who left in the millisecond in which PBX created the next one, if anything tells that and his StasisStart comes after that one is refused (creation time: $isTimed, PBX can tell who has the id: $isReadable)",
+        async ({ isTimed, isReadable }) => {
           const run = async (paired: boolean, isGone: boolean) => {
             const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
             const { f, pbx, api } = c;
@@ -38535,7 +38577,13 @@ describe("paired carrier media start phase", () => {
               await c.start(1, true);
               await until(f, () => !pbx.held.has("chan-1"));
               if (!isGone) pbx.held.set("chan-1", he!.held);
+              if (!isReadable) pbx.script.rest = isBusy;
               await c.enterLate(0, isTimed);
+              pbx.script.rest = asHeld;
+              if (!isTimed && !isReadable) {
+                expect(api.asked).toHaveLength(1);
+                return;
+              }
               expect(api.asked).toEqual([]);
               await c.start(2);
               expect({ paired, isGone, ...(await c.connect()) }).toEqual({
