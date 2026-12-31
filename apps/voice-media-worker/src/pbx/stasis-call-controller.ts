@@ -315,9 +315,9 @@ type Stay = ExternalMediaRef & { channel: CarrierChannelIdentity };
 type EndOf = Pick<ChannelNews, "channel" | "timestamp"> & { type: EndType };
 
 /** When PBX sent that a channel of this id entered Stasis, left it or was
- * destroyed. */
+ * destroyed; or when it created one that any event named. */
 interface StasisNote extends Stay {
-  type: "StasisStart" | EndType;
+  type: "StasisStart" | "ChannelCreated" | EndType;
   at: number;
 }
 
@@ -1361,7 +1361,7 @@ export class StasisCallController extends EventEmitter {
 
     if (
       answer === "gone" ||
-      (answer && this.isToldToEnd(caller)) ||
+      this.isToldToEnd(caller) ||
       this.hasLeft(caller) ||
       this.hasNextKnown(caller)
     ) {
@@ -5615,6 +5615,12 @@ export class StasisCallController extends EventEmitter {
       event?.type === "StasisEnd" ||
       event?.type === "ChannelDestroyed" ||
       event?.type === "ChannelHangupRequest";
+    // PBX tells of a channel before that enters Stasis, too.
+    if (event)
+      this.noteStasis("ChannelCreated", {
+        ...news,
+        startedAt: news.channel.creationtime,
+      });
     if (event?.type === "StasisStart")
       this.noteStasis(event.type, { ...news, startedAt: timestamp });
     if (ended && !precedesCarrierCreation(channel, timestamp)) {
@@ -5856,6 +5862,7 @@ export class StasisCallController extends EventEmitter {
       const { type, at, channel, startedAt: timestamp } = note;
       if (
         type === "StasisStart" ||
+        type === "ChannelCreated" ||
         type === "ChannelHangupRequest" ||
         at < enteredAt ||
         at >= sentAt
@@ -6545,7 +6552,7 @@ export class StasisCallController extends EventEmitter {
     return [
       ...this.knownUnder(caller.channelId),
       ...this.stasisNotesOf(caller).filter(
-        ({ type }) => type === "StasisStart",
+        ({ type }) => type === "StasisStart" || type === "ChannelCreated",
       ),
     ].some((other) => isNextOf(asAnswered(caller), asAnswered(other)));
   }

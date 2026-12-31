@@ -38088,6 +38088,14 @@ describe("paired carrier media start phase", () => {
       };
     },
   };
+  const newsOf = (channel: AriChannel, type = "ChannelVarset") => ({
+    type,
+    application: "drts-voice",
+    channel: { ...channel, state: "Up" },
+    ...(type === "ChannelVarset" && { variable: "fixture", value: "1" }),
+    asterisk_id: "node-1",
+    timestamp: channel.creationtime,
+  });
   /** The Worker's own client against the API's own admission. `asked`: whom the
    * API was asked to admit. `phoneOf`: the number that a booking would use. */
   const admissionApi = ({ service, sessions, identity }: AdmissionStore) => {
@@ -38405,56 +38413,131 @@ describe("paired carrier media start phase", () => {
         await eachWay(run);
       });
 
-      it("is not that of one whom PBX still has when it is asked if it names the next one before he is admitted, however closely that follows", async () => {
-        const run = async (paired: boolean, between: number) => {
-          const c = inTurn(paired, [null, numbers.earlier, numbers.own]);
-          const { f, pbx } = c;
-          const [first, second, he] = c.callers;
+      it.each([
+        { isReadable: true, later: "later" },
+        { isReadable: false, later: "later" },
+        { isReadable: false, later: "in the millisecond in which he entered" },
+      ])(
+        "is not that of one whom PBX still has when it is asked if it names the next one before he is admitted, however closely that follows (created $later; PBX can tell who has the id then: $isReadable)",
+        async ({ isReadable, later: when }) => {
+          const run = async (paired: boolean, between: number) => {
+            const c = inTurn(paired, [null, numbers.earlier, numbers.own]);
+            const { f, pbx } = c;
+            const [first, second, he] = c.callers;
+            try {
+              // Its end can be that of the next one, of whom PBX is asked.
+              first!.held.name = second!.held.name;
+              first!.inbound.channel = timedOrNot(first!.held, false);
+              first!.endedAt = second!.held.creationtime =
+                second!.inbound.timestamp;
+              await c.start(0, true);
+              await until(f, () => !pbx.held.has("chan-1"));
+              await c.tell(0);
+              if (when !== "later") {
+                second!.inbound.channel = timedOrNot(second!.held, false);
+                second!.held.creationtime = later(
+                  second!.inbound.timestamp,
+                  -20,
+                );
+                he!.held.name = second!.held.name;
+                he!.held.creationtime = second!.inbound.timestamp;
+              }
+              const answer = await c.askedOnStart(1);
+              answer();
+              for (let n = 0; n < between; n++) await Promise.resolve();
+              // Nothing told of the next one before.
+              const isAdmitted = c.getAdmissions() > 0;
+              f.ariSockets.at(-1)!.fire("message", {
+                data: JSON.stringify(newsOf(he!.held)),
+              });
+              pbx.held.set("chan-1", he!.held);
+              if (!isReadable) pbx.script.rest = isBusy;
+              await pause();
+              pbx.script.rest = asHeld;
+              await c.start(2);
+              const { asked } = await c.connect();
+              expect({ paired, between, asked }).toEqual({
+                paired,
+                between,
+                asked: [...(isAdmitted ? [numbers.earlier] : []), numbers.own],
+              });
+              return isAdmitted;
+            } finally {
+              f.cleanup();
+            }
+          };
+          for (const paired of eitherTime)
+            expect(
+              new Set(
+                await Promise.all(closeGaps.map((gap) => run(paired, gap))),
+              ),
+            ).toContain(false);
+        },
+      );
+
+      it.each(
+        (["ChannelStateChange", "ChannelVarset"] as const).flatMap((type) =>
+          eitherTime.map((isReadable) => ({ type, isReadable })),
+        ),
+      )(
+        "is not that of one whose StasisStart PBX tells after the $type of the next one, who has not entered yet (PBX can tell who has the id: $isReadable)",
+        async ({ type, isReadable }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+            const { f, pbx, api } = c;
+            const he = c.callers[2]!;
+            try {
+              pbx.held.set("chan-1", he.held);
+              await f.fireAri(newsOf(he.held, type));
+              if (!isReadable) pbx.script.rest = isBusy;
+              await c.enterLate(0, isTimed);
+              expect({
+                asked: api.asked,
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({ asked: [], hangups: 0 });
+              pbx.script.rest = asHeld;
+              await c.start(2);
+              expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it("is not that of one who left in the millisecond in which PBX created the next one, if his StasisStart comes after that one is refused", async () => {
+        const run = async (paired: boolean, isGone: boolean) => {
+          const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+          const { f, pbx, api } = c;
+          const [left, next, he] = c.callers;
           try {
-            // Its end can be that of the next one, of whom PBX is asked.
-            first!.held.name = second!.held.name;
-            first!.inbound.channel = timedOrNot(first!.held, false);
-            first!.endedAt = second!.held.creationtime =
-              second!.inbound.timestamp;
-            await c.start(0, true);
+            next!.inbound.timestamp = next!.held.creationtime =
+              left!.inbound.timestamp;
+            await c.start(1, true);
             await until(f, () => !pbx.held.has("chan-1"));
-            await c.tell(0);
-            const answer = await c.askedOnStart(1);
-            answer();
-            for (let n = 0; n < between; n++) await Promise.resolve();
-            // Nothing told of the next one before.
-            const isAdmitted = c.getAdmissions() > 0;
-            f.ariSockets.at(-1)!.fire("message", {
-              data: JSON.stringify({
-                type: "ChannelVarset",
-                application: "drts-voice",
-                channel: he!.held,
-                variable: "fixture",
-                value: "1",
-                asterisk_id: "node-1",
-                timestamp: he!.held.creationtime,
-              }),
-            });
-            pbx.held.set("chan-1", he!.held);
-            await pause();
+            if (!isGone) pbx.held.set("chan-1", he!.held);
+            await c.enterLate(0, true);
+            expect(api.asked).toEqual([]);
             await c.start(2);
-            const { asked } = await c.connect();
-            expect({ paired, between, asked }).toEqual({
+            expect({ paired, isGone, ...(await c.connect()) }).toEqual({
               paired,
-              between,
-              asked: [...(isAdmitted ? [numbers.earlier] : []), numbers.own],
+              isGone,
+              ...isServedOnce,
+              asked: [numbers.own],
+              kept: numbers.own,
             });
-            return isAdmitted;
           } finally {
             f.cleanup();
           }
         };
-        for (const paired of eitherTime)
-          expect(
-            new Set(
-              await Promise.all(closeGaps.map((gap) => run(paired, gap))),
-            ),
-          ).toContain(false);
+        await eachWay(run);
       });
 
       it.each(
@@ -38564,5 +38647,56 @@ describe("paired carrier media start phase", () => {
           await eachWay(run);
         },
       );
+
+      it("is not asked for one who waits for the cleanup of the one before him when PBX names the next one, who has not entered yet, and his call ends", async () => {
+        const run = async (paired: boolean, isTimed: boolean) => {
+          const cleanup = deferred<void>();
+          const c = inTurn(
+            paired,
+            [numbers.another, numbers.earlier, numbers.own],
+            {
+              beforeRemoveChannel: (_bridgeId, id) =>
+                id === "chan-1" ? cleanup.promise : undefined,
+            },
+          );
+          const { f, pbx, api } = c;
+          const { controller } = f.gateway;
+          const [, second, he] = c.callers;
+          second!.inbound.channel = timedOrNot(second!.held, isTimed);
+          try {
+            await c.start(0);
+            await until(f, () => f.getCreateSeq() === 1);
+            await connect(f, pbx, 1, api.asked[0]!.sessionId!);
+            pbx.held.delete("chan-1");
+            await c.tell(0, "ChannelDestroyed");
+            await c.start(1);
+            await pause();
+            pbx.held.set("chan-1", he!.held);
+            await f.fireAri(newsOf(he!.held));
+            cleanup.resolve();
+            await until(f, () => controller.activeCarrierCalls === 0);
+            await pause();
+            expect({
+              paired,
+              isTimed,
+              asked: api.asked.length,
+              hangups: deletesOf(f, "chan-1"),
+            }).toEqual({ paired, isTimed, asked: 1, hangups: 0 });
+            await c.start(2);
+            await until(f, () => f.getCreateSeq() === 2);
+            await connect(f, pbx, 2, api.asked.at(-1)!.sessionId!);
+            await pause();
+            expect(api.asked.map(({ phone }) => phone)).toEqual([
+              numbers.another,
+              numbers.own,
+            ]);
+            expect(controller.activeCarrierCalls).toBe(1);
+          } finally {
+            cleanup.resolve();
+            f.cleanup();
+          }
+        };
+        await eachWay(run);
+      });
     });
 });
