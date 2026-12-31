@@ -2,29 +2,47 @@
 // swap) against an isolated PostGIS that carries the real migrations.
 //
 //   node tests/unit/api-bounded-report-memory-20261231/container-memory.mjs \
-//     --base <old ref> --candidate <new ref> [--rounds 3] [--out <dir>] [--keep]
+//     --base <old ref> --candidate <new ref> [--rounds 3] [--windows 1]
+//     [--split-effects] [--parallel 4] [--out <dir>] [--keep]
 //
 // It builds one API image per commit from `git archive`, fills one synthetic
 // data set (order list over 19.1 MB on the wire, a trace-log sort that spills
-// 3.73-5.25 MB) and gives every run its own copy of that database. Both
-// versions then replay the renewal acceptance order of requests side by side:
+// 3.73-5.25 MB) and replays the renewal acceptance order of requests. Every
+// window is a fresh container with its own copy of that database. The images
+// run with their own start command; this file never passes a node option to
+// them. Each version runs in three conditions:
 //
-//   auto  the deployed settings. Node sees the 512 MiB and caps its own heap.
-//   lazy  Node does not see the limit, so it collects late. Only here is the
-//         old version killed. Which of the two the hosted service resembles
-//         was not measured.
+//   auto    Node sees the 512 MiB and caps its own heap.
+//   lazy    The environment allows a 2 GB heap, so Node collects late. This
+//           is how the kill was first reproduced. A heap limit in the start
+//           command overrides it, so such an image runs here as in `auto`.
+//   hidden  Node cannot read the limit at all and sizes its heap, the young
+//           generation included, for the whole machine. A heap limit in the
+//           start command still leaves 48 MiB more heap than in `auto`.
 //
-// It exits 1 when the candidate restarts, is killed, answers anything but 200,
-// or answers something else than the base. Everything it creates is named
-// `brm-*` and removed at the end (--keep leaves it). Nothing outside this VM
-// is touched. Let nothing else fill the caller's memory limit meanwhile: a
-// throttled sampler misses peaks.
+// Which of the three the hosted service resembles was not measured.
+//
+// --split-effects also runs each version with the start command of the other
+// one, which tells the effect of the queries from the effect of the command.
+//
+// It exits 1 when the candidate restarts, is killed, runs out of heap, answers
+// anything but 200, or answers something else than the base. Everything it
+// creates is named `brm-*` and removed at the end (--keep leaves it). Nothing
+// outside this VM is touched. Let nothing else fill the caller's memory limit
+// meanwhile: a throttled sampler misses peaks.
 
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, statfsSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statfsSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { cpus, loadavg, release } from "node:os";
+import { cpus, loadavg, release, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -37,7 +55,11 @@ const NETWORK = "brm-net";
 const PG = "brm-pg";
 const TEMPLATE = "brm_template";
 const MIN_FREE_DISK_BYTES = 20 * 1000 ** 3;
-const PROFILES = { auto: null, lazy: "--max-old-space-size=2048" };
+const PROFILES = {
+  auto: {},
+  lazy: { nodeOptions: "--max-old-space-size=2048" },
+  hidden: { hideLimit: true },
+};
 
 const SERVICE_DATE = "2026-12-31";
 const EMPTY_DATE = "2027-01-04";
@@ -58,15 +80,20 @@ const SPILL_BYTES = [3_727_360, 5_251_072];
 function parseArgs(argv) {
   const args = {
     rounds: 3,
+    windows: 1,
+    parallel: 4,
     base: null,
     candidate: null,
     out: null,
+    splitEffects: false,
     keep: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const name = argv[i];
     if (name === "--keep") args.keep = true;
-    else if (name === "--rounds") args.rounds = Number(argv[(i += 1)]);
+    else if (name === "--split-effects") args.splitEffects = true;
+    else if (["--rounds", "--windows", "--parallel"].includes(name))
+      args[name.slice(2)] = Number(argv[(i += 1)]);
     else if (name === "--base") args.base = argv[(i += 1)];
     else if (name === "--candidate") args.candidate = argv[(i += 1)];
     else if (name === "--out") args.out = resolve(argv[(i += 1)]);
@@ -74,8 +101,9 @@ function parseArgs(argv) {
   }
   if (!args.base || !args.candidate)
     throw new Error("--base <ref> and --candidate <ref> are required");
-  if (!Number.isInteger(args.rounds) || args.rounds < 1)
-    throw new Error("--rounds must be a positive integer");
+  for (const name of ["rounds", "windows", "parallel"])
+    if (!Number.isInteger(args[name]) || args[name] < 1)
+      throw new Error(`--${name} must be a positive integer`);
   return args;
 }
 
@@ -708,6 +736,21 @@ async function buildImage(sha) {
   return tag;
 }
 
+/** The image's own start command, as Docker runs it. */
+const startCommand = async (image) =>
+  JSON.parse(await docker("inspect", "-f", "{{json .Config.Cmd}}", image));
+
+/** `image` with the start command of `other` and nothing else changed. */
+async function withCommandOf(image, other) {
+  const tag = `${image}-swapped`;
+  await pipe(
+    "docker",
+    ["build", "-q", "-t", tag, "-"],
+    `FROM ${image}\nCMD ${JSON.stringify(await startCommand(other))}\n`,
+  );
+  return tag;
+}
+
 async function startDatabase() {
   await docker("rm", "-fv", PG).catch(() => undefined);
   await docker("network", "create", NETWORK).catch(() => undefined);
@@ -766,8 +809,12 @@ const API_ENV = {
   REPORTING_SNAPSHOT_SCHEDULER_ENABLED: "false",
 };
 
+// Mounted over /sys/fs/cgroup, it leaves Node no limit to read. The kernel
+// enforces the limit all the same.
+const EMPTY_DIRECTORY = mkdtempSync(join(tmpdir(), "brm-no-cgroup-"));
+
 /** API container under the shared-dev limits, on its own copy of the data. */
-async function startApi({ name, image, memoryMib, nodeOptions }) {
+async function startApi({ name, image, memoryMib, nodeOptions, hideLimit }) {
   const database = name.replaceAll("-", "_");
   await docker("rm", "-fv", name).catch(() => undefined);
   await psql("postgres", `DROP DATABASE IF EXISTS ${database}`);
@@ -782,6 +829,7 @@ async function startApi({ name, image, memoryMib, nodeOptions }) {
     ...["-p", "127.0.0.1::3001", "--cpus", "1", "--restart", "always"],
     // memory-swap equal to memory leaves no swap to the container.
     ...["--memory", `${memoryMib}m`, "--memory-swap", `${memoryMib}m`],
+    ...(hideLimit ? ["-v", `${EMPTY_DIRECTORY}:/sys/fs/cgroup:ro`] : []),
     ...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]),
     image,
   );
@@ -795,6 +843,7 @@ async function inspect(name) {
     restartCount: state.RestartCount,
     oomKilled: state.State.OOMKilled,
     running: state.State.Running,
+    exitCode: state.State.ExitCode,
     memory: state.HostConfig.Memory,
     memorySwap: state.HostConfig.MemorySwap,
     port: state.NetworkSettings.Ports["3001/tcp"]?.[0]?.HostPort ?? null,
@@ -817,6 +866,54 @@ async function waitHealthy(name, timeoutMs = 90_000) {
   }
   throw new Error(`${name} did not become healthy`);
 }
+
+/**
+ * Runs inside the container and asks the API process itself (process 1): a
+ * second `node` would not carry the options of the start command.
+ */
+const HEAP_SCRIPT = String.raw`
+process.kill(1, "SIGUSR1");
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+(async () => {
+  let targets;
+  for (let attempt = 0; !targets; attempt += 1) {
+    targets = await fetch("http://127.0.0.1:9229/json/list")
+      .then((response) => response.json())
+      .catch(() => null);
+    if (attempt > 100) throw new Error("the inspector did not open");
+    await wait(100);
+  }
+  const socket = new WebSocket(targets[0].webSocketDebuggerUrl);
+  await new Promise((done, fail) => {
+    socket.onopen = done;
+    socket.onerror = fail;
+  });
+  const reply = new Promise((done) => {
+    socket.onmessage = (message) => done(JSON.parse(message.data));
+  });
+  const expression = "(" + (() => {
+    const load = process.getBuiltinModule;
+    setTimeout(() => load("inspector").close(), 200);
+    return {
+      pid: process.pid,
+      nodeArguments: process.execArgv,
+      visibleLimitMiB: Math.round(process.constrainedMemory() / 1048576),
+      heapLimitMiB: Math.round(
+        load("v8").getHeapStatistics().heap_size_limit / 1048576,
+      ),
+    };
+  }) + ")()";
+  const params = { expression, returnByValue: true };
+  socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params }));
+  console.log(JSON.stringify((await reply).result.result.value));
+  process.exit(0);
+})().catch((error) => { console.error(error); process.exit(1); });
+`;
+
+const readHeapLimit = async (name) =>
+  JSON.parse(
+    await pipe("docker", ["exec", "-i", name, "node", "-"], HEAP_SCRIPT),
+  );
 
 /** Container memory every 20 ms, straight from its cgroup. */
 function sampleMemory(id) {
@@ -1064,8 +1161,9 @@ async function storedReportTables(database) {
 }
 
 /** The acceptance order, `rounds` times, in one container. */
-async function runRounds({ name, image, rounds, memoryMib, nodeOptions }) {
-  const container = await startApi({ name, image, memoryMib, nodeOptions });
+async function runRounds({ rounds, ...options }) {
+  const { name, image } = options;
+  const container = await startApi(options);
   const watcher = watchEvents(name);
   let base = await waitHealthy(name);
   const { id, memory, memorySwap } = await inspect(name);
@@ -1073,12 +1171,7 @@ async function runRounds({ name, image, rounds, memoryMib, nodeOptions }) {
   await sleep(4000); // Start-up work (outbox, first sweeps) settles.
   const startPeak = sampler.take();
   const idle = sampler.read();
-  const heapLimitMiB = Number(
-    await docker(
-      ...["exec", name, "node", "-p"],
-      "Math.round(require('v8').getHeapStatistics().heap_size_limit/1048576)",
-    ),
-  );
+  const heap = await readHeapLimit(name);
   const steps = [];
   const answers = new Map();
   for (let round = 1; round <= rounds; round += 1) {
@@ -1117,23 +1210,39 @@ async function runRounds({ name, image, rounds, memoryMib, nodeOptions }) {
   const end = await inspect(name);
   const tail = sampler.take();
   sampler.stop();
+  const events = watcher.events();
   watcher.stop();
   const stored = await storedReportTables(container.database);
+  const { stdout: heapMessages } = await exec("bash", [
+    "-c",
+    'docker logs "$0" 2>&1 | grep -c "JavaScript heap out of memory" || true',
+    name,
+  ]);
+  await docker("stop", "-t", "20", name);
+  const stopped = await inspect(name);
   return {
     answers,
     report: {
       container: name,
       image,
-      limits: { memory, memorySwap, cpus: 1, nodeOptions: nodeOptions ?? null },
-      heapLimitMiB,
+      command: await startCommand(image),
+      limits: { memory, memorySwap, cpus: 1 },
+      nodeOptions: options.nodeOptions ?? null,
+      ...heap,
       startPeakMiB: startPeak.currentMiB,
       idleMiB: mib(idle.current),
       idleAnonMiB: mib(idle.anon),
       restartCount: end.restartCount,
       // docker clears OOMKilled when it restarts the container.
-      oomKilled:
-        end.oomKilled || watcher.events().some((event) => /\boom$/.test(event)),
-      events: watcher.events(),
+      oomKilled: end.oomKilled || events.some((event) => /\boom$/.test(event)),
+      heapOutOfMemory: Number(heapMessages) > 0,
+      // Of every process that ended by itself, and of the final docker stop.
+      exitCodes: events
+        .map((event) => /\bdie (\d+)$/.exec(event)?.[1])
+        .filter(Boolean)
+        .map(Number),
+      stopExitCode: stopped.exitCode,
+      events,
       settledMiB: tail.currentMiB,
       storedTables: stored,
       steps,
@@ -1342,21 +1451,79 @@ async function measureStages(version, image) {
 // ------------------------------------------------------------------- main
 
 const passed = (run) =>
-  run.restartCount === 0 && !run.oomKilled && run.steps.every(answered);
+  run.restartCount === 0 &&
+  run.exitCodes.length === 0 &&
+  !run.oomKilled &&
+  !run.heapOutOfMemory &&
+  run.steps.every(answered);
 
-function printRuns(runs) {
-  for (const run of runs) {
-    log(
-      `${run.version} ${run.profile}: idle ${run.idleMiB} MiB, restarts ${run.restartCount}, OOMKilled ${run.oomKilled}`,
-    );
-    for (const [step] of STEPS) {
-      const cells = run.steps
-        .filter((item) => item.step === step)
-        .map(
-          (item) => `${item.status || item.error || "failed"}/${item.peakMiB}`,
-        );
-      console.log(`  ${step.padEnd(42)} ${cells.join("  ")}`);
+/** Run `jobs` with at most `size` at a time; results keep the job order. */
+async function pool(jobs, size) {
+  const results = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const index = next;
+      next += 1;
+      results[index] = await jobs[index]();
     }
+  };
+  await Promise.all(Array.from({ length: size }, worker));
+  return results;
+}
+
+const highest = (runs, pick) => Math.max(...runs.flatMap(pick));
+
+/** One row per version, start command and condition. */
+function summarize(runs) {
+  const groups = new Map();
+  for (const run of runs) {
+    const key = `${run.version}, ${run.start} command, ${run.profile}`;
+    groups.set(key, [...(groups.get(key) ?? []), run]);
+  }
+  return [...groups].map(([group, members]) => {
+    const rounds = [...new Set(members[0].steps.map((step) => step.round))];
+    const peaks = (wanted) =>
+      rounds.map((round) =>
+        highest(members, (run) =>
+          run.steps
+            .filter((item) => item.round === round && wanted(item))
+            .map((item) => item.peakMiB),
+        ),
+      );
+    return {
+      group,
+      command: members[0].command.join(" "),
+      heapLimitMiB: [...new Set(members.map((run) => run.heapLimitMiB))],
+      containers: members.length,
+      containersPassed: members.filter(passed).length,
+      restarts: members.reduce((sum, run) => sum + run.restartCount, 0),
+      oomKilled: members.filter((run) => run.oomKilled).length,
+      heapOutOfMemory: members.filter((run) => run.heapOutOfMemory).length,
+      exitCodes: members.flatMap((run) => run.exitCodes),
+      idleMiB: highest(members, (run) => [run.idleMiB]),
+      peakPerRoundMiB: peaks(() => true),
+      peakPerStepMiB: Object.fromEntries(
+        STEPS.map(([step]) => [step, peaks((item) => item.step === step)]),
+      ),
+    };
+  });
+}
+
+function printRuns(runs, summary) {
+  for (const row of summary) {
+    log(`${row.group}: ${row.command}, heap limit ${row.heapLimitMiB} MiB`);
+    console.log(
+      `  containers passed ${row.containersPassed}/${row.containers}, restarts ${row.restarts}, OOMKilled ${row.oomKilled}, out of heap ${row.heapOutOfMemory}, exit codes [${row.exitCodes}], idle ${row.idleMiB} MiB`,
+    );
+    for (const [step, peaks] of Object.entries(row.peakPerStepMiB))
+      console.log(`  ${step.padEnd(42)} ${peaks.join("  ")}`);
+  }
+  for (const run of runs) {
+    for (const item of run.steps.filter((step) => !answered(step)))
+      console.log(
+        `  ${run.container} round ${item.round}, ${item.step}: ${item.status || item.error || "failed"} at ${item.peakMiB} MiB`,
+      );
   }
 }
 
@@ -1378,30 +1545,55 @@ async function main() {
   };
   const startedAt = new Date().toISOString();
   const images = {};
+  const derived = [];
   try {
     for (const [version, sha] of Object.entries(commits))
       images[version] = await buildImage(sha);
     await startDatabase();
     const spill = await measureTraceSpill();
 
-    const runs = [];
-    for (const [profile, nodeOptions] of Object.entries(PROFILES)) {
-      log(`three rounds, both versions, profile ${profile}`);
-      const pair = await Promise.all(
-        Object.entries(images).map(async ([version, image]) => {
-          const { report } = await runRounds({
-            name: `brm-${version}-${profile}`,
-            image,
-            rounds: args.rounds,
-            memoryMib: LIMIT_MIB,
-            nodeOptions,
-          });
-          return { version, profile, commit: commits[version], ...report };
-        }),
-      );
-      runs.push(...pair);
-      for (const { container } of pair) await docker("rm", "-fv", container);
+    const variants = Object.keys(images).map((version) => ({
+      version,
+      start: "own",
+      image: images[version],
+    }));
+    if (args.splitEffects) {
+      const swapped = {
+        base: await withCommandOf(images.base, images.candidate),
+        candidate: await withCommandOf(images.candidate, images.base),
+      };
+      derived.push(...Object.values(swapped));
+      for (const [version, image] of Object.entries(swapped))
+        variants.push({ version, start: "swapped", image });
     }
+
+    const jobs = Object.entries(PROFILES).flatMap(([profile, condition]) =>
+      Array.from({ length: args.windows }, (_, index) => index + 1).flatMap(
+        (window) =>
+          variants.map(({ version, start, image }) => async () => {
+            const name = `brm-${version}-${start}-${profile}-${window}`;
+            const { report } = await runRounds({
+              name,
+              image,
+              rounds: args.rounds,
+              memoryMib: LIMIT_MIB,
+              ...condition,
+            });
+            await docker("rm", "-fv", name);
+            await psql(
+              "postgres",
+              `DROP DATABASE ${name.replaceAll("-", "_")}`,
+            );
+            log(
+              `${name}: restarts ${report.restartCount}, exit codes [${report.exitCodes}], highest ${highest([report], (run) => run.steps.map((step) => step.peakMiB))} MiB`,
+            );
+            const commit = commits[version];
+            return { version, start, profile, window, commit, ...report };
+          }),
+      ),
+    );
+    log(`${jobs.length} containers, ${args.rounds} rounds each`);
+    const runs = await pool(jobs, args.parallel);
 
     log("comparing other requests and measuring the order list stages");
     const others = await compareOtherRequests(images);
@@ -1417,7 +1609,10 @@ async function main() {
         .map((step) => step.bytes),
     );
     const rounds = compareRounds(runs);
-    const candidateRuns = runs.filter((run) => run.version === "candidate");
+    const summary = summarize(runs);
+    const candidateRuns = runs.filter(
+      (run) => run.version === "candidate" && run.start === "own",
+    );
     const checks = {
       orderListLargeEnough: orderListBytes >= ORDER_LIST_MIN_BYTES,
       traceSortSpillInRange:
@@ -1445,9 +1640,7 @@ async function main() {
       },
       dataSet: { ...COUNTS, orderListBytes, traceSortSpillBytes: spill },
       checks,
-      baseKilledIn: runs
-        .filter((run) => run.version === "base" && !passed(run))
-        .map((run) => run.profile),
+      summary,
       runs,
       rounds,
       others,
@@ -1460,20 +1653,20 @@ async function main() {
         `${JSON.stringify(result, null, 2)}\n`,
       );
     }
-    printRuns(runs);
+    printRuns(runs, summary);
     for (const item of [...rounds, ...others.requests].filter((x) => !x.same))
       console.log(`  DIFFERENT ${item.step ?? item.request}`);
     console.log(JSON.stringify({ dataSet: result.dataSet, stages, checks }));
-    console.log(`base killed in: ${result.baseKilledIn.join(", ") || "none"}`);
     if (!Object.values(checks).every(Boolean)) process.exitCode = 1;
   } finally {
     if (!args.keep) {
       const left = await docker("ps", "-aq", "--filter", "name=^brm-");
       if (left) await docker("rm", "-fv", ...left.split("\n"));
       await docker("network", "rm", NETWORK).catch(() => undefined);
-      for (const image of Object.values(images))
+      for (const image of [...derived, ...Object.values(images)])
         await docker("rmi", image).catch(() => undefined);
     }
+    rmSync(EMPTY_DIRECTORY, { recursive: true, force: true });
   }
 }
 

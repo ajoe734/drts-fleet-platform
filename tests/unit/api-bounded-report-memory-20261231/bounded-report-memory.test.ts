@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { text } from "node:stream/consumers";
 
 import { StreamableFile } from "../../../apps/api/node_modules/@nestjs/common";
@@ -1134,5 +1135,21 @@ describe("GET /api/orders reply", () => {
       orderListApi(repository).controller.listOrders(undefined, "0"),
     ).rejects.toMatchObject({ code: "RECENT_DAYS_INVALID" });
     expect(log).toEqual([]);
+  });
+});
+
+describe("API image start command", () => {
+  it("limits the heap of the 512 MiB service, in the image's command only", () => {
+    const dockerfile = readFileSync(
+      new URL("../../../apps/api/Dockerfile", import.meta.url),
+      "utf8",
+    );
+    // Docker runs the last CMD of the last stage; an ENTRYPOINT would wrap it.
+    const lastStage = dockerfile.split(/^FROM /m).at(-1)!;
+    expect(lastStage).toMatch(/ AS runtime\n/);
+    expect(lastStage.match(/^\s*(CMD|ENTRYPOINT)\b.*$/gim)).toEqual([
+      'CMD ["node", "--max-old-space-size=256", "dist/main.js"]',
+    ]);
+    expect(dockerfile).not.toContain("NODE_OPTIONS");
   });
 });

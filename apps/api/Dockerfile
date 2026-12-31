@@ -63,4 +63,4 @@ COPY apps/api/assets/fonts/PlangothicP1-Regular.otf apps/api/assets/fonts/Plango
 EXPOSE 3001
 HEALTHCHECK --interval=10s --timeout=3s --retries=12 CMD node -e "require('http').get('http://127.0.0.1:'+process.env.API_PORT+'/health',res=>{process.exit(res.statusCode===200?0:1)}).on('error',()=>process.exit(1))"
 
-CMD ["node", "dist/main.js"]
+CMD ["node", "--max-old-space-size=256", "dist/main.js"]
