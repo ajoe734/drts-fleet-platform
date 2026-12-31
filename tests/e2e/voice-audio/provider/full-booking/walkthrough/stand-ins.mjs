@@ -8,8 +8,8 @@ import {
   encodeWavPcm16,
   ulawToPcm16Le,
 } from "../../../sip-to-llm-sim/audio-synth.mjs";
-import { callerProcess, recognize } from "../caller.mjs";
-import { answerQuestion, evaluateCancelFeeAnswer } from "../policy.mjs";
+import { callerProcess, createSenseRecognizer, recognize } from "../caller.mjs";
+import { answerQuestion, evaluateDualCancelFeeAnswer } from "../policy.mjs";
 import { heardText, scriptsFrom } from "./receipt-script.mjs";
 import { identityPort, receiptFile, speech, speechFolder } from "./shared.mjs";
 
@@ -51,44 +51,56 @@ for (const [name, { text }] of questions)
     edges: false,
   });
 synthesizer.stop();
-for (const [
-  name,
-  { text, answer, feeAnswer, given, scenario, otpAvailable },
-] of lines) {
-  let pcm;
-  if (answer || feeAnswer) {
-    pcm = convert(
-      "-f wav -i - -ac 1 -f s16le -ar 24000",
-      encodeWavPcm16(ulawToPcm16Le(Buffer.from(clips[name], "base64"))),
-    );
-    // The caller must take each question for the one that is meant.
-    const heard = await recognize(
-      convert("-f s16le -ar 24000 -ac 1 -i - -ar 8000 -f mulaw", pcm),
-    );
-    if (feeAnswer) {
-      if (
-        !evaluateCancelFeeAnswer(heard, { fee_known: false, fee_minor: null })
-          .fee_answer_verified
+const sense = lines.some(([, { feeAnswer }]) => feeAnswer)
+  ? createSenseRecognizer(python)
+  : null;
+if (sense) await sense.warm();
+try {
+  for (const [
+    name,
+    { text, answer, feeAnswer, given, scenario, otpAvailable },
+  ] of lines) {
+    let pcm;
+    if (answer || feeAnswer) {
+      pcm = convert(
+        "-f wav -i - -ac 1 -f s16le -ar 24000",
+        encodeWavPcm16(ulawToPcm16Le(Buffer.from(clips[name], "base64"))),
+      );
+      // The caller must take each question for the one that is meant.
+      const ulaw = convert("-f s16le -ar 24000 -ac 1 -i - -ar 8000 -f mulaw", pcm);
+      const heard = await recognize(ulaw);
+      if (feeAnswer) {
+        const senseHeard = await sense.recognize(ulaw);
+        if (
+          !evaluateDualCancelFeeAnswer(
+            { vosk: heard, sense: senseHeard },
+            { fee_known: false, fee_minor: null },
+          ).fee_answer_verified
+        )
+          throw Error(
+            `The caller did not hear cancel fee answer ${name}: vosk=${heard} | sense=${senseHeard}`,
+          );
+      } else if (
+        answerQuestion(heard, given ?? ["request"], { scenario, otpAvailable }) !==
+        answer
       )
-        throw Error(`The caller did not hear cancel fee answer ${name}: ${heard}`);
-    } else if (
-      answerQuestion(heard, given ?? ["request"], { scenario, otpAvailable }) !==
-      answer
-    )
-      throw Error(`The caller misunderstands ${name}: ${heard}`);
-  } else {
-    // The caller repeats its answer right after the last of these. In its own
-    // voice they would be the echo that the worker has to drop.
-    pcm = convert(
-      "-i - -ac 1 -ar 24000 -f s16le",
-      execFileSync(
-        "espeak-ng",
-        "-v cmn -s 240 -a 95 --stdin --stdout".split(" "),
-        { input: text },
-      ),
-    );
+        throw Error(`The caller misunderstands ${name}: ${heard}`);
+    } else {
+      // The caller repeats its answer right after the last of these. In its own
+      // voice they would be the echo that the worker has to drop.
+      pcm = convert(
+        "-i - -ac 1 -ar 24000 -f s16le",
+        execFileSync(
+          "espeak-ng",
+          "-v cmn -s 240 -a 95 --stdin --stdout".split(" "),
+          { input: text },
+        ),
+      );
+    }
+    writeFileSync(`${speechFolder}/${name}.s16`, pcm);
   }
-  writeFileSync(`${speechFolder}/${name}.s16`, pcm);
+} finally {
+  sense?.close();
 }
 await startIdentityServer({
   port: identityPort,
