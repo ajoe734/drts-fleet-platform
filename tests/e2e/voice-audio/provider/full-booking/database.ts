@@ -40,6 +40,51 @@ function matchesTaipeiSlot(actualIso: string, expectedIso: string): boolean {
   );
 }
 
+const EXPECTED_TAIPEI_TIME_ZONE = "Asia/Taipei";
+
+function isScheduledTaipeiTiming(
+  timing: unknown,
+  expectedPickupAt?: string | undefined,
+): boolean {
+  if (!timing || typeof timing !== "object" || Array.isArray(timing))
+    return false;
+  const timingRec = timing as Record<string, unknown>;
+  if (timingRec.mode !== "scheduled") return false;
+  const allowedKeys = new Set([
+    "mode",
+    "pickup_at",
+    "pickupAt",
+    "time_zone",
+    "timeZone",
+  ]);
+  for (const [key, val] of Object.entries(timingRec)) {
+    if (val !== undefined && !allowedKeys.has(key)) return false;
+  }
+  const tzSnake = timingRec.time_zone;
+  const tzCamel = timingRec.timeZone;
+  if (tzSnake !== undefined && tzCamel !== undefined && tzSnake !== tzCamel)
+    return false;
+  const timeZone = tzSnake ?? tzCamel;
+  if (timeZone !== EXPECTED_TAIPEI_TIME_ZONE) return false;
+  const pSnake = timingRec.pickup_at;
+  const pCamel = timingRec.pickupAt;
+  if (
+    pSnake !== undefined &&
+    pCamel !== undefined &&
+    (typeof pSnake !== "string" ||
+      typeof pCamel !== "string" ||
+      !matchesTaipeiSlot(pSnake, pCamel))
+  )
+    return false;
+  const pickupAt = pSnake ?? pCamel;
+  if (typeof pickupAt !== "string") return false;
+  if (expectedPickupAt) return matchesTaipeiSlot(pickupAt, expectedPickupAt);
+  return (
+    /(?:Z|[+-]\d{2}:\d{2})$/.test(pickupAt) &&
+    Number.isFinite(Date.parse(pickupAt))
+  );
+}
+
 // Mirrors isB03TimingOnlyChangeProposal in ./policy.mjs (kept local because
 // full-booking/tsconfig.json has no .d.ts for policy.mjs).
 function isB03TimingOnlyChangeProposal(
@@ -74,19 +119,7 @@ function isB03TimingOnlyChangeProposal(
     (key) => changesRec[key] !== undefined,
   );
   if (definedKeys.length !== 1 || definedKeys[0] !== "timing") return false;
-  const timing = changesRec.timing;
-  if (!timing || typeof timing !== "object" || Array.isArray(timing))
-    return false;
-  const timingRec = timing as Record<string, unknown>;
-  if (timingRec.mode !== "scheduled") return false;
-  const pickupAt = timingRec.pickup_at ?? timingRec.pickupAt;
-  if (typeof pickupAt !== "string") return false;
-  if (options.expectedPickupAt)
-    return matchesTaipeiSlot(pickupAt, options.expectedPickupAt);
-  return (
-    /(?:Z|[+-]\d{2}:\d{2})$/.test(pickupAt) &&
-    Number.isFinite(Date.parse(pickupAt))
-  );
+  return isScheduledTaipeiTiming(changesRec.timing, options.expectedPickupAt);
 }
 
 type Tx = Parameters<
@@ -211,6 +244,7 @@ interface Slot {
   effect: string | null;
   confirmation_purpose: string | null;
   timing: string | null;
+  time_zone: string | null;
   pickup_at: string | null;
   route_matches: boolean | null;
   intent_id: string | null;
@@ -326,6 +360,8 @@ export async function readSlotInExecutor(
            c.confirmation_id,c.state,c.decision,c.armed_after_playback_seq,c.playback_generation,
            c.readback_playback_id,c.proposal_id,c.confirmation_purpose,
            p.effect,coalesce(p.payload#>>'{timing,mode}', p.payload#>>'{changes,timing,mode}') AS timing,
+           coalesce(p.payload#>>'{timing,time_zone}', p.payload#>>'{timing,timeZone}',
+                    p.payload#>>'{changes,timing,time_zone}', p.payload#>>'{changes,timing,timeZone}') AS time_zone,
            coalesce(p.payload#>>'{timing,pickupAt}', p.payload#>>'{timing,pickup_at}',
                     p.payload#>>'{changes,timing,pickupAt}', p.payload#>>'{changes,timing,pickup_at}') AS pickup_at,
            (p.payload#>>'{pickupLocation,address,placeId}'='audio-pickup' AND
@@ -447,6 +483,33 @@ export async function readSlotInExecutor(
           orderId: options?.orderId,
         })
       : null;
+  let resolvedTimeZone: string | null = rest.time_zone ?? null;
+  if (
+    payload !== null &&
+    (row.effect === "create_booking" || row.effect === "change_booking")
+  ) {
+    const rawTiming =
+      row.effect === "create_booking"
+        ? payload.timing
+        : asRecord(payload.changes).timing;
+    if (rawTiming && typeof rawTiming === "object" && !Array.isArray(rawTiming)) {
+      const tRec = rawTiming as Record<string, unknown>;
+      const tzSnake = tRec.time_zone;
+      const tzCamel = tRec.timeZone;
+      if (tzSnake !== undefined && tzCamel !== undefined) {
+        resolvedTimeZone =
+          typeof tzSnake === "string" && tzSnake === tzCamel ? tzSnake : null;
+      } else if (tzSnake !== undefined) {
+        resolvedTimeZone = typeof tzSnake === "string" ? tzSnake : null;
+      } else if (tzCamel !== undefined) {
+        resolvedTimeZone = typeof tzCamel === "string" ? tzCamel : null;
+      } else {
+        resolvedTimeZone = null;
+      }
+    } else {
+      resolvedTimeZone = null;
+    }
+  }
   const orderReservationWindowStart =
     typeof orderRec?.reservationWindowStart === "string" &&
     orderRec.reservationWindowStart.length > 0
@@ -546,6 +609,7 @@ export async function readSlotInExecutor(
       : undefined;
   return {
     ...rest,
+    time_zone: resolvedTimeZone,
     order_record_status: orderRecordStatus,
     order_record_id: orderRecordId,
     order_version: orderVersion,
@@ -1311,78 +1375,46 @@ function assertAutonomousServiceAreaQualification(
   }
 }
 
-export interface OrderImmutableSnapshot {
-  orderId: unknown;
-  orderNo: unknown;
-  orderSource: unknown;
-  serviceBucket: unknown;
-  brandId: unknown;
-  operatingUnitId: unknown;
-  tenantId: unknown;
-  resourceScopeId: unknown;
-  callId: unknown;
-  voiceIntentId: unknown;
-  customerConfirmationId: unknown;
-  recordingId: unknown;
-  recordingEvidenceRef: unknown;
-  bookingActor: unknown;
-  cancellationFeeMinor: unknown;
-  modifiableUntil: unknown;
-  cancelableUntil: unknown;
-  fixedPrice: unknown;
-  quotedFare: unknown;
-  quotedFareSource: unknown;
-  quotedFareRuleVersion: unknown;
-  manualFareOverride: unknown;
-  vehiclePreference: unknown;
-  flightNo: unknown;
-  terminal: unknown;
-  costCenter: unknown;
-  onsiteContact: unknown;
-  bookedBy: unknown;
-  recurrenceRule: unknown;
-  pickup: unknown;
-  dropoff: unknown;
-  passenger: unknown;
-  luggageCount: number | null;
-  notes: string | null;
-  runtimeProfileCode: string | null;
-  serviceProductCode: string | null;
-  timingMode: string | null;
-  dispatchSemantics: string | null;
-  bookingRequirements: {
-    passengerCount: unknown;
-    luggageCount: unknown;
-    luggageSize: unknown;
-    requiredCapabilities: unknown;
-    bookerContact: unknown;
-    passengerContact: unknown;
-    driverContactRole: unknown;
-  } | null;
-  qualificationRuntimeProfileCode: string | null;
-  qualificationServiceProductCode: string | null;
-  qualificationTimingMode: string | null;
-  qualificationTimeZone: string | null;
-  qualificationResourceScopeId: string | null;
-  qualificationServiceProductType: string | null;
-  qualificationPickupAddress: unknown;
-  qualificationDropoffAddress: unknown;
-  serviceAreaDecision: string | null;
-  serviceAreaCodes: unknown;
-  serviceAreaStops:
-    | {
-        kind: unknown;
-        decision: unknown;
-        location: unknown;
-        serviceAreaCodes: unknown;
-      }[]
-    | null;
+export type OrderImmutableSnapshot = Record<string, unknown>;
+
+const ORDER_DYNAMIC_TOP_LEVEL_KEYS = [
+  "status",
+  "aggregateVersion",
+  "updatedAt",
+  "dispatchAttemptCount",
+  "lastDispatchFailureReason",
+  "noSupplyEscalation",
+  "dispatchTimeout",
+  "etaSnapshot",
+  "reservationHoldStatus",
+  "reservationHoldId",
+  "reservationHoldExpiresAt",
+  "reservationWindowStart",
+  "reservationWindowEnd",
+  "cancelledAt",
+  "cancelReason",
+] as const;
+
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => canonicalizeJson(item));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const prop = (value as Record<string, unknown>)[key];
+      if (prop !== undefined) out[key] = canonicalizeJson(prop);
+    }
+    return out;
+  }
+  return value;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function normalizeImmutableAddress(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    return value ?? null;
-  const copy = { ...(value as Record<string, unknown>) };
+  if (!isPlainRecord(value)) return value ?? null;
+  const copy = { ...value };
   // VOICE-CHANGE-REVALIDATE-EXISTING-LOCATION-20261226 (#4789) refreshes
   // resolvedAt when a committed stop is revalidated after its 120 s TTL
   // without changing coordinates, placeId, or address.
@@ -1392,126 +1424,42 @@ function normalizeImmutableAddress(value: unknown): unknown {
 
 export function extractOrderImmutableSnapshot(
   rec: Record<string, unknown>,
+  options: { allowRevalidationRefresh?: boolean } = {},
 ): OrderImmutableSnapshot {
-  const req =
-    rec.bookingRequirements &&
-    typeof rec.bookingRequirements === "object" &&
-    !Array.isArray(rec.bookingRequirements)
-      ? (rec.bookingRequirements as Record<string, unknown>)
-      : null;
-  const qual =
-    rec.bookingQualification &&
-    typeof rec.bookingQualification === "object" &&
-    !Array.isArray(rec.bookingQualification)
-      ? (rec.bookingQualification as Record<string, unknown>)
-      : null;
-  const qualPickup =
-    qual?.pickup && typeof qual.pickup === "object"
-      ? (qual.pickup as Record<string, unknown>)
-      : null;
-  const qualDropoff =
-    qual?.dropoff && typeof qual.dropoff === "object"
-      ? (qual.dropoff as Record<string, unknown>)
-      : null;
-  const qualArea =
-    qual?.serviceArea && typeof qual.serviceArea === "object"
-      ? (qual.serviceArea as Record<string, unknown>)
-      : null;
-  return {
-    orderId: rec.orderId ?? null,
-    orderNo: rec.orderNo ?? null,
-    orderSource: rec.orderSource ?? null,
-    serviceBucket: rec.serviceBucket ?? null,
-    brandId: rec.brandId ?? null,
-    operatingUnitId: rec.operatingUnitId ?? null,
-    tenantId: rec.tenantId ?? null,
-    resourceScopeId: rec.resourceScopeId ?? null,
-    callId: rec.callId ?? null,
-    voiceIntentId: rec.voiceIntentId ?? null,
-    customerConfirmationId: rec.customerConfirmationId ?? null,
-    recordingId: rec.recordingId ?? null,
-    recordingEvidenceRef: rec.recordingEvidenceRef ?? null,
-    bookingActor: rec.bookingActor ?? null,
-    cancellationFeeMinor: rec.cancellationFeeMinor ?? null,
-    modifiableUntil: rec.modifiableUntil ?? null,
-    cancelableUntil: rec.cancelableUntil ?? null,
-    fixedPrice: rec.fixedPrice ?? null,
-    quotedFare: rec.quotedFare ?? null,
-    quotedFareSource: rec.quotedFareSource ?? null,
-    quotedFareRuleVersion: rec.quotedFareRuleVersion ?? null,
-    manualFareOverride: rec.manualFareOverride ?? null,
-    vehiclePreference: rec.vehiclePreference ?? null,
-    flightNo: rec.flightNo ?? null,
-    terminal: rec.terminal ?? null,
-    costCenter: rec.costCenter ?? null,
-    onsiteContact: rec.onsiteContact ?? null,
-    bookedBy: rec.bookedBy ?? null,
-    recurrenceRule: rec.recurrenceRule ?? null,
-    pickup: normalizeImmutableAddress(rec.pickup),
-    dropoff: normalizeImmutableAddress(rec.dropoff),
-    passenger: rec.passenger ?? null,
-    luggageCount:
-      typeof rec.luggageCount === "number" ? rec.luggageCount : null,
-    notes: typeof rec.notes === "string" ? rec.notes : null,
-    runtimeProfileCode:
-      typeof rec.runtimeProfileCode === "string"
-        ? rec.runtimeProfileCode
-        : null,
-    serviceProductCode:
-      typeof rec.serviceProductCode === "string"
-        ? rec.serviceProductCode
-        : null,
-    timingMode: typeof rec.timingMode === "string" ? rec.timingMode : null,
-    dispatchSemantics:
-      typeof rec.dispatchSemantics === "string" ? rec.dispatchSemantics : null,
-    bookingRequirements: req
-      ? {
-          passengerCount: req.passengerCount ?? null,
-          luggageCount: req.luggageCount ?? null,
-          luggageSize: req.luggageSize ?? null,
-          requiredCapabilities: req.requiredCapabilities ?? null,
-          bookerContact: req.bookerContact ?? null,
-          passengerContact: req.passengerContact ?? null,
-          driverContactRole: req.driverContactRole ?? null,
+  const allowRevalidationRefresh = options.allowRevalidationRefresh !== false;
+  const copy = structuredClone(rec);
+  for (const key of ORDER_DYNAMIC_TOP_LEVEL_KEYS) {
+    delete copy[key];
+  }
+  if (isPlainRecord(copy.bookingQualification)) {
+    // Verified explicitly against expectedPickupAt via matchesTaipeiSlot.
+    delete copy.bookingQualification.requestedAt;
+    if (allowRevalidationRefresh) {
+      delete copy.bookingQualification.validatedAt;
+      delete copy.bookingQualification.validUntil;
+      if (isPlainRecord(copy.bookingQualification.serviceArea)) {
+        delete copy.bookingQualification.serviceArea.evaluatedAt;
+      }
+      for (const stopKey of ["pickup", "dropoff"] as const) {
+        const stop = copy.bookingQualification[stopKey];
+        if (isPlainRecord(stop)) {
+          delete stop.resolutionVersion;
+          delete stop.validUntil;
+          if (isPlainRecord(stop.address)) {
+            delete stop.address.resolvedAt;
+          }
         }
-      : null,
-    qualificationRuntimeProfileCode:
-      typeof qual?.runtimeProfileCode === "string"
-        ? qual.runtimeProfileCode
-        : null,
-    qualificationServiceProductCode:
-      typeof qual?.serviceProductCode === "string"
-        ? qual.serviceProductCode
-        : null,
-    qualificationTimingMode:
-      typeof qual?.timingMode === "string" ? qual.timingMode : null,
-    qualificationTimeZone:
-      typeof qual?.timeZone === "string" ? qual.timeZone : null,
-    qualificationResourceScopeId:
-      typeof qual?.resourceScopeId === "string" ? qual.resourceScopeId : null,
-    qualificationServiceProductType:
-      typeof qualArea?.serviceProductType === "string"
-        ? qualArea.serviceProductType
-        : null,
-    qualificationPickupAddress: normalizeImmutableAddress(qualPickup?.address),
-    qualificationDropoffAddress: normalizeImmutableAddress(
-      qualDropoff?.address,
-    ),
-    serviceAreaDecision:
-      typeof qualArea?.decision === "string" ? qualArea.decision : null,
-    serviceAreaCodes: qualArea?.serviceAreaCodes ?? null,
-    serviceAreaStops: Array.isArray(qualArea?.stops)
-      ? qualArea.stops.map((raw) => {
-          const stop = asRecord(raw);
-          return {
-            kind: stop.kind ?? null,
-            decision: stop.decision ?? null,
-            location: stop.location ?? null,
-            serviceAreaCodes: stop.serviceAreaCodes ?? null,
-          };
-        })
-      : null,
-  };
+      }
+    }
+  }
+  if (allowRevalidationRefresh) {
+    if (isPlainRecord(copy.pickup)) delete copy.pickup.resolvedAt;
+    if (isPlainRecord(copy.dropoff)) delete copy.dropoff.resolvedAt;
+    if (isPlainRecord(copy.bookingRequirements)) {
+      delete copy.bookingRequirements.validationReference;
+    }
+  }
+  return canonicalizeJson(copy) as OrderImmutableSnapshot;
 }
 
 function normalizeQualificationForCompare(value: unknown) {
@@ -1558,15 +1506,105 @@ type PersistedConfirmationRow = {
   snapshot_hash: string;
   state: string;
   decision: string | null;
+  created_at: string | Date | null;
+  expires_at: string | Date | null;
   confirmed_at: string | Date | null;
   readback_playback_id: string | null;
   playback_generation: number | null;
   armed_after_playback_seq: string | number | null;
   source_utterance_refs: unknown;
+  evidence: unknown;
 };
 
 const PROPOSAL_COLUMNS = `proposal_id, proposal_ref, voice_session_id, intent_id, task_ref, operation_ref, proposal_version, effect, confirmation_purpose, status, payload, payload_hash, policy_version, identity_grant_ref, location_evidence_refs, amount_minor, currency, amount_basis, readback_version, authoritative_readback`;
-const CONFIRMATION_COLUMNS = `confirmation_id, voice_session_id, intent_id, proposal_id, action, confirmation_purpose, confirmation_method, snapshot_hash, state, decision, confirmed_at, readback_playback_id, playback_generation, armed_after_playback_seq, source_utterance_refs`;
+const CONFIRMATION_COLUMNS = `confirmation_id, voice_session_id, intent_id, proposal_id, action, confirmation_purpose, confirmation_method, snapshot_hash, state, decision, created_at, expires_at, confirmed_at, readback_playback_id, playback_generation, armed_after_playback_seq, source_utterance_refs, evidence`;
+
+function parseTimestampMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "string" && value.trim().length > 0)
+    return Date.parse(value);
+  return NaN;
+}
+
+function assertConfirmationValidityAndEvidence(
+  proposal: PersistedProposalRow,
+  confirmation: PersistedConfirmationRow,
+  presentation?: Presentation | undefined,
+  sessionInputEpoch?: number | null | undefined,
+) {
+  const createdAtMs = parseTimestampMs(confirmation.created_at);
+  const expiresAtMs = parseTimestampMs(confirmation.expires_at);
+  const confirmedAtMs = parseTimestampMs(confirmation.confirmed_at);
+  if (
+    !Number.isFinite(createdAtMs) ||
+    !Number.isFinite(expiresAtMs) ||
+    !Number.isFinite(confirmedAtMs) ||
+    createdAtMs > expiresAtMs ||
+    confirmedAtMs < createdAtMs ||
+    confirmedAtMs > expiresAtMs
+  )
+    throw Error("confirmation_state_mismatch");
+  const armedSeq =
+    confirmation.armed_after_playback_seq != null
+      ? Number(confirmation.armed_after_playback_seq)
+      : NaN;
+  const playbackGen =
+    confirmation.playback_generation != null
+      ? Number(confirmation.playback_generation)
+      : NaN;
+  if (
+    typeof confirmation.readback_playback_id !== "string" ||
+    !confirmation.readback_playback_id.trim() ||
+    !Number.isSafeInteger(armedSeq) ||
+    armedSeq < 0 ||
+    !Number.isSafeInteger(playbackGen) ||
+    playbackGen < 1 ||
+    !Array.isArray(confirmation.source_utterance_refs) ||
+    confirmation.source_utterance_refs.length === 0 ||
+    !confirmation.source_utterance_refs.every(
+      (ref) => typeof ref === "string" && ref.trim().length > 0,
+    )
+  )
+    throw Error("confirmation_state_mismatch");
+  if (!isPlainRecord(confirmation.evidence))
+    throw Error("confirmation_state_mismatch");
+  const ev = confirmation.evidence;
+  if (
+    !Object.hasOwn(ev, "armedAtInputEpoch") ||
+    typeof ev.armedAtInputEpoch !== "number" ||
+    !Number.isSafeInteger(ev.armedAtInputEpoch) ||
+    ev.armedAtInputEpoch < 0
+  )
+    throw Error("confirmation_state_mismatch");
+  let expectedEpoch = ev.armedAtInputEpoch;
+  if (presentation) {
+    const presEpoch = presentation.armedAtInputEpoch;
+    if (
+      typeof presEpoch !== "number" ||
+      !Number.isSafeInteger(presEpoch) ||
+      presEpoch < 0
+    )
+      throw Error("confirmation_state_mismatch");
+    expectedEpoch = presEpoch;
+  }
+  if (
+    typeof sessionInputEpoch === "number" &&
+    Number.isSafeInteger(sessionInputEpoch) &&
+    expectedEpoch > sessionInputEpoch
+  )
+    throw Error("confirmation_state_mismatch");
+  if (
+    !isDeepStrictEqual(ev, {
+      proposalRef: proposal.proposal_ref,
+      proposalVersion: Number(proposal.proposal_version),
+      effect: proposal.effect,
+      readbackVersion: proposal.readback_version,
+      authoritativeReadback: proposal.authoritative_readback,
+      armedAtInputEpoch: expectedEpoch,
+    })
+  )
+    throw Error("confirmation_state_mismatch");
+}
 
 function assertMatchesPresentation(
   proposal: PersistedProposalRow,
@@ -1577,6 +1615,10 @@ function assertMatchesPresentation(
   const rawPreparedGrantRef =
     "identityGrantRef" in prepared
       ? (prepared as { identityGrantRef?: string | null }).identityGrantRef
+      : undefined;
+  const preparedProposalRef =
+    "proposalRef" in prepared
+      ? (prepared as { proposalRef?: string }).proposalRef
       : undefined;
   const preparedVoiceSessionId =
     "voiceSessionId" in prepared
@@ -1600,6 +1642,8 @@ function assertMatchesPresentation(
       : undefined;
   if (
     proposal.proposal_id !== prepared.proposalId ||
+    (preparedProposalRef !== undefined &&
+      proposal.proposal_ref !== preparedProposalRef) ||
     proposal.task_ref !== prepared.taskRef ||
     Number(proposal.proposal_version) !== prepared.proposalVersion ||
     proposal.payload_hash !== prepared.payloadHash ||
@@ -1647,6 +1691,7 @@ async function assertCommittedOperationReceipt(
     confirmations: PersistedConfirmationRow[];
     slotConfirmationId: string;
     slotOperationRef?: string | null | undefined;
+    slotInputEpoch?: number | null | undefined;
     expectedEffect: "change_booking" | "cancel_booking";
     expectedOrderId: string;
     presentation?: Presentation | undefined;
@@ -1661,6 +1706,7 @@ async function assertCommittedOperationReceipt(
     confirmations,
     slotConfirmationId,
     slotOperationRef,
+    slotInputEpoch,
     expectedEffect,
     expectedOrderId,
     presentation,
@@ -1680,10 +1726,6 @@ async function assertCommittedOperationReceipt(
   )
     throw Error(proposalErrorCode);
   const [confirmation] = confirmations;
-  const confirmedAtMs =
-    confirmation?.confirmed_at != null
-      ? new Date(confirmation.confirmed_at).getTime()
-      : NaN;
   if (
     confirmations.length !== 1 ||
     !confirmation ||
@@ -1696,10 +1738,15 @@ async function assertCommittedOperationReceipt(
     confirmation.confirmation_method !== "speech_llm" ||
     confirmation.snapshot_hash !== proposal.payload_hash ||
     confirmation.state !== "consumed" ||
-    confirmation.decision !== "confirm" ||
-    !Number.isFinite(confirmedAtMs)
+    confirmation.decision !== "confirm"
   )
     throw Error("confirmation_state_mismatch");
+  assertConfirmationValidityAndEvidence(
+    proposal,
+    confirmation,
+    presentation,
+    slotInputEpoch,
+  );
   if (presentation)
     assertMatchesPresentation(proposal, confirmation, presentation);
   const { rows } = await tx.query<{
@@ -2140,10 +2187,15 @@ export async function readScheduledBooking(
       confirmation.confirmation_method !== "speech_llm" ||
       confirmation.snapshot_hash !== proposal.payload_hash ||
       confirmation.state !== "consumed" ||
-      confirmation.decision !== "confirm" ||
-      !confirmation.confirmed_at
+      confirmation.decision !== "confirm"
     )
       throw Error("confirmation_state_mismatch");
+    assertConfirmationValidityAndEvidence(
+      proposal,
+      confirmation,
+      presentation,
+      slot.input_epoch,
+    );
     assertMatchesPresentation(proposal, confirmation, presentation);
     const { rows: intents } = await tx.query<{
       intent_id: string;
@@ -2245,9 +2297,11 @@ export async function readScheduledBooking(
       qualification.runtimeProfileCode !== "ordinary_taxi" ||
       qualification.serviceProductCode !== "taxi_reservation" ||
       qualification.timingMode !== "scheduled" ||
-      qualification.timeZone !== "Asia/Taipei" ||
+      qualification.timeZone !== EXPECTED_TAIPEI_TIME_ZONE ||
       qualification.resourceScopeId !== fixture.scopeId ||
-      payloadTiming.mode !== "scheduled" ||
+      !isScheduledTaipeiTiming(payload.timing, expectedPickupAt) ||
+      (payloadTiming.time_zone ?? payloadTiming.timeZone) !==
+        qualification.timeZone ||
       !matchesTaipeiSlot(payloadPickupAt, expectedPickupAt) ||
       !matchesTaipeiSlot(String(rec.reservationWindowStart ?? ""), expectedPickupAt) ||
       !matchesTaipeiSlot(String(qualification.requestedAt ?? ""), expectedPickupAt) ||
@@ -2601,6 +2655,7 @@ export async function readChangedBooking(
       confirmations,
       slotConfirmationId: slot.confirmation_id,
       slotOperationRef: slot.operation_ref,
+      slotInputEpoch: slot.input_epoch,
       expectedEffect: "change_booking",
       expectedOrderId: previousOrderId,
       presentation,
@@ -2632,6 +2687,7 @@ export async function readChangedBooking(
     const expectedWindowEnd = new Date(
       Date.parse(expectedPickupAt) + 30 * 60_000,
     ).toISOString();
+    const changeTimingRec = asRecord(asRecord(newProposal.payload?.changes).timing);
     if (
       !isOrderDualConsistent(order, previousOrderId) ||
       order.timing_mode !== "scheduled" ||
@@ -2647,8 +2703,20 @@ export async function readChangedBooking(
       qualification.runtimeProfileCode !== "ordinary_taxi" ||
       qualification.serviceProductCode !== "taxi_reservation" ||
       qualification.timingMode !== "scheduled" ||
-      qualification.timeZone !== "Asia/Taipei" ||
+      qualification.timeZone !== EXPECTED_TAIPEI_TIME_ZONE ||
+      (changeTimingRec.time_zone ?? changeTimingRec.timeZone) !==
+        qualification.timeZone ||
       qualification.resourceScopeId !== fixture.scopeId ||
+      (asRecord(rec.pickup).resolvedAt !== undefined &&
+        !isExplicitIsoInstant(asRecord(rec.pickup).resolvedAt)) ||
+      (asRecord(rec.dropoff).resolvedAt !== undefined &&
+        !isExplicitIsoInstant(asRecord(rec.dropoff).resolvedAt)) ||
+      (qualification.validatedAt !== undefined &&
+        !isExplicitIsoInstant(qualification.validatedAt)) ||
+      (qualification.validUntil !== undefined &&
+        !isExplicitIsoInstant(qualification.validUntil)) ||
+      (qualServiceArea.evaluatedAt !== undefined &&
+        !isExplicitIsoInstant(qualServiceArea.evaluatedAt)) ||
       !Number.isSafeInteger(scopeVersion) ||
       scopeVersion <= 0 ||
       !isDeepStrictEqual(newProposal.payload?.qualificationScope, {
@@ -3081,13 +3149,31 @@ export async function readCancelPreviewSnapshot(
       rec.cancelableUntil.length > 0 &&
       (!Number.isFinite(Date.parse(rec.cancelableUntil)) ||
         Date.parse(rec.cancelableUntil) <= Date.now());
+    const qualObj = asRecord(rec.bookingQualification);
+    const qualScopeVersionInvalid =
+      qualObj.scopeVersion !== undefined &&
+      (!Number.isSafeInteger(Number(qualObj.scopeVersion)) ||
+        Number(qualObj.scopeVersion) <= 0);
+    const qualPickupIneligible =
+      asRecord(qualObj.pickup).operationalStatus !== undefined &&
+      asRecord(qualObj.pickup).operationalStatus !== "eligible";
+    const qualDropoffIneligible =
+      asRecord(qualObj.dropoff).operationalStatus !== undefined &&
+      asRecord(qualObj.dropoff).operationalStatus !== "eligible";
+    const qualTimeZoneInvalid =
+      qualObj.timeZone !== undefined &&
+      qualObj.timeZone !== EXPECTED_TAIPEI_TIME_ZONE;
     const immutableMutated =
       (expectedSnapshot !== null &&
         !isDeepStrictEqual(currentSnap, expectedSnapshot)) ||
       (!!input.expectedOrderImmutableHash &&
         currentImmutableHash !== input.expectedOrderImmutableHash) ||
       missingReqContactPhone ||
-      cancelableUntilPast;
+      cancelableUntilPast ||
+      qualScopeVersionInvalid ||
+      qualPickupIneligible ||
+      qualDropoffIneligible ||
+      qualTimeZoneInvalid;
     // Priority 1: any observed commit receipt or unauthorized order mutation.
     if (
       cancelReceiptCount > 0 ||
@@ -3340,6 +3426,7 @@ export async function readCancelledBooking(
       confirmations,
       slotConfirmationId: slot.confirmation_id,
       slotOperationRef: slot.operation_ref,
+      slotInputEpoch: slot.input_epoch,
       expectedEffect: "cancel_booking",
       expectedOrderId: previousOrderId,
       presentation,
@@ -3402,7 +3489,16 @@ export async function readCancelledBooking(
     if (
       !nonEmptyString(passengerObj.phone) ||
       !nonEmptyString(asRecord(reqObj.passengerContact).phone) ||
-      !nonEmptyString(asRecord(reqObj.bookerContact).phone)
+      !nonEmptyString(asRecord(reqObj.bookerContact).phone) ||
+      (qual.scopeVersion !== undefined &&
+        (!Number.isSafeInteger(Number(qual.scopeVersion)) ||
+          Number(qual.scopeVersion) <= 0)) ||
+      (asRecord(qual.pickup).operationalStatus !== undefined &&
+        asRecord(qual.pickup).operationalStatus !== "eligible") ||
+      (asRecord(qual.dropoff).operationalStatus !== undefined &&
+        asRecord(qual.dropoff).operationalStatus !== "eligible") ||
+      (qual.timeZone !== undefined &&
+        qual.timeZone !== EXPECTED_TAIPEI_TIME_ZONE)
     )
       throw Error("cancel_mutated_immutable_field");
     const currentSnap = extractOrderImmutableSnapshot(rec);

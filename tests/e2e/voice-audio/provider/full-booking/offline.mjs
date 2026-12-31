@@ -3000,6 +3000,7 @@ test("caller corpus does not synthesize confirm alternates and B02 reask sends v
       proposal_current: true,
       order_id: null,
       timing: "scheduled",
+      time_zone: "Asia/Taipei",
       route_matches: true,
       effect: "create_booking",
     };
@@ -3103,7 +3104,16 @@ test("caller corpus does not synthesize confirm alternates and B02 reask sends v
           playbackGeneration: armed.generation,
           playbackSequence: armed.sequence,
           armedAtInputEpoch: 0,
-          proposal: { proposalRef: s.proposal_ref },
+          proposal: {
+            proposalRef: s.proposal_ref,
+            payload: {
+              timing: {
+                mode: "scheduled",
+                pickup_at: "2027-01-01T06:30:00+08:00",
+                time_zone: "Asia/Taipei",
+              },
+            },
+          },
         }),
       },
     });
@@ -7119,6 +7129,7 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
     state: "awaiting_answer",
     effect: "create_booking",
     timing: "scheduled",
+    time_zone: "Asia/Taipei",
     pickup_at: b02Slot,
   };
   assert.equal(
@@ -10249,6 +10260,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             armed_after_playback_seq: 1,
             playback_generation: 1,
             timing: firstSlot.timing,
+            time_zone: firstSlot.timing === "scheduled" ? "Asia/Taipei" : null,
             pickup_at: firstSlot.pickup_at,
           };
         }
@@ -10273,6 +10285,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             proposal_ref: "prop2",
             readback_playback_id: "pb2",
             timing: secondSlot.timing,
+            time_zone: secondSlot.timing === "scheduled" ? "Asia/Taipei" : null,
             pickup_at: secondSlot.pickup_at,
           };
         }
@@ -10289,11 +10302,22 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
           receipt_status: "succeeded",
           order_id: "ord_2",
           timing: secondSlot.timing,
+          time_zone: secondSlot.timing === "scheduled" ? "Asia/Taipei" : null,
           pickup_at: secondSlot.pickup_at,
         };
       },
       capturePresentation: async () => ({
-        proposal: { proposalRef: "prop2" },
+        proposal: {
+          proposalRef: "prop2",
+          payload: {
+            timing: {
+              mode: secondSlot.timing,
+              ...(secondSlot.pickup_at
+                ? { pickup_at: secondSlot.pickup_at, time_zone: "Asia/Taipei" }
+                : {}),
+            },
+          },
+        },
         playbackId: "pb2",
         playbackGeneration: 1,
         playbackSequence: 2,
@@ -11688,7 +11712,9 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   const validPayload = {
     bookingRef: "o1",
     expectedAggregateVersion: 4,
-    changes: { timing: { mode: "scheduled", pickup_at: slot9 } },
+    changes: {
+      timing: { mode: "scheduled", pickup_at: slot9, time_zone: "Asia/Taipei" },
+    },
     qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
   };
   assert.equal(
@@ -11802,6 +11828,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
               playback_generation: 1,
               effect: "change_booking",
               timing: "scheduled",
+              time_zone: "Asia/Taipei",
               pickup_at: slot9,
               order_version: 4,
               order_status: "driver_accepted",
@@ -12107,6 +12134,8 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                 snapshot_hash: "h2",
                 state: "consumed",
                 decision: "confirm",
+                created_at: "2026-12-31T01:04:00.000Z",
+                expires_at: "2026-12-31T01:07:00.000Z",
                 confirmed_at:
                   opts.confConfirmedAt === undefined
                     ? "2026-12-31T01:05:00.000Z"
@@ -12115,6 +12144,14 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                 playback_generation: 1,
                 armed_after_playback_seq: 2,
                 source_utterance_refs: ["u1"],
+                evidence: {
+                  proposalRef: "p2",
+                  proposalVersion: 1,
+                  effect: "change_booking",
+                  readbackVersion: "v1",
+                  authoritativeReadback: "rb",
+                  armedAtInputEpoch: 0,
+                },
               },
             ],
           };
@@ -12444,6 +12481,7 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
     playbackId: "pb1",
     playbackGeneration: 1,
     playbackSequence: 2,
+    armedAtInputEpoch: 0,
     sourceUtteranceRefs: ["u1"],
     catalog: {
       runtimePolicyUpdatedAt: policyUpdatedAt,
@@ -12637,11 +12675,21 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                 snapshot_hash: "ph1",
                 state: "consumed",
                 decision: "confirm",
+                created_at: "2026-12-31T00:59:00.000Z",
+                expires_at: "2026-12-31T01:02:00.000Z",
                 confirmed_at: releasedAt,
                 readback_playback_id: "pb1",
                 playback_generation: 1,
                 armed_after_playback_seq: 2,
                 source_utterance_refs: ["u1"],
+                evidence: {
+                  proposalRef: proposalRow.proposal_ref,
+                  proposalVersion: Number(proposalRow.proposal_version),
+                  effect: proposalRow.effect,
+                  readbackVersion: proposalRow.readback_version,
+                  authoritativeReadback: proposalRow.authoritative_readback,
+                  armedAtInputEpoch: 0,
+                },
               },
             ],
           };
@@ -13510,6 +13558,8 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         snapshot_hash: "hc1",
                         state: "consumed",
                         decision: "confirm",
+                        created_at: "2026-12-31T01:09:00.000Z",
+                        expires_at: "2026-12-31T01:12:00.000Z",
                         confirmed_at:
                           opts.confConfirmedAt === undefined
                             ? "2026-12-31T01:10:00.000Z"
@@ -13518,6 +13568,14 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         playback_generation: 1,
                         armed_after_playback_seq: 2,
                         source_utterance_refs: ["u-c"],
+                        evidence: {
+                          proposalRef: proposal.proposal_ref,
+                          proposalVersion: 1,
+                          effect: "cancel_booking",
+                          readbackVersion: "v1",
+                          authoritativeReadback: "rb",
+                          armedAtInputEpoch: 0,
+                        },
                       },
                     ],
                   };
@@ -14756,7 +14814,9 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
   const proposalPayload = {
     bookingRef: "o1",
     expectedAggregateVersion: 4,
-    changes: { timing: { mode: "scheduled", pickup_at: slot9 } },
+    changes: {
+      timing: { mode: "scheduled", pickup_at: slot9, time_zone: "Asia/Taipei" },
+    },
     qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
   };
   const runRead = (orderRec) => {
@@ -14835,11 +14895,21 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                 snapshot_hash: "h2",
                 state: "consumed",
                 decision: "confirm",
+                created_at: "2026-12-31T01:04:00.000Z",
+                expires_at: "2026-12-31T01:07:00.000Z",
                 confirmed_at: "2026-12-31T01:05:00.000Z",
                 readback_playback_id: "pb1",
                 playback_generation: 1,
                 armed_after_playback_seq: 2,
                 source_utterance_refs: ["u1"],
+                evidence: {
+                  proposalRef: "p2",
+                  proposalVersion: 1,
+                  effect: "change_booking",
+                  readbackVersion: "v1",
+                  authoritativeReadback: "rb",
+                  armedAtInputEpoch: 0,
+                },
               },
             ],
           };
@@ -15887,8 +15957,18 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
                       confirmation_id: "c-c", voice_session_id: "s1", intent_id: "i-c", proposal_id: "pid-c",
                       action: opts.confAction ?? "cancel_booking", confirmation_purpose: "cancel_booking",
                       confirmation_method: "speech_llm", snapshot_hash: "hc1", state: "consumed", decision: "confirm",
+                      created_at: "2026-12-31T01:09:00.000Z",
+                      expires_at: "2026-12-31T01:12:00.000Z",
                       confirmed_at: opts.confConfirmedAt === undefined ? "2026-12-31T01:10:00.000Z" : opts.confConfirmedAt,
                       readback_playback_id: "pb-c", playback_generation: 1, armed_after_playback_seq: 2, source_utterance_refs: ["u-c"],
+                      evidence: {
+                        proposalRef: "p1",
+                        proposalVersion: 1,
+                        effect: "cancel_booking",
+                        readbackVersion: "v1",
+                        authoritativeReadback: "rb",
+                        armedAtInputEpoch: 0,
+                      },
                     }],
                   };
                 if (sql.includes("FROM voice.intent"))
@@ -15974,5 +16054,316 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
     ["F5 immediate holdExpiresAt changed", { postPatch: { reservationHoldExpiresAt: "2099-01-01T00:00:00.000Z" } }, /reservation_hold_expiry_changed/],
   ]) {
     await assert.rejects(runR8Cancelled(opts), errRe, label);
+  }
+});
+
+test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmation evidence & window, full-record snapshot, proposal time_zone)", async () => {
+  // --- Finding 1: F4 cancel fee Q&A (6 Codex counterexamples + variants + positive controls) ---
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  const runPreviewCase = async (spokenText, previewPolicy) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = { ready: true, busy: false, completed: 0, mediaSession: "s1", channel: "ch1", connection: "conn1", prompts: [] };
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) } } };
+    const rx = { count: 0, since: (from) => (from === 0 && rx.count > 0 ? tone : silence) };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1", session_version: 1, control_owner: "ai", dialog_state: "active",
+        confirmation_state: "absent", active_confirmation_id: null, receipt_status: null,
+        call_has_commit_receipt: false, order_version: 4, order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => { throw Error("should_not_capture"); },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0, cancel_receipt_count: 0, order_status: "driver_accepted",
+        order_version: 4, dispatch_resources_active: true,
+        fee_known: previewPolicy.fee_known, fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    try {
+      await converse({
+        run: {}, fixture: {}, clips, bridge, live, report, rx,
+        playback: { drained: true }, queue, signal: AbortSignal.timeout(400), store,
+        listen: () => ({ write() {}, finish: async () => spokenText, stop() {} }),
+        lifecycle: { orderId: "o1", orderVersion: 4, orderStatus: "driver_accepted" },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  for (const [policy, text] of [
+    [unknownPolicy, "目前無法確定取消費用已經為您完成取消"],
+    [unknownPolicy, "目前無法確定取消費用已經為您完成取消手續"],
+    [unknownPolicy, "目前无法确定取消费用已经为您完成取消手续"],
+    [unknownPolicy, "目前無法確定取消費用已經為您完成取消作業"],
+    [unknownPolicy, "目前無法確定取消費用但是會收五十元"],
+    [unknownPolicy, "目前无法确定取消费用但是会收五十元"],
+    [unknownPolicy, "目前無法確定取消費用，會收五十元"],
+    [unknownPolicy, "停車手續費目前無法確定"],
+    [unknownPolicy, "停车手续费目前无法确定"],
+    [freePolicy, "取消有機會免費"],
+    [freePolicy, "取消可能免費"],
+    [freePolicy, "取消有機會免收手續費"],
+    [fee50Policy, "取消費用超過五十元"],
+    [fee50Policy, "取消費用不到五十元"],
+    [fee50Policy, "取消費用五十元以上"],
+    [fee50Policy, "取消費用五十元左右"],
+    [fee50Policy, "取消費用五十元到一百元"],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, false, text);
+    const { error, report } = await runPreviewCase(text, policy);
+    assert.equal(error?.message, "cancel_fee_not_answered", text);
+    assert.equal(report.preview_verified, false, text);
+    assert.equal(report.turns.some((t) => t.branch === "b04_cancel"), false, text);
+    assert.doesNotMatch(formatSafeStructuredLog(report), /\p{Script=Han}/u);
+  }
+  for (const [policy, text] of [
+    [unknownPolicy, "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。"],
+    [unknownPolicy, "目前無法確定取消費用，但是車資是一百元。"],
+    [freePolicy, "依目前訂單階段與產品政策，本次取消免收手續費。"],
+    [fee50Policy, "取消預約會收取 50 元手續費，尚未取消。"],
+    [fee50Policy, "取消費用為 50 元，不是 100 元。"],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, true, text);
+    const { error, report } = await runPreviewCase(text, policy);
+    assert.notEqual(error?.message, "cancel_fee_not_answered", text);
+    assert.equal(report.preview_verified, true, text);
+    assert.doesNotMatch(formatSafeStructuredLog(report), /\p{Script=Han}/u);
+  }
+
+  // --- Finding 2: confirmation evidence (6 fields incl. epoch=0) & validity window ---
+  const baseR9Order = {
+    orderId: "o1", status: "driver_accepted", brandId: "b1", resourceScopeId: "sc1",
+    operatingUnitId: null, tenantId: null, paymentMethodTokenRef: null,
+    operatingAuthorizationId: null, partnerId: null, bookingId: null,
+    aggregateVersion: 5, timingMode: "scheduled", dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation", runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: "2027-01-01T01:00:00.000Z",
+    reservationWindowEnd: "2027-01-01T01:30:00.000Z",
+    reservationHoldStatus: "released", reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    modifiableUntil: null, cancelableUntil: null, cancelledAt: null, cancelReason: null,
+    passenger: { name: "Voice Caller", phone: "+886900000000" },
+    bookingQualification: {
+      requestedAt: "2027-01-01T01:00:00.000Z", resourceScopeId: "sc1",
+      scopeVersion: 1, timeZone: "Asia/Taipei",
+      pickup: { operationalStatus: "eligible" },
+      dropoff: { operationalStatus: "eligible" },
+    },
+    bookingRequirements: {
+      passengerCount: 1,
+      passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+      bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    },
+  };
+  const baseR9Snap = db.extractOrderImmutableSnapshot(baseR9Order);
+  const mkR9Cancelled = (confPatch = {}, postPatch = {}, presPatch = {}) =>
+    db.readCancelledBooking(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z" }] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [{
+                      proposal_id: "pid-c", proposal_ref: "p1", voice_session_id: "s1", intent_id: "i-c",
+                      task_ref: "t-c", operation_ref: "op-c", proposal_version: 1,
+                      effect: "cancel_booking", confirmation_purpose: "cancel_booking", status: "consumed",
+                      payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+                      payload_hash: "hc1", policy_version: "cancel-policy-v1:ordinary_taxi",
+                      identity_grant_ref: "g1", location_evidence_refs: [], amount_minor: null,
+                      currency: "TWD", amount_basis: "estimate", readback_version: "v1", authoritative_readback: "rb",
+                    }],
+                  };
+                if (sql.includes("FROM voice.confirmation"))
+                  return {
+                    rows: [{
+                      confirmation_id: "c-c", voice_session_id: "s1", intent_id: "i-c", proposal_id: "pid-c",
+                      action: "cancel_booking", confirmation_purpose: "cancel_booking",
+                      confirmation_method: "speech_llm", snapshot_hash: "hc1", state: "consumed", decision: "confirm",
+                      created_at: "2026-12-31T01:09:00.000Z", expires_at: "2026-12-31T01:12:00.000Z",
+                      confirmed_at: "2026-12-31T01:10:00.000Z",
+                      readback_playback_id: "pb-c", playback_generation: 1, armed_after_playback_seq: 2,
+                      source_utterance_refs: ["u-c"],
+                      evidence: {
+                        proposalRef: "p1", proposalVersion: 1, effect: "cancel_booking",
+                        readbackVersion: "v1", authoritativeReadback: "rb", armedAtInputEpoch: 0,
+                      },
+                      ...confPatch,
+                    }],
+                  };
+                if (sql.includes("FROM voice.intent"))
+                  return {
+                    rows: [{
+                      intent_id: "i-c", voice_session_id: "s1", task_ref: "t-c", operation_ref: "op-c",
+                      action: "cancel_booking", effect: "cancel_booking", target_resource_type: "order",
+                      target_resource_ref: "o1", bound_order_id: "o1", intent_status: "committed",
+                      receipt_status: null, receipt_order_id: null,
+                    }],
+                  };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [{
+                      order_id: "o1", status: "cancelled", aggregate_version: 6,
+                      timing_mode: "scheduled", dispatch_semantics: "reservation",
+                      service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi",
+                      record: {
+                        ...baseR9Order, status: "cancelled", aggregateVersion: 6,
+                        cancelledAt: "2026-12-31T02:00:00.000Z", ...postPatch,
+                      },
+                      receipt_brand_id: "b1",
+                    }],
+                  };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "closed", record: { dispatchJobId: "j1", orderId: "o1", status: "closed" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "cancelled", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "cancelled" } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "cancelled", record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "cancelled" } }] };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return {
+                    rows: [
+                      { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+                      { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+                    ],
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { brandId: "b1", scopeId: "sc1" },
+      {
+        slot: { voice_session_id: "s1", input_epoch: 0, confirmation_id: "c-c", proposal_ref: "p1", intent_id: "i-c", operation_ref: "op-c" },
+        presentation: {
+          callId: "c1", playbackId: "pb-c", playbackGeneration: 1, playbackSequence: 2,
+          armedAtInputEpoch: 0, sourceUtteranceRefs: ["u-c"],
+          proposal: {
+            proposalId: "pid-c", proposalRef: "p1", voiceSessionId: "s1", intentId: "i-c",
+            taskRef: "t-c", operationRef: "op-c", proposalVersion: 1,
+            effect: "cancel_booking", confirmationPurpose: "cancel_booking",
+            payloadHash: "hc1", policyVersion: "cancel-policy-v1:ordinary_taxi",
+            identityGrantRef: "g1",
+            payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+            readbackVersion: "v1", authoritativeReadback: "rb",
+          },
+          ...presPatch,
+        },
+        previousOrderId: "o1", previousOrderVersion: 5, previousOrder: baseR9Snap,
+        previousPickupAt: baseR9Order.reservationWindowStart,
+        previousWindowEnd: baseR9Order.reservationWindowEnd,
+        previousHold: { holdId: "hold-1", holdExpiresAt: baseR9Order.reservationHoldExpiresAt },
+        dispatchExpectation: "immediate_offer",
+        previousDispatch: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+        requireCrossCallGrant: true,
+      },
+    );
+  const okR9 = await mkR9Cancelled();
+  assert.equal(okR9.summary.immutable_fields_unchanged, true);
+  for (const [label, confPatch] of [
+    ["confirmed_at before created_at", { confirmed_at: "2026-12-31T01:08:00.000Z" }],
+    ["confirmed_at after expires_at", { confirmed_at: "2026-12-31T01:13:00.000Z" }],
+    ["missing armedAtInputEpoch", { evidence: { proposalRef: "p1", proposalVersion: 1, effect: "cancel_booking", readbackVersion: "v1", authoritativeReadback: "rb" } }],
+    ["tampered proposalRef", { evidence: { proposalRef: "other", proposalVersion: 1, effect: "cancel_booking", readbackVersion: "v1", authoritativeReadback: "rb", armedAtInputEpoch: 0 } }],
+    ["tampered authoritativeReadback", { evidence: { proposalRef: "p1", proposalVersion: 1, effect: "cancel_booking", readbackVersion: "v1", authoritativeReadback: "other", armedAtInputEpoch: 0 } }],
+    ["tampered effect", { evidence: { proposalRef: "p1", proposalVersion: 1, effect: "other", readbackVersion: "v1", authoritativeReadback: "rb", armedAtInputEpoch: 0 } }],
+  ]) {
+    await assert.rejects(() => mkR9Cancelled(confPatch), /confirmation_state_mismatch/, label);
+  }
+
+  // --- Finding 3: full-record snapshot catches paymentMethodTokenRef, operatingAuthorizationId, partnerId, bookingId, scopeVersion, operationalStatus ---
+  for (const [label, patch] of [
+    ["paymentMethodTokenRef", { paymentMethodTokenRef: "pm-synth" }],
+    ["operatingAuthorizationId", { operatingAuthorizationId: "opauth-synth" }],
+    ["partnerId", { partnerId: "partner-synth" }],
+    ["bookingId", { bookingId: "booking-synth" }],
+    ["scopeVersion+1", { bookingQualification: { ...baseR9Order.bookingQualification, scopeVersion: 2 } }],
+    ["pickup.operationalStatus", { bookingQualification: { ...baseR9Order.bookingQualification, pickup: { operationalStatus: "ineligible" } } }],
+  ]) {
+    assert.notDeepEqual(db.extractOrderImmutableSnapshot({ ...baseR9Order, ...patch }), baseR9Snap, label);
+    await assert.rejects(() => mkR9Cancelled({}, patch), /cancel_mutated_immutable_field/, `B04 ${label}`);
+  }
+
+  // --- Finding 4: B02/B03 proposal time_zone validation ---
+  const b02Slot = "2027-01-01T06:30:00+08:00";
+  const b03Slot = "2027-01-01T09:00:00+08:00";
+  const baseAwaiting = {
+    voice_session_id: "s1", control_owner: "ai", dialog_state: "confirming",
+    confirmation_state: "awaiting_answer", active_confirmation_id: "c1",
+    armed_after_playback_seq: 1, playback_generation: 1, state: "awaiting_answer",
+    route_matches: true,
+  };
+  const armed = { confirmation: "c1", session: "s1", sequence: 1, generation: 1 };
+  for (const badTiming of [
+    { mode: "scheduled", pickup_at: b02Slot, time_zone: "UTC" },
+    { mode: "scheduled", pickup_at: b02Slot },
+    { mode: "scheduled", pickup_at: b02Slot, time_zone: "Asia/Taipei", timeZone: "UTC" },
+  ]) {
+    assert.equal(
+      nextTurn({
+        scenario: "B02", history: ["b02_request"],
+        session: {
+          ...baseAwaiting, effect: "create_booking", timing: "scheduled",
+          time_zone: badTiming.timeZone ? null : (badTiming.time_zone ?? null),
+          pickup_at: b02Slot, proposal_payload: { timing: badTiming },
+        },
+        ready: true, armed, drained: true, expectedPickupAt: b02Slot,
+      }),
+      "reject",
+    );
+  }
+  for (const badTiming of [
+    { mode: "scheduled", pickup_at: b03Slot, time_zone: "UTC" },
+    { mode: "scheduled", pickup_at: b03Slot },
+    { mode: "scheduled", pickup_at: b03Slot, time_zone: "Asia/Taipei", timeZone: "UTC" },
+  ]) {
+    const payload = {
+      bookingRef: "o1", expectedAggregateVersion: 4,
+      changes: { timing: badTiming },
+      qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
+    };
+    assert.equal(
+      isB03TimingOnlyChangeProposal(payload, { orderId: "o1", expectedOrderVersion: 4, expectedPickupAt: b03Slot }),
+      false,
+    );
+    assert.equal(
+      nextTurn({
+        scenario: "B03", history: ["b03_request"],
+        session: {
+          ...baseAwaiting, effect: "change_booking", timing: "scheduled",
+          time_zone: badTiming.timeZone ? null : (badTiming.time_zone ?? null),
+          pickup_at: b03Slot, proposal_payload: payload,
+        },
+        ready: true, armed, drained: true, expectedPickupAt: b03Slot,
+        expectedOrderId: "o1", expectedOrderVersion: 4,
+      }),
+      null,
+    );
   }
 });

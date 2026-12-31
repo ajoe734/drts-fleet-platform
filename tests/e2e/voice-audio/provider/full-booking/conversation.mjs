@@ -8,6 +8,7 @@ import {
   isB02ReadbackMatch,
   isB03TimingOnlyChangeProposal,
   isB04CancelProposalForOrder,
+  isScheduledTaipeiTiming,
   matchesTaipeiSlot,
   nextTurn,
   policyForScenario,
@@ -427,6 +428,11 @@ export async function converse({
     }
     const armed = live.armed;
     const pinned = await capturePresentation(run, s, armed);
+    if (
+      report.scenario === "B02" &&
+      !isScheduledTaipeiTiming(pinned?.proposal?.payload?.timing, expectedPickupAt)
+    )
+      return;
     if (
       report.scenario === "B03" &&
       (!isB03TimingOnlyChangeProposal(pinned?.proposal?.payload, {
@@ -886,6 +892,16 @@ export async function converse({
       expectedOrderVersion: lifecycle?.orderVersion,
       expectedCancelFee: cancelFee,
     });
+    if (
+      next &&
+      report.scenario === "B02" &&
+      (!isB02ReadbackMatch(s, expectedPickupAt) ||
+        !isScheduledTaipeiTiming(
+          presentation?.proposal?.payload?.timing,
+          expectedPickupAt,
+        ))
+    )
+      return;
     if (
       next &&
       report.scenario === "B03" &&
