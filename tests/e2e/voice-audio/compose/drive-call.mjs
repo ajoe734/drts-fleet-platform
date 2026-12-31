@@ -2911,11 +2911,23 @@ async function runTriggerDialog({
         recordingRefSha256: digestBytes(state.evidenceRef),
         closureSha256: digestBytes(JSON.stringify(close)),
       });
+      if (callback)
+        saveRecording(
+          root,
+          journal,
+          current.recordingStore.objects,
+          trace.recording,
+        );
       return { callIdHash: line.callIdHash, archived: true };
     }
     if (transfer) await readRecording();
     if (callback) {
-      callback.pairedRecording(trace.recording);
+      callback.pairedRecording(trace.recording, {
+        ends: events.filter(
+          (e) => e.type === "StasisEnd" && e.channel?.id === links.caller,
+        ),
+        ...proof,
+      });
       await callback.closed();
     }
     if (plan.ending) {

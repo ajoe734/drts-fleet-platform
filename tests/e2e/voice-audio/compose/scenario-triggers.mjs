@@ -864,6 +864,23 @@ export async function verifyTriggerDiagnostics({
         decodeUlaw(Buffer.concat(after.map((p) => p.payload))),
         SEAT_TONE.hz,
       );
+      // The archive is the original call's own two tracks, up to its end.
+      // The seat must be in it, or it stopped at the change of speaker.
+      const [, recorded] = ["inbound", "outbound"].map((name) => {
+        const pcm = readFileSync(root + "/" + name + ".pcm");
+        check(
+          digestBytes(pcm) === trace.recording[name + "Sha256"] &&
+            pcm.length === trace.recording.durationMs * 16,
+          "trigger_callback_archive",
+        );
+        return toneMs(new Int16Array(new Uint8Array(pcm).buffer), SEAT_TONE.hz);
+      });
+      check(
+        race === "callback_first"
+          ? recorded === 0
+          : recorded >= SEAT_TONE.ms * 0.8,
+        "trigger_callback_archive",
+      );
       check(
         trace.callback.readback.marker === digestBytes(voice("readback")) &&
           ranges[0].at(-1).atUs < question[0].atUs &&
@@ -891,6 +908,9 @@ export async function verifyTriggerDiagnostics({
       races.push({
         race,
         seatMs: heard,
+        recordedSeatMs: recorded,
+        recordingMs: trace.recording.durationMs,
+        stasisLagMs: trace.callback.stasisLagMs,
         scheduled: trace.callback.scheduled,
         owner: trace.callback.owner,
         manifest: trace.recording.manifestSha256,

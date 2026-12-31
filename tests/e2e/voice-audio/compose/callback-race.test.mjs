@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
   callbackAdapter,
+  callerEndLag,
   checkCallbackRace,
   createBarrier,
   diagnostics,
@@ -244,6 +245,7 @@ function example(race) {
       lease: 0,
       attempt: 1,
       handoff: hash(),
+      stasisLagMs: 8,
       waiting: "ringing",
       readback: {
         confirmation: hash(),
@@ -322,6 +324,15 @@ for (const race of RACES) {
           t.recording.inboundSha256 = t.recording.outboundSha256;
         },
         (t) => {
+          t.recording.durationMs = 0;
+        },
+        (t) => {
+          delete t.callback.stasisLagMs;
+        },
+        (t) => {
+          t.callback.stasisLagMs = -1;
+        },
+        (t) => {
           t.events.push({ type: "receipt_committed", receiptIdHash: t.prompt });
         },
         (t) => {
@@ -373,6 +384,28 @@ for (const race of RACES) {
     },
   );
 }
+
+test("a recording must end with its own caller, exactly once and never later", () => {
+  const consent = { asteriskId: "pbx-1" };
+  const disclosure = { captureStartedAt: "2026-12-31T00:00:00.000Z" };
+  const end = { asterisk_id: "pbx-1", timestamp: "2026-12-31T00:00:24.588Z" };
+  const call = { ends: [end], consent, disclosure, durationMs: 24580 };
+  assert.equal(callerEndLag(call), 8);
+  for (const change of [
+    { ends: [] },
+    { ends: [end, end] },
+    { ends: [{ ...end, asterisk_id: "pbx-2" }] },
+    { ends: [{ asterisk_id: "pbx-1" }] },
+    { consent: {} },
+    { durationMs: undefined },
+    { durationMs: 24600 },
+  ])
+    assert.throws(
+      () => callerEndLag({ ...call, ...change }),
+      /trigger_callback_stasis_end/u,
+      JSON.stringify(change),
+    );
+});
 
 test("unavailable receipt tables and trigger privileges are reported before an isolated dial", async () => {
   const present = () => {};

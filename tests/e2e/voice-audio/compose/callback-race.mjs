@@ -267,6 +267,24 @@ export async function observesPairedFence(Gateway) {
   }
 }
 
+// The recorder ends with the original caller, not with the change of speaker.
+// Compare its persisted length with the PBX's own event for that channel.
+export function callerEndLag({ ends, consent, disclosure, durationMs }) {
+  const [end] = ends;
+  const lag =
+    Date.parse(end?.timestamp) -
+    Date.parse(disclosure.captureStartedAt) -
+    durationMs;
+  check(
+    ends.length === 1 &&
+      consent.asteriskId &&
+      end.asterisk_id === consent.asteriskId &&
+      lag >= 0,
+    "trigger_callback_stasis_end",
+  );
+  return lag;
+}
+
 function nextWindow() {
   const start = new Date();
   // 14:00 to 16:00 in Taipei, at the next occurrence.
@@ -379,7 +397,7 @@ export async function callbackAdapter({ run, modules, current, race }) {
       modules.FinalRecordingManifests &&
       modules.matchPbxRecordedAudio &&
       repo.readRecordingContinuation &&
-      function (recording) {
+      function (recording, call) {
         check(
           recording?.durationMs > 0 &&
             recording.inboundSha256 &&
@@ -387,6 +405,10 @@ export async function callbackAdapter({ run, modules, current, race }) {
             recording.inboundSha256 !== recording.outboundSha256,
           "trigger_callback_recording",
         );
+        audit.stasisLagMs = callerEndLag({
+          ...call,
+          durationMs: recording.durationMs,
+        });
       },
     armedReadback:
       modules.createNativeToolEvidenceConnection &&
@@ -984,7 +1006,9 @@ export function checkCallbackRace(trace) {
       hash(recording.inboundSha256) &&
       hash(recording.outboundSha256) &&
       recording.inboundSha256 !== recording.outboundSha256 &&
-      recording.durationMs > 0,
+      recording.durationMs > 0 &&
+      Number.isFinite(a.stasisLagMs) &&
+      a.stasisLagMs >= 0,
     "trigger_callback_trace",
   );
   const first = race === "agent_first" ? "agent" : "callback";

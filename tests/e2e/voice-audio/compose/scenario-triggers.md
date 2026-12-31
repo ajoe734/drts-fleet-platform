@@ -80,6 +80,12 @@ Worker 所送原文、提案、播放代次、API 完播回應及來電端收到
 每次都重查同通的任務、確認、排隊和結束狀態。三通各有獨立的通道、
 提案及錄音，合計仍只佔 H11 一列。測試音只可驗傳輸與時序，不評語意。
 
+原通話的錄音要錄到來電者離線為止，換人說話不能提早結束。每通須有
+唯一一筆原通道的 `StasisEnd`，時間不得早於錄音終點，相差記在
+`races[].stasisLagMs`。封存的兩條音軌另存為 `inbound.pcm` 和
+`outbound.pcm`，讀回時重算雜湊與長度。人工接手的兩通，`outbound.pcm`
+須錄到坐席測試音，回撥先贏那通不得有，長度記在 `races[].recordedSeatMs`。
+
 ## 自動驗收
 
 沿用 [隔離驗收](./README.md#isolated-wiring)。`isolated-check.mjs` 讀回
