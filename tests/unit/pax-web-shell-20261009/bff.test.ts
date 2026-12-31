@@ -1592,17 +1592,30 @@ describe("Passenger BFF shared session refresh", () => {
     expect(api.refreshes).toEqual([old.refresh, old.refresh]);
   });
 
-  it("retains at most 1000 results and gives up the oldest first", async () => {
+  it("keeps at most 1000 refreshes, giving up the oldest result but never a running one", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const slow = api.expiredSession();
+    api.intercept = (path, credential) =>
+      path === "auth/refresh" && credential === slow.refresh ? held : undefined;
+    const running = call("POST", "auth/refresh", slow);
+    await vi.waitFor(() => expect(api.refreshes).toEqual([slow.refresh]));
+
     const sessions = [];
-    for (let index = 0; index < 1_001; index += 1) {
+    for (let index = 0; index < 1_000; index += 1) {
       const old = api.expiredSession();
       sessions.push({
         old,
         current: cookiesOf(await call("POST", "auth/refresh", old)),
       });
     }
-    const [oldest, second] = sessions;
+    const joined = call("POST", "auth/refresh", slow);
+    release();
+    const results = await Promise.all([running, joined]);
+    expect(results.map((response) => response.status)).toEqual([200, 200]);
+    expect(slow.family.revokedFor).toBeNull();
 
+    const [oldest, second] = sessions;
     const kept = await call("GET", "me", second!.old);
     expect(cookiesOf(kept)).toEqual(second!.current);
     await expectNoReuseOfRetainedResult(oldest!.old);
