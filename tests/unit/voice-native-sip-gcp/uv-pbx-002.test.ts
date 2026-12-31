@@ -38804,5 +38804,525 @@ describe("paired carrier media start phase", () => {
         };
         await eachWay(run);
       });
+
+      // Codex reopen on 076483f0c7: whoever has the id was named, but not when PBX created that one
+      const refusals = [
+        "has no DNIS",
+        "is not of the carrier",
+        "comes during a shutdown",
+      ] as const;
+      const pbxTells = ["at once", "a little later", "not"] as const;
+      /** PBX names a channel that has not entered Stasis yet. */
+      const sentAt = (
+        channel: AriChannel,
+        timestamp: string,
+        isTimed: boolean,
+        type?: string,
+      ) => ({
+        ...newsOf(timedOrNot(channel, isTimed), type),
+        timestamp,
+      });
+      /** PBX tells the StasisStart of the first one late, and who has the id
+       * `tells`. Nobody is served or hung up for him. */
+      const tellLateOne = async (
+        c: ReturnType<typeof inTurn>,
+        tells: (typeof pbxTells)[number],
+        isTimed = true,
+      ) => {
+        const answer = deferred<void>();
+        const reads = c.pbx.script.reads;
+        if (tells === "a little later")
+          c.pbx.script.next.push(once(answer.promise));
+        if (tells === "not") c.pbx.script.rest = isBusy;
+        await c.enterLate(0, isTimed);
+        answer.resolve();
+        await pause();
+        expect({
+          asked: c.api.asked,
+          hangups: deletesOf(c.f, "chan-1"),
+          isAsked: c.pbx.script.reads > reads,
+        }).toEqual({ asked: [], hangups: 0, isAsked: true });
+        c.pbx.script.rest = asHeld;
+      };
+
+      it.each(
+        (["ChannelStateChange", "ChannelVarset"] as const).flatMap((type) =>
+          (["nothing else", "his StasisStart", "either StasisStart"] as const)
+            .flatMap((untimed) => pbxTells.map((tells) => ({ untimed, tells })))
+            .map((one) => ({ type, ...one })),
+        ),
+      )(
+        "is not that of one whose StasisStart PBX tells after it named the next one, who has not entered yet, by a $type without a creation time (it leaves that out of $untimed; it tells who has the id: $tells)",
+        async ({ type, untimed, tells }) => {
+          const run = async (paired: boolean, isHidden: boolean) => {
+            const own = isHidden ? null : numbers.own;
+            const c = inTurn(paired, [numbers.earlier, null, own]);
+            const [late, , he] = c.callers;
+            try {
+              he!.inbound.channel = timedOrNot(
+                he!.held,
+                untimed === "nothing else",
+              );
+              c.pbx.held.set("chan-1", he!.held);
+              await c.f.fireAri(
+                sentAt(
+                  he!.held,
+                  later(he!.inbound.timestamp, -10),
+                  false,
+                  type,
+                ),
+              );
+              await tellLateOne(c, tells, untimed !== "either StasisStart");
+              await c.start(2);
+              expect({
+                paired,
+                isHidden,
+                ...(await c.connect()),
+                isHis: c.pbx.held.get("chan-1") === he!.held,
+                lateStart: late!.inbound.timestamp < he!.inbound.timestamp,
+              }).toEqual({
+                paired,
+                isHidden,
+                ...isServedOnce,
+                asked: [own],
+                kept: own,
+                isHis: true,
+                lateStart: true,
+              });
+            } finally {
+              c.f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        refusals.flatMap((refused) =>
+          eitherTime.flatMap((isNamedTimed) =>
+            pbxTells.map((tells) => ({ refused, isNamedTimed, tells })),
+          ),
+        ),
+      )(
+        "is not lost with the next one, whom PBX only named so far, when it tells the StasisStart of one who $refused (it named the next one with a creation time: $isNamedTimed; it tells who has the id: $tells)",
+        async ({ refused, isNamedTimed, tells }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+            const { f, pbx } = c;
+            const { controller } = f.gateway;
+            const [late, , he] = c.callers;
+            const isDown = refused === "comes during a shutdown";
+            try {
+              pbx.held.set("chan-1", he!.held);
+              await f.fireAri(
+                sentAt(
+                  he!.held,
+                  later(he!.inbound.timestamp, -10),
+                  isNamedTimed,
+                ),
+              );
+              if (isDown) controller.beginDrain();
+              else if (refused === "has no DNIS") late!.inbound.args = ["", ""];
+              else late!.held.name = "PJSIP/other-00000001";
+              await tellLateOne(c, tells, isTimed);
+              expect(pbx.held.get("chan-1")).toBe(he!.held);
+              expect(controller.hasPendingDrainWork).toBe(false);
+              await c.start(2);
+              if (isDown) {
+                // He is refused like anybody then, and that is his own hangup.
+                await until(f, () => !pbx.held.has("chan-1"));
+                await settled(f);
+                expect(deletesOf(f, "chan-1")).toBe(1);
+                expect(c.api.asked).toEqual([]);
+                return;
+              }
+              expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+              expect(deletesOf(f, "chan-1")).toBe(0);
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        refusals.flatMap((refused) =>
+          (
+            [
+              "names nobody else",
+              "named one before him",
+              "named one of another PBX",
+              "named one who does not have the id",
+            ] as const
+          ).flatMap((named) =>
+            eitherTime.map((isNamedTimed) => ({
+              refused,
+              named,
+              isNamedTimed,
+            })),
+          ),
+        ),
+      )(
+        "is not asked for one who $refused, and he is hung up once, if PBX $named (creation time: $isNamedTimed)",
+        async ({ refused, named, isNamedTimed }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [null, numbers.earlier, null]);
+            const { f, pbx } = c;
+            const { controller } = f.gateway;
+            const [before, he, next] = c.callers;
+            try {
+              const other = named === "named one before him" ? before! : next!;
+              if (named !== "names nobody else")
+                await f.fireAri({
+                  ...sentAt(
+                    other.held,
+                    later(other.inbound.timestamp, -10),
+                    isNamedTimed,
+                  ),
+                  ...(named === "named one of another PBX" && {
+                    asterisk_id: "node-2",
+                  }),
+                });
+              if (refused === "comes during a shutdown")
+                controller.beginDrain();
+              else if (refused === "has no DNIS") he!.inbound.args = ["", ""];
+              else he!.held.name = "PJSIP/other-00000001";
+              he!.inbound.channel = timedOrNot(he!.held, isTimed);
+              await c.start(1);
+              await until(f, () => !pbx.held.has("chan-1"));
+              await settled(f);
+              expect({
+                paired,
+                isTimed,
+                asked: c.api.asked,
+                hangups: deletesOf(f, "chan-1"),
+                reads: pbx.script.reads,
+              }).toEqual({
+                paired,
+                isTimed,
+                asked: [],
+                hangups: 1,
+                reads: named === "named one who does not have the id" ? 1 : 0,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (
+          [
+            "named one before him",
+            "named one of another PBX",
+            "named one who does not have the id",
+          ] as const
+        ).flatMap((named) =>
+          eitherTime.map((isAnswerTimed) => ({ named, isAnswerTimed })),
+        ),
+      )(
+        "is that of the caller whom PBX has if it $named without a creation time (it tells that of him when it is asked: $isAnswerTimed)",
+        async ({ named, isAnswerTimed }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [null, numbers.own, null]);
+            const { f, pbx } = c;
+            const [before, he, next] = c.callers;
+            try {
+              const other = named === "named one before him" ? before! : next!;
+              await f.fireAri({
+                ...sentAt(
+                  other.held,
+                  later(other.inbound.timestamp, -10),
+                  false,
+                ),
+                ...(named === "named one of another PBX" && {
+                  asterisk_id: "node-2",
+                }),
+              });
+              he!.inbound.channel = timedOrNot(he!.held, isTimed);
+              he!.held = timedOrNot(he!.held, isAnswerTimed);
+              await c.start(1);
+              expect({
+                paired,
+                isTimed,
+                ...(await c.connect()),
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+                hangups: 0,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        pbxTells.flatMap((tells) =>
+          eitherTime.map((isRefused) => ({ tells, isRefused })),
+        ),
+      )(
+        "is not that of one whose StasisStart PBX tells after it named the next one without a creation time when it was asked about the one before (it tells who has the id: $tells; he has no DNIS: $isRefused)",
+        async ({ tells, isRefused }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [
+              numbers.earlier,
+              numbers.another,
+              numbers.own,
+            ]);
+            const { f, pbx, api } = c;
+            const [late, before, he] = c.callers;
+            try {
+              before!.inbound.args[0] = "0288009999";
+              if (isRefused) late!.inbound.args = ["", ""];
+              const deny = c.holdAnswer(numbers.another);
+              await c.start(1);
+              pbx.held.set("chan-1", timedOrNot(he!.held, false));
+              deny();
+              await until(f, () => pbx.script.reads === 1);
+              await pause();
+              api.asked.length = 0;
+              // PBX sent it after that of the one before.
+              late!.inbound.timestamp = later(before!.inbound.timestamp, 50);
+              late!.held.creationtime = later(late!.inbound.timestamp, -20);
+              await tellLateOne(c, tells, isTimed);
+              await c.start(2);
+              expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (["is like him", ...refusals] as const).flatMap((late) =>
+          eitherTime.map((isReadable) => ({ late, isReadable })),
+        ),
+      )(
+        "is not lost with the next one, whom PBX named without a creation time in the millisecond in which the one before him entered, whose StasisStart it tells late and who $late (PBX can tell who has the id: $isReadable)",
+        async ({ late: how, isReadable }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+            const { f, pbx, api } = c;
+            const [late, , he] = c.callers;
+            const isDown = how === "comes during a shutdown";
+            try {
+              pbx.held.set("chan-1", he!.held);
+              await f.fireAri(sentAt(he!.held, late!.inbound.timestamp, false));
+              if (isDown) f.gateway.controller.beginDrain();
+              else if (how === "has no DNIS") late!.inbound.args = ["", ""];
+              else if (how === "is not of the carrier")
+                late!.held.name = "PJSIP/other-00000001";
+              if (!isReadable && how === "is like him") {
+                // Nothing tells who came first: he is admitted like anybody.
+                pbx.script.rest = isBusy;
+                await c.enterLate(0, isTimed);
+                expect(api.asked).toHaveLength(1);
+                expect(answersOf(f)).toBe(0);
+                return;
+              }
+              await tellLateOne(c, isReadable ? "at once" : "not", isTimed);
+              expect(pbx.held.get("chan-1")).toBe(he!.held);
+              if (isDown) return;
+              await c.start(2);
+              expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it("is not that of one whose StasisStart PBX tells after it named the next one, although an older event about a namesake of that one comes in between", async () => {
+        const run = async (paired: boolean, isTimed: boolean) => {
+          const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+          const { f, pbx } = c;
+          const [late, , he] = c.callers;
+          try {
+            pbx.held.set("chan-1", he!.held);
+            for (const at of [
+              later(he!.inbound.timestamp, -10),
+              later(late!.held.creationtime!, -100),
+            ])
+              await f.fireAri(sentAt(he!.held, at, false));
+            await tellLateOne(c, "not", isTimed);
+            await c.start(2);
+            expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+              paired,
+              isTimed,
+              ...isServedOnce,
+              asked: [numbers.own],
+              kept: numbers.own,
+            });
+          } finally {
+            f.cleanup();
+          }
+        };
+        await eachWay(run);
+      });
+
+      it.each(
+        (["is like him", ...refusals] as const).flatMap((late) =>
+          (
+            [
+              "by an event",
+              "by its answer",
+              "that another one had the id in between",
+            ] as const
+          ).map((told) => ({ late, told })),
+        ),
+      )(
+        "is not lost with the next one, who has the name of the one before him, if PBX leaves out the creation time when it is asked, but told it $told (its StasisStart of the one before him comes late, and he $late)",
+        async ({ late: how, told }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [
+              numbers.earlier,
+              numbers.another,
+              numbers.own,
+            ]);
+            const { f, pbx, api } = c;
+            const [late, before, he] = c.callers;
+            const isDown = how === "comes during a shutdown";
+            try {
+              late!.held.name = he!.held.name =
+                how === "is not of the carrier"
+                  ? "PJSIP/other-00000001"
+                  : he!.held.name;
+              he!.inbound.channel = he!.held;
+              if (told === "by its answer") {
+                before!.inbound.args[0] = "0288009999";
+                const deny = c.holdAnswer(numbers.another);
+                await c.start(1);
+                pbx.held.set("chan-1", he!.held);
+                deny();
+                await until(f, () => pbx.script.reads === 1);
+                await pause();
+                api.asked.length = 0;
+              } else if (told === "by an event")
+                await f.fireAri(newsOf(he!.held));
+              else
+                for (const { held, inbound } of [before!, he!])
+                  await f.fireAri(
+                    sentAt(held, later(inbound.timestamp, -10), false),
+                  );
+              pbx.held.set("chan-1", timedOrNot(he!.held, false));
+              if (isDown) f.gateway.controller.beginDrain();
+              if (how === "has no DNIS") late!.inbound.args = ["", ""];
+              await tellLateOne(c, "at once", isTimed);
+              expect(pbx.held.has("chan-1")).toBe(true);
+              if (how !== "is like him") return;
+              await c.start(2);
+              expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (
+          ["is like him", "has no DNIS", "comes during a shutdown"] as const
+        ).flatMap((second) =>
+          eitherTime.map((isNamedTimed) => ({ second, isNamedTimed })),
+        ),
+      )(
+        "is not lost with the next one, whom PBX named while the one before him, who $second, waits for the cleanup of the first one, although it cannot tell who has the id (creation time: $isNamedTimed)",
+        async ({ second: how, isNamedTimed }) => {
+          const run = async (paired: boolean, isNamedFirst: boolean) => {
+            const cleanup = deferred<void>();
+            const c = inTurn(
+              paired,
+              [numbers.another, numbers.earlier, numbers.own],
+              {
+                beforeRemoveChannel: (_bridgeId, id) =>
+                  id === "chan-1" ? cleanup.promise : undefined,
+              },
+            );
+            const { f, pbx, api } = c;
+            const { controller } = f.gateway;
+            const [, second, he] = c.callers;
+            try {
+              await c.start(0);
+              await until(f, () => f.getCreateSeq() === 1);
+              await connect(f, pbx, 1, api.asked[0]!.sessionId!);
+              pbx.held.delete("chan-1");
+              await c.tell(0, "ChannelDestroyed");
+              if (how === "has no DNIS") second!.inbound.args = ["", ""];
+              if (how === "comes during a shutdown") controller.beginDrain();
+              const nameIt = async () => {
+                pbx.held.set("chan-1", he!.held);
+                await f.fireAri(
+                  sentAt(
+                    he!.held,
+                    later(he!.inbound.timestamp, -10),
+                    isNamedTimed,
+                  ),
+                );
+              };
+              if (isNamedFirst) await nameIt();
+              pbx.script.rest = isBusy;
+              await f.fireAri(second!.inbound);
+              await pause();
+              if (!isNamedFirst) await nameIt();
+              cleanup.resolve();
+              await until(f, () => controller.activeCarrierCalls === 0);
+              await pause();
+              expect({
+                paired,
+                isNamedFirst,
+                asked: api.asked.map(({ phone }) => phone),
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({
+                paired,
+                isNamedFirst,
+                asked: [numbers.another],
+                hangups: 0,
+              });
+            } finally {
+              cleanup.resolve();
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
     });
 });

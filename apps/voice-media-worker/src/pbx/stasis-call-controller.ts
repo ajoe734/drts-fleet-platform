@@ -315,9 +315,10 @@ type Stay = ExternalMediaRef & { channel: CarrierChannelIdentity };
 type EndOf = Pick<ChannelNews, "channel" | "timestamp"> & { type: EndType };
 
 /** When PBX sent that a channel of this id entered Stasis, left it or was
- * destroyed; or when it created one that any event named. */
+ * destroyed; or when any event named one last. That one had the id then, also if
+ * PBX does not tell when it created it. */
 interface StasisNote extends Stay {
-  type: "StasisStart" | "ChannelCreated" | EndType;
+  type: "StasisStart" | "ChannelNamed" | EndType;
   at: number;
 }
 
@@ -3877,7 +3878,7 @@ export class StasisCallController extends EventEmitter {
       }
       this.emit("call.rejected", { channelId, reason });
       await this.trackDrainOperation(() =>
-        this.hangupIfPresent(refused, () => guard.superseded),
+        this.hangupRefused(refused, () => guard.superseded),
       );
     } finally {
       this.heldChannels.delete(refused);
@@ -5200,8 +5201,10 @@ export class StasisCallController extends EventEmitter {
         if (isSameNode(told, refs[0]!) && isSameChannel(told.channel, observed))
           delete told.hangupAskedAt;
       }
-      const same = refs.filter((ref) =>
-        canBeSame(ref, { channelId, channel: observed }),
+      const same = refs.filter(
+        (ref) =>
+          canBeSame(ref, { channelId, channel: observed }) &&
+          (observed.creationtime !== undefined || !this.hasLaterNamesake(ref)),
       );
       for (const ref of same) this.learnCreationTime(ref.channel, observed);
       if (same.length === 0) {
@@ -5621,11 +5624,13 @@ export class StasisCallController extends EventEmitter {
       event?.type === "StasisEnd" ||
       event?.type === "ChannelDestroyed" ||
       event?.type === "ChannelHangupRequest";
-    // PBX tells of a channel before that enters Stasis, too.
+    // PBX tells of a channel before that enters Stasis, too. When it told an end
+    // is noted below.
     if (event)
-      this.noteStasis("ChannelCreated", {
+      this.noteStasis("ChannelNamed", {
         ...news,
-        startedAt: news.channel.creationtime,
+        startedAt:
+          (ended ? undefined : timestamp) ?? news.channel.creationtime,
       });
     if (event?.type === "StasisStart")
       this.noteStasis(event.type, { ...news, startedAt: timestamp });
@@ -5789,24 +5794,31 @@ export class StasisCallController extends EventEmitter {
 
   /** Kept as long as the next one can still come after the end of this one. */
   private noteStasis(type: StasisNote["type"], stay: Stay): void {
-    const at = parseAriTime(stay.startedAt);
-    if (Number.isNaN(at)) return;
     const { channelId } = stay;
+    let noted: StasisNote = {
+      ...stayOf(stay),
+      type,
+      at: parseAriTime(stay.startedAt),
+    };
+    if (Number.isNaN(noted.at)) return;
     const now = Date.now();
-    // PBX can send the same one again.
+    // PBX can send the same one again, and name one channel any number of times.
     const notes = (this.stasisNotes.get(channelId)?.notes ?? []).filter(
-      (note) =>
-        note.type !== type ||
-        note.at !== at ||
-        note.asteriskId !== stay.asteriskId ||
-        !isSameCarrierChannel(note.channel, stay.channel),
+      (note) => {
+        if (
+          note.type !== type ||
+          (note.at !== noted.at && type !== "ChannelNamed") ||
+          note.asteriskId !== stay.asteriskId ||
+          !isSameCarrierChannel(note.channel, stay.channel)
+        )
+          return true;
+        if (note.at > noted.at) noted = note;
+        return false;
+      },
     );
     this.stasisNotes.delete(channelId);
     this.stasisNotes.set(channelId, {
-      notes: [
-        ...notes.slice(1 - MAX_STASIS_NOTES),
-        { ...stayOf(stay), type, at },
-      ],
+      notes: [...notes.slice(1 - MAX_STASIS_NOTES), noted],
       expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
     });
     for (const [oldId, { expiresAt }] of this.stasisNotes) {
@@ -5868,7 +5880,7 @@ export class StasisCallController extends EventEmitter {
       const { type, at, channel, startedAt: timestamp } = note;
       if (
         type === "StasisStart" ||
-        type === "ChannelCreated" ||
+        type === "ChannelNamed" ||
         type === "ChannelHangupRequest" ||
         at < enteredAt ||
         at >= sentAt
@@ -6394,11 +6406,20 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** The event has just named the channel that holds the id. Only if a channel
-   * is known under it can the event be an old one. While PBX has not told the id
-   * of a media leg, every channel that an event names is known. */
-  private hangupRefused(refused: HeldChannel): Promise<void> {
-    return this.knownUnder(refused.channelId).length > 0
-      ? this.hangupIfPresent(refused)
+   * is known under it, or was named as its later holder, can the event be an old
+   * one. While PBX has not told the id of a media leg, every channel that an
+   * event names is known. */
+  private hangupRefused(
+    refused: HeldChannel,
+    isReplaced?: () => boolean,
+  ): Promise<void> {
+    // Unless PBX confirms the refused one, that later one is left alone.
+    if (this.hasNextKnown(refused, !!this.ariClient.getChannel))
+      refused.claimed = true;
+    return isReplaced ||
+      refused.claimed ||
+      this.knownUnder(refused.channelId).length > 0
+      ? this.hangupIfPresent(refused, isReplaced)
       : this.whileHeld(refused, () => this.hangup(refused));
   }
 
@@ -6555,10 +6576,58 @@ export class StasisCallController extends EventEmitter {
    * number of the first one whom it admits under an id, for the next one, too. */
   private hasNextKnown(caller: HeldChannel, orAtOnce = false): boolean {
     if (caller.answeredTime !== undefined && !caller.claimed) return false;
-    return [
-      ...this.knownUnder(caller.channelId),
-      ...this.stasisNotesOf(caller),
-    ].some((other) => isNextOf(asAnswered(caller), other, orAtOnce));
+    const own = asAnswered(caller);
+    const enteredAt = parseAriTime(caller.startedAt);
+    const notes = this.stasisNotesOf(caller);
+    return [...this.knownUnder(caller.channelId), ...notes].some((other) => {
+      if (isNextOf(own, other, orAtOnce)) return true;
+      if (
+        Number.isNaN(enteredAt) ||
+        !other.channel ||
+        other.channel.creationtime !== undefined ||
+        !isSameNode(own, other) ||
+        canBeSame(own, other) ||
+        this.toldLost(other) === true
+      )
+        return false;
+      // PBX did not tell when it created this one. If it only answered that it
+      // has the id, and sent nothing about it, that can be the later one. So can
+      // one that it named, and did not end, in the millisecond in which he entered.
+      const told = notes.filter((note) => canBeSame(note, other));
+      if (told.length === 0)
+        return (other.startedAt ?? other.endedAt) === undefined;
+      return (
+        orAtOnce &&
+        told.some(({ at }) => at === enteredAt) &&
+        told.every(
+          ({ type }) => type === "ChannelNamed" || type === "StasisStart",
+        )
+      );
+    });
+  }
+
+  /** Whether PBX told of a later channel that has this id and the name of `ref`,
+   * too. An answer without a creation time can be about that one. */
+  private hasLaterNamesake(ref: ExternalMediaRef): boolean {
+    const notes = (this.stasisNotes.get(ref.channelId)?.notes ?? []).filter(
+      (note) => isSameNode(note, ref),
+    );
+    const isNamesake = (other: ExternalMediaRef) =>
+      other.channel?.name === ref.channel?.name;
+    return [...this.knownUnder(ref.channelId), ...notes].some(
+      (other) =>
+        isNextOf(ref, other) &&
+        (isNamesake(other) ||
+          // No channel gets its id back after another one had it.
+          notes.some(
+            (note) =>
+              isNamesake(note) &&
+              isEarlier(
+                other.startedAt ?? other.channel?.creationtime,
+                note.startedAt,
+              ),
+          )),
+    );
   }
 
   /** Whether `earlier` entered Stasis before `caller` did, and is another
