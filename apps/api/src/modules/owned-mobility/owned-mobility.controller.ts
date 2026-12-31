@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import type { SubmitReferralPassengerComplaintCommand } from "@drts/contracts";
 import {
   Body,
@@ -14,6 +15,7 @@ import {
   Query,
   Res,
   Sse,
+  StreamableFile,
   forwardRef,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
@@ -62,6 +64,7 @@ import {
   toApiListData,
   toApiSuccessEnvelope,
 } from "../../common/api-envelope";
+import { deepToSnakeCase } from "../../common/snake-case.interceptor";
 import { parseRecentDaysWindow } from "./recent-days-window";
 import {
   CurrentIdentity,
@@ -501,22 +504,38 @@ export class OwnedMobilityController {
   }
 
   /** `recentDays=N` returns open orders plus closed ones created in the last
-   * N days; without it every order is returned, as before. */
+   * N days; without it every order is returned, as before.
+   *
+   * The reply is written batch by batch: only its bytes and one batch of
+   * records are in memory, where returning the list as an object kept every
+   * order as record, clone, snake_case copy, string and bytes at once. All
+   * bytes are ready before the first is sent, so a failed read is still an
+   * ordinary error reply. */
   @Get("orders")
   @Throttle(READ_HEAVY_RATE_LIMIT)
   async listOrders(
     @Headers("x-request-id") requestId?: string,
     @Query("recentDays") recentDays?: string,
-  ) {
-    return toApiSuccessEnvelope(
-      {
-        items: await this.ownedMobilityService.listOrdersForRead(
-          undefined,
-          parseRecentDaysWindow(recentDays),
-        ),
-      },
-      requestId,
+  ): Promise<StreamableFile> {
+    const chunks = [Buffer.from('{"data":{"items":[')];
+    for await (const orders of this.ownedMobilityService.streamOrdersForRead(
+      parseRecentDaysWindow(recentDays),
+    )) {
+      if (orders.length === 0) continue;
+      const separator = chunks.length > 1 ? "," : "";
+      const items = orders.map((order) =>
+        JSON.stringify(deepToSnakeCase(order)),
+      );
+      chunks.push(Buffer.from(separator + items.join(",")));
+    }
+    const { meta } = toApiSuccessEnvelope(null, requestId);
+    chunks.push(
+      Buffer.from(`]},"meta":${JSON.stringify(deepToSnakeCase(meta))}}`),
     );
+    return new StreamableFile(Readable.from(chunks), {
+      type: "application/json; charset=utf-8",
+      length: chunks.reduce((bytes, chunk) => bytes + chunk.length, 0),
+    });
   }
 
   @Get("orders/:orderId")

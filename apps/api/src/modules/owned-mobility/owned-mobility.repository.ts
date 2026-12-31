@@ -70,6 +70,9 @@ type DriverRatingSummaryRow = QueryResultRow & {
   calculated_at: Date | string;
 };
 
+/** Orders of the complete order list that are in memory as records at once. */
+const ORDER_LIST_BATCH_SIZE = 200;
+
 export const DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS = 90;
 export const MAX_HISTORICAL_ORDER_LOOKBACK_DAYS = 365;
 export const DEFAULT_HISTORICAL_ORDER_LIMIT = 20;
@@ -712,6 +715,52 @@ export class OwnedMobilityRepository {
     window?: OpenOrRecentWindow,
   ): Promise<OwnedOrderRecord[]> {
     if (!this.isEnabled() || orderIds?.length === 0) return [];
+    const { text, values } = this.orderListQuery(orderIds, window);
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      text,
+      values,
+    );
+    return this.parseOrderRows(result.rows);
+  }
+
+  /**
+   * The rows of `listOrdersForRead` in the same sequence, one batch at a time.
+   * The cursor keeps a single database snapshot, so the batches together are
+   * exactly one committed list. The complete list is about 20 MB of JSON; the
+   * API container cannot hold it as rows, records and a reply at once.
+   */
+  async *streamOrdersForRead(
+    window?: OpenOrRecentWindow,
+  ): AsyncGenerator<OwnedOrderRecord[], void, undefined> {
+    if (!this.isEnabled()) return;
+    const { text, values } = this.orderListQuery(undefined, window);
+    const client = await this.databaseService!.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `DECLARE owned_order_list NO SCROLL CURSOR FOR ${text}`,
+        values,
+      );
+      let rowCount: number;
+      do {
+        const { rows } = await client.query<JsonRecordRow>(
+          `FETCH ${ORDER_LIST_BATCH_SIZE} FROM owned_order_list`,
+        );
+        rowCount = rows.length;
+        if (rowCount > 0) yield this.parseOrderRows(rows);
+      } while (rowCount === ORDER_LIST_BATCH_SIZE);
+    } finally {
+      // Read only: ending the transaction closes the cursor, also when the
+      // reader stops early or a read failed.
+      await client.query("ROLLBACK").catch(() => undefined);
+      client.release();
+    }
+  }
+
+  private orderListQuery(
+    orderIds?: readonly string[],
+    window?: OpenOrRecentWindow,
+  ) {
     const predicates: string[] = [];
     const values: unknown[] = [];
     if (orderIds) {
@@ -724,13 +773,16 @@ export class OwnedMobilityRepository {
     }
     const where =
       predicates.length > 0 ? `WHERE ${predicates.join(" AND ")}` : "";
-    const result = await this.databaseService!.query<JsonRecordRow>(
-      `SELECT record FROM ops.phase1_owned_orders
+    return {
+      text: `SELECT record FROM ops.phase1_owned_orders
        ${where}
        ORDER BY created_at DESC, order_id`,
       values,
-    );
-    return result.rows.map((row) =>
+    };
+  }
+
+  private parseOrderRows(rows: readonly JsonRecordRow[]): OwnedOrderRecord[] {
+    return rows.map((row) =>
       this.parseRecord<OwnedOrderRecord>(row.record, "ops.phase1_owned_orders"),
     );
   }
