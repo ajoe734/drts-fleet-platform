@@ -1654,3 +1654,48 @@
 | `round12-9090f473-preflight-and-ci-53032751477-audit.json` | `19,714` | `cf111eb726596eb97550fd0557909321478fba3f1f5f47c812367e4d3e66ce7d` |
 
 - **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.15 2026-12-31 `ci-integ` `53032751477` 失敗工作單次重跑紀錄與跨秒競態根因（等 `2027-01-01T03:00Z` 夜間發布）
+
+本小節接續 §10.14，依裁定第一段完成差異邊界確認、等待 attempt 1 結束並留存全部失敗工作紀錄、單獨執行 **`gh run rerun 53032751477 --failed`** 一次、驗證 attempt 2 與 `nightly-publish.yml` 同款 `check-runs` 查詢皆回傳 `success`。舊節（第一至九節與 10.1–10.14）零改動。本輪**未手動部署**、**未建立工具分支**、**未送出續期 A**、**未修改任何產品／測試／工作流程檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.15.1 重跑前差異邊界確認
+
+- **指令**：`git diff --name-only 2f51c45404 9090f47333`
+- **結果**：共 **`14`** 檔（全數位於 `apps/api/` 與 `tests/unit/`）；`tools/development-orchestrator`、`.orchestrator`、`tools/task-dispatch` 命中 **`0`** 檔，符合准許重跑條件。
+- **異動檔案清單**：`apps/api/Dockerfile`、`apps/api/src/modules/owned-mobility/owned-mobility.controller.ts`、`apps/api/src/modules/owned-mobility/owned-mobility.repository.ts`、`apps/api/src/modules/owned-mobility/owned-mobility.service.ts`、`apps/api/src/modules/reporting/reporting.repository.ts`、`apps/api/src/modules/reporting/reporting.service.ts`、`apps/api/tests/unit/reporting-r12-durable-ack.test.ts`、`apps/api/tests/unit/reporting.service.test.ts`、`tests/unit/api-bounded-report-memory-20261231/bounded-report-memory.test.ts`、`tests/unit/api-bounded-report-memory-20261231/container-memory.mjs`、`tests/unit/c117-owned-order-retry-20261226/order-retry.test.ts`、`tests/unit/f09-approved-reservation-confirmation-queue-20261226/confirmation-queue.test.ts`、`tests/unit/pax-review-shared-order-demo-20261015/persisted-role-reads.test.ts`、`tests/unit/pax-review-shared-order-demo-20261015/persisted-roles.hosted.test.ts`。
+
+#### 10.15.2 Run `53032751477` 兩次執行工作編號與結論
+
+- **Target**：`ajoe734/drts-fleet-platform`，workflow `ci-integ.yml` Run **`53032751477`**，`head_sha` = **`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**。
+- **重跑指令（單獨執行一次，未與其他指令串接）**：`gh run rerun 53032751477 --failed`（`2026-12-31T20:57:32Z` 啟動 attempt 2）。
+
+| Attempt | 執行狀態／結論 | 時間（UTC） | 工作統計（共 37） | 關鍵工作編號與結論 | 備註 |
+| --- | --- | --- | --- | --- | --- |
+| **`1`** | `completed` / **`failure`** | `2026-12-31T20:23:20Z → 2026-12-31T20:56:15Z` | `22` `success`、`13` `skipped`、`2` `failure` | `orchestrator-tests`：**`164213770670`**（`failure`，`20:25:15Z → 20:27:00Z`）；`ci-integ`：**`164226873591`**（`failure`，`20:56:10Z → 20:56:15Z`，錯誤：`Orchestrator tests failed`）；`ui-shared-order-e2e`：`164213770700`（`success`，`20:25:16Z → 20:55:42Z`）；`e2e`：`164226779529`（`success`，`20:55:53Z → 20:55:56Z`） | **保留失敗紀錄，不得算成通過**。僅 `orchestrator-tests` 與彙總 `ci-integ` 失敗，無其他失敗工作。 |
+| **`2`** | `completed` / **`success`** | `2026-12-31T20:57:32Z → 20:59:42Z` | `24` `success`、`13` `skipped`、`0` `failure` | `orchestrator-tests`：**`164227535858`**（`success`，`20:57:35Z → 20:59:33Z`）；`ci-integ`：**`164228348454`**（`success`，`20:59:39Z → 20:59:41Z`） | 單次重跑完成，`head_sha` 未變，`run_attempt` = `2`。 |
+
+- **`nightly-publish.yml` 同款 `check-runs` 查詢驗證**：
+  - Endpoint：`repos/ajoe734/drts-fleet-platform/commits/9090f47333bb5a4f30c6d92a2cf06d8042de6b1b/check-runs?check_name=ci-integ`
+  - JQ：`.check_runs | (if length==0 then "missing" else (.[0].conclusion // "pending") end)`
+  - 回傳值：**`success`**（唯一筆 check-run：`id=164228348454`、`name=ci-integ`、`status=completed`、`conclusion=success`、`started_at=2026-12-31T20:59:39Z`、`completed_at=2026-12-31T20:59:41Z`）。
+
+#### 10.15.3 跨秒失敗根因定位（本卡不改測試）
+
+- **Attempt 1 失敗測試與斷言**：`test_run_once_re_stamps_current_pid_after_watch_reload`（`AssertionError: '2026-12-31T20:26:40Z' != '2026-12-31T20:26:41Z'`）。
+- **根因呼叫鏈**：
+  1. `tools/development-orchestrator/common.py:88`：`utc_now()` 回傳 `datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")`（精確度為 1 秒整數）。
+  2. `tools/development-orchestrator/control_plane/usecases/supervisor_tick.py:178`：tick 啟動時執行 `started = self.ports.utc_now()` 並寫入 `started_at` 與初始 `last_heartbeat_at`。
+  3. `tools/development-orchestrator/control_plane/usecases/supervisor_tick.py:281`：tick 結束時執行 `completed = self.ports.utc_now()` 並覆寫 `last_heartbeat_at`（`started_at` 維持 `started`）。
+  4. `tools/development-orchestrator/test_supervisor.py:2400`：測試未固定 `utc_now`，直接斷言 `started_at == last_heartbeat_at`，只要兩行之間跨過 1 秒牆鐘邊界即必然失敗。
+- **處置歸屬**：測試修正由另一張共用修正卡處理，本卡不修改 `test_supervisor.py` 或任何產品／測試／工作流程檔案。
+
+#### 10.15.4 本機增量證據索引與下一段交接
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round13-ci-53032751477-rerun-audit.json` | `27,901` | `69d02c5d8749954d5967b3d10ea7f0ab0fb82c76678673bf08bfa622f4036dd8` |
+
+- **後續與邊界聲明**：今日**不手動部署、不建立工具分支、不送出續期 A**；以 `blocker` 註明「**等 `2027-01-01T03:00Z` 夜間發布**」結束工作階段。`attempt 1` 失敗紀錄仍不得計入通過；`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
