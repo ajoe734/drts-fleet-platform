@@ -5845,10 +5845,7 @@ export class StasisCallController extends EventEmitter {
         news,
         event,
         // An open question is asked again.
-        !!call &&
-          !isAsked &&
-          asAnswered(call.caller).channel.creationtime !== undefined &&
-          isNamedAgain(call.caller),
+        !!call && !isAsked && isNamedAgain(call.caller),
       );
   }
 

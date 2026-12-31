@@ -41909,31 +41909,53 @@ describe("paired carrier media start phase", () => {
         },
       );
 
-      it("is that of one about whom PBX is not asked for each time it names him if it never told when it created him", async () => {
-        for (const paired of [true, false]) {
-          const c = inTurn(paired, [null, numbers.own, null]);
-          const { f, pbx } = c;
-          const he = c.callers[1]!;
-          const channel = he.held;
-          try {
-            he.inbound.channel = timedOrNot(channel, false);
-            he.held = timedOrNot(channel, false) as Held;
-            await c.start(1);
-            await c.connect();
-            const { reads } = pbx.script;
-            for (const ms of [500, 510, 520]) {
-              await f.fireAri(
-                sentAt(channel, later(he.inbound.timestamp, ms), false),
-              );
+      it.each(
+        namings.flatMap((type) =>
+          (["the next one", "himself", "nobody"] as const).map((has) => ({
+            type,
+            has,
+          })),
+        ),
+      )(
+        "is that of a served caller of whom PBX never told when it created him only as long as it has him, if it names one of his name by a $type (it has $has)",
+        async ({ type, has }) => {
+          for (const paired of [true, false]) {
+            const c = inTurn(paired, [numbers.earlier, null, null]);
+            const { f, pbx, api } = c;
+            const [late, , he] = c.callers;
+            const channel = late!.held;
+            shareName(c);
+            try {
+              late!.inbound.channel = timedOrNot(channel, false);
+              late!.held = timedOrNot(channel, false) as Held;
+              await c.start(0);
+              await c.connect();
+              const { sessionId } = api.asked[0]!;
+              if (has === "nobody") pbx.held.delete("chan-1");
+              // It tells when it created the next one: after he had entered.
+              if (has === "the next one") pbx.held.set("chan-1", he!.held);
+              const { timestamp } = (has === "himself" ? late : he)!.inbound;
+              const at = later(timestamp, has === "himself" ? 500 : -10);
+              await f.fireAri(sentAt(he!.held, at, false, type));
               await pause();
+              const isServed = has === "himself";
+              expect({
+                paired,
+                active: f.gateway.controller.activeCarrierCalls,
+                hasRoute: f.native.bridge.get(sessionId!) !== undefined,
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({
+                paired,
+                active: isServed ? 1 : 0,
+                hasRoute: isServed,
+                hangups: 0,
+              });
+            } finally {
+              f.cleanup();
             }
-            expect(pbx.script.reads).toBe(reads);
-            expect(f.gateway.controller.activeCarrierCalls).toBe(1);
-          } finally {
-            f.cleanup();
           }
-        }
-      });
+        },
+      );
 
       it.each(
         (
