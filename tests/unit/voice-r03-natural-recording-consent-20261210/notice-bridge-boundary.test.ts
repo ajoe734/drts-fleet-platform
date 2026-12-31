@@ -732,17 +732,14 @@ it("refills immediately on barge-in but keeps speech first across XOFF/XON", asy
   expect(transmitted).toHaveBeenCalledOnce();
 });
 
-it.each(["handoff", "socket close", "stop"] as const)(
+it.each(["socket close", "stop"] as const)(
   "stops paired playout and releases its timer on %s",
   async (reason) => {
     const { gateway, media } = await pairedGateway();
     await gateway.activateAuthorizedRecording(sessionId, "consented");
     expectIdle(media.sent);
     media.sent.length = 0;
-    if (reason === "handoff") {
-      expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
-      expect(media.sent).toEqual(["FLUSH_MEDIA"]);
-    } else if (reason === "socket close") {
+    if (reason === "socket close") {
       media.emit("close", {});
     } else {
       gateway.stop();
@@ -755,30 +752,157 @@ it.each(["handoff", "socket close", "stop"] as const)(
 );
 
 describe("returning a fenced call to the AI", () => {
-  it("restores the same authorised clock and whole frames, once", async () => {
+  it("clears old speech, fences both AI directions and clocks only the original carrier", async () => {
+    const { gateway, media } = await pairedGateway();
+    const inbound = vi.fn();
+    gateway.on("audio.inbound", inbound);
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    const original = gateway.controller.bookingPlaybackContext(sessionId);
+    const discarded = vi.fn();
+    const sent = vi.fn();
+    gateway.sendAudio(sessionId, Buffer.alloc(80, 1), sent, discarded);
+    media.sent.length = 0;
+    const retired = vi.spyOn(globalThis, "clearInterval");
+    try {
+      expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+      expect(retired).toHaveBeenCalledOnce();
+    } finally {
+      retired.mockRestore();
+    }
+    expect(media.sent.shift()).toBe("FLUSH_MEDIA");
+    expectIdle(media.sent);
+    media.sent.length = 0;
+    expect(gateway.sendAudio(sessionId, noticeAudio, sent, discarded)).toBe("queued");
+    media.receive(noticeAudio);
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    expect(() => gateway.capturePlaybackFence(sessionId)).toThrow();
+    expect(() => gateway.flush(sessionId)).toThrow();
+    vi.advanceTimersByTime(400);
+    expect(inbound).not.toHaveBeenCalled();
+    expect(discarded).toHaveBeenCalledTimes(2);
+    expect(sent).not.toHaveBeenCalled();
+    expectIdle(media.sent);
+    expect(media.sent).toHaveLength(20);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(gateway.controller.bookingPlaybackContext(sessionId)).toEqual(original);
+  });
+  it("cannot re-open from an old tail discard or report a nested clear as complete", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    const outcomes: boolean[] = [];
+    gateway.sendAudio(sessionId, Buffer.alloc(80, 3), vi.fn(), () => {
+      outcomes.push(gateway.reopenWaitingCallAudio(sessionId));
+      outcomes.push(gateway.fencePendingHumanHandoff(sessionId));
+    });
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    expect(outcomes).toEqual([false, false]);
+    media.sent.length = 0;
+    const dropped = vi.fn();
+    gateway.sendAudio(sessionId, noticeAudio, vi.fn(), dropped);
+    expect(dropped).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(400);
+    expectIdle(media.sent);
+    expect(media.sent).toHaveLength(20);
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
+  });
+  it("fails closed when a handoff clear fails, without sending a hangup", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    media.sent.length = 0;
+    vi.spyOn(media, "send").mockImplementationOnce(() => { throw new Error("wire failure"); });
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(false);
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(false);
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(false);
+    const dropped = vi.fn();
+    gateway.sendAudio(sessionId, noticeAudio, vi.fn(), dropped);
+    expect(dropped).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("never sends a hangup when the first idle frame after a handoff clear fails", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    media.sent.length = 0;
+    const send = media.send.bind(media);
+    const firstFrame = vi.fn();
+    vi.spyOn(media, "send").mockImplementation((frame) => {
+      if (frame instanceof Uint8Array) {
+        firstFrame();
+        throw new Error("first idle frame lost");
+      }
+      send(frame);
+    });
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(false);
+    expect(firstFrame).toHaveBeenCalledOnce();
+    expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(false);
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(false);
+    const dropped = vi.fn();
+    gateway.sendAudio(sessionId, noticeAudio, vi.fn(), dropped);
+    expect(dropped).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(500);
+    expect(firstFrame).toHaveBeenCalledOnce();
+    expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("stops a refill immediately if XOFF arrives during the first carrier frame", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    media.sent.length = 0;
+    const send = media.send.bind(media);
+    vi.spyOn(media, "send").mockImplementation((frame) => {
+      send(frame);
+      if (frame instanceof Uint8Array && media.sent.length === 2) media.receive("MEDIA_XOFF");
+    });
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    vi.advanceTimersByTime(500);
+    expect(media.sent.shift()).toBe("FLUSH_MEDIA");
+    expectIdle(media.sent);
+    expect(media.sent).toHaveLength(1);
+    media.receive("MEDIA_XON");
+    expectIdle(media.sent);
+    expect(media.sent.length).toBeGreaterThan(1);
+  });
+  it("does not bill audio cleared by a synchronous speech callback to the new clock", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    const handoff = vi.fn(() => gateway.fencePendingHumanHandoff(sessionId));
+    gateway.sendAudio(sessionId, Buffer.alloc(80, 4), handoff);
+    gateway.sendAudio(sessionId, Buffer.alloc(3920, 5));
+    expect(handoff).toHaveReturnedWith(true);
+    media.sent.length = 0;
+    vi.advanceTimersByTime(400);
+    expectIdle(media.sent);
+    expect(media.sent).toHaveLength(20);
+  });
+  it("does not start another timer on rollback and admits only fresh whole frames", async () => {
     const { gateway, media } = await pairedGateway();
     await gateway.activateAuthorizedRecording(sessionId, "consented");
     expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
     vi.advanceTimersByTime(500);
     media.sent.length = 0;
     vi.advanceTimersByTime(500);
-    expect(media.sent).toEqual([]);
+    expectIdle(media.sent);
+    media.sent.length = 0;
     expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
-    expect(media.sent.length).toBeGreaterThan(0);
-    expectIdle(media.sent.filter((x) => typeof x !== "string"));
+    expect(media.sent).toEqual([]);
+    vi.advanceTimersByTime(400);
+    expectIdle(media.sent);
+    expect(media.sent).toHaveLength(20);
     gateway.sendAudio(sessionId, Buffer.alloc(80, 1), vi.fn());
     gateway.sendAudio(sessionId, Buffer.alloc(80, 2), vi.fn());
     expect(media.sent.filter((x) => x instanceof Uint8Array && x[0] === 1 && x.length === 160)).toHaveLength(1);
     expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
     expect(vi.getTimerCount()).toBe(1);
   });
-  it("sends no silence while the fence holds or the leg is gone", async () => {
+  it("clocks the authorised carrier until its socket is closed during handoff", async () => {
     const { gateway, media } = await pairedGateway();
     await gateway.activateAuthorizedRecording(sessionId, "consented");
     expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
     media.sent.length = 0;
     vi.advanceTimersByTime(500);
-    expect(media.sent).toEqual([]);
+    expectIdle(media.sent);
     media.emit("close", {});
     media.sent.length = 0;
     gateway.reopenWaitingCallAudio(sessionId);
@@ -1000,9 +1124,12 @@ describe("paired silence after a PBX flush", () => {
     expect(sent).not.toHaveBeenCalled();
     media.sent.length = 0;
     expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
-    expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+    expect(media.sent.shift()).toBe("FLUSH_MEDIA");
+    expectIdle(media.sent);
+    media.sent.length = 0;
     vi.advanceTimersByTime(400);
-    expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+    expectIdle(media.sent);
+    expect(media.sent).toHaveLength(20);
   });
   it("does not acknowledge clears on detached sockets or on calls without authorized paired playout", async () => {
     const { gateway, media } = await pairedGateway();
@@ -2622,7 +2749,7 @@ describe("releasePlaybackFence revokes only abandoned playback reservations", ()
     expectIdle(media.sent.slice(idleMark));
   });
 
-  it("is a safe no-op emitting no wire frames under XOFF, human handoff, close, and leg invalidation", async () => {
+  it("cannot resume AI playback under XOFF, human handoff, close, or leg invalidation", async () => {
     // Under MEDIA_XOFF
     const xoff = await pairedGateway();
     await xoff.gateway.activateAuthorizedRecording(sessionId, "consented");
@@ -2644,8 +2771,11 @@ describe("releasePlaybackFence revokes only abandoned playback reservations", ()
     expect(() =>
       handoff.gateway.releasePlaybackFence(sessionId, handoffFence),
     ).not.toThrow();
-    vi.advanceTimersByTime(400);
     expect(handoff.media.sent).toEqual([]);
+    vi.advanceTimersByTime(400);
+    expectIdle(handoff.media.sent);
+    expect(handoff.media.sent).toHaveLength(20);
+    expect(handoff.gateway.isRecordingNoticeCurrent(sessionId, handoffFence)).toBe(false);
 
     // After socket close
     const closed = await pairedGateway();

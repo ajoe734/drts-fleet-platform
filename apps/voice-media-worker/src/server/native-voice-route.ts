@@ -284,6 +284,14 @@ const MIN_AUDIBLE_LEVEL = 64;
 /** How long after our last audio its echo may still arrive. ITU-T G.114 plans
  * for at most 400 ms one way. The rest covers jitter buffers and clock error. */
 const ECHO_RETURN_MS = 1_000;
+/** Minimum elapsed time past the last estimated outbound playout end before
+ * non-echo speech can verify a Gemini missing-transcript fallback turn. Every
+ * turn requires this elapsed margin rather than relying on single-frame
+ * `assessment.echoChecked`, because `checkAnswerPacket` returns `false` for
+ * the first two packets before accumulating correlation evidence. Blocks
+ * residual acoustic echoes up to 300 ms after flush/outputEnd while preserving
+ * genuine >=400 ms caller barge-in. */
+const GEMINI_SPEECH_ECHO_GUARD_MS = 300;
 /** During that time the caller must exceed twice the 95th percentile of what
  * the leg returned during playback. One click must not hide the caller, and
  * the loudest packet of a prompt stays within twice its own 95th percentile. */
@@ -838,6 +846,14 @@ export class NativeVoiceCallRoute {
   private pendingNativeOutput: PendingNativeOutput | undefined;
   private inSpeech = false;
   private silentSinceSpeechMs = 0;
+  private geminiCallerSpeechActive = false;
+  private geminiCallerSilenceMs = Infinity;
+  private previousNonEchoSpeech = false;
+  private geminiSpeechVerified = false;
+  /** Estimated end of outbound audio handed to the carrier on `arrivedAt`'s
+   * `performance.now()` clock, tracked independently of `playConfirmationReadback`
+   * so the echo guard still holds when readback history is not configured. */
+  private geminiOutputEnd = 0;
   // Barge-in can resume after one quiet frame and ignores echo. Confirmation
   // needs a whole utterance. Only consecutive quiet frames reopen this gate,
   // even across playback, cancellation or loss of the captured segment.
@@ -1063,6 +1079,15 @@ export class NativeVoiceCallRoute {
         return;
       }
       if (
+        !this.closed &&
+        access.owner === "ai" &&
+        access.generation === this.fence.getGeneration() &&
+        access.outputEpoch === this.fence.getOutputEpoch()
+      ) {
+        this.geminiOutputEnd =
+          Math.max(performance.now(), this.geminiOutputEnd) + chunk.length / 8;
+      }
+      if (
         this.closed ||
         !responseId ||
         history !== this.recentOutput ||
@@ -1112,6 +1137,17 @@ export class NativeVoiceCallRoute {
       // leaves the actual output unknown, so require a fresh readback.
       if (!settled && result !== "queued") {
         count(true);
+        if (
+          !this.closed &&
+          !connection.aborted &&
+          access.owner === "ai" &&
+          access.generation === this.fence.getGeneration() &&
+          access.outputEpoch === this.fence.getOutputEpoch()
+        ) {
+          this.geminiOutputEnd =
+            Math.max(performance.now(), this.geminiOutputEnd) +
+            chunk.length / 8;
+        }
         this.clearConfirmationReadback();
       }
       return result;
@@ -1145,6 +1181,10 @@ export class NativeVoiceCallRoute {
           if (flushed) {
             this.recentOutput?.resetPlayoutClock();
             this.outputEnd = Math.min(this.outputEnd, performance.now());
+            this.geminiOutputEnd = Math.min(
+              this.geminiOutputEnd,
+              performance.now(),
+            );
             this.voiceEnd = Math.min(this.voiceEnd, Date.now());
           }
           // Whatever was still to be played of it is gone.
@@ -1185,6 +1225,7 @@ export class NativeVoiceCallRoute {
           this.silentPrompts++;
         },
       );
+      this.gemini.enableCallerSpeechBoundaries();
     }
     this.guardsSilence = !!this.gemini && !!options.executeToolCall;
     this.vad = new VoiceVadEchoGate({
@@ -1359,6 +1400,16 @@ export class NativeVoiceCallRoute {
       assessment.speechCandidate || trailingPacket
         ? 0
         : this.confirmationSilenceMs + frameDurationMs;
+    const nonEchoSpeech = assessment.speechCandidate && !assessment.likelyEcho;
+    const trailingNonEcho =
+      this.previousNonEchoSpeech &&
+      !assessment.likelyEcho &&
+      assessment.rms >= this.vadThreshold() / 2;
+    this.previousNonEchoSpeech = nonEchoSpeech;
+    this.geminiCallerSilenceMs =
+      nonEchoSpeech || trailingNonEcho
+        ? 0
+        : this.geminiCallerSilenceMs + frameDurationMs;
     if (
       assessment.speechCandidate &&
       (this.confirmationDecision ||
@@ -1389,6 +1440,11 @@ export class NativeVoiceCallRoute {
         // before that clear, retaining the original generation for the API.
         const readback = this.completedReadback;
         this.handleBargeIn(startsUtterance);
+        if (!this.geminiCallerSpeechActive) {
+          this.geminiCallerSpeechActive = true;
+          this.geminiSpeechVerified = false;
+          this.gemini?.noteCallerSpeechStarted();
+        }
         if (readback && readback === this.completedReadback) {
           readback.currentGeneration = this.fence.getGeneration();
         }
@@ -1450,6 +1506,14 @@ export class NativeVoiceCallRoute {
       } else {
         this.silentSinceSpeechMs = 0;
       }
+      if (
+        this.geminiCallerSpeechActive &&
+        arrivedAt >
+          Math.max(this.outputEnd, this.geminiOutputEnd) +
+            GEMINI_SPEECH_ECHO_GUARD_MS
+      ) {
+        this.geminiSpeechVerified = true;
+      }
       if (this.nativeInput && !this.nativeInput.stopped) {
         this.nativeInput.lastSpeechFrameSeq = frameSeq;
       }
@@ -1458,6 +1522,15 @@ export class NativeVoiceCallRoute {
       this.silentSinceSpeechMs += frameDurationMs;
       if (this.confirmationSilenceMs >= turnGapMs)
         this.gemini?.resumeEmptyTurnNudge();
+      if (
+        this.geminiCallerSpeechActive &&
+        this.geminiCallerSilenceMs >= turnGapMs
+      ) {
+        this.geminiCallerSpeechActive = false;
+        const verified = this.geminiSpeechVerified;
+        this.geminiSpeechVerified = false;
+        this.gemini?.noteCallerSpeechEnded(verified);
+      }
       if (this.nativeInput && !this.nativeInput.stopped) {
         delete this.nativeInput.resumedLocalSpeechAt;
       }
@@ -2406,6 +2479,11 @@ export class NativeVoiceCallRoute {
     this.inputCorrelationLost = false;
     this.inSpeech = false;
     this.silentSinceSpeechMs = 0;
+    this.geminiCallerSpeechActive = false;
+    this.geminiCallerSilenceMs = Infinity;
+    this.previousNonEchoSpeech = false;
+    this.geminiSpeechVerified = false;
+    this.geminiOutputEnd = 0;
     this.pendingInboundAudio.length = 0;
     this.abortPendingNativeOutput(flush);
   }
@@ -5507,7 +5585,7 @@ interface NativeBridgeEvents {
   /** The controller verifies and consumes MEDIA_START once per leg, just
    * before ExternalMediaSocket reports ready. Its actual format can differ
    * from the requested codec. */
-  "media.started": { sessionId: string; format: string };
+  "media.started": { sessionId: string; format: string; connectionId?: string };
   /** ARI bridge membership can succeed before or after the media handshake. */
   "call.media_attached": { sessionId?: string };
   "audio.inbound": { sessionId: string; chunk: Uint8Array };
@@ -5530,6 +5608,9 @@ export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
     getAvailableVerificationMethods?(
       sessionId: string,
     ): readonly VoiceVerificationMethod[] | undefined;
+    isMediaConnectionCurrent?(sessionId: string, connectionId: string): boolean;
+    getActiveMediaConnectionId?(sessionId: string): string | undefined;
+    getActiveMediaLegKey?(sessionId: string): string | undefined;
   };
   on<K extends keyof NativeBridgeEvents>(
     event: K,
@@ -6092,8 +6173,18 @@ const NOOP_NATIVE_VOICE_CALL_BRIDGE: NativeVoiceCallBridge = {
   close: () => {},
 };
 
+/** Per-leg identity captured when a route or block entry is recorded. */
+interface LegIdentity {
+  legKey?: string;
+  connectionId?: string;
+}
+
+interface AttachedRoute extends LegIdentity {
+  route: NativeVoiceCallRoute;
+}
+
 /** Per-leg state from the first signal through construction of the route. */
-interface PendingAttach {
+interface PendingAttach extends LegIdentity {
   mediaStarted?: boolean;
   mediaReady: boolean;
   bridgeAttached: boolean;
@@ -6114,9 +6205,9 @@ export function attachNativeVoiceCallBridge(
   const createDuplexSession = options.createDuplexSession;
   const principalId = options.principalId ?? "native_voice_provider";
   const expectedCarrierFormat = options.expectedCarrierFormat ?? "ulaw";
-  const routes = new Map<string, NativeVoiceCallRoute>();
+  const routes = new Map<string, AttachedRoute>();
   const pending = new Map<string, PendingAttach>();
-  const blocked = new Set<string>();
+  const blocked = new Map<string, LegIdentity>();
   const unanswered = new Map<string, AbortController>();
   const unsubscribe: (() => void)[] = [];
   let closed = false;
@@ -6146,29 +6237,129 @@ export function attachNativeVoiceCallBridge(
     );
   }
 
+  function activeLegKey(sessionId: string): string | undefined {
+    return source.controller?.getActiveMediaLegKey?.(sessionId);
+  }
+
+  function activeConnectionId(sessionId: string): string | undefined {
+    return source.controller?.getActiveMediaConnectionId?.(sessionId);
+  }
+
+  function legIdentityOf(legKey?: string, connectionId?: string): LegIdentity {
+    return {
+      ...(legKey !== undefined ? { legKey } : {}),
+      ...(connectionId !== undefined ? { connectionId } : {}),
+    };
+  }
+
+  function isSameLeg(
+    entry: LegIdentity,
+    legKey?: string,
+    connectionId?: string,
+  ): boolean {
+    if (entry.legKey !== undefined && legKey !== undefined) {
+      return entry.legKey === legKey;
+    }
+    if (entry.connectionId !== undefined && connectionId !== undefined) {
+      return entry.connectionId === connectionId;
+    }
+    return true;
+  }
+
+  function retireStaleSessionState(
+    sessionId: string,
+    legKey?: string,
+    connectionId?: string,
+  ): void {
+    const existingRoute = routes.get(sessionId);
+    if (existingRoute && !isSameLeg(existingRoute, legKey, connectionId)) {
+      routes.delete(sessionId);
+      unanswered.get(sessionId)?.abort();
+      existingRoute.route.close();
+    }
+    const existingBlocked = blocked.get(sessionId);
+    if (existingBlocked && !isSameLeg(existingBlocked, legKey, connectionId)) {
+      blocked.delete(sessionId);
+    }
+  }
+
+  function mediaConnectionCurrent(
+    sessionId: string,
+    state?: LegIdentity,
+  ): boolean {
+    if (!source.controller) return true;
+    if (source.controller.getActiveMediaLegKey) {
+      const currentLegKey = activeLegKey(sessionId);
+      if (!currentLegKey) return false;
+      if (state?.legKey !== undefined && state.legKey !== currentLegKey) {
+        return false;
+      }
+    }
+    if (source.controller.isMediaConnectionCurrent) {
+      const currentConnId =
+        state?.connectionId ?? activeConnectionId(sessionId);
+      if (!currentConnId) return false;
+      return source.controller.isMediaConnectionCurrent(
+        sessionId,
+        currentConnId,
+      );
+    }
+    return true;
+  }
+
   function endSession({ sessionId }: { sessionId?: string }) {
     if (closed || typeof sessionId !== "string" || !sessionId.trim()) return;
     // Invalidate the gate and detach before close() can synchronously emit
     // more events. A channel id alone cannot identify the voice session.
+    const prevPending = pending.get(sessionId);
+    const prevRoute = routes.get(sessionId);
     discardPending(sessionId);
     unanswered.get(sessionId)?.abort();
-    const route = routes.get(sessionId);
     routes.delete(sessionId);
     // A closed socket can precede the ARI teardown. Keep the id blocked
     // while the carrier is still attached. Once removed, the controller
     // rejects replayed attachments without retaining every historical id.
     // Event-only sources have no live index, so keep their fence until close.
-    if (carrierAttached(sessionId)) blocked.add(sessionId);
-    else blocked.delete(sessionId);
-    route?.close();
+    if (carrierAttached(sessionId)) {
+      blocked.set(
+        sessionId,
+        legIdentityOf(
+          prevRoute?.legKey ?? prevPending?.legKey ?? activeLegKey(sessionId),
+          prevRoute?.connectionId ??
+            prevPending?.connectionId ??
+            activeConnectionId(sessionId),
+        ),
+      );
+    } else {
+      blocked.delete(sessionId);
+    }
+    prevRoute?.route.close();
   }
 
-  function getPending(sessionId: string): PendingAttach {
+  function getPending(
+    sessionId: string,
+    legKey?: string,
+    connectionId?: string,
+  ): PendingAttach {
     let state = pending.get(sessionId);
+    if (
+      state &&
+      ((state.legKey !== undefined &&
+        legKey !== undefined &&
+        state.legKey !== legKey) ||
+        (state.connectionId !== undefined &&
+          connectionId !== undefined &&
+          state.connectionId !== connectionId))
+    ) {
+      discardPending(sessionId);
+      state = undefined;
+    }
     if (!state) {
       state = { mediaReady: false, bridgeAttached: false, bufferedAudio: [] };
       pending.set(sessionId, state);
     }
+    if (legKey !== undefined) state.legKey = legKey;
+    if (connectionId !== undefined) state.connectionId = connectionId;
     return state;
   }
 
@@ -6177,7 +6368,11 @@ export function attachNativeVoiceCallBridge(
   function tryCreateRoute(sessionId: string): void {
     const state = pending.get(sessionId);
     if (!state?.mediaReady || !state.bridgeAttached || state.attaching) return;
-    if (!carrierAttached(sessionId)) return discardPending(sessionId);
+    if (
+      !carrierAttached(sessionId) ||
+      !mediaConnectionCurrent(sessionId, state)
+    )
+      return discardPending(sessionId);
     state.attaching = true;
     const openingTurn = options.beforeAttach?.(sessionId, (session) => {
       if (pending.get(sessionId) === state) state.binding = session;
@@ -6216,14 +6411,18 @@ export function attachNativeVoiceCallBridge(
     decision?: NativeAttachDecision,
   ): void {
     if (pending.get(sessionId) !== state) return;
-    if (!carrierAttached(sessionId)) return discardPending(sessionId);
+    if (
+      !carrierAttached(sessionId) ||
+      !mediaConnectionCurrent(sessionId, state)
+    )
+      return discardPending(sessionId);
     if (
       decision ||
       (options.providerRecovery &&
         (!state.binding || options.providerRecovery.signal.aborted))
     ) {
       discardPending(sessionId);
-      blocked.add(sessionId);
+      blocked.set(sessionId, legIdentityOf(state.legKey, state.connectionId));
       if (decision === "unreachable") void apologize(sessionId);
       return;
     }
@@ -6242,7 +6441,8 @@ export function attachNativeVoiceCallBridge(
               isPbxAttached: (): boolean =>
                 !closed &&
                 carrierAttached(sessionId) &&
-                routes.get(sessionId) === route,
+                mediaConnectionCurrent(sessionId, state) &&
+                routes.get(sessionId)?.route === route,
             },
           }
         : {}),
@@ -6303,23 +6503,39 @@ export function attachNativeVoiceCallBridge(
     });
     if (pending.get(sessionId) !== state) return route.close();
     pending.delete(sessionId);
-    routes.set(sessionId, route);
+    routes.set(sessionId, {
+      route,
+      ...legIdentityOf(state.legKey, state.connectionId),
+    });
     for (const chunk of state.bufferedAudio) route.handleInboundAudio(chunk);
     state.bufferedAudio.length = 0;
   }
 
-  listen("media.started", ({ sessionId, format }) => {
-    if (closed || routes.has(sessionId) || blocked.has(sessionId)) return;
+  listen("media.started", ({ sessionId, format, connectionId }) => {
+    if (closed) return;
+    const currentLegKey = activeLegKey(sessionId);
+    const currentConnId = activeConnectionId(sessionId);
+    if (source.controller?.getActiveMediaConnectionId) {
+      if (
+        !currentConnId ||
+        (connectionId !== undefined && connectionId !== currentConnId)
+      ) {
+        return;
+      }
+    }
+    const resolvedConnId = connectionId ?? currentConnId;
+    retireStaleSessionState(sessionId, currentLegKey, resolvedConnId);
+    if (routes.has(sessionId) || blocked.has(sessionId)) return;
     if (format !== expectedCarrierFormat) {
       // Never attach a route that would decode this leg's real,
       // verified codec as the wrong one -- the existing ASR/TTS path
       // stays the only route for this session instead (UV-NATIVE-002:
       // "不符 native profile 走原 fallback").
-      blocked.add(sessionId);
+      blocked.set(sessionId, legIdentityOf(currentLegKey, resolvedConnId));
       discardPending(sessionId);
       return;
     }
-    getPending(sessionId).mediaStarted = true;
+    getPending(sessionId, currentLegKey, resolvedConnId).mediaStarted = true;
   });
 
   listen("media.ready", ({ sessionId }) => {
@@ -6328,25 +6544,56 @@ export function attachNativeVoiceCallBridge(
     // still-live route -- the same "never silently overwrite a live
     // attachment" posture `MediaWorkerServer.admitSession` already
     // enforces for its own session map.
-    if (closed || routes.has(sessionId) || blocked.has(sessionId)) return;
+    if (closed) return;
+    const currentLegKey = activeLegKey(sessionId);
+    const currentConnId = activeConnectionId(sessionId);
+    if (source.controller?.getActiveMediaLegKey && !currentLegKey) return;
+    retireStaleSessionState(sessionId, currentLegKey, currentConnId);
+    if (routes.has(sessionId) || blocked.has(sessionId)) return;
     // A replay of ready alone cannot recreate a consumed PBX handshake.
-    if (source.controller && !pending.get(sessionId)?.mediaStarted) return;
-    getPending(sessionId).mediaReady = true;
+    if (source.controller) {
+      const existing = pending.get(sessionId);
+      if (!existing?.mediaStarted) return;
+      if (
+        (currentLegKey !== undefined &&
+          existing.legKey !== undefined &&
+          existing.legKey !== currentLegKey) ||
+        (currentConnId !== undefined &&
+          existing.connectionId !== undefined &&
+          existing.connectionId !== currentConnId)
+      ) {
+        discardPending(sessionId);
+        return;
+      }
+    }
+    getPending(sessionId, currentLegKey, currentConnId).mediaReady = true;
     tryCreateRoute(sessionId);
   });
 
   listen("call.media_attached", ({ sessionId }) => {
-    if (closed || !sessionId || routes.has(sessionId) || blocked.has(sessionId))
-      return;
+    if (closed || !sessionId) return;
     if (!carrierAttached(sessionId)) return;
-    getPending(sessionId).bridgeAttached = true;
+    const currentLegKey = activeLegKey(sessionId);
+    const currentConnId = activeConnectionId(sessionId);
+    if (source.controller?.getActiveMediaLegKey && !currentLegKey) return;
+    retireStaleSessionState(sessionId, currentLegKey, currentConnId);
+    if (routes.has(sessionId) || blocked.has(sessionId)) return;
+    getPending(sessionId, currentLegKey, currentConnId).bridgeAttached = true;
     tryCreateRoute(sessionId);
   });
 
   listen("audio.inbound", ({ sessionId, chunk }) => {
-    const route = routes.get(sessionId);
-    if (route) {
-      route.handleInboundAudio(chunk);
+    const entry = routes.get(sessionId);
+    if (entry) {
+      if (
+        source.controller?.getActiveMediaLegKey &&
+        !mediaConnectionCurrent(sessionId, entry)
+      ) {
+        routes.delete(sessionId);
+        entry.route.close();
+        return;
+      }
+      entry.route.handleInboundAudio(chunk);
       return;
     }
     // Not yet attached (or permanently blocked) -- buffer only for a
@@ -6355,6 +6602,16 @@ export function attachNativeVoiceCallBridge(
     // as if this bridge had never attached to it.
     const state = pending.get(sessionId);
     if (!state || state.attaching) return;
+    if (source.controller?.getActiveMediaLegKey) {
+      const currentLegKey = activeLegKey(sessionId);
+      if (
+        !currentLegKey ||
+        (state.legKey !== undefined && state.legKey !== currentLegKey)
+      ) {
+        discardPending(sessionId);
+        return;
+      }
+    }
     state.bufferedAudio.push(chunk);
     while (state.bufferedAudio.length > MAX_PENDING_ATTACH_AUDIO_FRAMES) {
       state.bufferedAudio.shift();
@@ -6366,14 +6623,14 @@ export function attachNativeVoiceCallBridge(
   listen("call.rejected", endSession);
 
   return {
-    get: (sessionId) => routes.get(sessionId),
+    get: (sessionId) => routes.get(sessionId)?.route,
     close: () => {
       if (closed) return;
       closed = true;
       for (const remove of unsubscribe) remove();
       for (const sessionId of pending.keys()) discardPending(sessionId);
       for (const call of unanswered.values()) call.abort();
-      for (const route of routes.values()) route.close();
+      for (const entry of routes.values()) entry.route.close();
       routes.clear();
       blocked.clear();
     },

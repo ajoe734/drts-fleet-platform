@@ -10,6 +10,7 @@ import { AuditNotificationService } from "../../../apps/api/src/modules/audit-no
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import { TenantPartnerRepository } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.repository";
+import { toTenantQuotaPeriodKey } from "../../../apps/api/src/modules/tenant-partner/tenant-quota-ledger";
 import { TenantPartnerController } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import { harness, order, deferred } from "./fixtures";
 import {
@@ -72,6 +73,19 @@ function transport(
       };
     },
   };
+}
+function samePeriodRescheduleStart(currentStartIso: string): string {
+  const currentMs = Date.parse(currentStartIso);
+  const currentPeriod = toTenantQuotaPeriodKey(currentStartIso);
+  const candidate = [currentMs + 2 * 3600_000, currentMs - 3600_000]
+    .map((at) => new Date(at).toISOString())
+    .find((iso) => toTenantQuotaPeriodKey(iso) === currentPeriod);
+  if (!candidate) {
+    throw new Error(
+      `Unable to pick same-period reschedule start for ${currentStartIso}`,
+    );
+  }
+  return candidate;
 }
 async function approval(
   db: DatabaseService,
@@ -380,10 +394,11 @@ describe.skipIf(!hosted)(
       const tenantId = `tenant-lifecycle-${randomUUID()}`;
       try {
         const h = await approval(db, tenantId, {});
+        const start = samePeriodRescheduleStart(
+          h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+        );
         await h.service.updateTenantBooking(tenantId, h.booking.bookingId, {
-          reservationWindowStart: new Date(
-            Date.now() + 5 * 3600_000,
-          ).toISOString(),
+          reservationWindowStart: start,
         });
         const same = await db.query<{ count: string }>(
           "SELECT count(*) FROM core.phase1_tenant_quota_ledger WHERE tenant_id=$1 AND dimension='booking_count'",

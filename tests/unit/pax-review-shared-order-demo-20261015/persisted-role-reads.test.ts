@@ -1,3 +1,4 @@
+import { json } from "node:stream/consumers";
 import { afterEach, expect, it, vi } from "vitest";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
@@ -30,12 +31,14 @@ it("Ops HTTP facade sees a booking committed after this peer started, and never 
   vi.setSystemTime(NOW);
   let row: unknown = null;
   const fault = { error: undefined as Error | undefined };
+  const query = vi.fn(async () => {
+    if (fault.error) throw fault.error;
+    return { rows: row ? [{ record: structuredClone(row) }] : [] };
+  });
   const database = {
     isEnabled: () => true,
-    query: vi.fn(async () => {
-      if (fault.error) throw fault.error;
-      return { rows: row ? [{ record: structuredClone(row) }] : [] };
-    }),
+    query,
+    connect: async () => ({ query, release: () => undefined }),
   };
   const owned = new OwnedMobilityService(
     {} as never,
@@ -46,13 +49,14 @@ it("Ops HTTP facade sees a booking committed after this peer started, and never 
     new OwnedMobilityRepository(database as never),
   );
   const ops = new OwnedMobilityController(owned, {} as never);
-  expect((await ops.listOrders()).data.items).toEqual([]);
+  const listed = async () => json((await ops.listOrders()).getStream());
+  expect(await listed()).toMatchObject({ data: { items: [] } });
   const booking = createProductionBookingFixture();
   const created = await booking.service.createRide(OWNER, booking.command);
   row = structuredClone(booking.state.order);
-  expect((await ops.listOrders()).data.items).toEqual([
-    expect.objectContaining({ orderId: created.ride.order.orderId }),
-  ]);
+  expect(await listed()).toMatchObject({
+    data: { items: [{ order_id: created.ride.order.orderId }] },
+  });
   expect((await ops.getOrder(created.ride.order.orderId)).data).toMatchObject({
     orderId: created.ride.order.orderId,
   });
@@ -63,7 +67,7 @@ it("Ops HTTP facade sees a booking committed after this peer started, and never 
     created.ride.order.orderId,
   );
   row = null;
-  expect((await ops.listOrders()).data.items).toEqual([]);
+  expect(await listed()).toMatchObject({ data: { items: [] } });
   await expect(ops.getOrder(created.ride.order.orderId)).rejects.toMatchObject({
     code: "ORDER_NOT_FOUND",
   });
