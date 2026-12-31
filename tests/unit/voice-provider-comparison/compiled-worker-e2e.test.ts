@@ -418,7 +418,15 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           if (provider === "gemini_live") {
             expect(stats.mainDialogueInputTranscription).toBe(false);
             expect(stats.timingClarifications).toBe(1);
-            expect(stats.protocolEvents).toEqual([
+            // Each decision has its own connection. The worker answers it and
+            // then the main dialogue, but the two replies can arrive in either
+            // order, so each connection is checked in full on its own. The
+            // decision also stays in the main list: it always follows the
+            // caller's answer and precedes the main dialogue's result.
+            const isolatedReply = "isolated_respond_to_confirmation:ok";
+            expect(
+              stats.protocolEvents.filter((e: string) => e !== isolatedReply),
+            ).toEqual([
               "caller_turn",
               "resolve_location:needs_input",
               "resolve_location:needs_input",
@@ -433,7 +441,6 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
               "model_audio",
               "caller_turn",
               "isolated_decision",
-              "isolated_respond_to_confirmation:ok",
               "respond_to_confirmation:ok",
               "model_audio",
               "caller_turn",
@@ -443,9 +450,18 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
               "model_audio",
               "caller_turn",
               "isolated_decision",
-              "isolated_respond_to_confirmation:ok",
               "respond_to_confirmation:ok",
               "model_audio",
+            ]);
+            expect(
+              stats.protocolEvents.filter((e: string) =>
+                e.startsWith("isolated_"),
+              ),
+            ).toEqual([
+              "isolated_decision",
+              isolatedReply,
+              "isolated_decision",
+              isolatedReply,
             ]);
           } else {
             expect(stats.mainDialogueInputTranscription).toBe(false);
