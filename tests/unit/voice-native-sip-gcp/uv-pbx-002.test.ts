@@ -39306,6 +39306,7 @@ describe("paired carrier media start phase", () => {
             [
               "by an event",
               "by its answer",
+              "without that time by its answer, after another one entered",
               "that another one had the id in between",
               "that another one had the id in between and left",
               "that another one had the id in between and left when he came",
@@ -39330,11 +39331,14 @@ describe("paired carrier media start phase", () => {
                   ? "PJSIP/other-00000001"
                   : he!.held.name;
               he!.inbound.channel = he!.held;
-              if (told === "by its answer") {
+              if (told.includes("by its answer")) {
                 before!.inbound.args[0] = "0288009999";
                 const deny = c.holdAnswer(numbers.another);
                 await c.start(1);
-                pbx.held.set("chan-1", he!.held);
+                pbx.held.set(
+                  "chan-1",
+                  timedOrNot(he!.held, told === "by its answer"),
+                );
                 deny();
                 await until(f, () => pbx.script.reads === 1);
                 await pause();

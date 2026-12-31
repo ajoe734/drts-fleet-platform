@@ -6609,7 +6609,8 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** Whether PBX told of a later channel of this id with the name of `ref`, and
-   * of no end of it. An answer without a creation time can be about that one. */
+   * of no end of it. An answer without a creation time can be about that one. It
+   * is not about `ref` either if another one entered Stasis since `ref` did. */
   private hasLaterNamesake(ref: ExternalMediaRef): boolean {
     const notes = (this.stasisNotes.get(ref.channelId)?.notes ?? []).filter(
       (note) => isSameNode(note, ref),
@@ -6619,6 +6620,8 @@ export class StasisCallController extends EventEmitter {
     const next = [...this.knownUnder(ref.channelId), ...notes].filter((other) =>
       isNextOf(ref, other),
     );
+    if (notes.some((n) => n.type === "StasisStart" && isNextOf(ref, n)))
+      return true;
     return [...next, ...notes].some(
       (one) =>
         one.channel?.name === ref.channel?.name &&
