@@ -41222,6 +41222,12 @@ describe("paired carrier media start phase", () => {
         { named: "one of his name", has: "nobody" },
         { named: "one of his name", has: "nobody knows whom" },
       ] as const;
+      // It told his creation time when it was asked, and does not any more.
+      const givenAwayUntold = [
+        ...givenAway,
+        { named: "one of his name", has: "one of his name" },
+        { named: "one, but not when it created him", has: "one of his name" },
+      ] as const;
       const namings = ["ChannelVarset", "ChannelStateChange"] as const;
       type Step =
         | "admitted"
@@ -41241,12 +41247,14 @@ describe("paired carrier media start phase", () => {
         has,
         type = "ChannelVarset",
         during,
+        isAnswerTimed = true,
         ...options
-      }: (typeof givenAway)[number] & {
+      }: (typeof givenAwayUntold)[number] & {
         paired: boolean;
         isTimed: boolean;
+        isAnswerTimed?: boolean;
         own?: string | null;
-        type?: (typeof namings)[number];
+        type?: (typeof namings)[number] | "ChannelDestroyed" | "StasisEnd";
         during?: Step;
       } & Partial<Parameters<typeof callersInTurn>[1]>) => {
         const begun: Step[] = [];
@@ -41276,15 +41284,27 @@ describe("paired carrier media start phase", () => {
         const [late, other, he] = c.callers;
         shareName(c);
         late!.inbound.channel = timedOrNot(late!.held, isTimed);
+        const channel = late!.held;
+        late!.held = timedOrNot(channel, isAnswerTimed) as Held;
         const giveAway = async () => {
           isTold = true;
-          const isOther = named === "one whom it created after him";
+          const isOther = named !== "one of his name";
+          const isOtherTimed = named === "one whom it created after him";
           if (has === "nobody") pbx.held.delete("chan-1");
-          else pbx.held.set("chan-1", timedOrNot(he!.held, !isOther));
+          else
+            pbx.held.set(
+              "chan-1",
+              timedOrNot(he!.held, has !== "one of his name"),
+            );
           if (has === "nobody knows whom") pbx.script.rest = isBusy;
           await f.fireAri(
             isOther
-              ? sentAt(other!.held, other!.inbound.timestamp, true, type)
+              ? sentAt(
+                  other!.held,
+                  other!.inbound.timestamp,
+                  isOtherTimed,
+                  type,
+                )
               : sentAt(
                   he!.held,
                   later(he!.inbound.timestamp, -10),
@@ -41300,7 +41320,7 @@ describe("paired carrier media start phase", () => {
           enter: async () => {
             // PBX tells his StasisStart late, so it is asked at once.
             await f.fireAri(
-              sentAt(late!.held, later(late!.inbound.timestamp, 10), isTimed),
+              sentAt(channel, later(late!.inbound.timestamp, 10), isTimed),
             );
             await c.start(0);
           },
@@ -41361,7 +41381,7 @@ describe("paired carrier media start phase", () => {
       };
 
       it.each(
-        givenAway.flatMap((given) =>
+        givenAwayUntold.flatMap((given) =>
           namings.flatMap((type) =>
             ["admitted", "answered", "bridged"].map((next) => ({
               ...given,
@@ -41413,7 +41433,7 @@ describe("paired carrier media start phase", () => {
       );
 
       it.each(
-        givenAway.flatMap((given) =>
+        givenAwayUntold.flatMap((given) =>
           namings.flatMap((type) =>
             (["admitted", "answered", "bridged", "given media"] as const).map(
               (during) => ({ ...given, type, during }),
@@ -41440,7 +41460,39 @@ describe("paired carrier media start phase", () => {
       );
 
       it.each(
-        givenAway.flatMap((given) =>
+        ([...namings, "ChannelDestroyed", "StasisEnd"] as const).flatMap(
+          (type) =>
+            (["admitted", "answered", "bridged", "given media"] as const).map(
+              (during) => ({ type, during }),
+            ),
+        ),
+      )(
+        "is not connected to the next one for one whom PBX confirmed without his creation time, if it told a $type of one whom it created after him while he was being $during",
+        async (given) => {
+          for (const paired of [true, false]) {
+            const c = givesAway({
+              ...given,
+              ...givenAway[0],
+              paired,
+              // His StasisStart tells that time.
+              isTimed: true,
+              isAnswerTimed: false,
+            });
+            const { f } = c;
+            try {
+              await c.enter();
+              if (given.during === "given media")
+                await until(f, () => f.getCreateSeq() === 1);
+              expect(await c.expectNextIsServed()).toEqual([numbers.earlier]);
+            } finally {
+              f.cleanup();
+            }
+          }
+        },
+      );
+
+      it.each(
+        givenAwayUntold.flatMap((given) =>
           namings.flatMap((type) =>
             (["denies him", "is asked about him again"] as const).map(
               (then) => ({ ...given, type, then }),
@@ -41485,7 +41537,7 @@ describe("paired carrier media start phase", () => {
       );
 
       it.each(
-        givenAway.flatMap((given) =>
+        givenAwayUntold.flatMap((given) =>
           namings.map((type) => ({ ...given, type })),
         ),
       )(
@@ -41515,6 +41567,52 @@ describe("paired carrier media start phase", () => {
               await until(f, () => f.getCreateSeq() === 2);
               await connect(f, pbx, 2, c.api.asked[1]!.sessionId!);
               expect(answersOf(f)).toBe(2);
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        givenAwayUntold
+          .filter(({ has }) => has === "one of his name")
+          .flatMap((given) =>
+            (["is still connected", "is gone"] as const).map((asked) => ({
+              ...given,
+              asked,
+            })),
+          ),
+      )(
+        "is not connected to one whom PBX confirmed any more, if it named $named while it could not tell who has the id, and then has $has when a handoff asks whether he $asked",
+        async ({ asked, ...given }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = givesAway({ ...given, paired, isTimed });
+            const { f, pbx } = c;
+            const { controller } = f.gateway;
+            const signal = AbortSignal.timeout(2_000);
+            try {
+              await c.enter();
+              await c.connect();
+              const { sessionId } = c.api.asked[0]!;
+              pbx.script.rest = isBusy;
+              await c.giveAway();
+              await pause();
+              expect(controller.activeCarrierCalls).toBe(1);
+              pbx.script.rest = asHeld;
+              expect(
+                asked === "is gone"
+                  ? await controller.verifyHandoffChannelGone("chan-1", signal)
+                  : await controller.verifyHandoffCarrierConnected(
+                      sessionId!,
+                      "chan-1",
+                      signal,
+                    ),
+              ).toBe(false);
+              await until(f, () => isIdle(c));
+              expect(f.native.bridge.get(sessionId!)).toBeUndefined();
+              expect(c.begun).toEqual([]);
             } finally {
               f.cleanup();
             }
@@ -41677,6 +41775,136 @@ describe("paired carrier media start phase", () => {
           await eachWay(run);
         },
       );
+
+      it.each(
+        ["admitted", "answered", "bridged"].flatMap((next) =>
+          eitherTime.map((isAnswerTimed) => ({ next, isAnswerTimed })),
+        ),
+      )(
+        "is that of the caller whom PBX confirmed before he was $next, although it named him again without a creation time, however closely that follows (it tells that time when it is asked: $isAnswerTimed)",
+        async ({ next, isAnswerTimed }) => {
+          const question =
+            ["admitted", "answered", "bridged"].indexOf(next) + 1;
+          const run = async (
+            between: number,
+            paired: boolean,
+            isTimed: boolean,
+          ) => {
+            const c = inTurn(paired, [null, numbers.own, null]);
+            const { f, pbx } = c;
+            const he = c.callers[1]!;
+            const channel = he.held;
+            const answer = deferred<void>();
+            const nameHim = (ms: number) =>
+              f.fireAri(
+                sentAt(channel, later(he.inbound.timestamp, ms), false),
+              );
+            try {
+              he.inbound.channel = timedOrNot(channel, isTimed);
+              he.held = timedOrNot(channel, isAnswerTimed) as Held;
+              pbx.script.next.push(
+                ...Array<Answer>(question - 1).fill(asHeld),
+                once(answer.promise),
+              );
+              // PBX tells his StasisStart late, so it is asked at once.
+              await nameHim(10);
+              await c.start(1);
+              await until(f, () => pbx.script.reads === question);
+              answer.resolve();
+              for (let n = 0; n < between; n++) await Promise.resolve();
+              await nameHim(20);
+              expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+              expect(deletesOf(f, "chan-1")).toBe(0);
+            } finally {
+              f.cleanup();
+            }
+          };
+          await Promise.all(
+            closeGaps.map((between) =>
+              run(between, between % 2 === 0, between % 4 < 2),
+            ),
+          );
+        },
+        30_000,
+      );
+
+      it.each(namings.map((type) => ({ type })))(
+        "is asked for the caller whom PBX has once the one before him is cleaned up, although it named him again by a $type without a creation time meanwhile",
+        async ({ type }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const cleanup = deferred<void>();
+            const c = inTurn(paired, [numbers.another, numbers.own, null], {
+              beforeRemoveChannel: (_bridgeId, id) =>
+                id === "chan-1" ? cleanup.promise : undefined,
+            });
+            const { f, pbx, api } = c;
+            const he = c.callers[1]!;
+            try {
+              he.inbound.channel = timedOrNot(he.held, isTimed);
+              await c.start(0);
+              await until(f, () => f.getCreateSeq() === 1);
+              await connect(f, pbx, 1, api.asked[0]!.sessionId!);
+              pbx.held.delete("chan-1");
+              await c.tell(0, "ChannelDestroyed");
+              await c.start(1);
+              await pause();
+              await f.fireAri(
+                sentAt(he.held, later(he.inbound.timestamp, 10), false, type),
+              );
+              cleanup.resolve();
+              await until(f, () => f.getCreateSeq() === 2);
+              await connect(f, pbx, 2, api.asked[1]!.sessionId!);
+              expect({
+                paired,
+                isTimed,
+                asked: api.asked.map(({ phone }) => phone),
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({
+                paired,
+                isTimed,
+                asked: [numbers.another, numbers.own],
+                hangups: 0,
+              });
+            } finally {
+              cleanup.resolve();
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it("is that of one about whom PBX is not asked for each time it names him if it never told when it created him", async () => {
+        for (const paired of [true, false]) {
+          const c = inTurn(paired, [null, numbers.own, null]);
+          const { f, pbx } = c;
+          const he = c.callers[1]!;
+          const channel = he.held;
+          try {
+            he.inbound.channel = timedOrNot(channel, false);
+            he.held = timedOrNot(channel, false) as Held;
+            await c.start(1);
+            await c.connect();
+            const { reads } = pbx.script;
+            for (const ms of [500, 510, 520]) {
+              await f.fireAri(
+                sentAt(channel, later(he.inbound.timestamp, ms), false),
+              );
+              await pause();
+            }
+            expect(pbx.script.reads).toBe(reads);
+            expect(f.gateway.controller.activeCarrierCalls).toBe(1);
+          } finally {
+            f.cleanup();
+          }
+        }
+      });
 
       it.each(
         (

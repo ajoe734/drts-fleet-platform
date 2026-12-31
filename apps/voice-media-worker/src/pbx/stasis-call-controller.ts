@@ -352,8 +352,8 @@ interface HeldChannel extends ExternalMediaRef {
    * older, destroyed one of this name, or did not confirm which tap it
    * recorded. Only a newer answer that this channel still has it refutes that. */
   claimed?: true;
-  /** Since PBX last confirmed this one, an event named it, or the next one of its
-   * name: that did not tell when PBX created whom it named. */
+  /** Since PBX last confirmed this one, an event named another one under its id,
+   * or its own name without a creation time: that can be the next one's. */
   renamed?: true;
   /** How often PBX was asked who has the id of this one and could not tell. */
   unansweredLooks?: number;
@@ -1403,7 +1403,6 @@ export class StasisCallController extends EventEmitter {
 
     if (
       answer === "gone" ||
-      caller.gone ||
       this.isToldToEnd(caller) ||
       this.hasLeft(caller) ||
       this.hasNextKnown(caller) ||
@@ -5268,16 +5267,16 @@ export class StasisCallController extends EventEmitter {
         (ref) =>
           canBeSame(ref, { channelId, channel: observed }) &&
           (observed.creationtime !== undefined ||
-            !(this.isNamesakeAnswer(held) || this.hasLaterNamesake(ref))),
+            !this.hasLaterNamesake(ref)),
       );
-      if (held && same.length > 0 && observed.creationtime !== undefined)
-        held.isTimeAnswered = true;
       for (const ref of same) this.learnCreationTime(ref.channel, observed);
       if (same.length === 0) {
         if (held) held.claimed = true;
         this.noteChannelNews(observed, refs[0]!);
         return false;
       }
+      if (held && observed.creationtime !== undefined)
+        held.isTimeAnswered = true;
       // This answer is older than what told that, or PBX is still ending it.
       if (
         held?.gone ||
@@ -5307,10 +5306,9 @@ export class StasisCallController extends EventEmitter {
   /** Whether an answer that gives the name of `held`, but no creation time, is
    * about the next one: PBX created another one since, or it told that time of
    * `held` when it was asked, and then an event named one who can be the next. */
-  private isNamesakeAnswer(held: ExternalMediaRef | undefined): boolean {
-    const { hasNext, isTimeAnswered, claimed, renamed }: Partial<HeldChannel> =
-      (held as HeldChannel | undefined) ?? {};
-    return !!hasNext || (!!isTimeAnswered && (!!claimed || !!renamed));
+  private isNamesakeAnswer(held: ExternalMediaRef): boolean {
+    const { hasNext, isTimeAnswered, renamed } = held as HeldChannel;
+    return !!hasNext || (!!isTimeAnswered && !!renamed);
   }
 
   /** To be called before PBX is asked who has this id. What it returns notes the
@@ -5682,9 +5680,6 @@ export class StasisCallController extends EventEmitter {
         continue;
       if (left.claimed) held.claimed = true;
       if (left.eventsMissed) held.eventsMissed = true;
-      // This is his StasisStart once more, and not that of the next one.
-      if (left.isTimeAnswered && left.startedAt === held.startedAt)
-        held.isTimeAnswered = true;
     }
     return held;
   }
@@ -5768,18 +5763,17 @@ export class StasisCallController extends EventEmitter {
       event?.type === "StasisStart" &&
       isSameNode(ref, news) &&
       isEarlier(ref.startedAt, timestamp);
-    // Nor does this tell whether it named the one whom PBX confirmed.
+    // Nor does this tell whether it is about the one whom PBX confirmed.
     const isNamedAgain = (ref: ExternalMediaRef) =>
-      !!event &&
-      !ended &&
       news.channel.creationtime === undefined &&
       isSameNode(ref, news) &&
-      canBeSame(ref, news) &&
       isEarlier(ref.startedAt, timestamp);
+    let isAsked = false;
     for (const readback of this.openReadbacks) {
       const about = readback.refs.filter(
         (ref) => ref.channelId === channel.id && isSameNode(ref, news),
       );
+      if (about.length > 0) isAsked = true;
       const same = about.filter((ref) => canBeSame(ref, news));
       if (
         same.length > 0
@@ -5809,17 +5803,18 @@ export class StasisCallController extends EventEmitter {
     const isInSetup = call?.phase === "admitting" || call?.phase === "bridging";
     for (const held of this.heldUnder(channel.id)) {
       this.noteNext(held);
-      // PBX can have given the id away since it confirmed this one. The end of
-      // one of his name leaves it to PBX's answer who has the id now.
+      // PBX can have given the id away since it confirmed this one. Whose end it
+      // told is judged on its own.
       if (
-        news.channel.creationtime !== undefined &&
+        !ended &&
         asAnswered(held).channel.creationtime !== undefined &&
-        isNextOf(asAnswered(held), news) &&
-        !(ended && held.channel.name === channel.name)
+        isNextOf(asAnswered(held), news)
       )
         held.hasNext = true;
-      if (this.isAboutLaterHolder(news, held) || isNextStart(held)) {
+      const isAboutNext = this.isAboutLaterHolder(news, held);
+      if (isAboutNext || isNextStart(held)) {
         held.claimed = true;
+        if (isAboutNext) held.renamed = true;
       } else if (
         ended &&
         isSameNode(held, news) &&
@@ -5845,7 +5840,15 @@ export class StasisCallController extends EventEmitter {
       held.onNews?.();
     }
     if (this.ariClient.getChannel)
-      this.recheckLiveCalls(news, event, !!call && isNamedAgain(call.caller));
+      this.recheckLiveCalls(
+        news,
+        event,
+        // An open question is asked again.
+        !!call &&
+          !isAsked &&
+          asAnswered(call.caller).channel.creationtime !== undefined &&
+          isNamedAgain(call.caller),
+      );
   }
 
   /** Whoever had this id before the channel that PBX named was gone when PBX
