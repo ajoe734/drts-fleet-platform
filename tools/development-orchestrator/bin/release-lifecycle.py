@@ -94,6 +94,11 @@ def stat_fields(process: Path) -> list[bytes]:
     return (process / "stat").read_bytes().rpartition(b")")[2].split()
 
 
+def is_fork(fields: list) -> bool:
+    """Whether a process never turned into another program: it still runs what its parent had loaded, whenever that was."""
+    return bool(int(fields[6]) & 0x40)  # PF_FORKNOEXEC
+
+
 def loaded_since(process: Path) -> float:
     """The earliest a process can have loaded the program it runs, as a wall-clock timestamp.
 
@@ -101,7 +106,7 @@ def loaded_since(process: Path) -> float:
     another program, so it may be older than the release it runs from.
     """
     fields = stat_fields(process)
-    if int(fields[6]) & 0x40:  # PF_FORKNOEXEC: it still runs what its parent had loaded, whenever that was.
+    if is_fork(fields):
         return 0.0
     return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
 
@@ -117,6 +122,9 @@ SHORT_OPTION = re.compile(rb"-\w")  # Its value may follow it directly.
 # What separates the entries in a list of paths, and how a line begins that
 # quotes one: `PATH=/one:/two` below the first line is part of a prompt.
 LIST_MARKS, QUOTED_LIST = re.compile(rb"[:,]"), re.compile(rb"\s*-*[\w.-]+=")
+# A folder that a process has open. It has another one now, or may have exited,
+# so what follows is also read like any path that is relative to a folder.
+OPEN_FOLDER = re.compile(rb"/+(?:proc/+[^/]+/+(?:task/+[^/]+/+)?(?:cwd|root|fd/+\d+)|dev/+fd/+\d+)/+")
 
 # Reading that fails like this has found nothing: the process has exited, or the
 # path leads nowhere. Being refused is no such answer: it may well lead somewhere.
@@ -142,8 +150,9 @@ def look(read: Callable, *args):
 def look_along(read: Callable, path: bytes):
     """What reading a path that a process names gives, or None if it leads nowhere.
 
-    A folder of another user that is closed to us is closed to our processes too.
-    One of our own may have been open when the process went through it.
+    A folder of another user that is closed to us is closed to our processes too,
+    and so is a process that refuses. One of our own may have been open when the
+    process went through it, and one that lets us through did not refuse the path.
     """
     try:
         return look(read, path)
@@ -151,7 +160,11 @@ def look_along(read: Callable, path: bytes):
         folder = os.path.dirname(path)
         while not os.path.exists(folder):  # Closed above it.
             folder = os.path.dirname(folder)
-        if os.stat(folder).st_uid == os.geteuid():
+        if of_process := re.match(rb"/proc/\d+", folder):
+            closed = refuses(Path(os.fsdecode(of_process[0])))
+        else:
+            closed = os.stat(folder).st_uid != os.geteuid() and not os.access(folder, os.X_OK)
+        if not closed:
             raise
         return None
 
@@ -191,10 +204,44 @@ def has_exited(process: Path) -> bool:
     return False
 
 
+def public_status(process: Path) -> dict[bytes, list[bytes]]:
+    """What a process shows to everybody: its name, its parent, its users and groups. Nothing when it has exited."""
+    lines = (look((process / "status").read_bytes) or b"").splitlines()
+    return {name: value.split() for name, _, value in (line.partition(b":") for line in lines)}
+
+
+def parent_of(process: Path) -> Path:
+    return process.parent / os.fsdecode(public_status(process).get(b"PPid", [b"0"])[0])
+
+
+def signs_us_in(process: Path) -> bool:
+    """Whether a process that runs as us belongs to a login: systemd for the user, our half of sshd, or an ssh-agent.
+
+    They refuse, stay for as long as somebody is logged in, and run no release. A
+    service may have any name and any parent, so each has to show what only the
+    system can have given it: its place, a parent that is root, a foreign group.
+    """
+    if re.search(rb"/user@\d+\.service/init\.scope$", look((process / "cgroup").read_bytes) or b"", re.M):
+        return True  # Only systemd itself is there. What it starts has a place of its own.
+    own, parent = public_status(process), public_status(parent_of(process))
+    if own.get(b"Name") == [b"ssh-agent"]:  # Its file is installed with a group of its own, and that one is kept.
+        return own[b"Gid"][2] != str(os.getegid()).encode()
+    if parent.get(b"Name") in ([b"sshd"], [b"sshd-session"]) and parent[b"Uid"][1] == b"0":
+        return is_fork(look(stat_fields, process) or [0] * 7)
+    return False
+
+
 def started_by_ours(process: Path) -> bool:
     """Whether the parent of a process lets us look: that of a login session, a service or a container does not."""
-    parent = (look(stat_fields, process) or [b"", b"0"])[1].decode()
-    return parent != "0" and not refuses(Path("/proc") / parent)
+    parent = parent_of(process)
+    return parent.name != "0" and not refuses(parent)
+
+
+def may_use_a_release(process: Path) -> bool:
+    """Whether a process that refuses may do so. Of other users' only one we started: the rest are the system's, and always there."""
+    if str(os.geteuid()).encode() in public_status(process).get(b"Uid", ()):
+        return not signs_us_in(process)
+    return started_by_ours(process)
 
 
 @functools.lru_cache(maxsize=None)
@@ -215,8 +262,8 @@ def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[by
 
     Goes link by link, as the kernel does. Resolving the path at once would only
     tell where it leads today, and not that it went through the pointer. Any mark
-    may be part of a name, so only where nothing has the name as it is written
-    may the path have ended at one of the marks in it.
+    may be part of a name or end the path, and both may be there: a folder `a:b`
+    beside a link `a` says nothing about what `a:b` meant to the process.
     """
     at, left, names, followed = b"/" if text.startswith(b"/") else here, text.split(b"/")[::-1], set(), 0
     while left:
@@ -228,6 +275,10 @@ def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[by
             continue
         if at == releases_dir:
             names.add(part)
+        for mark in marks.finditer(part[:256]) if marks else ():  # No name is longer.
+            inside = entries(at)
+            if inside is None or part[:mark.start()] in inside:
+                names |= names_followed(part[:mark.start()], at, releases_dir, links, None)
         folder, at = at, os.path.join(at, part)
         if at not in links:
             try:
@@ -241,11 +292,6 @@ def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[by
             continue
         followed += 1
         if not target or followed > 40:
-            if marks:
-                inside = entries(folder)
-                for mark in marks.finditer(part[:256]):  # No name is longer.
-                    if inside is None or part[:mark.start()] in inside:
-                        names |= names_followed(part[:mark.start()], folder, releases_dir, links, None)
             break
         at = b"/" if target.startswith(b"/") else folder
         left.extend(target.split(b"/")[::-1])
@@ -307,7 +353,8 @@ def names_used(arguments: bytes, variables: bytes, cwd: Path | None, releases_di
         before = word
         marks, head = (PROGRAM_MARKS, PROGRAM_HEAD) if program else (MARKS, HEAD)
         # In a program a backslash may keep the next character from being a mark.
-        for text in {word, re.sub(rb"\\(.)", rb"\1", word)} if program else {word}:
+        texts = {word, re.sub(rb"\\(.)", rb"\1", word)} if program else {word}
+        for text in texts | {OPEN_FOLDER.sub(b"", text) for text in texts}:
             starts, paths = {0, *(mark.end() for mark in marks.finditer(text))}, {text, *MARKS.split(text)}
             if SHORT_OPTION.match(text):
                 starts.add(2)
@@ -364,16 +411,17 @@ def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
         try:
-            # Of one that refuses, only the command line can be judged. Most are
-            # the system's own and always there, so they must not end every pass;
-            # but one of our programs may have handed it a release.
+            # Of one that refuses, only the command line can be judged. If it may
+            # still use a release, nobody can say which.
             shut = refuses(process)
             seen = [look((process / name).read_bytes) or b"" for name in (("cmdline",) if shut else ("cmdline", "environ", "maps"))]
+            own = os.fsencode(process.name)  # The kernel answers these for whoever asks, and that must not be us.
+            followed.update({b"/proc/self": own, b"/proc/thread-self": own + b"/task/" + own})
             names = names_used(seen[0], b"" if shut else seen[1], None if shut else process / "cwd", releases_dir, known, followed)
             links = [] if shut else [process / "cwd", process / "exe", *(look(lambda: list((process / "fd").iterdir())) or ())]
             seen.extend(os.fsencode(look(os.readlink, link) or b"") for link in links)
-            if shut and started_by_ours(process) and not has_exited(process):
-                unread = unread or f"what process {process.name} uses could not be read: it refuses, and its parent does not"
+            if shut and may_use_a_release(process) and not has_exited(process):
+                unread = unread or f"what process {process.name} uses could not be read: it refuses"
         except OSError as exc:
             if not has_exited(process):
                 unread = unread or f"what process {process.name} uses could not be read: {exc}"

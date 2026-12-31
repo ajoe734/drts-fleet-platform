@@ -257,9 +257,11 @@ class ReleaseLifecycleTests(unittest.TestCase):
             links.mkdir()
             for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README", "line\nbreak": releases / old, "two words": releases / old,
                                  "active": "../repo/.artifacts/releases/active", "again": "active",
+                                 "through": "/proc/self/cwd/old", "thread": "/proc/thread-self/cwd/old",
                                  "elsewhere": repo, "loop": "loop"}.items():
                 (links / name).symlink_to(target)
-            (links / "no where\nconfig=1").mkdir()
+            for name in ("no where\nconfig=1", "old:here", "old,here"):
+                (links / name).mkdir()
             shut = Path(tmpdir) / "shut"
             shut.mkdir()
             (shut / "old").symlink_to(releases / old)
@@ -293,6 +295,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     process.communicate()
 
             either, service, odd = {old, spare}, "tools/service.py", f"{links}/it's a:b=c"
+            exited = f"/proc/{int(Path('/proc/sys/kernel/pid_max').read_text()) + 1}"
             attached = "-cimport sys; print('ready', flush=True); sys.stdin.read()\n"
             manifest: dict = {}  # The last activation is later than any start.
             for label, expected, start in [
@@ -311,6 +314,10 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a list of paths with a line break, a link", {old}, {"paths": f"{links}/it's a:/nowhere\n:{links}/a=b"}),
                 ("a list of paths with a line break, and has left since", either, {"paths": "releases/active:/nowhere\n", "cwd": artifact_root, "moved": True}),
                 ("a list of paths with a line break, below a name", either, {"paths": "/no where\nold=/nowhere:.artifacts/releases/active", "cwd": repo}),
+                ("a list of paths, and a folder has the name of two", {old}, {"paths": "old:here", "cwd": links}),
+                ("a list of paths with a line break, and a folder has the name of two", {old}, {"paths": "/nowhere\n:old:here", "cwd": links}),
+                ("a list with a line break, and a folder has the name of two", {old}, {"argument": "no where\nconfig=1:old:here", "cwd": links}),
+                ("a list with commas, and a folder has the name of two", {old}, {"argument": f"--directories={links}/old,here"}),
                 ("a list with a line break, as an option", either, {"argument": "--directories=/no where\n,.artifacts/releases/active", "cwd": repo}),
                 ("a list with a line break, of plain names", {old}, {"argument": "links/old:nowhere\n", "cwd": Path(tmpdir)}),
                 ("a list with a line break, in a short option", {old}, {"argument": f"-I{links}/old:/nowhere\n"}),
@@ -330,6 +337,16 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a link with a line break, on the way", {old}, {"argument": f"--set=script={links}/line\nbreak/{service}"}),
                 ("a link with a line break, in a short option", {old}, {"argument": f"-d{links}/line\nbreak"}),
                 ("a link with a line break, in a list", {old}, {"argument": f"/nowhere,{links}/line\nbreak:/also"}),
+                ("its own folder", either, {"argument": f"/proc/self/cwd/.artifacts/releases/active/{service}", "cwd": repo}),
+                ("the folder of its first thread", {old}, {"argument": "--directory=/proc/thread-self/cwd/old", "cwd": links}),
+                ("a link through its own folder", {old}, {"argument": f"{links}/through", "cwd": links}),
+                ("a link through the folder of its first thread", {old}, {"argument": f"{links}/thread", "cwd": links}),
+                ("the folder of a process that has exited", {old}, {"argument": f"{exited}/cwd/old", "cwd": links}),
+                ("the folder of a thread that has exited", {old}, {"argument": f"{exited}/task/1/cwd/old", "cwd": links}),
+                ("the root of a process that has exited", {old}, {"argument": f"{exited}/root{links}/old"}),
+                ("an open folder of a process that has exited", {old}, {"argument": f"{exited}/fd/3/old", "cwd": links}),
+                ("an open folder that is closed now", {old}, {"paths": "/nowhere:/dev/fd/99/old", "cwd": links}),
+                ("the folder of a process that has exited, and has left since", either, {"argument": f"{exited}/cwd/releases/active/{service}", "cwd": artifact_root, "moved": True}),
                 ("inside quotes", {old}, {"argument": f"sys.path.insert(0, '{releases / old}')"}),
                 ("a link to a release", {old}, {"argument": f"{links}/old/{service}"}),
                 ("a link to a release, relative", {old}, {"argument": f"links/old/{service}", "cwd": Path(tmpdir)}),
@@ -371,6 +388,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a prompt that begins with a list", set(), {"argument": f"- run_path('.artifacts/releases/active/{service}')\n- fails", "cwd": repo}),
                 ("a prompt that begins with a path", set(), {"argument": f".artifacts/releases/active/{service} fails\nplease check", "cwd": repo}),
                 ("a prompt that quotes a list", set(), {"argument": "please check\nPATH=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
+                ("a prompt that quotes a list, and a folder has the name of two", set(), {"argument": "please check\nPATH=/nowhere:old:here\nthanks", "cwd": links}),
+                ("a prompt that quotes the folder of a process", set(), {"argument": "run /proc/self/cwd/.artifacts/releases/active, then\nsee '/proc/self/cwd/.artifacts/releases/active/x'", "cwd": repo}),
                 ("a prompt that quotes an option", set(), {"argument": "please run\n  --path=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
                 ("a prompt that quotes a variable", set(), {"argument": "see no where\nconfig=1:old", "cwd": links}),
                 ("a prompt that names a path, then quotes a list", set(), {"argument": "fails at:elsewhere:12\nPATH=/nowhere:old", "cwd": links}),
@@ -381,6 +400,16 @@ class ReleaseLifecycleTests(unittest.TestCase):
             ]:
                 with self.subTest(label):
                     self.assertEqual(in_use(**start), expected)
+
+            (other / "old").symlink_to(releases / spare)
+            both = [subprocess.Popen(["sh", "-c", "read _", "sh", f"{links}/through"], cwd=folder, stdin=subprocess.PIPE) for folder in (links, other)]
+            try:
+                with showing(*(Path("/proc") / str(process.pid) for process in both)):
+                    used, unread = LIFECYCLE.releases_in_use(releases, LIFECYCLE.survey(releases, {})[0], manifest)
+                self.assertEqual((used & either, unread), (either, None), "one path, and each goes through its own folder")
+            finally:
+                for process in both:
+                    process.communicate()
 
             through_pointer = {"argument": f"{releases}/active/{service}"}
             with mock.patch.object(LIFECYCLE, "loaded_since", side_effect=ValueError):
@@ -453,8 +482,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
     def test_a_failed_read_does_not_show_that_a_release_is_unused(self) -> None:
         """Each of these processes shows its release in one place only, and that read fails.
 
-        Being refused is a failure too, unless the process and its parent refuse
-        everything: login sessions do, and must not hold every release.
+        Being refused is a failure too, unless the process refuses everything and
+        belongs to a login: that is always there, and must not hold every release.
         """
         dashboard = str(ROOT / "tools" / "development-orchestrator" / "bin" / "dashboard_server.py")
         named, listed, linked, opened, inside, spare = names = [
@@ -528,13 +557,14 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     return [("readlink", process / "cwd"), ("readlink", process / "exe"), ("read_bytes", process / "environ")]
 
                 gone = [("read_bytes", proc["other"] / name) for name in ("cmdline", "maps")] + [("iterdir", proc["other"] / "fd"), *guarded(proc["other"])]
-                session = guarded(proc["other"]) + guarded(Path("/proc") / str(os.getpid()))
-                for faults, code in [(gone, errno.ESRCH), (session, errno.EACCES), (session, errno.EPERM)]:
-                    result, entries = judge(faults, 99, code)
-                    self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True), errno.errorcode[code])
-                result, entries = judge(guarded(proc["other"]), 99, errno.EACCES)
-                self.assertEqual((result.returncode, entries[spare]["reason"]), (1, "process_unreadable"))
+                result, entries = judge(gone, 99, errno.ESRCH)
+                self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True))
                 for code in (errno.EACCES, errno.EPERM):
+                    result, entries = judge(guarded(proc["other"]), 99, code)
+                    self.assertEqual((result.returncode, entries[spare]["reason"]), (1, "process_unreadable"), errno.errorcode[code])
+                    with mock.patch.object(LIFECYCLE, "signs_us_in", return_value=True):
+                        result, entries = judge(guarded(proc["other"]), 99, code)
+                    self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True), errno.errorcode[code])
                     result, entries = judge(evidence, 1, code)
                     self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True), errno.errorcode[code])
                     self.assertEqual({name for name in names if entries[name]["reason"] == "in_use"}, set(names) - {spare})
@@ -557,8 +587,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
             self.assertTrue(all(entries[name]["removed"] for name in names if name != spare))
 
     @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
-    def test_a_process_that_refuses_us_may_use_any_release_if_one_of_ours_started_it(self) -> None:
-        """The kernel itself refuses here, as it does for a login session, whose parent refuses as well."""
+    def test_a_process_of_ours_that_refuses_us_may_use_any_release(self) -> None:
+        """The kernel itself refuses here, as it does for a login. That the parent refuses as well says nothing."""
         named, inside, spare = names = [release_name(name) for name in ("named", "inside", "spare")]
         code = ("import ctypes, os, sys\nctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\npid = os.fork()\n"  # PR_SET_DUMPABLE
                 "if pid: print(pid, flush=True)\nsys.stdin.read()")
@@ -566,7 +596,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
             repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names))
             releases, link = artifact_root / "releases", Path(tmpdir) / "link"
             link.symlink_to(releases / named)
-            closed = Path("/proc/1/cwd")  # In another user's folder: it leads nowhere for a process of ours.
+            closed = Path("/proc/1/cwd")  # That process refuses all of ours, so it leads nowhere for them.
 
             def judge(process: int) -> tuple[set[str], str | None]:
                 with showing(Path("/proc") / str(process)):
@@ -576,10 +606,10 @@ class ReleaseLifecycleTests(unittest.TestCase):
                                       cwd=releases / inside, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             try:
                 child = int(parent.stdout.readline())
-                self.assertEqual(judge(child), ({named}, None), "its parent refuses too")
-                used, unread = judge(parent.pid)
-                self.assertEqual(used, {named})
-                self.assertIn(f"what process {parent.pid} uses could not be read", unread)
+                for process in (parent.pid, child):
+                    used, unread = judge(process)
+                    self.assertEqual(used, {named})
+                    self.assertIn(f"what process {process} uses could not be read", unread)
                 result, entries = prune(repo, artifact_root, "--apply")
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual([entries[name]["reason"] for name in names], ["in_use", "process_unreadable", "process_unreadable"])
@@ -587,6 +617,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 parent.kill()
                 self.assertEqual(self._state_after(parent, b"Z"), b"Z")
                 self.assertEqual(judge(parent.pid), (set(), None), "it is still listed and still refuses, but uses nothing")
+                self.assertIn(f"what process {child} uses could not be read", judge(child)[1], "whoever is its parent now")
                 parent.communicate()
 
             threads = ("import ctypes, sys, threading\nthreading.Thread(target=sys.stdin.read).start()\n"
@@ -612,6 +643,73 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     self.assertEqual(self._state_after(process, b"Z", threads=1), b"Z")
                     self.assertEqual(judge(process.pid), (set(), None), label)
                     process.communicate()
+
+    @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
+    def test_only_the_system_can_make_a_process_part_of_a_login(self) -> None:
+        """These are as the kernel shows them, except for the numbers. Everything else that refuses and runs as us may be a service."""
+        us, group = os.geteuid(), os.getegid()
+        user = f"0::/user.slice/user-{us}.slice/user@{us}.service"
+        root_sshd, forked = ("sshd", 0), 0x400140
+        with tempfile.TemporaryDirectory() as tmpdir:
+            process, parent = Path(tmpdir) / "20", Path(tmpdir) / "10"
+            process.mkdir()
+            parent.mkdir()
+            (parent / "cwd").symlink_to("/")
+
+            def show(folder: Path, name: str, uid: int, above: int, saved_group: int = group) -> None:
+                (folder / "status").write_text(f"Name:\t{name}\nPPid:\t{above}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{group}\t{group}\t{saved_group}\t{group}\n")
+
+            for expected, label, name, place, flags, saved_group, above in [
+                (False, "systemd for the user", "systemd", f"{user}/init.scope", 0x400100, group, ("systemd", 0)),
+                (False, "systemd for the user, with an older kernel", "systemd", f"1:name=systemd:/user@{us}.service/init.scope\n0::/", 0x400100, group, ("systemd", 0)),
+                (True, "a service of the user", "python3", f"{user}/app.slice/x.service", 0x400100, group, ("systemd", us)),
+                (True, "a service of the user that has forked", "python3", f"{user}/app.slice/x.service", forked, group, ("systemd", us)),
+                (True, "a service of the system that runs as us", "python3", "0::/system.slice/x.service", forked, group, ("python3", 0)),
+                (False, "our half of sshd", "sshd", "0::/user.slice/session-1.scope", forked, group, root_sshd),
+                (False, "our half of sshd, in newer versions", "sshd-session", "0::/user.slice/session-1.scope", forked, group, ("sshd-session", 0)),
+                (True, "a program that root's sshd turned into", "sshd", "0::/user.slice/session-1.scope", 0x400100, group, root_sshd),
+                (True, "a fork of ours that is called sshd", "sshd", "0::/user.slice/session-1.scope", forked, group, ("sshd", us)),
+                (False, "an ssh-agent", "ssh-agent", f"{user}/app.slice/x.service", forked, group + 1, ("systemd", us)),
+                (True, "a program that is called ssh-agent", "ssh-agent", f"{user}/app.slice/x.service", forked, group, ("systemd", us)),
+                (True, "a service with a foreign group", "python3", "0::/system.slice/x.service", 0x400100, group + 1, ("systemd", 0)),
+            ]:
+                with self.subTest(label):
+                    show(process, name, us, 10, saved_group)
+                    show(parent, *above, 1)
+                    (process / "stat").write_text(f"20 ({name}) S 10 20 20 0 -1 {flags} 0\n")
+                    (process / "cgroup").write_text(place + "\n")
+                    self.assertEqual(LIFECYCLE.may_use_a_release(process), expected)
+            show(process, "sudo", us + 1, 10)
+            self.assertTrue(LIFECYCLE.may_use_a_release(process), "of another user, with a parent of ours that lets us look")
+            parent.chmod(0)
+            self.assertFalse(LIFECYCLE.may_use_a_release(process), "of another user, and so is its parent")
+            parent.chmod(0o700)
+            show(process, "containerd", us + 1, 0)
+            self.assertFalse(LIFECYCLE.may_use_a_release(process), "of another user, started by the system")
+            shutil.rmtree(process)
+            self.assertFalse(LIFECYCLE.may_use_a_release(process), "it has exited")
+
+    @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
+    def test_a_refused_path_leads_nowhere_only_if_its_folder_is_closed_to_all_of_ours(self) -> None:
+        def refused(path: bytes) -> None:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            closed = os.fsencode(tmpdir) + b"/closed"
+            os.mkdir(closed, 0)
+            for leads_nowhere, label, path, us in [
+                (False, "in a folder of root that everybody can go through", b"/link", os.geteuid()),
+                (False, "in a closed folder of our own", closed + b"/below/link", os.geteuid()),
+                (True, "in a closed folder of another user", closed + b"/below/link", os.geteuid() + 1),
+                (False, "in a process that lets us look", b"/proc/%d/cwd" % os.getpid(), os.geteuid()),
+                (True, "in a process that refuses", b"/proc/1/cwd", os.geteuid()),
+                (True, "in the open files of a process that refuses", b"/proc/1/fd/3", os.geteuid()),
+            ]:
+                with self.subTest(label), mock.patch.object(os, "geteuid", return_value=us):
+                    if leads_nowhere:
+                        self.assertIsNone(LIFECYCLE.look_along(refused, path))
+                    else:
+                        self.assertRaises(PermissionError, LIFECYCLE.look_along, refused, path)
 
     def _state_after(self, process: subprocess.Popen, state: bytes, threads: int | None = None) -> bytes:
         """The state of a process nobody has waited for, once it is the one expected."""
