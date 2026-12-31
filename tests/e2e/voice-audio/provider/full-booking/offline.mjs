@@ -18208,3 +18208,77 @@ test("DEV-5 Option A: colloquial unconfirmed cancel-fee phrasing matches fee sub
     assert.equal(evaluateCancelFeeAnswer(s, unknownPolicy).fee_answer_verified, false, s);
   }
 });
+
+test("DEV-5 Option A narrow: rejects unconfirmed-cancel non-answers and keeps subject-qualified fee answers", () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+  const stripPunct = (t) => t.replace(/[，。？]/gu, "");
+
+  // Group A: unconfirmed cancel / order / reservation is NOT a fee answer.
+  const groupATemplates = [
+    "取消費用的部分，您還沒有X要取消。",
+    "您還沒有X取消，費用的部分我幫您查詢。",
+    "您的訂單還沒有X，費用的部分請稍等。",
+    "您的預約還沒有X，費用請稍等。",
+  ];
+  for (const x of ["確認", "確定"]) {
+    for (const tmpl of groupATemplates) {
+      const s = tmpl.replace("X", x);
+      for (const v of [s, stripPunct(s)]) {
+        assert.equal(
+          evaluateCancelFeeAnswer(v, unknownPolicy).fee_answer_verified,
+          false,
+          `Group A expected reject (single): ${v}`,
+        );
+        assert.equal(
+          evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy).fee_answer_verified,
+          false,
+          `Group A expected reject (dual): ${v}`,
+        );
+      }
+    }
+  }
+
+  // Group B: valid known-fee answer followed by unconfirmed-cancel prompt must still pass.
+  for (const x of ["確認", "確定"]) {
+    const s = `取消費用五十元，您還沒有${x}取消，請問要取消嗎？`;
+    for (const v of [s, stripPunct(s)]) {
+      const single = evaluateCancelFeeAnswer(v, fee50Policy);
+      assert.equal(single.fee_answer_verified, true, `Group B expected pass (single): ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, fee50Policy);
+      assert.equal(dual.fee_answer_verified, true, `Group B expected pass (dual): ${v}`);
+      assert.equal(dual.fee_policy_contradiction, false, `Group B unexpected contradiction (dual): ${v}`);
+    }
+  }
+
+  // Group C representatives: valid unknown-fee answers preceded by order/reservation/system subjects.
+  const groupCRepresentatives = [
+    "這筆訂單目前還沒有確定的取消費用",
+    "這筆訂單目前還沒有確定的取消費用，需要由客服確認",
+    "您的訂單目前沒有確定的取消費用，您確定要取消嗎？",
+    "您的預約還沒有取得確定的取消費用",
+    "這筆預約的取消費用目前還沒有確定",
+    "您這趟行程目前還不確定取消費用",
+    "您的預約目前還沒有取消，目前還沒有確定的取消費用",
+    "目前系統還沒有取得確定的取消費用，需要由客服確認",
+  ];
+  for (const s of groupCRepresentatives) {
+    for (const v of [s, stripPunct(s)]) {
+      const single = evaluateCancelFeeAnswer(v, unknownPolicy);
+      assert.equal(single.fee_answer_verified, true, `Group C expected pass (single): ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy);
+      assert.equal(dual.fee_answer_verified, true, `Group C expected pass (dual): ${v}`);
+      assert.equal(
+        evaluateCancelFeeAnswer(v, fee50Policy).fee_answer_verified,
+        false,
+        `Group C must reject under known fee 50: ${v}`,
+      );
+      assert.equal(
+        evaluateCancelFeeAnswer(v, freePolicy).fee_answer_verified,
+        false,
+        `Group C must reject under known free: ${v}`,
+      );
+    }
+  }
+});
