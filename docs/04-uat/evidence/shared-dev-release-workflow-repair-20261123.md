@@ -1443,3 +1443,73 @@
 | `stage-a-dispatch-684f24d8.json` | `1,212` | `431ce20854453c95ebe9cf515387c20f79b4f3f90e0a82b6d2411fdd1b8ca09d` |
 
 - **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.12 2026-12-31 續期 A Run `52956880846` 失敗查證、最小重現與清場結果（不重跑，以 blocker 交回）
+
+本小節接續 §10.11，依單次唯讀讀回結果補記續期 A Run **`52956880846`**（工具分支 `f13/stage-ab-684f24d8be-20261231`，`definitionSha=runtimeSha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`）之終態（`owned-referral-business-journey` **`completed / failure`**）。舊節（第一至九節與 10.1–10.11）零改動。本輪**未重跑或重送續期 A**、**未執行部署或任何工作流程**、**未修改產品、測試或工作流程檔案**、**未刪改工具分支 `f13/stage-ab-684f24d8be-20261231` 或 `stage-a-dispatch-684f24d8.json`**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**、亦**未將 2.2 MB zip 成品或 raw log 複製進 `.local/`**。
+
+#### 10.12.1 額度核對、Run `52956880846` 終態與成品／日誌雜湊
+
+- **GitHub API 額度（讀回當下）**：`core: 4622/5000`（`used: 378`, `reset: 1798721145`）、`graphql: 4498/5000`（`used: 502`, `reset: 1798718802`），未耗盡。
+- **整體 Run 終態**：`ci-integ.yml` Run **`52956880846`**（`https://github.com/ajoe734/drts-fleet-platform/actions/runs/52956880846`），`createdAt: 2026-12-31T11:31:47Z`、`updatedAt: 2026-12-31T12:06:43Z`，整體終態 **`completed / failure`**。
+- **目標工作 `owned-referral-business-journey`（Job `163959952390`，`11:31:52Z → 11:39:37Z`）**：
+  - 步驟 1–18 均為 **`success`**（含 `r14PriorTargetVerified: true`、`decision: "stageA"`、`candidateCount: 0`、`evaluatedUtcDate: "2026-12-31"`、`runtime-check.py --phase before`）。
+  - 步驟 19 `Execute one owned synthetic same-order business lifecycle`：**`failure`**（`11:33:30Z → 11:39:27Z`，耗時 `5.9m`，exit code `1`）。
+  - 步驟 20 `Verify all five runtime revisions stayed unchanged`（`runtime-check.py --phase after`）：**`success`**（`11:39:27Z → 11:39:30Z`）。
+  - 步驟 21 `Preserve only this consumer's allowlisted evidence`：**`success`**（`11:39:30Z → 11:39:32Z`）。
+- **其他無關失敗工作（月底 `11:00Z–13:00Z` 已知時段）**：同 run 之 `integration`（`163960671200`）、`Unit tests (shard 1/4)`（`163963647247`）、`Unit tests (shard 3/4)`（`163963647265`）、`Unit tests`（`163971694228`）與彙整 `ci-integ`（`163975482089`）落於已知 `11:00Z–13:00Z` 月底測試時段（`tenant-booking-lifecycle`），與續期 A 失敗無關。
+- **暫時性 `503` 上傳重試**：**`0` 筆**（首組供給 5 份文件上傳皆一次成功，無 503 重試）。
+
+| 項目 | 類型 | 大小（bytes） | SHA-256 | 摘要 |
+| --- | --- | --- | --- | --- |
+| Artifact `18326582443`（`owned-referral-business-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f-52956880846`） | zip（API digest 與實算相符；未留存本地） | `2,208,009` | `59cfed68125bda0cf1e6bdb66c3bd1731cceefa7fc1144865f50b2ab6254b254` | 含 `runtime-before/after.json`、`journey-evidence.json`、`TEN03-06-custody.json`、`cancellations/*` |
+| Job `163959952390`（`owned-referral-business-journey`）日誌 | job log（未留存本地） | `102,387` | `11cc1524864016e4106b852df000b6d95ea02895e2ea755503761a07f410a304` | 步驟 19 exit 1（`daily-report-empty-preview-get:timeout`）；步驟 20–21 `success` |
+
+#### 10.12.2 第一個錯誤、呼叫鏈、根因與最小重現
+
+- **確切錯誤**：**`Error: daily-report-empty-preview-get:timeout`**（測試 `tests/e2e/owned-referral-business-journey/owned-business.spec.ts:452:5`）。
+- **拋錯位置與呼叫鏈**：
+  1. `tests/e2e/owned-referral-business-journey/owned-business.spec.ts:4403`（`reportCase` → `runOwnedDailyReportDownloads`，針對未指派／已取消訂單 `0a2eb8e1-814e-4ade-b58d-00a6f7a7a0c0` 執行 TEN03 補充日報驗證）
+  2. `tests/e2e/owned-referral-business-journey/daily-report-downloads.ts:3428–3446`（`emptyPreview("preview")`，等待相鄰空日預覽 `GET /control-plane-proxy/reports/daily-dispatch-records`）
+  3. `tests/e2e/owned-referral-business-journey/daily-report-downloads.ts:2605–2620`（`waitForOpsExchange` 預設 `timeoutMs = 15_000`，第 `2620` 行拋出 `JourneyFailure(`${stage}:timeout`)`）
+- **同段先前已通過項目**：正向預覽 `200`（`daily-report-preview-own-order-verified`）、CSV（`4,341` B，`JOB-925a2d13-4411-4151-b651-a746663271d9`，SHA-256 `f49cbbc25f4255f9cf8498390e697c64dfb873af4e6c616ac70f955542daf1b0`）、XLSX（`8,731` B，`JOB-435cf25a-4f26-420b-b45e-d94cf6a2b63d`，SHA-256 `597f4e2dcace6fa1db1bf18d86fa44ef2dbee3632cbe1a6cbf04c01aaebd4a8b`）、PDF（`75,725` B，`JOB-da9eb188-1bd2-4fa0-b65e-bd2fa4c64466`，SHA-256 `9ae8a6de455ca5b9c9bdf1248a1d69c32fb602be39c01d484219ffc9932abddc`），以及 `daily-report-empty-source-before-zero-positive-own`（`observed`）。
+- **連續 15 秒原生逾時紀錄（`journey-evidence.json`）**：均命中 `routeHandler` 硬編碼之 `route.fetch({ ..., maxRedirects: 0, maxRetries: 0, timeout: 15_000 })`（`daily-report-downloads.ts:2671–2679`）：
+  1. `daily-report-ops-get-other-fetch-native`（`GET`，`15,003 ms`，`TimeoutError`，`UNKNOWN`）
+  2. `daily-report-empty-preview-get:timeout`（`waitForOpsExchange` `15,000 ms` 計時器）
+  3. `daily-report-ops-get-daily-dispatch-records-fetch-native`（`GET`，`15,001 ms`，`TimeoutError`，`UNKNOWN`）
+  4. `daily-report-ops-get-other-fetch-native`（`GET`，`15,003 ms`，`TimeoutError`，`UNKNOWN`）
+  5. `daily-report-ops-get-other-fetch-native`（`GET`，`15,007 ms`，`TimeoutError`，`UNKNOWN`）
+- **最小重現**：在 `runOwnedDailyReportDownloads`（`daily-report-downloads.ts:2605–2680`、`3427–3446`）於點擊相鄰空日預覽按鈕時，對 `GET /control-plane-proxy/reports/daily-dispatch-records`（`ops-console-web` BFF 或上游 `drts-dev-api`）施加 `> 15,000 ms` 延遲；`waitForOpsExchange`（`15 s`）與 `route.fetch`（`timeout: 15_000`、`maxRetries: 0`）即觸發 `TimeoutError` 並拋出 `JourneyFailure("daily-report-empty-preview-get:timeout")`。與 §10.10 在 `684f24d8` 觀察到的共享 dev 延遲逾時屬同類逾時現象（不同端點與不同閾值，均非程式碼 401 或資料錯誤）。
+- **對續期 A／B 之影響**：首組供給雖已通過 `r14-stage-a-today-expiry-supply-approved`（`retained`），但因失敗發生於 `sixMonthOperationsDownloads`、`final-daily-report-readback` 與 `r08` 之前，`run-finalization-facts.json` 為 `wholeRunPassed: false`；依 `owned-business.spec.ts:6176`，輸出 `r14StageA: null`、`r14StageB: null`、`dailyReportDownloads: null`、`sixMonthOperationsDownloads: null`、`r08: null`，因此 **`discover_prior_owned_target` 不會將 `52956880846` 視為有效 Stage A 候選，不可用於送出 Stage B**。
+
+#### 10.12.3 清場結果與五服務修訂前後不變核對
+
+- **最終化與清場**：`run-finalization-facts.json` 狀態 **`finalized`**、`finalization.reason: "failed"`、`cleanupErrors: []`、`wholeRunPassed: false`。
+  - 全部 **5 筆**自有訂單皆達終態（`ownerTerminal: true`）：
+    - `main`：`78220d9f-f6a6-4c7b-a029-b4da7cf6267b`（`mainOrderCompleted: true`）
+    - `unassigned`：`0a2eb8e1-814e-4ade-b58d-00a6f7a7a0c0`（`already-terminal`）
+    - `assigned-not-arrived`：`cff65373-4277-4e66-b6ea-62ff7f7d8c3e`（`normal-driver-completion`）
+    - `arrived-not-started`：`31214026-0d05-456e-b4d2-9f684f81b614`（`normal-driver-completion`）
+    - `on-trip`：`15ae0b43-fcfb-4f09-b704-ebc5bd70d352`（`normal-driver-completion`）
+  - 全部 **7 項**最終化步驟皆為 **`cleaned`**：`own-synthetic-driver-offline`、`own-Driver-binding-revoked`、`own-Fleet-session-key-entry-cleanup`、`own-Referral-session-self-revoked`、`own-Ops-session-self-revoked`、`own-Admin-session-revoked`、`browser-context-closed`。
+  - 首組供給 ID（已離線且綁定已撤銷，不可作 B 候選）：司機 `drv_c3407ce2-9055-489b-88ae-302c4fe71787`（提交 `eaa9cc2d-4e62-40af-87e8-9c679f176119`）、車輛 `veh_a554577e-714e-4ee4-914c-b94ca1192495`（提交 `ac12176c-e378-44a0-8d88-8d33832a11bd`）、裝置 `owned-referral-52956880846-b9560bca-a597-4c74-99a5-34736e904027-device`、綁定 `drvbind_8471c08546a64ac18856a4cce8a87c3d`。
+  - 第二組供給與補充託管：`TEN03-06-custody.json` `bookings: []`、`exactOwnedOrderIds: []`、`secondSupply.retainedApprovedSupplyAndDocuments: false`（未建立第二組供給）。
+  - 合成門號 **`0900000610`–`0900000618`**：**仍未使用**，繼續保留。
+- **五服務修訂前後不變（`runtime-before.json` = `runtime-after.json`，且即時探測一致）**：
+
+| 服務名稱 | 前／後修訂（100% 流量） | SHA | 即時無憑證探測 |
+| --- | --- | --- | --- |
+| `drts-dev-api` | `drts-dev-api-00436-hd4` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `200` |
+| `drts-dev-platform-admin-web` | `drts-dev-platform-admin-web-00271-m8h` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `403`（私有） |
+| `drts-dev-ops-console-web` | `drts-dev-ops-console-web-00272-ssv` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `403`（私有） |
+| `drts-dev-fleet-partner-portal-web` | `drts-dev-fleet-partner-portal-web-00271-9zp` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `307` |
+| `drts-dev-referral-embed-web` | `drts-dev-referral-embed-web-00271-2pj` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `404` |
+
+#### 10.12.4 `DEV-FIX-A078FBD48770D2DF`（PR `#5032`）狀態、本機增量證據與處置決定
+
+- **`DEV-FIX-A078FBD48770D2DF`（PR `#5032`）**：截至 `2026-12-31T12:09Z` 仍為 **`OPEN`**（`headRefOid: 607f4da98e1ab58e0cc1fcb387b4e41e854f4d45`，`mergedAt: null`），等待 `13:00Z` 之後避開月底 `tenant-booking-lifecycle` 測試時段重跑 CI，尚未合併至 `dev`。
+- **處置與接回**：依規則**不重跑 `52956880846`、不另派送續期 A、不執行部署、不開 PR**，以 `blocker` 交回 `Supervisor` 裁定：
+  1. 是否為 `daily-report-downloads.ts` 硬編碼 `15,000 ms`／`maxRetries: 0`（及共享 dev 延遲尖峰）另開或併入共用修正。
+  2. 是否在 `23:00Z` 前於 `684f24d8` 以新工具分支重派一次續期 A，或改等 `#5032` 合併且下一版整筆部署成功後再統一從 A 重收。
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round10-stage-a-52956880846-failure-audit.json`（`11,666` bytes，SHA-256 `234688a9d562e69c07e3c5e75ac06819d676a5b1f9eb7e3438dc441e07a04657`，已登錄於同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）。
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
