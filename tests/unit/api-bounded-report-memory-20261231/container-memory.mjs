@@ -10,13 +10,15 @@
 // versions then replay the renewal acceptance order of requests side by side:
 //
 //   auto  the deployed settings. Node sees the 512 MiB and caps its own heap.
-//   lazy  Node does not see the limit, so it collects late. Only here does the
-//         old version die the way shared dev did.
+//   lazy  Node does not see the limit, so it collects late. Only here is the
+//         old version killed. Which of the two the hosted service resembles
+//         was not measured.
 //
 // It exits 1 when the candidate restarts, is killed, answers anything but 200,
 // or answers something else than the base. Everything it creates is named
 // `brm-*` and removed at the end (--keep leaves it). Nothing outside this VM
-// is touched. One run takes about ten minutes once the images are built.
+// is touched. Let nothing else fill the caller's memory limit meanwhile: a
+// throttled sampler misses peaks.
 
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -933,6 +935,7 @@ async function send(base, request, timeoutMs = 60_000) {
 const CLOCK_KEYS = new Set([
   "timestamp",
   "request_id",
+  "trace_id",
   "generated_at",
   "complaint_statistics_as_of",
   "statistics_as_of",
@@ -1039,6 +1042,8 @@ const STEPS = [
     ),
   ],
 ];
+
+const answered = (step) => step.status === 200 || step.status === 201;
 
 const canonical = (body) => {
   try {
@@ -1150,7 +1155,7 @@ function compareRounds(runs) {
         runs
           .filter((run) => run.version === version)
           .flatMap((run) => run.steps)
-          .filter((item) => item.step === step && item.status === 200)
+          .filter((item) => item.step === step && answered(item))
           .map((item) => item.contentSha256);
       const base = hashes("base");
       const candidate = hashes("candidate");
@@ -1337,9 +1342,7 @@ async function measureStages(version, image) {
 // ------------------------------------------------------------------- main
 
 const passed = (run) =>
-  run.restartCount === 0 &&
-  !run.oomKilled &&
-  run.steps.every((step) => step.status === 200 || step.status === 201);
+  run.restartCount === 0 && !run.oomKilled && run.steps.every(answered);
 
 function printRuns(runs) {
   for (const run of runs) {
@@ -1349,7 +1352,9 @@ function printRuns(runs) {
     for (const [step] of STEPS) {
       const cells = run.steps
         .filter((item) => item.step === step)
-        .map((item) => `${item.status || item.error}/${item.peakMiB}`);
+        .map(
+          (item) => `${item.status || item.error || "failed"}/${item.peakMiB}`,
+        );
       console.log(`  ${step.padEnd(42)} ${cells.join("  ")}`);
     }
   }
