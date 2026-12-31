@@ -888,12 +888,11 @@ test("pinned real-VM transcripts reproduce utt_h02_01 pass, near-hit negation re
   );
   const jPass = judgeRecord(spec, h02Pass.record);
   assert.equal(jPass.eligible, true);
-  assert.equal(jPass.manifest_schema_compatible, false);
-  assert.deepEqual(jPass.manifest_schema_issues, [
-    "manifest_schema_kokoro_command_incompatible",
-  ]);
-  assert.equal(jPass.adoptable, false);
-  assert.equal(jPass.directly_registrable, false);
+  // Registered since VOICE-E2E-86-RUN-001-DEV-18, which allowed this speed.
+  assert.equal(jPass.manifest_schema_compatible, true);
+  assert.deepEqual(jPass.manifest_schema_issues, []);
+  assert.equal(jPass.adoptable, true);
+  assert.equal(jPass.directly_registrable, true);
   assert.equal(jPass.ready, false);
   assert.equal(jPass.engines.Paraformer.passed, 10);
   assert.equal(jPass.engines.Paraformer.exact, 0);
@@ -1328,9 +1327,13 @@ test("H10 A and B reject reversed callback commands, cross-session content, exte
       );
     }
     const advReport = await reportFromFiles({ records: advDir });
-    for (const turnId of ["utt_h02_01", "utt_h10_01"]) {
+    // The real H02 clip is registered, but its own record is not in here.
+    for (const [turnId, status] of [
+      ["utt_h02_01", "registered_clip_unmeasured"],
+      ["utt_h10_01", "gap"],
+    ]) {
       const t = advReport.turns.find((x) => x.turn_id === turnId);
-      assert.equal(t.status, "gap", turnId);
+      assert.equal(t.status, status, turnId);
       assert.equal(t.ready, false, turnId);
       const h = advReport.handoff_for_corpus_writer.find(
         (x) => x.turn_id === turnId,
@@ -2039,19 +2042,20 @@ test("H02 distinguishes recognition eligibility from manifest.schema.json compat
       ],
     });
 
-    // 1. Exact Codex repro: slow-1.15 fails manifest.schema.json inside validateCorpus.
-    const desc115 = describeAttempt(spec, "utt_h02_01", "slow-1.15", 90);
-    assert.equal(desc115.manifest_schema_compatible, false);
-    assert.deepEqual(desc115.manifest_schema_issues, [
+    // 1. Exact Codex repro, now at 1.3: an unapproved speed fails manifest.schema.json inside validateCorpus.
+    const desc13 = describeAttempt(spec, "utt_h02_01", "slow-1.3", 90);
+    assert.equal(desc13.manifest_schema_compatible, false);
+    assert.deepEqual(desc13.manifest_schema_issues, [
       "manifest_schema_kokoro_command_incompatible",
     ]);
     await assert.rejects(
-      () => validateCorpus(buildManifestEntry(desc115), { assetRoot: dir }),
+      () => validateCorpus(buildManifestEntry(desc13), { assetRoot: dir }),
       /manifest_schema_invalid: manifest\.utterances\[0\]/,
     );
 
-    // 2. Control: slow-1.1 and registered pass manifest.schema.json and stop only at ttsSeeds.
+    // 2. Control: approved speeds and registered pass manifest.schema.json and stop only at ttsSeeds.
     for (const [recipe, voice] of [
+      ["slow-1.15", 90],
       ["slow-1.1", 90],
       ["registered", 90],
     ]) {
@@ -2068,17 +2072,17 @@ test("H02 distinguishes recognition eligibility from manifest.schema.json compat
     assert.equal(
       checkManifestSynthesisSchema(
         spec.manifest_schema,
-        { ...desc115.synthesis, version: "wrong" },
-        desc115.input_sha256,
+        { ...desc13.synthesis, version: "wrong" },
+        desc13.input_sha256,
       ).issues.includes("manifest_schema_kokoro_version_incompatible"),
       true,
     );
 
-    // 4. buildReport with only slow-1.15 passing reports schema-blocked (never adoptable or selected).
+    // 4. buildReport with only slow-1.3 passing reports schema-blocked (never adoptable or selected).
     const h02SchemaBlocked = makeAttempt(
       "utt_h02_01",
       {},
-      { recipe: "slow-1.15", voice: 90 },
+      { recipe: "slow-1.3", voice: 90 },
     );
     const blockedReport = buildFullReport([h02SchemaBlocked]);
     assert.equal(blockedReport.summary.candidate_eligible, 0);
@@ -2716,15 +2720,15 @@ test("attempt_id cross-check rejects recipe/voice/take/turn/diag/corpus identity
   );
   h02Slow115.audio = h02Audio;
 
-  // Positive control: unmutated slow-1.15 stays eligible=true, schema_blocked, adoptable=false, ready=false.
+  // Positive control: unmutated slow-1.15 stays eligible=true, adoptable=true, ready=false.
   assert.equal(
     expectedAttemptId(h02Slow115.record),
     "utt_h02_01.slow-1.15.v90.1",
   );
   const unmutated = judgeRecord(spec, h02Slow115.record);
   assert.equal(unmutated.eligible, true);
-  assert.equal(unmutated.manifest_schema_compatible, false);
-  assert.equal(unmutated.adoptable, false);
+  assert.equal(unmutated.manifest_schema_compatible, true);
+  assert.equal(unmutated.adoptable, true);
   assert.equal(unmutated.directly_registrable, false);
   assert.equal(unmutated.ready, false);
 

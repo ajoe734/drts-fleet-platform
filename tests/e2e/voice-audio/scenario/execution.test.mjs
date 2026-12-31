@@ -2,12 +2,18 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import {
+  callerLines,
+  ttsSeeds,
+} from "../../../fixtures/voice-audio-e2e/sources.mjs";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 import { executeCase } from "./execution.mjs";
 import { scenariosOf } from "./scenario-segments.mjs";
 import {
+  compileAllCases,
   compileCase,
   createMonotonicClock,
   indexPlaybackAssets,
@@ -539,6 +545,230 @@ test("R05 uses actual indexed speech only after the tool observation, with no in
   d.closed();
 });
 
+const notes = readFileSync(new URL("execution.md", import.meta.url), "utf8");
+/** The cells of every table row between a heading of the notes and the next. */
+function rowsUnder(heading) {
+  const parts = notes.split(`\n${heading}\n`);
+  assert.equal(parts.length, 2, heading);
+  return parts[1]
+    .split("\n#")[0]
+    .split("\n")
+    .filter((line) => /^\| (?!-)/u.test(line))
+    .map((line) =>
+      line
+        .split("|")
+        .slice(1, -1)
+        .map((cell) => cell.trim()),
+    );
+}
+const turnsIn = (cell) =>
+  [...cell.matchAll(/`(utt_\w+)`/gu)].map(([, turn]) => turn);
+
+const audioTurns = loadCaseMap().cases.flatMap(({ case_id }) => {
+  const { reproducible_inputs, stratification } = fixtureFor(case_id);
+  return reproducible_inputs.turns_or_steps
+    .filter((step) => step.source_utterance_ref)
+    .map(({ source_utterance_ref: turn }) => ({
+      turn,
+      // A program may speak a turn of a Mandarin case, and a Mandarin line of
+      // another case once its words were reviewed.
+      mandarin:
+        stratification.language_stratum === "cmn_tw_mandarin" ||
+        callerLines.some(({ turnId }) => turnId === turn),
+    }));
+});
+const speech = manifest.utterances.filter(
+  ({ source_type }) => source_type === "synthetic_tts",
+);
+// Registered, but both recognisers wrote other words: the eSpeak clips and the
+// refusal of C12. A clip that replaces one of them takes the turn out of here.
+const notUnderstood = new Set(
+  speech
+    .filter(
+      ({ turn_id, synthesis }) =>
+        synthesis.version.startsWith("espeak-ng ") || turn_id === "utt_c12_01",
+    )
+    .map(({ turn_id }) => turn_id),
+);
+const classOf = ({ turn, mandarin }) => {
+  if (notUnderstood.has(turn)) return "below";
+  if (speech.some(({ turn_id }) => turn_id === turn)) return "registered";
+  return mandarin ? "below" : "human";
+};
+
+/** Refuses a class table that leaves out, repeats or misplaces any turn. */
+function checkClasses(rows) {
+  assert.deepEqual(
+    rows.map(([name]) => name),
+    ["已登錄", "達標待登錄", "未達標", "需要真人"],
+  );
+  const [registered, waiting, below, human] = rows.map(([, count, cell]) => {
+    const turns = turnsIn(cell);
+    assert.equal(count, String(turns.length));
+    return turns;
+  });
+  const listed = [...registered, ...waiting, ...below, ...human];
+  assert.equal(new Set(listed).size, listed.length, "a turn is listed twice");
+  const expected = (name) =>
+    audioTurns.filter((row) => classOf(row) === name).map(({ turn }) => turn);
+  assert.deepEqual(registered, expected("registered"));
+  assert.deepEqual(human, expected("human"));
+  // Only a measurement tells these two apart, and CI has no recogniser.
+  assert.deepEqual(
+    [...waiting, ...below].sort(),
+    expected("below").sort(),
+    "a turn without a usable recording is not listed",
+  );
+  return { registered, waiting, below, human };
+}
+
+test("every one of the 109 audio turns has one of four states, and each open one its reason", () => {
+  assert.equal(audioTurns.length, 109);
+  assert.equal(new Set(audioTurns.map(({ turn }) => turn)).size, 109);
+  const [, ...rows] = rowsUnder("### 每個語音輪次的狀態與處置");
+  const { registered, waiting, below, human } = checkClasses(rows);
+  assert.deepEqual(
+    [registered, waiting, below, human].map(({ length }) => length),
+    [60, 0, 35, 14],
+  );
+
+  // Without any single turn, or with it in another class, the table is refused.
+  const table = rows.map(([name, , cell]) => [name, turnsIn(cell)]);
+  const check = (lists) =>
+    checkClasses(
+      lists.map(([name, turns]) => [
+        name,
+        String(turns.length),
+        turns.map((turn) => `\`${turn}\``).join("、"),
+      ]),
+    );
+  check(table);
+  const unusable = (at) => at === 1 || at === 2;
+  for (const { turn } of audioTurns) {
+    const from = table.findIndex(([, turns]) => turns.includes(turn));
+    const without = table.map(([name, turns]) => [
+      name,
+      turns.filter((one) => one !== turn),
+    ]);
+    assert.throws(() => check(without), turn);
+    for (const to of table.keys()) {
+      if (to === from) continue;
+      const moved = without.map(([name, turns], at) => [
+        name,
+        at === to ? [...turns, turn] : turns,
+      ]);
+      if (unusable(from) && unusable(to)) check(moved);
+      else assert.throws(() => check(moved), turn);
+    }
+  }
+
+  const missing = compileAllCases(realIndex).flatMap(({ gaps }) =>
+    gaps.map(({ turn_id }) => turn_id).filter(Boolean),
+  );
+  const open = [...waiting, ...below, ...human];
+  assert.deepEqual(
+    [...missing, ...notUnderstood].sort(),
+    open.toSorted(),
+    "the compiler and the classes disagree about what is missing",
+  );
+  for (const [heading, turns, scored] of [
+    [`#### 未達標的 ${below.length} 輪`, below, true],
+    [`#### 需要真人的 ${human.length} 輪`, human, false],
+  ]) {
+    const listed = rowsUnder(heading).filter(([cell]) =>
+      cell.startsWith("`utt_"),
+    );
+    assert.deepEqual(
+      listed.flatMap(([cell]) => turnsIn(cell)),
+      turns,
+      heading,
+    );
+    for (const [cell, ...rest] of listed) {
+      const [reason, condition] = rest.slice(-2);
+      assert.ok(reason.length > 3 && condition.length > 3, cell);
+      if (!scored) continue;
+      // Eight positions on both recognisers would have been registered.
+      const scores = rest.slice(0, 2).map((score) => parseInt(score, 10));
+      assert.ok(!scores.every((score) => score >= 8), cell);
+    }
+  }
+});
+
+test("the 77 cases that owe D2 are counted by the material they have", () => {
+  const d2 = compileAllCases(realIndex).filter(({ case_id }) =>
+    fixtureFor(case_id).required_evidence_levels.includes(
+      "D2_formal_composition_live_provider",
+    ),
+  );
+  assert.equal(d2.length, 77);
+  const stateOf = ({ case_id, steps, media_plan, gaps }) => {
+    if (gaps.some(({ turn_id }) => turn_id)) return "缺語音";
+    if (scenariosOf(fixtureFor(case_id))) return "語音齊備，須指定場次";
+    if (!steps.some(({ turn_id }) => turn_id)) return "沒有語音輪次";
+    return media_plan.some(({ turn_id }) => notUnderstood.has(turn_id))
+      ? "語音齊備，但有未達標的錄音"
+      : "語音齊備，每段都達標";
+  };
+  const [, ...rows] = rowsUnder("### D2 義務的 77 案");
+  assert.equal(rows.length, 5);
+  assert.deepEqual(
+    rows,
+    rows.map(([state]) => {
+      const cases = d2
+        .filter((plan) => stateOf(plan) === state)
+        .map(({ case_id }) => case_id.replace("VA-", ""));
+      return [state, String(cases.length), cases.join("、")];
+    }),
+  );
+  assert.equal(
+    rows.reduce((sum, [, count]) => sum + Number(count), 0),
+    77,
+  );
+});
+
+test("the seven clips of the batch are the ones that were measured", () => {
+  const [, ...rows] = rowsUnder("#### 登錄的 7 段");
+  const recipes = rows.filter(({ length }) => length === 7);
+  const hashes = rows.filter(
+    ([name, , , pcmu]) => name !== "檔名" && /^`[0-9a-f]{64}`$/u.test(pcmu),
+  );
+  const command = notes
+    .split("\n#### 登錄的 7 段\n")[1]
+    .match(/```text\n(.*)\n```/u)[1];
+  const plain = (cell) => cell.replaceAll("`", "");
+  assert.equal(recipes.length, 7);
+  assert.deepEqual(
+    hashes.map(([name]) => name),
+    recipes.map(([name]) => name),
+  );
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  for (const [i, cells] of recipes.entries()) {
+    const [name, caseId, turn, voice, part, ...scores] = cells.map(plain);
+    const seed = ttsSeeds.find((one) => one.name === name);
+    assert.deepEqual(
+      [seed.caseId, seed.turnId, String(seed.kokoroVoice)],
+      [caseId, turn, voice],
+    );
+    const row = speech.filter(({ turn_id }) => turn_id === turn);
+    assert.equal(row.length, 1, turn);
+    const [{ case_id, original, transcoded, synthesis }] = row;
+    assert.equal(case_id, caseId);
+    assert.equal(synthesis.command, command.replace("<本段參數>", part), turn);
+    const wav = readFileSync(new URL(original.location, assetRoot));
+    const pcmu = readFileSync(new URL(transcoded.location, assetRoot));
+    assert.deepEqual(transcodeWavToPcmu(wav).bytes, pcmu, turn);
+    assert.deepEqual(
+      hashes[i].slice(1).map(plain),
+      [synthesis.input_sha256, sha256(wav), sha256(pcmu)],
+      turn,
+    );
+    for (const score of scores) {
+      const [, passed] = score.match(/^(\d+)／11$/u);
+      assert.ok(passed >= 8 && passed <= 11, turn);
+    }
+  }
+});
+
 test("all 86 genuine inputs retain material gaps and stop without observations", async () => {
   const ids = loadCaseMap().cases.map((c) => c.case_id);
   assert.equal(ids.length, 86);
@@ -586,24 +816,13 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
       table.push([id, String(plan.steps.length), ...cells]);
     else calls.push([id, scenario, String(plan.steps.length), ...cells]);
   }
-  // 32 cases lack a recording, and four need to be told which call to make.
-  assert.equal(blocked, 36);
-  assert.equal(missing.size, 44);
+  // 27 cases lack a recording, and four need to be told which call to make.
+  assert.equal(blocked, 31);
+  assert.equal(missing.size, 37);
   // The published per-case table is the gap list the original card consumes.
-  const [, section] = readFileSync(
-    new URL("execution.md", import.meta.url),
-    "utf8",
-  ).split("## 86 案實際素材及空觀測執行結果\n");
-  const documented = section
-    .split("\n#")[0]
-    .split("\n")
-    .filter((line) => line.startsWith("| VA-"))
-    .map((line) =>
-      line
-        .split("|")
-        .slice(1, -1)
-        .map((cell) => cell.trim()),
-    );
+  const documented = rowsUnder("## 86 案實際素材及空觀測執行結果").filter(
+    ([id]) => id.startsWith("VA-"),
+  );
   // The second table has a column for the call.
   const wide = (cells) => cells.length === 7;
   assert.deepEqual(
@@ -635,10 +854,13 @@ test("G09 does not dial for its shuttle call while the taxi call has no recordin
 
 for (const [id, ...turns] of [
   ["VA-L01", "utt_l01_01", "utt_l01_02", "utt_l01_03"],
+  ["VA-L03", "utt_l03_01", "utt_l03_02"],
   ["VA-L05", "utt_l05_01", "utt_l05_02", "utt_l05_03", "utt_l05_04"],
   ["VA-L06", "utt_l06_01", "utt_l06_02"],
   ["VA-L07", "utt_l07_01"],
   ["VA-L08", "utt_l08_01", "utt_l08_02"],
+  ["VA-B08", "utt_b08_01", "utt_b08_02"],
+  ["VA-B10", "utt_b10_01", "utt_b10_02"],
   ["VA-C01", "utt_c01_01"],
   ["VA-C02", "utt_c02_01", "utt_c02_02"],
   ["VA-C03", "utt_c03_01", "utt_c03_02"],
@@ -646,11 +868,13 @@ for (const [id, ...turns] of [
   ["VA-C05", "utt_c05_01"],
   ["VA-C09", "utt_c09_01"],
   ["VA-C11", "utt_c11_01", "utt_c11_02"],
+  ["VA-H02", "utt_h02_01"],
   ["VA-H03", "utt_h03_01"],
   ["VA-H04", "utt_h04_01", "utt_h04_02"],
   ["VA-H05", "utt_h05_01"],
   ["VA-H08", "utt_h08_01"],
   ["VA-S02", "utt_s02_01", "utt_s02_02"],
+  ["VA-S04", "utt_s04_01"],
 ]) {
   test(`${id} has every caller turn in the real manifest and still waits for observations`, async () => {
     const plan = compileCase(id, realIndex);
