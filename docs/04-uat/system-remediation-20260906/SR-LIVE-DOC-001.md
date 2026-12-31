@@ -2,7 +2,7 @@
 
 ## SR-LIVE-DOC-001-DEV-11 修正後正式五案重跑收據與四項驗收判定（2026-12-31）
 
-> **離線準備框架（尚未送出 `live-document-acceptance.yml`）**：目前已完成 `#5023`（`c79c9d109b`）修正核對、輸入與案例名稱鎖定及本節框架；待 `deploy-dev.yml` run `52916115292` 結束、四項送出前唯讀條件成立且取得四服務執行前版本快照後，再送出一次正式執行並據實回填。所有標示「待正式執行後填入」之欄位均無結果，不得引用為通過證據。
+> **離線準備框架（尚未送出 `live-document-acceptance.yml`）**：目前已完成 `#5023`（`c79c9d109b`）修正核對、輸入與案例名稱鎖定及本節框架；`deploy-dev.yml` run `52916115292` 已結束（`Deploy services` 與 `Dev health check` 皆成功，整體結論 `failure`）。目前正等待執行中之衝突共享 dev 工作（`deploy-dev.yml` run `52920803233` 重部署同一目標版 `4958a54c5736816d2e9c362e1885a9f45980a284`，以及 `ci-integ.yml` run `52921831291` 的 `owned-referral-business-journey`）結束；待四項送出前唯讀條件成立且取得四服務執行前版本快照後，再送出一次正式執行並據實回填。所有標示「待正式執行後填入」之欄位均無結果，不得引用為通過證據。
 
 - Owner：`Gemini`
 - Reviewer：`Claude2`
@@ -21,7 +21,7 @@
 
 | 檢查項 | 狀態 | 紀錄值 |
 | --- | --- | --- |
-| 1. `deploy-dev.yml` run `52916115292` 已結束，`Deploy services` 與 `Dev health check` 成功 | 待正式執行後填入 | 目標部署版 `4958a54c5736816d2e9c362e1885a9f45980a284`；整體結論照實記錄 |
+| 1. `deploy-dev.yml` run `52916115292` 已結束，`Deploy services` 與 `Dev health check` 成功 | 已滿足（整體結論 `failure`，部署與健康檢查皆 `success`） | run `52916115292`（attempt 1，`head_sha` `c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`，目標部署版 `4958a54c5736816d2e9c362e1885a9f45980a284`）於 `2026-12-31T07:13:06Z` 結束；`Deploy services`（`163828312748`）、`Dev health check`（`163831200470`）、`Candidate SHA quote-expiry acceptance`（`163832231835`）皆 `success`；`Candidate SHA operational acceptance`（`163832231885`）於 step 27 `failure` |
 | 2. 共享 dev 四個服務回報部署版皆為 `4958a54c5736816d2e9c362e1885a9f45980a284` | 待正式執行後填入 | 以 `ci-integ.yml` `readonly_dev_metadata=true` 執行前快照核對（含不開放匿名的 `platform-admin-web` 與 `bank-console-web`） |
 | 3. 無部署、夜間發布、續期、機關、九身分、機場旅行社、密碼旅程或另一筆文件驗收在執行或排隊 | 待正式執行後填入 | 衝突執行清單待送出當下紀錄 |
 | 4. 送出時間早於 `09:15Z`（工作上限 48 分鐘，須在夜間發布前結束） | 待正式執行後填入 | 實際查核 UTC 時間待填 |
