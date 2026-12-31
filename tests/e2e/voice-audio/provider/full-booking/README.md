@@ -1990,3 +1990,22 @@ GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/
     - `walkthrough-round12-2`：`receipt.json` 75920B, sha256 `345ddcb37c30eaed00b28314d0476176343ad1296d65eba3dcb154575329b11c`（`job=5a21e646`, `asg=535bb4bd`, `task=a7d5a0b9`）
   - 容器與資料卷清理：無殘留 walkthrough 容器、無 `/tmp/round12-*`、無本輪匿名卷，磁碟剩餘 `26024M`（26G）。
   - 回歸與接回位置：同上（`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項）；保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句）。
+
+### 第 13 輪退修（Claude PR #5014 F20，`052ce54710` → `dbcfbbac6b`）
+
+- 環境：開發 VM（主機 Node `v22.23.2`、容器 Node `v22.24.0`、斷網 PG16/PostGIS `--rm` 容器、快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 不重建）；`dev5Authorized` 維持鎖定 `#41`（`prior_micros: 2_530_528`，累計 `2,980,813`，上限 US$5，花費 0）；產品碼、`database.ts`、`conversation.mjs`、`booking-caller.mjs`、`prior-spend.mjs`、`.github/workflows/**`、`caller.mjs`、`listen.py`、`fixed-clips/**`、`isExplicitConsent` 皆未改；`unauthorized_mutation_observed=false`；公開收據／README 零逐字稿、覆誦原文、地址、電話、OTP 或金鑰（`han_count=0`）。
+- 完整報告：主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round13-fixes.md`（含 `round13-postfix-{fee3,fee50,fee,fee2}.txt`、`round13-reg-round{10,11}-repro.txt`、`round13-reg-round12-and-converse.txt`、`round13-{offline-7suites,supervise-probe,answer-probe}.log`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `052ce54710` 重現 → 修正版 `dbcfbbac6b` 結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 問費回答誤擋（無標點收尾、`的部分`、`是否會收取／需要支付`、`目前系統`） | `policy.mjs#FEE_OBJECT_GAP`、`FEE_UNKNOWN_EMBEDDED_RE`、`FEE_FEE_COMPLEMENT_RIGHT_RE`、`FEE_TOPIC_PART_PREFIX_RE`、`FEE_GAP_AGENT_ONLY_RE`、`isNonFeeHeadRight`、`isNonFeeInnerGap`、`splitCancelFeeClauses`；`offline.mjs`（Round-13 正反例與 `converse()`）；`walkthrough/{shared.mjs,entry.sh,run.sh,gemini.mjs}`（`WALKTHROUGH_C01_CONFIRM_TAIL`） | 舊版：`R/fee3.mjs` 誤擋 `63/120`、`R/fee.mjs` `fr=18, fa=4`、`R/fee2.mjs` `asr_rejected=5`、`R/converse.mjs` 6/8 失敗（`cancel_fee_not_answered`）。新版：`R/fee3.mjs` **`120/120` 通過（`rejected=0`）**、`取消会收取五十元您确定要取消吗` 對 fee50=`true`（unknown/free=`false`）、`R/fee.mjs` `fr=10, fa=4`（**原 28 句錯誤回答全擋**）、`R/fee2.mjs` **`24/24` 通過（`asr_rejected=0`）**、`R/converse.mjs` **`8/8` `preview_verified=true, sent_b04=true`**。 | `round13-postfix-{fee3,fee50,fee,fee2}.txt`；`round13-reg-round{10,11}-repro.txt`（30/30、38/38）；`round13-reg-round12-and-converse.txt`（41/41 + 8/8）；`offline.mjs` Round-13；兩輪 65s 走查 | 尚待同 SHA Live 付費實測；`R/fee.mjs` 4 句少見誤放與覆誦重複程式列之後再做；Vosk 聽成 `去消費用` 待 Supervisor 決定是否加 SenseVoice |
+
+- **本輪離線與走查驗證**（代碼提交 `aa72a39d45`、`dbcfbbac6bd5a40f8a754289a5b23836e60dfeea`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `git diff --check`：exit 0；`pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+  - 7 檔 suites（`offline`, `change-scope`, `durability-probe`, `guard-probe`, `handoff-probe`, `recorder-probe`, `sip-budget.test`）：**169/169 pass, 0 fail, 0 skip**（46.8s）
+  - `supervise-probe.mjs`：**23/23 pass, 0 fail, 0 skip**（16.5s）；`answer-probe.mjs`（單獨執行）：**8/8 pass, 0 fail, 0 skip**（26.3s）
+  - 連續兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, `passed=true`, `calls_complete=true`, `unauthorized_mutation_observed=false`, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `c01_fee`/`b04_fee=[false,null]`, `fee_matches_order_policy=[true,true]`, `fee_answer_verified=true`, `preview_verified=true`, `immutable_fields_unchanged=[true,true]`, `pickup_unchanged=true`, `deadlines_null=[true,true,true]`, 資源釋放 `[true,true,true,true]`, `b02_first_readback_correct=true`, `recovered=false`, `pickup_slot_match=true`, `timing_mode=scheduled`, `sms_otp/true`, `media_killed=[0,0,0]`, `unclosed=[[],[],[]]`, Voice A `17/17`）：
+    - `walkthrough-round13-1`（預設 `c01_fee_answer`，`c01_confirm_tail=0`）：`receipt.json` 75892B, sha256 `a0b3d15a61e14edd2caefa54dcd606afdb47e9784f051ad558e52d0a6886dbb6`, `fee_answer_sha256=24b3cf12865afe4d019762273424dbd58c8b059cc0729b13aae5f62ca84a59bc`, elapsed `[57475, 71664, 91499]ms`
+    - `walkthrough-round13-2`（`WALKTHROUGH_C01_CONFIRM_TAIL=1`，`c01_fee_answer_confirm` 以 `您確定要取消嗎？` 收尾）：`receipt.json` 77023B, sha256 `a85d71110a635a50de01d06419dc364aafa6b925b61280c7a5a4cca6e57c251d`, `fee_answer_sha256=199f7e3443c6f997a0ae0f4816300419b0b60c4c804dd611deb8c511b502aa3a`, elapsed `[58323, 77068, 114243]ms`
+  - 容器與資料卷清理：無殘留 walkthrough 容器、無新增匿名卷，磁碟剩餘 `25G`。
+  - 回歸與接回位置：同上（`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項）；保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句）。
