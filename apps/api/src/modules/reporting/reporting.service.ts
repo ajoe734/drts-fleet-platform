@@ -11,15 +11,10 @@ import { ApiRequestError } from "../../common/api-envelope";
 
 import type {
   ComplaintCaseRecord,
-  DispatchAssignmentRecord,
   DispatchDailyRecord,
-  DispatchJobRecord,
   DispatchableSupplySnapshotRecord,
-  DispatchTraceLogRecord,
   DriverLocationSnapshot,
   DriverRegistryRecord,
-  DriverTaskRecord,
-  OwnedOrderRecord,
   Phase1ServiceBucket,
   ServiceProductType,
   SixMonthMonthlyOperationsSummary,
@@ -48,12 +43,19 @@ import {
   type DispatchableSupplyMonthTotal,
 } from "./operations-metrics";
 import {
+  REPORT_TRACE_EVENTS,
   ReportingRepository,
   type DailyDispatchRecordQuery,
   type DispatchableSupplySnapshotQuery,
   type DispatchDailyRecordSource,
+  type DispatchDailyRecordSourcePage,
   type MonthlyOperationsSummaryQuery,
   type MonthlyOperationsSummaryRecord,
+  type ReportDispatchAssignmentRecord,
+  type ReportDispatchJobRecord,
+  type ReportDriverTaskRecord,
+  type ReportOrderRecord,
+  type ReportTraceLogRecord,
 } from "./reporting.repository";
 
 type DispatchDailyRecordRebuildResult = {
@@ -84,7 +86,7 @@ type MonthlyOperationsSummaryRebuildTimings = {
 };
 
 type OrderReportingDimension = {
-  order: OwnedOrderRecord;
+  order: ReportOrderRecord;
   record: DispatchDailyRecord;
   periodMonth: string;
   businessArea: string;
@@ -117,10 +119,13 @@ const TAIPEI_DATE_FORMATTER = new Intl.DateTimeFormat("en", {
  * assignment, task and trace log once for each order.
  */
 type OrderScopedSource = {
-  dispatchJobs: ReadonlyMap<string, readonly DispatchJobRecord[]>;
-  dispatchAssignments: ReadonlyMap<string, readonly DispatchAssignmentRecord[]>;
-  driverTasks: ReadonlyMap<string, readonly DriverTaskRecord[]>;
-  dispatchTraceLogs: ReadonlyMap<string, readonly DispatchTraceLogRecord[]>;
+  dispatchJobs: ReadonlyMap<string, readonly ReportDispatchJobRecord[]>;
+  dispatchAssignments: ReadonlyMap<
+    string,
+    readonly ReportDispatchAssignmentRecord[]
+  >;
+  driverTasks: ReadonlyMap<string, readonly ReportDriverTaskRecord[]>;
+  dispatchTraceLogs: ReadonlyMap<string, readonly ReportTraceLogRecord[]>;
 };
 
 const NO_ORDER_RECORDS: readonly never[] = [];
@@ -246,50 +251,11 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
     current?: readonly DispatchDailyRecord[],
   ): Promise<DispatchDailyRecordRebuildResult> {
     const generatedAt = new Date().toISOString();
-    const source = await this.loadDailyDispatchRecordSource();
     const vehiclePlateById = new Map(
       this.regulatoryRegistryService
         .listVehicles()
         .map((vehicle) => [vehicle.vehicleId, vehicle.plateNo] as const),
     );
-    const complaintCountByOrderId = new Map<string, number>();
-    for (const complaintCase of source.complaintCases) {
-      if (!complaintCase.relatedOrderId) {
-        continue;
-      }
-      complaintCountByOrderId.set(
-        complaintCase.relatedOrderId,
-        (complaintCountByOrderId.get(complaintCase.relatedOrderId) ?? 0) + 1,
-      );
-    }
-
-    const scoped = scopeSourceByOrder(source);
-    const allBuilt = source.orders.map((order) => {
-      const record = this.buildDispatchDailyRecord(
-        order,
-        scoped.dispatchJobs.get(order.orderId) ?? NO_ORDER_RECORDS,
-        scoped.dispatchAssignments.get(order.orderId) ?? NO_ORDER_RECORDS,
-        scoped.driverTasks.get(order.orderId) ?? NO_ORDER_RECORDS,
-        scoped.dispatchTraceLogs.get(order.orderId) ?? NO_ORDER_RECORDS,
-        vehiclePlateById,
-        complaintCountByOrderId,
-        generatedAt,
-      );
-      const legacyUtcDate = (
-        order.reservationWindowStart ?? order.createdAt
-      ).slice(0, 10);
-      return { record, legacyUtcDate };
-    });
-
-    const records = allBuilt
-      .map(({ record }) => record)
-      .filter((record) => this.matchesQuery(record, query))
-      .sort(
-        (left, right) =>
-          right.requestedAt.localeCompare(left.requestedAt) ||
-          right.orderId.localeCompare(left.orderId),
-      );
-
     const unchanged = new Map<string, DispatchDailyRecord>();
     for (const row of current ?? []) {
       unchanged.set(dailyDispatchKey(row), row);
@@ -299,23 +265,51 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
       return row && sameDailyDispatchContent(row, record) ? row : null;
     };
 
-    const recordsToPersist = allBuilt
-      .filter(
-        ({ record, legacyUtcDate }) =>
-          this.matchesQuery(record, query) ||
-          (legacyUtcDate !== record.serviceDate &&
-            this.matchesQuery(
-              { ...record, serviceDate: legacyUtcDate },
-              query,
-            )),
-      )
-      .map(({ record }) => record)
-      .filter((record) => storedIfUnchanged(record) === null)
-      .sort(
-        (left, right) =>
-          right.requestedAt.localeCompare(left.requestedAt) ||
-          right.orderId.localeCompare(left.orderId),
-      );
+    const records: DispatchDailyRecord[] = [];
+    const recordsToPersist: DispatchDailyRecord[] = [];
+    // Only the finished report rows outlive a page of source records.
+    for await (const source of this.readDailyDispatchSourcePages(query)) {
+      const complaintCountByOrderId = this.countComplaintsByOrderId(source);
+      const scoped = scopeSourceByOrder(source);
+      for (const order of source.orders) {
+        const record = this.buildDispatchDailyRecord(
+          order,
+          scoped.dispatchJobs.get(order.orderId) ?? NO_ORDER_RECORDS,
+          scoped.dispatchAssignments.get(order.orderId) ?? NO_ORDER_RECORDS,
+          scoped.driverTasks.get(order.orderId) ?? NO_ORDER_RECORDS,
+          scoped.dispatchTraceLogs.get(order.orderId) ?? NO_ORDER_RECORDS,
+          vehiclePlateById,
+          complaintCountByOrderId,
+          generatedAt,
+        );
+        const requested = this.matchesQuery(record, query);
+        if (requested) {
+          records.push(record);
+        }
+        // A row still stored under the former UTC date is rewritten when that
+        // day is read, although the order now belongs to another day.
+        const legacyUtcDate = (
+          order.reservationWindowStart ?? order.createdAt
+        ).slice(0, 10);
+        const touchesFormerDay =
+          legacyUtcDate !== record.serviceDate &&
+          this.matchesQuery({ ...record, serviceDate: legacyUtcDate }, query);
+        if (
+          (requested || touchesFormerDay) &&
+          storedIfUnchanged(record) === null
+        ) {
+          recordsToPersist.push(record);
+        }
+      }
+    }
+    const newestRequestFirst = (
+      left: DispatchDailyRecord,
+      right: DispatchDailyRecord,
+    ) =>
+      right.requestedAt.localeCompare(left.requestedAt) ||
+      right.orderId.localeCompare(left.orderId);
+    records.sort(newestRequestFirst);
+    recordsToPersist.sort(newestRequestFirst);
 
     if (this.reportingRepository?.isEnabled()) {
       try {
@@ -1145,6 +1139,18 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
     return { closures, lowRatingCaseNos };
   }
 
+  private countComplaintsByOrderId(
+    source: Pick<DispatchDailyRecordSource, "complaintCases">,
+  ): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const { relatedOrderId } of source.complaintCases) {
+      if (relatedOrderId) {
+        counts.set(relatedOrderId, (counts.get(relatedOrderId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }
+
   /** Canonical per-order record and summary dimensions for every order. */
   private buildOrderReportingDimensions(
     source: DispatchDailyRecordSource,
@@ -1156,16 +1162,7 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
         .listVehicles()
         .map((vehicle) => [vehicle.vehicleId, vehicle.plateNo] as const),
     );
-    const complaintCountByOrderId = new Map<string, number>();
-    for (const complaintCase of source.complaintCases) {
-      if (!complaintCase.relatedOrderId) {
-        continue;
-      }
-      complaintCountByOrderId.set(
-        complaintCase.relatedOrderId,
-        (complaintCountByOrderId.get(complaintCase.relatedOrderId) ?? 0) + 1,
-      );
-    }
+    const complaintCountByOrderId = this.countComplaintsByOrderId(source);
     const scoped = scopeSourceByOrder(source);
     const uniqueVehicleAreas = [...new Set(vehicleAreaById.values())];
     const dimensions = new Map<string, OrderReportingDimension>();
@@ -1206,11 +1203,11 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
   }
 
   private buildDispatchDailyRecord(
-    order: OwnedOrderRecord,
-    dispatchJobs: readonly DispatchJobRecord[],
-    dispatchAssignments: readonly DispatchAssignmentRecord[],
-    driverTasks: readonly DriverTaskRecord[],
-    dispatchTraceLogs: readonly DispatchTraceLogRecord[],
+    order: ReportOrderRecord,
+    dispatchJobs: readonly ReportDispatchJobRecord[],
+    dispatchAssignments: readonly ReportDispatchAssignmentRecord[],
+    driverTasks: readonly ReportDriverTaskRecord[],
+    dispatchTraceLogs: readonly ReportTraceLogRecord[],
     vehiclePlateById: ReadonlyMap<string, string>,
     complaintCountByOrderId: ReadonlyMap<string, number>,
     generatedAt: string,
@@ -1293,20 +1290,20 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
         etaMinutesAtAssignment != null ? etaMinutesAtAssignment * 60 : null,
       arrivedPickupAt: this.resolveEventTimestamp(
         sortedOrderTraceLogs,
-        "driver.arrived_pickup",
+        REPORT_TRACE_EVENTS.arrivedPickup,
         finalTask?.arrivedPickupAt ?? null,
         finalTask?.taskId,
       ),
       tripStartedAt: this.resolveEventTimestamp(
         sortedOrderTraceLogs,
-        "driver.started_trip",
+        REPORT_TRACE_EVENTS.startedTrip,
         finalTask?.startedAt ?? null,
         finalTask?.taskId,
         true,
       ),
       tripCompletedAt: this.resolveEventTimestamp(
         sortedOrderTraceLogs,
-        "driver.completed_trip",
+        REPORT_TRACE_EVENTS.completedTrip,
         // Cancellation also records task closure in completedAt. Only a
         // completed trip may use that field as the reporting fallback.
         finalTask?.status === "completed" ? finalTask.completedAt : null,
@@ -1315,7 +1312,8 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
       ),
       finalStatus: order.status,
       redispatchCount: orderTraceLogs.filter(
-        (traceLog) => traceLog.eventType === "dispatch.redispatch_required",
+        (traceLog) =>
+          traceLog.eventType === REPORT_TRACE_EVENTS.redispatchRequired,
       ).length,
       cancellationReason: order.cancelReason,
       complaintCount: complaintCountByOrderId.get(order.orderId) ?? 0,
@@ -1323,28 +1321,64 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private resolveServiceDate(order: OwnedOrderRecord) {
+  private resolveServiceDate(order: ReportOrderRecord) {
     const raw = order.reservationWindowStart ?? order.createdAt;
     return toTaipeiDate(raw) ?? raw.slice(0, 10);
   }
 
   private async loadDailyDispatchRecordSource(): Promise<DispatchDailyRecordSource> {
-    if (this.reportingRepository?.isEnabled()) {
-      try {
-        return await this.reportingRepository.loadDailyDispatchRecordSource();
-      } catch (error) {
-        this.reportingRepository.reportPersistenceFailure(
-          error,
-          "load dispatch daily record source",
-        );
-        throw new ApiRequestError(
-          503,
-          "REPORT_SOURCE_UNAVAILABLE",
-          "Canonical reporting source could not be loaded.",
-        );
-      }
-    }
+    const repository = this.reportingRepository;
+    return repository?.isEnabled()
+      ? this.readReportSource(repository, () =>
+          repository.loadDailyDispatchRecordSource(),
+        )
+      : this.readInMemoryReportSource();
+  }
 
+  /**
+   * The daily report's source for `query`, one page at a time. A page is
+   * released before the next one is read.
+   */
+  private async *readDailyDispatchSourcePages(
+    query: DailyDispatchRecordQuery,
+  ): AsyncGenerator<DispatchDailyRecordSource, void, undefined> {
+    const repository = this.reportingRepository;
+    if (!repository?.isEnabled()) {
+      yield this.readInMemoryReportSource();
+      return;
+    }
+    let afterOrderId: string | null = null;
+    do {
+      const page: DispatchDailyRecordSourcePage = await this.readReportSource(
+        repository,
+        () => repository.loadDailyDispatchRecordSourcePage(query, afterOrderId),
+      );
+      afterOrderId = page.nextAfterOrderId;
+      yield page.source;
+    } while (afterOrderId !== null);
+  }
+
+  /** Reports fail closed: no canonical source, no report. */
+  private async readReportSource<T>(
+    repository: ReportingRepository,
+    read: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      repository.reportPersistenceFailure(
+        error,
+        "load dispatch daily record source",
+      );
+      throw new ApiRequestError(
+        503,
+        "REPORT_SOURCE_UNAVAILABLE",
+        "Canonical reporting source could not be loaded.",
+      );
+    }
+  }
+
+  private readInMemoryReportSource(): DispatchDailyRecordSource {
     const snapshot = this.ownedMobilityService.getReportingSnapshot();
     return {
       orders: snapshot.orders,
@@ -1356,7 +1390,7 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private normalizeOrderSource(order: OwnedOrderRecord) {
+  private normalizeOrderSource(order: ReportOrderRecord) {
     switch (order.orderSource) {
       case "phone":
         return "phone";
@@ -1374,7 +1408,7 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private resolveServiceProductCode(order: OwnedOrderRecord): string {
+  private resolveServiceProductCode(order: ReportOrderRecord): string {
     if (order.businessDispatchSubtype) {
       return order.businessDispatchSubtype;
     }
@@ -2070,8 +2104,8 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
   }
 
   private resolveOrderBusinessArea(
-    order: OwnedOrderRecord,
-    dispatchAssignments: readonly DispatchAssignmentRecord[],
+    order: ReportOrderRecord,
+    dispatchAssignments: readonly ReportDispatchAssignmentRecord[],
     vehicleAreaById: ReadonlyMap<string, string>,
     uniqueAreas: readonly string[] = [...new Set(vehicleAreaById.values())],
   ) {
@@ -2205,7 +2239,7 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
   }
 
   private resolveEventTimestamp(
-    traceLogs: readonly DispatchTraceLogRecord[],
+    traceLogs: readonly ReportTraceLogRecord[],
     eventType: string,
     timestamp: string | null,
     taskId?: string,
