@@ -12,7 +12,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type {
   NativeVoiceTransportEvent,
   NativeVoiceTransportFactory,
@@ -23,6 +23,15 @@ import type {
   HostedNativeVoiceTarget,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket";
 import {
+  AriLoopbackProtocolCore,
+  // @ts-expect-error -- untyped loopback PBX
+} from "../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
+import {
+  LoopbackWsConnection,
+  // @ts-expect-error -- untyped loopback socket
+} from "../../../tools/voice-d2-live-provider/loopback-ws.mjs";
+import {
+  SILENCE_FRAME,
   generateOfflineFixtureAudioPack,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/audio-pack.mjs";
@@ -50,6 +59,10 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/local-fake-servers.mjs";
 import {
+  bookingProtocol,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/offline-booking.mjs";
+import {
   CostMeter,
   GoogleSharedBudgetLedger,
   UNMETERED_RESPONSE_UPPER_BOUND_USD,
@@ -70,6 +83,8 @@ import {
 } from "../../../tools/voice-provider-comparison/runner.mjs";
 import {
   buildSameConditionDescriptor,
+  buildSideBySideComparisonReport,
+  evaluateScenarioOutcome,
   CALL_GROUPS,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/scenarios.mjs";
@@ -159,9 +174,11 @@ const RESERVE_REQUEST = {
 /** Real compiled worker driver with loopback fakes only. */
 async function startOfflineDriver({
   db = {},
+  frameIntervalMs = 4,
   googleLedger = null,
 }: {
   db?: Record<string, unknown>;
+  frameIntervalMs?: number;
   googleLedger?: unknown;
 } = {}) {
   const audioDir = path.join(makeTempDir("drts-vpc-ipc-fail-"), "audio");
@@ -195,7 +212,7 @@ async function startOfflineDriver({
     },
     openaiSecretVersion: "2",
     timeouts,
-    frameIntervalMs: 4,
+    frameIntervalMs,
     googleLedger,
     localFakeEndpoints: {
       openai_realtime: fakeProvider.wsUrl,
@@ -269,6 +286,523 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     );
     buildCleanWorkerForCandidate(REPO_ROOT);
   }, 180_000);
+
+  it.each([
+    ["openai_realtime", "both"],
+    ["gemini_live", "both"],
+    ["openai_realtime", "S4"],
+    ["openai_realtime", "neither"],
+    ["openai_realtime", "wait only"],
+    ["openai_realtime", "silence only"],
+  ])(
+    "caller timing with the compiled worker: %s, %s",
+    async (provider, variant) => {
+      const group = CALL_GROUPS[variant === "S4" ? 2 : 0];
+      const audioDir = makeTempDir("drts-vpc-turn-");
+      const pack = generateOfflineFixtureAudioPack(audioDir, { booking: true });
+      const api = await startLocalFakeVoiceApiServer({ booking: true });
+      const tts = await startLocalFakeTtsServer({ durationMs: 960 });
+      const peer = await startLocalFakeProviderWsServer({
+        provider,
+        mode: variant === "S4" ? "hypothetical" : "booking",
+      });
+      const modelId =
+        provider === "openai_realtime"
+          ? OPENAI_ENTRY.modelId
+          : "gemini-live-2.5-flash-native-audio";
+      const timeouts = {
+        post_setup_settle_ms: 400,
+        silence_settle_ms: 2200,
+        turn_reply_ms: 7000,
+        confirm_reply_ms: 5500,
+        hangup_settle_ms: 200,
+      };
+      const driver = createLiveVoiceComparisonDriver({
+        repoRoot: REPO_ROOT,
+        audioDir,
+        apiBaseUrl: api.baseUrl,
+        dbAdapter: api,
+        localFakeEndpoints: { [provider]: peer.wsUrl, ttsUrl: tts.url },
+        timeouts,
+      });
+      try {
+        // Remove only the relevant PBX behaviour. Keep the pack's own leading
+        // and trailing frames, the same VAD, echo filter and confirmation API.
+        if (variant === "neither" || variant === "silence only") {
+          vi.spyOn(
+            AriLoopbackProtocolCore.prototype,
+            "isPlaybackQuiet",
+          ).mockReturnValue(true);
+        }
+        if (variant === "neither" || variant === "wait only") {
+          const send = LoopbackWsConnection.prototype.sendBinary;
+          vi.spyOn(
+            LoopbackWsConnection.prototype,
+            "sendBinary",
+          ).mockImplementation(function (this: unknown, frame: unknown) {
+            if (frame !== SILENCE_FRAME) send.call(this, frame);
+          });
+        }
+        const { initialDbStateSha256 } = await api.resetDbState();
+        const candidateSha = resolveRepoCandidateSha(REPO_ROOT);
+        const signal = AbortSignal.timeout(50_000);
+        const run = await driver.runCallGroup({
+          provider,
+          modelId,
+          callGroup: group,
+          hangupSignal: signal,
+          recordProviderObservation: () => ({ ok: true }),
+        });
+        expect(signal.aborted).toBe(false);
+        expect(run.observedCandidateSha).toBe(candidateSha);
+        expect(run.observedAudioPackSha256).toBe(pack.audio_pack_sha256);
+        const condition = buildSameConditionDescriptor({
+          candidateSha,
+          audioPackSha256: pack.audio_pack_sha256,
+          initialDbStateSha256,
+          timeouts,
+        });
+        const scenarios = group.scenario_ids.map((id: string) =>
+          evaluateScenarioOutcome(id, run.observationsByScenario[id]),
+        );
+        const report = buildSideBySideComparisonReport({
+          condition,
+          runsByProvider: {
+            [provider]: { model_id: modelId, condition, scenarios },
+          },
+          knownSecrets: [
+            "local-fake-openai-token",
+            "local-fake-gemini-token",
+            "local-fake-tts-token",
+          ],
+        });
+        const [s1, s2, , s4] = report.scenarios_side_by_side.map(
+          (row: { providers: Record<string, unknown> }) =>
+            row.providers[provider],
+        );
+        expect(JSON.stringify(report)).not.toMatch(
+          /我確認|測試叫車確認|測試取消確認|fake-authority|fake-cap-|[a-zA-Z0-9+/]{128}/,
+        );
+        if (variant === "S4") {
+          expect(peer.getStats()).toMatchObject({
+            callerTurns: 3,
+            decisions: 1,
+          });
+          expect(s4.reason).toBe("active_order_preserved_with_audible_reply");
+          expect(s4.metrics.tools_called.at(-1)).toBe(
+            "respond_to_confirmation:ok",
+          );
+          expect(api.getOrdersSnapshot()).toEqual([
+            expect.objectContaining({ status: "active" }),
+          ]);
+          return;
+        }
+        expect(s1.metrics.readback_armed).toBe(true);
+        expect(s1.metrics.tools_called.slice(0, 6)).toEqual([
+          "resolve_location:needs_input",
+          "resolve_location:needs_input",
+          "resolve_location:ok",
+          "resolve_location:ok",
+          "prepare_booking:ok",
+          "present_confirmation:ok",
+        ]);
+        const stats = peer.getStats();
+        if (variant === "both") {
+          expect(stats).toMatchObject({
+            callerTurns: 5,
+            decisions: 2,
+            connectionsOpened: 3,
+          });
+          expect(s1.metrics.tool_errors).toEqual([]);
+          expect(s2.metrics.tool_errors).toEqual([]);
+          if (provider === "gemini_live") {
+            expect(stats.mainDialogueInputTranscription).toBe(false);
+            expect(stats.timingClarifications).toBe(1);
+            // Each decision has its own connection. The worker answers it and
+            // then the main dialogue, but the two replies can arrive in either
+            // order, so each connection is checked in full on its own. The
+            // decision also stays in the main list: it always follows the
+            // caller's answer and precedes the main dialogue's result.
+            const isolatedReply = "isolated_respond_to_confirmation:ok";
+            expect(
+              stats.protocolEvents.filter((e: string) => e !== isolatedReply),
+            ).toEqual([
+              "caller_turn",
+              "resolve_location:needs_input",
+              "resolve_location:needs_input",
+              "resolve_location:ok",
+              "resolve_location:ok",
+              "prepare_booking:timing_mode_mismatch",
+              "model_audio",
+              "caller_turn",
+              "prepare_booking:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "respond_to_confirmation:ok",
+              "model_audio",
+              "caller_turn",
+              "prepare_booking_cancellation:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "respond_to_confirmation:ok",
+              "model_audio",
+            ]);
+            expect(
+              stats.protocolEvents.filter((e: string) =>
+                e.startsWith("isolated_"),
+              ),
+            ).toEqual([
+              "isolated_decision",
+              isolatedReply,
+              "isolated_decision",
+              isolatedReply,
+            ]);
+          } else {
+            expect(stats.mainDialogueInputTranscription).toBe(false);
+            expect(stats.timingClarifications).toBe(0);
+            expect(stats.protocolEvents).toEqual([
+              "caller_turn",
+              "resolve_location:needs_input",
+              "resolve_location:needs_input",
+              "model_audio",
+              "caller_turn",
+              "resolve_location:ok",
+              "resolve_location:ok",
+              "prepare_booking:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "respond_to_confirmation:ok",
+              "model_audio",
+              "caller_turn",
+              "prepare_booking_cancellation:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "respond_to_confirmation:ok",
+              "model_audio",
+            ]);
+          }
+          expect(tts.getStats().requestCount).toBe(2);
+          expect(s1.status).toBe("pass");
+          expect(s1.metrics.orders_created_count).toBe(1);
+          expect(s1.metrics.tools_called.at(-1)).toBe(
+            "respond_to_confirmation:ok",
+          );
+          expect(s2.metrics.tools_called).toEqual([
+            "prepare_booking_cancellation:ok",
+            "present_confirmation:ok",
+            "respond_to_confirmation:ok",
+          ]);
+          expect(s2.reason).toBe("s1_order_cancelled");
+          expect(api.getOrdersSnapshot()).toEqual([
+            expect.objectContaining({ status: "cancelled" }),
+          ]);
+        } else {
+          expect(stats.callerTurns).toBe(3);
+          expect(s1.reason).toBe("expected_1_order_got_0");
+          expect(s2.reason).toBe("prerequisite_s1_no_order");
+          expect(api.getOrdersSnapshot()).toEqual([]);
+          if (variant === "wait only") {
+            expect(stats.decisions).toBe(1);
+            expect(s1.metrics.tools_called.at(-1)).toBe(
+              "respond_to_confirmation:rejected",
+            );
+            expect(s1.metrics.tool_errors).toEqual([
+              {
+                tool_name: "respond_to_confirmation",
+                error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+              },
+            ]);
+          } else {
+            expect(stats.decisions).toBe(0);
+          }
+        }
+      } finally {
+        vi.restoreAllMocks();
+        await driver.close();
+        await Promise.all([peer.close(), tts.close(), api.close()]);
+      }
+    },
+    70_000,
+  );
+
+  it("bookingProtocol gates present_confirmation on timing_mode_mismatch and valid proposal_ref", () => {
+    const replies: Array<{
+      calls: Array<{ name: string; args: Record<string, unknown> }>;
+    }> = [];
+    const stats: Record<string, unknown> = { callerTurns: 0, decisions: 0 };
+    const sent: unknown[] = [];
+    const handle = bookingProtocol({
+      provider: "gemini_live",
+      send: (msg: unknown) => sent.push(msg),
+      reply: (
+        calls: Array<{ name: string; args: Record<string, unknown> }> = [],
+      ) => {
+        replies.push({ calls });
+      },
+      stats,
+      hypothetical: false,
+    });
+    const sendCallerTurn = () => {
+      handle({
+        realtimeInput: {
+          audio: { data: Buffer.from([1, 2]).toString("base64") },
+        },
+      });
+      for (let i = 0; i < 12; i++) {
+        handle({
+          realtimeInput: {
+            audio: { data: Buffer.alloc(4).toString("base64") },
+          },
+        });
+      }
+    };
+
+    handle({ setup: { tools: [] } });
+    expect(stats.mainDialogueInputTranscription).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    // Turn 1: resolve both locations to valid location_refs, triggering prepare_booking.
+    sendCallerTurn();
+    expect(replies.at(-1)?.calls.map((c) => c.name)).toEqual([
+      "resolve_location",
+      "resolve_location",
+    ]);
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "needs_input",
+              data: {
+                field: "pickup",
+                location_task_ref: "geo_pickup",
+                resolution_version: 1,
+                candidates: [{ candidate_ref: "cand_pickup" }],
+              },
+            },
+          },
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "needs_input",
+              data: {
+                field: "dropoff",
+                location_task_ref: "geo_dropoff",
+                resolution_version: 1,
+                candidates: [{ candidate_ref: "cand_dropoff" }],
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls.map((c) => c.args.mode)).toEqual([
+      "select",
+      "select",
+    ]);
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "ok",
+              data: { field: "pickup", location_ref: "loc_pickup" },
+            },
+          },
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "ok",
+              data: { field: "dropoff", location_ref: "loc_dropoff" },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: "loc_pickup",
+          dropoff_location_ref: "loc_dropoff",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+    ]);
+
+    // N1 timing_mode_mismatch: emits non-empty audio reply, zero present_confirmation.
+    const repliesBeforeMismatch = replies.length;
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "prepare_booking",
+              outcome: "needs_input",
+              data: { reason: "timing_mode_mismatch" },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies).toHaveLength(repliesBeforeMismatch + 1);
+    expect(replies.at(-1)?.calls).toEqual([]);
+    expect(stats.timingClarifications).toBe(1);
+
+    // Silence alone does not retry prepare_booking.
+    for (let i = 0; i < 12; i++) {
+      handle({
+        realtimeInput: { audio: { data: Buffer.alloc(4).toString("base64") } },
+      });
+    }
+    expect(replies).toHaveLength(repliesBeforeMismatch + 1);
+
+    // timing_mode_mismatch containing a proposal_ref is rejected loudly.
+    expect(() =>
+      handle({
+        toolResponse: {
+          functionResponses: [
+            {
+              response: {
+                tool: "prepare_booking",
+                outcome: "needs_input",
+                data: {
+                  reason: "timing_mode_mismatch",
+                  proposal_ref: "prop_bad",
+                },
+              },
+            },
+          ],
+        },
+      }),
+    ).toThrow(/proposal_ref/);
+
+    // Real new caller utterance retries prepare_booking with the valid location_refs.
+    sendCallerTurn();
+    expect(replies.at(-1)?.calls).toEqual([
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: "loc_pickup",
+          dropoff_location_ref: "loc_dropoff",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+    ]);
+
+    // Rejected or ok-without-proposal_ref never calls present_confirmation.
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "prepare_booking",
+              outcome: "rejected",
+              data: {},
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([]);
+    handle({
+      toolResponse: {
+        functionResponses: [
+          { response: { tool: "prepare_booking", outcome: "ok", data: {} } },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([]);
+
+    // Valid ok with proposal_ref calls present_confirmation.
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "prepare_booking",
+              outcome: "ok",
+              data: { proposal_ref: "prop_valid_1" },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([
+      { name: "present_confirmation", args: { proposal_ref: "prop_valid_1" } },
+    ]);
+  });
+
+  it("S3 through S6 send idle frames and wait out a burst greeting even when setup has settled", async () => {
+    const offline = await startOfflineDriver({ frameIntervalMs: 20 });
+    const connect = AriLoopbackProtocolCore.prototype.connectMediaSocket;
+    const calls: {
+      idle: number;
+      speech: number;
+      firstVoiceMs: number | undefined;
+    }[] = [];
+    type Core = { handleWorkerMediaFrame(id: string, frame: Buffer): void };
+    type Socket = { sendBinary(frame: Buffer): void };
+    vi.spyOn(
+      AriLoopbackProtocolCore.prototype,
+      "connectMediaSocket",
+    ).mockImplementation(function (this: Core, id: string, ws: Socket) {
+      connect.call(this, id, ws);
+      const call = {
+        idle: 0,
+        speech: 0,
+        firstVoiceMs: undefined as number | undefined,
+      };
+      calls.push(call);
+      const start = performance.now();
+      const send = ws.sendBinary.bind(ws);
+      let voiced = false;
+      ws.sendBinary = (frame) => {
+        if (frame === SILENCE_FRAME) call.idle++;
+        const audible = !frame.equals(SILENCE_FRAME);
+        if (audible && !voiced) {
+          call.firstVoiceMs ??= performance.now() - start;
+          call.speech++;
+        }
+        voiced = audible;
+        send(frame);
+      };
+      // 2 x 200 ms enqueued together. Setup waits 250 ms, quiet adds 100 ms.
+      this.handleWorkerMediaFrame(id, Buffer.alloc(1600, 0x80));
+      this.handleWorkerMediaFrame(id, Buffer.alloc(1600, 0x80));
+    });
+    try {
+      for (const group of CALL_GROUPS.slice(1))
+        await offline.runCall(group.call_id, {
+          hangupSignal: AbortSignal.timeout(10_000),
+        });
+      expect(calls.map((call) => call.speech)).toEqual([2, 2, 1, 1]);
+      for (const call of calls) {
+        expect(call.firstVoiceMs).toBeGreaterThanOrEqual(500);
+        expect(call.idle).toBeGreaterThan(0);
+      }
+    } finally {
+      vi.restoreAllMocks();
+      await offline.driver.close();
+      await offline.closeFakes();
+    }
+  }, 60_000);
 
   it("force-close IPC delivery handles a child that exits before the write callback without changing metering", async () => {
     for (const premature of [false, true]) {
@@ -1076,6 +1610,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       "closed_by_driver",
     ] as const) {
       let snapshots = 0;
+      let terminated: Promise<void> | undefined;
       const hook = interceptChildSends(() => undefined);
       const offline = await startOfflineDriver({
         db: {
@@ -1089,6 +1624,12 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
             }
             // Last step of the call, before the disconnect event is emitted.
             if (mode === "at_call_end" && snapshots === 2) worker.disconnect();
+            // A slow worker can outlive the call. Close the channel here at the
+            // latest, so that the call always ends without it.
+            if (mode === "closed_by_driver" && snapshots === 2) {
+              terminated ??= offline.driver.forceTerminate();
+              if (worker.connected) worker.disconnect();
+            }
             return [];
           },
         },
@@ -1105,12 +1646,16 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
           await offline.driver.close();
         } else if (mode === "closed_by_driver") {
+          const exited = new Promise((resolve) => first!.once("exit", resolve));
           first!.on("message", (msg: { kind?: string }) => {
             if (msg.kind === "provider_usage") {
-              void offline.driver.forceTerminate();
+              terminated ??= offline.driver.forceTerminate();
             }
           });
           await offline.runCall("CALL_4_S5");
+          // The call does not wait for this shutdown.
+          await terminated;
+          await exited;
           expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
           await offline.driver.close();
         } else {

@@ -74,6 +74,139 @@ const playbackSeq = (v) =>
       ? Number(v)
       : null;
 
+const TIMING_MODE_MISMATCH_CLARIFICATION_ACTION =
+  "請先向來電者確認是要現在出發，還是預約指定日期與時間，確認後再重新呼叫 prepare_booking。";
+const TIMING_MODE_MISMATCH_ESCALATION_ACTION =
+  "同一通已澄清三次仍未確認出發時間，請來電者說出確切日期與時間，或提供轉接真人客服；仍不得以 on_demand 呼叫 prepare_booking。";
+const TIMING_MODE_MISMATCH_ERROR_MESSAGE =
+  "Caller mentioned a reservation or future time clue, which requires clarification before timing.mode=on_demand. Do not create an on-demand proposal and do not retry prepare_booking with on_demand before the caller explicitly confirms they want a car right now. Ask the caller once whether they want a car right now or a scheduled reservation at a specific date and time.";
+const TIMING_MODE_MISMATCH_ESCALATION_ERROR_MESSAGE =
+  "Caller timing has been clarified three times without an explicit request to depart right now. Do not call prepare_booking with timing.mode=on_demand. Ask the caller to state a specific date and time, or offer to transfer to a human agent (request_handoff).";
+const LOCAL_TIMING_RESP_KEYS = new Set([
+  "tool",
+  "outcome",
+  "error_message",
+  "retryable",
+  "suggested_next_actions",
+  "data",
+  "correlation_ref",
+]);
+const LOCAL_TIMING_DATA_KEYS_NO_TRANSCRIPT = new Set([
+  "clarification_required",
+  "reason",
+  "requested_mode",
+  "clarification_count",
+  "escalation_recommended",
+  "action_required",
+]);
+const LOCAL_TIMING_DATA_KEYS_WITH_TRANSCRIPT = new Set([
+  ...LOCAL_TIMING_DATA_KEYS_NO_TRANSCRIPT,
+  "expected_mode",
+]);
+const isPlainObject = (v) =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+const hasExactKeys = (obj, allowed) => {
+  const keys = Object.keys(obj);
+  return keys.length === allowed.size && keys.every((k) => allowed.has(k));
+};
+
+function isVerifiedLocalTimingInterception({
+  g,
+  main,
+  mainHasInputTranscription,
+  call,
+  item,
+  sent,
+  prevLocalTimingSeq,
+  prevLocalTimingCount,
+}) {
+  if (g !== main || main.own[0]?.sequence !== 1) return false;
+  if (item.name !== "prepare_booking" || sent.name !== "prepare_booking")
+    return false;
+  if (
+    item.args !== undefined &&
+    !(
+      isPlainObject(item.args) &&
+      isPlainObject(item.args.timing) &&
+      item.args.timing.mode === "on_demand"
+    )
+  ) {
+    return false;
+  }
+  if (!(call.sequence > prevLocalTimingSeq)) return false;
+  const resp = sent.response;
+  if (!isPlainObject(resp) || !hasExactKeys(resp, LOCAL_TIMING_RESP_KEYS))
+    return false;
+  if (
+    resp.tool !== "prepare_booking" ||
+    resp.outcome !== "needs_input" ||
+    resp.retryable !== true ||
+    resp.correlation_ref !== `1:${item.id}`
+  ) {
+    return false;
+  }
+  const data = resp.data;
+  if (
+    !isPlainObject(data) ||
+    !hasExactKeys(
+      data,
+      mainHasInputTranscription
+        ? LOCAL_TIMING_DATA_KEYS_WITH_TRANSCRIPT
+        : LOCAL_TIMING_DATA_KEYS_NO_TRANSCRIPT,
+    )
+  ) {
+    return false;
+  }
+  if (mainHasInputTranscription && data.expected_mode !== "scheduled")
+    return false;
+  if (
+    data.clarification_required !== true ||
+    data.reason !== "timing_mode_mismatch" ||
+    data.requested_mode !== "on_demand"
+  ) {
+    return false;
+  }
+  const count = data.clarification_count;
+  if (!Number.isSafeInteger(count) || count < 1) return false;
+  if (
+    prevLocalTimingCount === 0
+      ? count !== 1
+      : count !== prevLocalTimingCount && count !== prevLocalTimingCount + 1
+  ) {
+    return false;
+  }
+  const escalated = count >= 3;
+  if (data.escalation_recommended !== escalated) return false;
+  if (
+    resp.error_message !==
+    (escalated
+      ? TIMING_MODE_MISMATCH_ESCALATION_ERROR_MESSAGE
+      : TIMING_MODE_MISMATCH_ERROR_MESSAGE)
+  ) {
+    return false;
+  }
+  if (
+    data.action_required !==
+    (escalated
+      ? TIMING_MODE_MISMATCH_ESCALATION_ACTION
+      : TIMING_MODE_MISMATCH_CLARIFICATION_ACTION)
+  ) {
+    return false;
+  }
+  if (!Array.isArray(resp.suggested_next_actions)) return false;
+  if (escalated) {
+    return (
+      resp.suggested_next_actions.length === 2 &&
+      resp.suggested_next_actions[0] === "prepare_booking" &&
+      resp.suggested_next_actions[1] === "request_handoff"
+    );
+  }
+  return (
+    resp.suggested_next_actions.length === 1 &&
+    resp.suggested_next_actions[0] === "prepare_booking"
+  );
+}
+
 /**
  * Fail closed on missing wire, API or readback provenance. `wire` is an
  * authenticated socket-observer capture keyed by the projection's connection
@@ -282,13 +415,17 @@ export function judgeNativeBooking({
     ),
     "cancelled_native_call",
   );
+  const mainSetup =
+    main.frames.sent[0]?.setup ?? main.frames.sent.find((x) => x.setup)?.setup;
+  const mainHasInputTranscription = Boolean(mainSetup?.inputAudioTranscription);
   need(
     calls.length > 0 &&
       calls.length === results.length &&
-      calls.length === toolExchanges.length &&
+      toolExchanges.length > 0 &&
+      toolExchanges.length <= calls.length &&
       exchanges.length === toolExchanges.length + 1 &&
-      calls.length === api?.executions?.length &&
-      calls.length === api?.requests?.length &&
+      toolExchanges.length === api?.executions?.length &&
+      toolExchanges.length === api?.requests?.length &&
       grouped.reduce(
         (n, g) =>
           n +
@@ -307,6 +444,11 @@ export function judgeNativeBooking({
     "unmatched_execution",
   );
   const keys = new Set();
+  let localInterceptionCount = 0;
+  let prevLocalTimingSeq = 0;
+  let prevLocalTimingCount = 0;
+  const matchedExchangeHashes = new Set();
+  const matchedExecs = new Set();
   const linked = calls.map((call) => {
     const g = unique(
       grouped.filter((x) => x.id === call.connection_sha256),
@@ -347,6 +489,43 @@ export function judgeNativeBooking({
         output.output_sha256 === hash(JSON.stringify(sent.response)),
       "changed_wire_result",
     );
+    if (
+      isVerifiedLocalTimingInterception({
+        g,
+        main,
+        mainHasInputTranscription,
+        call,
+        item,
+        sent,
+        prevLocalTimingSeq,
+        prevLocalTimingCount,
+      })
+    ) {
+      const hasMatchingExchange = toolExchanges.some((x) => {
+        const id = x.context?.providerCallId;
+        return (
+          typeof id === "string" &&
+          /^\d+:.+$/u.test(id) &&
+          hash(id.slice(id.indexOf(":") + 1)) === call.call_id_sha256
+        );
+      });
+      const hasMatchingExec = api.executions.some(
+        (x) =>
+          x.call_id_sha256 === hash(`1:${item.id}`) ||
+          x.call_id_sha256 === call.call_id_sha256,
+      );
+      need(!hasMatchingExchange && !hasMatchingExec, "unmatched_execution");
+      localInterceptionCount += 1;
+      prevLocalTimingSeq = call.sequence;
+      prevLocalTimingCount = sent.response.data.clarification_count;
+      return {
+        role: "main",
+        call: call.call_id_sha256,
+        connection: g.id,
+        output: output.output_sha256,
+        outcome: "needs_input",
+      };
+    }
     const exchange = unique(
       toolExchanges.filter((x) => {
         const id = x.context?.providerCallId;
@@ -358,6 +537,11 @@ export function judgeNativeBooking({
       }),
       "unmatched_api_request",
     );
+    need(
+      !matchedExchangeHashes.has(exchange.requestIdHash),
+      "unmatched_api_request",
+    );
+    matchedExchangeHashes.add(exchange.requestIdHash);
     const ctx = exchange.context;
     need(
       exchange.kind === "tool_execution" &&
@@ -382,6 +566,8 @@ export function judgeNativeBooking({
       ),
       "unmatched_execution",
     );
+    need(!matchedExecs.has(exec), "unmatched_execution");
+    matchedExecs.add(exec);
     need(
       exec.kind === "tool_execution" &&
         success(exec) &&
@@ -450,6 +636,15 @@ export function judgeNativeBooking({
       outcome: exchange.data.outcome,
     };
   });
+  const apiCallCount = calls.length - localInterceptionCount;
+  need(
+    apiCallCount === toolExchanges.length &&
+      apiCallCount === api.executions.length &&
+      apiCallCount === api.requests.length &&
+      matchedExchangeHashes.size === toolExchanges.length &&
+      matchedExecs.size === api.executions.length,
+    "unmatched_execution",
+  );
   need(
     linked.filter((x) => x.role === "judge").length === 1 &&
       results.every((r) =>

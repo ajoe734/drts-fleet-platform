@@ -35,6 +35,11 @@ const returnRoute = prefix + "return-to-ai";
 const observerTest =
   "tests/d2/voice-customer-service/loopback-and-scenarios.test.mjs";
 const faultTest = "tests/e2e/voice-audio/faults/fault-api-controls.test.mjs";
+const audio = "tests/e2e/voice-audio/";
+const seat = audio + "asterisk/isolated/api-seat.mjs";
+const seatTest = audio + "scenario/api-seat.test.mjs";
+const triggers = audio + "scenario/audio-triggers.mjs";
+const execution = audio + "scenario/trigger-execution.test.mjs";
 
 // Superset of compose.test.ts, VOICE-LLM-09 and the §3 flag search.
 // Include relative/barrel imports and symbols even without a class declaration.
@@ -416,7 +421,311 @@ function isReturnRoute(file: string, node: ts.Node) {
   );
 }
 
+// Only an unexported, single const can introduce these local fixtures.
+function constScope(value: ts.Node, name: string) {
+  const declaration = value.parent;
+  if (
+    !ts.isVariableDeclaration(declaration) ||
+    declaration.initializer !== value ||
+    declaration.name.getText() !== name ||
+    !ts.isVariableDeclarationList(declaration.parent)
+  )
+    return;
+  const list = declaration.parent;
+  if (
+    (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const &&
+    list.declarations.length === 1 &&
+    ts.isVariableStatement(list.parent) &&
+    !list.parent.modifiers
+  )
+    return list.parent.parent;
+}
+
+// Check every option, including duplicate keys and computed overrides. Do not
+// discard spaces inside literals or accept arbitrary expressions in the body.
+function matchesFields(
+  value: ts.Expression,
+  fields: { [key: string]: string | ((node: ts.Expression) => boolean) },
+) {
+  if (!ts.isObjectLiteralExpression(value)) return false;
+  const remaining = new Map(Object.entries(fields));
+  for (const prop of value.properties) {
+    if (!ts.isPropertyAssignment(prop)) return false;
+    const key = prop.name.getText();
+    const expected = remaining.get(key);
+    if (expected === undefined) return false;
+    if (
+      typeof expected === "function"
+        ? !expected(prop.initializer)
+        : prop.initializer.getText() !== expected
+    )
+      return false;
+    remaining.delete(key);
+  }
+  return remaining.size === 0;
+}
+
+// The probe supplies api and gate. The remaining names in the request come
+// from signal's parameters or globals, never from the probe's caller.
+const signalInputs = new Set([
+  "session",
+  "handoff",
+  "capability",
+  "fetch",
+  "encodeURIComponent",
+  "AbortSignal",
+  "JSON",
+]);
+const ackInputs = new Set(["api", "gate", ...signalInputs]);
+
+// Follow the target of a write, not keys or default values read from it.
+// Both a declaration and a destructuring assignment can replace an input.
+function targetsAckInput(target: ts.Node): boolean {
+  if (ts.isIdentifier(target)) return ackInputs.has(target.text);
+  if (ts.isBindingElement(target) || ts.isShorthandPropertyAssignment(target))
+    return targetsAckInput(target.name);
+  if (ts.isPropertyAssignment(target))
+    return targetsAckInput(target.initializer);
+  if (ts.isBinaryExpression(target)) return targetsAckInput(target.left);
+  if (
+    ts.isPropertyAccessExpression(target) ||
+    ts.isElementAccessExpression(target)
+  )
+    return targetsAckInput(target.expression);
+  return !!ts.forEachChild(target, targetsAckInput);
+}
+
+function changesAckInput(node: ts.Node, nested = false): boolean {
+  // A helper's locals don't shadow the POST, but it can write a captured input.
+  if (
+    !nested &&
+    (ts.isVariableDeclaration(node) ||
+      ts.isFunctionDeclaration(node) ||
+      ts.isClassDeclaration(node)) &&
+    node.name &&
+    targetsAckInput(node.name)
+  )
+    return true;
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+    targetsAckInput(node.left)
+  )
+    return true;
+  if (
+    (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+    !ts.isVariableDeclarationList(node.initializer) &&
+    targetsAckInput(node.initializer)
+  )
+    return true;
+  if (ts.isDeleteExpression(node) && targetsAckInput(node.expression))
+    return true;
+  if (
+    (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+    (node.operator === ts.SyntaxKind.PlusPlusToken ||
+      node.operator === ts.SyntaxKind.MinusMinusToken) &&
+    targetsAckInput(node.operand)
+  )
+    return true;
+  const inner = nested || ts.isFunctionLike(node);
+  return !!ts.forEachChild(node, (child) => changesAckInput(child, inner));
+}
+
+function seatProbeBindings(signal: ts.FunctionDeclaration) {
+  const block = signal.parent;
+  const probe = block.parent;
+  if (
+    !ts.isBlock(block) ||
+    !ts.isFunctionDeclaration(probe) ||
+    probe.name?.text !== "createSeatProbe" ||
+    probe.asteriskToken ||
+    ts.getCombinedModifierFlags(probe) !== ts.ModifierFlags.Export ||
+    !ts.isSourceFile(probe.parent) ||
+    probe.parameters.length !== 1
+  )
+    return false;
+  const parameter = probe.parameters[0]!;
+  if (
+    parameter.initializer ||
+    parameter.dotDotDotToken ||
+    !ts.isObjectBindingPattern(parameter.name)
+  )
+    return false;
+  // run.mjs supplies these as plain fields. No aliases, rest, computed
+  // properties or initializers, including on the other probe inputs.
+  const names = new Set<string>();
+  for (const field of parameter.name.elements) {
+    if (
+      !ts.isIdentifier(field.name) ||
+      field.propertyName ||
+      field.initializer ||
+      field.dotDotDotToken ||
+      signalInputs.has(field.name.text) ||
+      names.has(field.name.text)
+    )
+      return false;
+    names.add(field.name.text);
+  }
+  // Probe initialization can continue after the signal declaration. Inspect
+  // both bodies, omitting only the separately verified parameter lists.
+  return (
+    names.has("api") &&
+    names.has("gate") &&
+    !block.statements.some((statement) =>
+      changesAckInput(statement === signal ? signal.body! : statement),
+    )
+  );
+}
+
+function isolatedMediaAck(file: string, node: ts.Node) {
+  if (file === seatTest)
+    return (
+      ts.isStringLiteral(node) &&
+      node.text ===
+        "/api/callcenter/voice/sessions/session/handoffs/handoff/pbx-media-ack" &&
+      constScope(node, "ACK_PATH") === node.getSourceFile()
+    );
+  if (ts.isRegularExpressionLiteral(node))
+    return (
+      node.getText() ===
+        String.raw`/^\/api\/callcenter\/voice\/sessions\/([^/]+)\/handoffs\/([^/]+)\/pbx-media-ack$/u` &&
+      constScope(node, "MEDIA_ACK") === node.getSourceFile()
+    );
+  if (!ts.isTemplateMiddle(node) || !ts.isTemplateSpan(node.parent))
+    return false;
+  const url = node.parent.parent;
+  const call = url.parent;
+  if (
+    !ts.isTemplateExpression(url) ||
+    url.getText() !==
+      "`${api}/api/callcenter/voice/sessions/${encodeURIComponent(session)}/handoffs/${encodeURIComponent(handoff)}/pbx-media-ack`" ||
+    !ts.isCallExpression(call) ||
+    call.questionDotToken ||
+    call.expression.getText() !== "fetch" ||
+    call.arguments[0] !== url ||
+    call.arguments.length !== 2 ||
+    !ts.isAwaitExpression(call.parent)
+  )
+    return false;
+  const scope = constScope(call.parent, "response");
+  if (!scope || !ts.isBlock(scope)) return false;
+  const signal = scope.parent;
+  if (
+    !ts.isFunctionDeclaration(signal) ||
+    signal.name?.text !== "signal" ||
+    signal.asteriskToken ||
+    !(ts.getCombinedModifierFlags(signal) & ts.ModifierFlags.Async) ||
+    signal.parameters.length !== 2 ||
+    signal.parameters[0]?.getText() !== "name" ||
+    signal.parameters[1]?.getText() !==
+      "{ session, handoff, capability, live = true }" ||
+    !seatProbeBindings(signal)
+  )
+    return false;
+  return matchesFields(call.arguments[1]!, {
+    method: '"POST"',
+    headers: (headers) =>
+      matchesFields(headers, {
+        '"content-type"': '"application/json"',
+        authorization: "gate.workload()",
+        '"x-drts-voice-capability"': "`Bearer ${capability}`",
+      }),
+    signal: "AbortSignal.timeout(6000)",
+    body: "JSON.stringify({ mediaAckVersion: 1 })",
+  });
+}
+
+// Require the assertion directly in the test body. A nested assert.throws
+// would give the same comparison the opposite meaning.
+function expectedClipRoles(node: ts.StringLiteral) {
+  const statement = ts.findAncestor(node, ts.isExpressionStatement);
+  if (!statement || !ts.isBlock(statement.parent)) return false;
+  const block = statement.parent;
+  const callback = block.parent;
+  if (!ts.isArrowFunction(callback)) return false;
+  const declaredBefore = (text: string) =>
+    block.statements.some(
+      (s) =>
+        s.end <= statement.pos &&
+        ts.isVariableStatement(s) &&
+        s.declarationList.getText() === text,
+    );
+  const test = callback.parent;
+  const assertion = statement.expression;
+  return (
+    ts.isCallExpression(test) &&
+    !test.questionDotToken &&
+    test.expression.getText() === "test" &&
+    test.arguments.length === 2 &&
+    test.arguments[1] === callback &&
+    ts.isExpressionStatement(test.parent) &&
+    declaredBefore('const plan = await published.prepare("VA-H06")') &&
+    declaredBefore("const result = await h.ends()") &&
+    ts.isCallExpression(assertion) &&
+    !assertion.questionDotToken &&
+    assertion.expression.getText() === "assert.deepEqual" &&
+    assertion.arguments.length === 2 &&
+    assertion.arguments[0]?.getText() ===
+      "result.commands.map(({ role }) => role)" &&
+    assertion.arguments[1]?.getText() ===
+      '["requestHandoff", "withdrawHandoff"].slice(0, clips)'
+  );
+}
+
+// The role names a recording. Only the reviewed turn slots and the expected
+// command roles in the positive assertion use this spelling as data.
+function callerClipRole(file: string, node: ts.Node) {
+  if (!ts.isStringLiteral(node) || node.text !== "requestHandoff") return false;
+  if (file === execution) return expectedClipRoles(node);
+  const call = node.parent;
+  if (
+    !ts.isCallExpression(call) ||
+    call.questionDotToken ||
+    call.arguments[0] !== node ||
+    call.arguments[1]?.getText() !== "askForAgent()" ||
+    !ts.isArrayLiteralExpression(call.parent)
+  )
+    return false;
+  const turns = call.parent.parent;
+  if (
+    !ts.isPropertyAssignment(turns) ||
+    turns.name.getText() !== "turns" ||
+    !ts.isObjectLiteralExpression(turns.parent)
+  )
+    return false;
+  const row = turns.parent.parent;
+  if (
+    !ts.isPropertyAssignment(row) ||
+    !ts.isStringLiteral(row.name) ||
+    !ts.isObjectLiteralExpression(row.parent) ||
+    constScope(row.parent, "ROWS") !== node.getSourceFile()
+  )
+    return false;
+  const slots = call.parent.elements;
+  if (row.name.text === "VA-H09")
+    return (
+      slots.length === 2 &&
+      slots[0]?.getText() === "...bookThenConfirm()" &&
+      slots[1] === call &&
+      call.expression.getText() === "onPrompt" &&
+      call.arguments.length === 3 &&
+      call.arguments[2]?.getText() === '["operation_accepted"]'
+    );
+  return (
+    ["VA-H06", "VA-H07", "VA-H11"].includes(row.name.text) &&
+    slots[0] === call &&
+    call.expression.getText() === "first" &&
+    call.arguments.length === 2
+  );
+}
+
 function routeKind(file: string, node: ts.Node | undefined, after: string) {
+  // A changed session or handoff must not fall through to generic PBX suffixes.
+  if (file === seat || file === seatTest)
+    return node && isolatedMediaAck(file, node)
+      ? "isolated_media_ack"
+      : "test_dependency";
   if (node && isReturnRoute(file, node)) return "return_to_ai";
   if (file === observerTest && node && rejectedByObserver(node))
     return "regression_guard";
@@ -627,6 +936,10 @@ function classify(
         ? "otp_fixture"
         : "regression_guard";
     if (rule === "compat") {
+      if (file === triggers || file === execution)
+        return callerClipRole(file, node)
+          ? "caller_clip_role"
+          : "test_dependency";
       const retained = retainedHandoff(file, node);
       if (retained) return retained;
     }

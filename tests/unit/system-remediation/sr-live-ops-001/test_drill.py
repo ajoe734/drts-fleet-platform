@@ -2219,6 +2219,9 @@ class SchedulerRestartExportTest(unittest.TestCase):
     DEPLOY_RUN_ID = "50708287957"
     SHA_BEFORE = "1111111111111111111111111111111111111111"
     SHA_DEPLOY = "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d"
+    # Commit the deploy workflow was started from. It differs from the deployed
+    # commit when deploy-dev.yml is given an earlier full SHA as source_ref.
+    SHA_DEFINITION = "3" * 40
     DIGEST_BEFORE = "sha256:" + "a" * 64
     DIGEST_AFTER = "sha256:" + "b" * 64
     REV_BEFORE = "drts-dev-api-00210-aaa"
@@ -2293,7 +2296,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
             "--scheduler-limit", "500",
             "--run-limit", "500",
         ]
-        if expected_sha:
+        if expected_sha is not None:
             argv.extend(["--expected-deploy-sha", expected_sha])
         if extra_args:
             argv.extend(extra_args)
@@ -2354,10 +2357,10 @@ class SchedulerRestartExportTest(unittest.TestCase):
             },
         ]
 
-    def _base_deploy_run(self):
+    def _base_deploy_run(self, definition_sha=SHA_DEPLOY):
         return {
             "databaseId": int(self.DEPLOY_RUN_ID),
-            "headSha": self.SHA_DEPLOY,
+            "headSha": definition_sha,
             "status": "completed",
             "conclusion": "success",
             "createdAt": "2026-12-21T01:33:44Z",
@@ -2639,11 +2642,11 @@ class SchedulerRestartExportTest(unittest.TestCase):
         })
         return sched_logs, run_logs
 
-    def _base_state(self):
+    def _base_state(self, definition_sha=SHA_DEPLOY):
         sched_logs, run_logs = self._base_logs()
         return {
             "scheduler_jobs_list": {"rc": 0, "stdout": self._base_jobs()},
-            "gh_run_view": {"rc": 0, "stdout": self._base_deploy_run()},
+            "gh_run_view": {"rc": 0, "stdout": self._base_deploy_run(definition_sha)},
             "run_revisions_list": {"rc": 0, "stdout": self._base_revisions()},
             "scheduler_logs": {"rc": 0, "stdout": sched_logs},
             "run_logs": {"rc": 0, "stdout": run_logs},
@@ -2673,6 +2676,8 @@ class SchedulerRestartExportTest(unittest.TestCase):
         self.assertEqual(manifest["restarted_at"], self.RESTARTED_AT)
         self.assertEqual(manifest["restarted_at_source"], "ContainerHealthy")
         self.assertEqual(manifest["deploy_revisions"], [self.REV_MID, self.REV_AFTER])
+        self.assertEqual(manifest["deploy_definition_sha"], self.SHA_DEPLOY)
+        self.assertEqual(manifest["deployed_candidate_sha"], self.SHA_DEPLOY)
         self.assertEqual(manifest["live_acceptance_status"], "not_live_acceptance")
         self.assertEqual(
             manifest["job_ids"],
@@ -2916,10 +2921,10 @@ class SchedulerRestartExportTest(unittest.TestCase):
         s2["gh_run_view"]["stdout"]["conclusion"] = "failure"
         cases.append(("deploy_failed", s2, "deploy_run_not_succeeded"))
 
-        # 3) Deploy SHA mismatch
+        # 3) Revisions of this deploy carry a different deployed SHA than expected
         s3 = self._base_state()
-        s3["gh_run_view"]["stdout"]["headSha"] = "2" * 40
-        cases.append(("sha_mismatch", s3, "deploy_sha_mismatch"))
+        self._set_window_revision_sha(s3, "2" * 40)
+        cases.append(("sha_mismatch", s3, "missing_after_revision_for_deploy"))
 
         # 4) Missing Deploy services job
         s4 = self._base_state()
@@ -2951,6 +2956,142 @@ class SchedulerRestartExportTest(unittest.TestCase):
                 self.assertFalse((self.out_dir / "restart-receipt.json").exists())
                 manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
                 self.assertEqual(manifest["failure_code"], expected_code)
+                for name in scheduler_export.STALE_DATA_FILENAMES:
+                    self.assertFalse((self.out_dir / name).exists())
+
+    def _set_window_revision_sha(self, state, sha):
+        """Set the deployed SHA of both revisions created by the deploy; None removes it."""
+        for rev in state["run_revisions_list"]["stdout"][1:]:
+            env = [] if sha is None else [{"name": "DRTS_CANDIDATE_SHA", "value": sha}]
+            rev["spec"]["containers"][0]["env"] = env
+
+    def _assert_export_refused(self, expected_code, **run_kwargs):
+        self._seed_stale_files()
+        rc, _, stderr = self._run_export(**run_kwargs)
+        self.assertEqual(rc, 1)
+        self.assertIn(expected_code, stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["failure_code"], expected_code)
+        for name in scheduler_export.STALE_DATA_FILENAMES:
+            self.assertFalse((self.out_dir / name).exists(), msg=name)
+
+    def test_deploy_by_source_ref_exports_with_deployed_sha_and_records_definition_sha(self):
+        data_files = (
+            "scheduler-attempts.json",
+            "run-requests.json",
+            "schedules.json",
+            "revision-map.json",
+            "restart-receipt.json",
+        )
+        outputs = {}
+        for definition_sha in (self.SHA_DEPLOY, self.SHA_DEFINITION):
+            with self.subTest(definition_sha=definition_sha):
+                self._write_state(self._base_state(definition_sha))
+                self._seed_stale_files()
+                self._reset_log()
+                rc, _, stderr = self._run_export(expected_sha=self.SHA_DEPLOY)
+                self.assertEqual(rc, 0, msg=stderr)
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["status"], "exported")
+                self.assertEqual(sorted(manifest["files"].values()), sorted(data_files))
+                self.assertEqual(manifest["deploy_definition_sha"], definition_sha)
+                self.assertEqual(manifest["deployed_candidate_sha"], self.SHA_DEPLOY)
+                self.assertNotIn("deploy_head_sha", manifest)
+                self.assertEqual(manifest["after_revision"], self.REV_AFTER)
+                data = {name: (self.out_dir / name).read_text() for name in data_files}
+                rev_map = json.loads(data["revision-map.json"])
+                self.assertEqual(rev_map[self.REV_AFTER]["candidate_sha"], self.SHA_DEPLOY)
+                assessment = scheduler_restart.assess_files(
+                    scheduler_export=self.out_dir / "scheduler-attempts.json",
+                    run_export=self.out_dir / "run-requests.json",
+                    schedules_file=self.out_dir / "schedules.json",
+                    revision_map_file=self.out_dir / "revision-map.json",
+                    restart_receipt_file=self.out_dir / "restart-receipt.json",
+                    window_start=manifest["window_start"],
+                    window_end=manifest["window_end"],
+                    scheduler_limit=manifest["scheduler_limit"],
+                    run_limit=manifest["run_limit"],
+                )
+                self.assertEqual(assessment["candidate_binding"], "candidate_bound")
+                manifest.pop("deploy_definition_sha")
+                outputs[definition_sha] = (data, manifest, assessment, self._calls())
+        # The definition SHA changes its own manifest field and nothing else:
+        # not the five files, the assessment, or the read-only commands.
+        self.assertEqual(outputs[self.SHA_DEPLOY], outputs[self.SHA_DEFINITION])
+
+        # A revision in the window that carries the definition SHA is not one of this deploy's.
+        state = self._base_state(self.SHA_DEFINITION)
+        mid = state["run_revisions_list"]["stdout"][1]
+        mid["spec"]["containers"][0]["env"] = [{"name": "DRTS_CANDIDATE_SHA", "value": self.SHA_DEFINITION}]
+        self._write_state(state)
+        rc, _, stderr = self._run_export(expected_sha=self.SHA_DEPLOY)
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["deploy_revisions"], [self.REV_AFTER])
+
+    def test_wrong_deployed_sha_is_refused_with_same_or_different_definition_sha(self):
+        refused = "missing_after_revision_for_deploy"
+        for definition_sha in (self.SHA_DEPLOY, self.SHA_DEFINITION):
+            base = lambda: self._base_state(definition_sha)
+            cases = []
+
+            for label, sha in (
+                ("other_sha", "2" * 40),
+                ("definition_sha", self.SHA_DEFINITION),
+                ("missing_sha", None),
+                ("short_sha", self.SHA_DEPLOY[:12]),
+            ):
+                state = base()
+                self._set_window_revision_sha(state, sha)
+                cases.append((f"revision_{label}", state, self.SHA_DEPLOY))
+
+            cases.append(("expected_definition_sha", base(), self.SHA_DEFINITION))
+            cases.append(("expected_previous_release", base(), self.SHA_BEFORE))
+
+            state = base()
+            for rev in state["run_revisions_list"]["stdout"][1:]:
+                rev["metadata"]["creationTimestamp"] = "2026-12-21T05:30:00Z"
+            cases.append(("outside_deploy_window", state, self.SHA_DEPLOY))
+
+            state = base()
+            for rev in state["run_revisions_list"]["stdout"][1:]:
+                rev["status"]["conditions"][0]["status"] = "False"
+            cases.append(("not_ready", state, self.SHA_DEPLOY))
+
+            # The list omits the digest, so the revision is read again; that second
+            # answer must carry the expected deployed SHA too.
+            for label, sha in (("other_sha", "2" * 40), ("missing_sha", None)):
+                state = base()
+                listed = state["run_revisions_list"]["stdout"][2]
+                described = json.loads(json.dumps(listed))
+                described["spec"]["containers"][0]["env"] = (
+                    [] if sha is None else [{"name": "DRTS_CANDIDATE_SHA", "value": sha}]
+                )
+                listed["status"].pop("imageDigest")
+                listed["spec"]["containers"][0]["image"] = "drts/api:latest"
+                state["run_revisions_describe"] = {self.REV_AFTER: {"rc": 0, "stdout": described}}
+                cases.append((f"described_{label}", state, self.SHA_DEPLOY))
+
+            for label, state, expected_sha in cases:
+                with self.subTest(definition_sha=definition_sha, case=label):
+                    self._write_state(state)
+                    self._assert_export_refused(refused, expected_sha=expected_sha)
+
+    def test_expected_deploy_sha_is_required_and_definition_sha_format_is_checked(self):
+        self._write_state(self._base_state(self.SHA_DEFINITION))
+        with self.assertRaises(SystemExit) as missing:
+            self._run_export(expected_sha=None)
+        self.assertEqual(missing.exception.code, 2)
+        for bad_sha in ("", self.SHA_DEPLOY[:12], self.SHA_DEPLOY.upper(), "dev"):
+            with self.subTest(expected_sha=bad_sha):
+                self._assert_export_refused("invalid_expected_deploy_sha", expected_sha=bad_sha)
+        self.assertEqual(self._calls(), [])
+
+        for bad_head in (None, "", self.SHA_DEFINITION[:12], "dev"):
+            with self.subTest(head_sha=bad_head):
+                self._write_state(self._base_state(bad_head))
+                self._assert_export_refused("missing_deploy_definition_sha")
 
     def test_missed_tick_and_failed_attempt_preserve_evidence_for_degraded_verdict(self):
         # Missed 5-minute reminder tick at 04:05:00Z.

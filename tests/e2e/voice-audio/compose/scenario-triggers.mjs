@@ -24,6 +24,11 @@ import {
 } from "../scenario/trigger-execution.mjs";
 import { checkCallbackRace, diagnostics } from "./callback-race.mjs";
 import { createUaCaller } from "../scenario/ua-caller.mjs";
+import {
+  isToolExecutionRoute,
+  observeTriggerIngress,
+  trackTriggerSource,
+} from "./trigger-source-attribution.mjs";
 
 function check(ok, code) {
   if (!ok) throw Object.assign(Error(code), { code });
@@ -331,6 +336,7 @@ export function createScenarioCall(
       return { turnId: role.key };
     },
   });
+  trackTriggerSource(line, context, { frames });
   function healthy() {
     const d = line.diagnostics();
     if (
@@ -535,13 +541,33 @@ export function triggerApi({
   let resend, reservation;
   async function observe(url, request, forward) {
     let reply;
-    const tool =
-      url.endsWith("/tool-executions") && JSON.parse(request.body).toolCall;
+    let tool;
+    if (isToolExecutionRoute(url, request)) {
+      try {
+        const rawBody =
+          typeof request?.body === "string"
+            ? request.body
+            : ArrayBuffer.isView(request?.body)
+              ? Buffer.from(
+                  request.body.buffer,
+                  request.body.byteOffset,
+                  request.body.byteLength,
+                ).toString("utf8")
+              : undefined;
+        const parsed = rawBody !== undefined ? JSON.parse(rawBody) : undefined;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          tool = parsed.toolCall;
+        }
+      } catch {
+        tool = undefined;
+      }
+    }
     const confirmation =
       plan.ending &&
       tool?.name === "respond_to_confirmation" &&
       tool.args?.decision === "confirm";
     let lost = false;
+    const ingress = observeTriggerIngress(line, url, request);
     const through = line.observeFetch(async () => {
       // observeFetch has already joined the request to ARI admission and
       // the provider wire. A foreign tool must not reach the product API.
@@ -620,7 +646,13 @@ export function triggerApi({
       );
     });
     try {
-      await through(url, request);
+      if (ingress?.rejectBeforeObserve?.()) {
+        healthy();
+        check(false, "trigger_source_error");
+      }
+      const operation = through(url, request);
+      ingress?.entered?.();
+      await operation;
       if (confirmation && plan.ending === "hangup" && resend) {
         check(
           trigger.commands().at(-1)?.type === "hangup",
@@ -633,10 +665,13 @@ export function triggerApi({
         );
         trace.responseHeldThroughBye = true;
       }
+      ingress?.completed?.();
       return reply;
     } catch (error) {
       if (!lost) onFailure(error);
       throw error;
+    } finally {
+      ingress?.done?.(reply);
     }
   }
   return {

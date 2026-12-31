@@ -7,6 +7,8 @@ import { scanObjectForDeniedPatterns } from "../../../tools/voice-d2-live-provid
 import {
   audioTurns,
   calibrationSeeds,
+  callerSegments,
+  environmentLines,
   proceduralNoiseWav,
   readsNumbers,
   synthesisInput,
@@ -134,6 +136,24 @@ function checkReference(asset, extension, bucket) {
   );
 }
 
+// A turn with two lines needs both labels, and they must belong together. This
+// holds for human recordings too, so none of them can stand for the whole turn,
+// and none of a sound beside the caller can pass as something the caller said.
+function checkSegment({ turn_id, segment }) {
+  const rows = [...callerSegments, ...environmentLines].filter(
+    ({ turnId }) => turnId === turn_id,
+  );
+  check(rows.length === 0 || segment, "segment_required");
+  check(
+    !segment ||
+      rows.some(
+        ({ scenario, role }) =>
+          scenario === segment.scenario && role === segment.role,
+      ),
+    "segment_unknown_for_turn",
+  );
+}
+
 function checkSource(entry, controlledStore) {
   const { source_type, source_ref, synthesis, original, transcoded } = entry;
   if (source_type === "human_consented") {
@@ -163,7 +183,12 @@ function checkSource(entry, controlledStore) {
         transcoded.location.endsWith(".ulaw"),
       "synthetic_seed_paths_required",
     );
-    const input = synthesisInput(source_ref, entry.case_id, entry.turn_id);
+    const input = synthesisInput(
+      source_ref,
+      entry.case_id,
+      entry.turn_id,
+      entry.segment?.role,
+    );
     check(
       input && sha256(input) === synthesis.input_sha256,
       "synthesis_input_sha256_mismatch",
@@ -214,6 +239,11 @@ function binding(entry) {
     partition: entry.partition,
     case_id: entry.case_id,
     turn_id: entry.turn_id,
+    // Consent claims are flat, so the two labels are separate claims.
+    ...(entry.segment && {
+      segment_scenario: entry.segment.scenario,
+      segment_role: entry.segment.role,
+    }),
     original_sha256: entry.original.sha256,
     transcoded_sha256: entry.transcoded.sha256,
   };
@@ -288,6 +318,8 @@ function playbackAsset(entry) {
     utterance_id: entry.utterance_id,
     case_id: entry.case_id,
     turn_id: entry.turn_id,
+    // For the compiler only. It never reaches the caller side.
+    ...(entry.segment && { segment: { ...entry.segment } }),
     source_type: entry.source_type,
     partition: entry.partition,
     original: { ...entry.original },
@@ -380,6 +412,7 @@ export async function validateCorpus(
       const turns = audioTurns.get(entry.case_id);
       check(turns, "unknown_case");
       check(turns.has(entry.turn_id), "unknown_audio_turn");
+      checkSegment(entry);
       checkSource(entry, controlledStore);
       const keys = binding(entry);
       for (const key of isolationKeys) {
@@ -414,6 +447,7 @@ export async function validateCorpus(
   }
 
   const readLocal = localReader(assetRoot);
+  const usedSeeds = new Set();
   for (const [index, entry] of utterances.entries()) {
     try {
       const human = entry.source_type === "human_consented";
@@ -434,29 +468,35 @@ export async function validateCorpus(
       check(bytes.equals(target), "transcode_bytes_mismatch");
       if (entry.source_type === "synthetic_tts") {
         // The verified script, recipe, WAV and PCMU must match one approved seed.
-        check(
-          ttsSeeds.some(
-            (seed) =>
-              seed.caseId === entry.case_id &&
-              seed.turnId === entry.turn_id &&
-              seed.source === entry.source_ref &&
-              isDeepStrictEqual(entry.synthesis, {
-                ...synthesisRecipe(seed),
-                input_sha256: seed.inputSha256,
-              }) &&
-              seed.wavSha256 === entry.original.sha256 &&
-              seed.pcmuSha256 === entry.transcoded.sha256,
-          ),
-          "tts_recipe_audio_mismatch",
+        const approved = ttsSeeds.find(
+          (seed) =>
+            seed.caseId === entry.case_id &&
+            seed.turnId === entry.turn_id &&
+            seed.source === entry.source_ref &&
+            isDeepStrictEqual(entry.synthesis, {
+              ...synthesisRecipe(seed),
+              input_sha256: seed.inputSha256,
+            }) &&
+            seed.wavSha256 === entry.original.sha256 &&
+            seed.pcmuSha256 === entry.transcoded.sha256,
         );
-        const { source_ref, case_id, turn_id, synthesis } = entry;
+        check(approved, "tts_recipe_audio_mismatch");
+        // A second row under another ID would count one recording twice.
+        check(!usedSeeds.has(approved), "duplicate_synthetic_audio");
+        usedSeeds.add(approved);
+        const { source_ref, case_id, turn_id, segment, synthesis } = entry;
         check(
           readsNumbers(
-            synthesisInput(source_ref, case_id, turn_id),
+            synthesisInput(source_ref, case_id, turn_id, segment?.role),
             synthesis.command,
           ),
           "tts_script_numbers_skipped",
         );
+        // The recipe above fixes which extra lexicon this turn was made with.
+        for (const [location, digest] of Object.entries(
+          synthesis.lexicon_files ?? {},
+        ))
+          await readChecked({ location, sha256: digest }, readLocal);
       } else if (entry.source_type === "noise_overlay") {
         check(original.equals(noiseWav), "noise_recipe_audio_mismatch");
       }

@@ -125,9 +125,7 @@ export class ExternalMediaSocket {
    * when its last byte has left in a whole frame; discarding the carry
    * discards them instead, so no callback ever reports unsent audio. */
   private carryOwners: { entry: QueuedAudio; bytes: number }[] = [];
-  /** What the last idle clock was started with, so a fence that only
-   * paused it (human handoff) can restore the same authorised clock. */
-  private resumablePlayout?: { format: string; current: () => boolean };
+  private clearingHandoff = false;
   private readbackTimer?: ReturnType<typeof setTimeout>;
   private playout?: {
     frame: Uint8Array;
@@ -169,7 +167,6 @@ export class ExternalMediaSocket {
    */
   private handleTransportDetach(reason: string): void {
     this.stopPairedPlayout();
-    delete this.resumablePlayout;
     this.discardCarry();
     this.closed = true;
     this.invalidatePlaybackBoundary();
@@ -195,7 +192,6 @@ export class ExternalMediaSocket {
   private invalidateConnection(): void {
     this.invalidated = true;
     this.stopPairedPlayout();
-    delete this.resumablePlayout;
     this.discardCarry();
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
@@ -487,7 +483,6 @@ export class ExternalMediaSocket {
    * settle queued speech, stand in for received audio or write a recording. */
   startPairedPlayout(format: string, current: () => boolean): void {
     if (!this.ensureConnectionCurrent()) return;
-    this.resumablePlayout = { format, current };
     const size = this.optimalFrameSize;
     if (
       this.playout ||
@@ -501,19 +496,42 @@ export class ExternalMediaSocket {
       return;
     }
     const frame = new Uint8Array(size).fill(format === "ulaw" ? 0xff : 0xd5);
+    this.startCarrierClock(frame, current);
+  }
+
+  private startCarrierClock(frame: Uint8Array, current: () => boolean): void {
     const timer = setInterval(() => this.refillPairedPlayout(), 40);
     timer.unref();
     this.playout = { frame, current, timer, onlyClockFrames: false };
     this.refillPairedPlayout();
   }
 
-  /** Restores the idle clock a human-handoff fence stopped, once the call
-   * is back with the AI. Starts nothing unless the original authorisation
-   * still holds (`current()` is re-evaluated) on this same open leg. */
-  resumePairedPlayout(): void {
-    const saved = this.resumablePlayout;
-    if (!saved || this.playout || !this.ensureConnectionCurrent()) return;
-    this.startPairedPlayout(saved.format, saved.current);
+  get isClearingHandoff(): boolean {
+    return this.clearingHandoff;
+  }
+
+  /** A change of speaker requires a physical clear, even after a playback
+   * marker. Only a live, already authorised carrier can resume idle frames.
+   * Failed clears disable this media socket without inventing a hangup. */
+  flushForHandoff(): void {
+    if (this.clearingHandoff || !this.ensureConnectionCurrent()) {
+      throw new Error("pbx_handoff_clear_unavailable");
+    }
+    this.clearingHandoff = true;
+    try {
+      const previous = this.playout;
+      this.stopPairedPlayout();
+      this.flush();
+      if (previous && !this.playout && this.ensureConnectionCurrent() && previous.current()) {
+        this.startCarrierClock(previous.frame, previous.current);
+      }
+      if (!this.ensureConnectionCurrent()) throw new Error("pbx_handoff_clear_detached");
+    } catch (error) {
+      this.invalidateConnection();
+      throw error;
+    } finally {
+      this.clearingHandoff = false;
+    }
   }
 
   /** Returns the active carrier frame size and the number of speech bytes
@@ -645,10 +663,21 @@ export class ExternalMediaSocket {
     const target = now + 160;
     try {
       while (this.playedUntil < target) {
+        // A synchronous transport callback can stop, replace or pause
+        // this clock before the next frame of the same refill.
+        if (this.playout !== idle || this.paused || !this.ensureConnectionCurrent()) return;
+        if (!idle.current()) {
+          this.stopPairedPlayout();
+          return;
+        }
         this.socket.send(idle.frame);
+        if (this.playout !== idle) return;
         this.playedUntil = Math.max(now, this.playedUntil) + duration;
       }
-    } catch {
+    } catch (error) {
+      // During the physical handoff clear, let the caller invalidate the
+      // media leg. The first idle frame must not trigger a carrier hangup.
+      if (this.clearingHandoff) throw error;
       this.close();
     }
   }
@@ -833,6 +862,7 @@ export class ExternalMediaSocket {
     const size = this.optimalFrameSize;
     let chunk = input;
     let settled = true;
+    const sendingClock = this.playout;
     // Only an authorized, clocked leg re-frames; fenced readbacks keep their
     // strict check below and every other leg sends chunks unchanged.
     if (size && this.playout && !this.playbackCapture) {
@@ -856,6 +886,7 @@ export class ExternalMediaSocket {
           throw error;
         }
       }
+      if (this.playout !== sendingClock) return false;
       this.frameCarry = tail;
       // Only entries whose last byte went out in a whole frame settle.
       let left = whole;
@@ -879,6 +910,9 @@ export class ExternalMediaSocket {
         throw error;
       }
     }
+    // A settled carry may have synchronously transferred the leg and
+    // cleared the old audio. Do not charge it to the new clock.
+    if (this.playout !== sendingClock) return settled;
     if (chunk.byteLength !== 0) {
       // Only whole frames the PBX will queue count as playable time.
       this.playedUntil =
@@ -939,7 +973,6 @@ export class ExternalMediaSocket {
   close(): void {
     if (this.closed) return;
     this.stopPairedPlayout();
-    delete this.resumablePlayout;
     this.discardCarry();
     this.closed = true;
     this.invalidatePlaybackBoundary();

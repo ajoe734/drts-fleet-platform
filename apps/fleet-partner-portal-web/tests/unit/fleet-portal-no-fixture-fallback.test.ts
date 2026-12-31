@@ -13,6 +13,8 @@ const mockClient = {
   getFleetPortalQualityMetrics: vi.fn(),
   listFleetPortalStatements: vi.fn(),
   listFleetPortalSupplySubmissions: vi.fn(),
+  getFleetPortalSupplySubmission: vi.fn(),
+  listFleetPortalReadiness: vi.fn(),
 };
 
 vi.mock("../../lib/api-client.server", () => ({
@@ -31,6 +33,7 @@ import {
   loadStatementDetail,
   loadStatements,
 } from "../../lib/fleet-portal-data.server";
+import { loadSupplySubmissionDetail } from "../../lib/fleet-portal-supply.server";
 import { buildFleetPortalNav } from "../../lib/fleet-portal-nav";
 
 describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live document badge, and demo nav gating", () => {
@@ -227,6 +230,95 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
 
       const badges = await loadNavBadges();
       expect(badges).toEqual({ drivers: 0, documents: 0, cases: 0 });
+    });
+  });
+
+  describe("loadSupplySubmissionDetail uses single-item endpoint with no fixture fallback", () => {
+    const SINGLE_SUBMISSION_ID = "11111111-1111-4111-8111-111111111111";
+    const MISSING_SUBMISSION_ID = "44444444-4444-4444-8444-444444444444";
+    const TRUNCATED_SUBMISSION_ID = "11111111-1111-4111-8111";
+
+    it("reads only getFleetPortalSupplySubmission without calling list or readiness", async () => {
+      const detail = {
+        submission: {
+          submissionId: SINGLE_SUBMISSION_ID,
+          fleetPartnerId: "fleet-unit-test",
+          submissionType: "profile_correction",
+          status: "draft",
+        },
+        driverDraft: { name: "單筆司機" },
+        vehicleDraft: null,
+        documents: [{ documentId: "doc_1" }],
+        reviewEvents: [{ eventId: "evt_1" }],
+      };
+      mockClient.getFleetPortalSupplySubmission.mockResolvedValue(detail);
+
+      const result = await loadSupplySubmissionDetail(SINGLE_SUBMISSION_ID);
+
+      expect(result).toEqual({ detail, source: "live" });
+      expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+        SINGLE_SUBMISSION_ID,
+      );
+      expect(
+        mockClient.listFleetPortalSupplySubmissions,
+      ).not.toHaveBeenCalled();
+      expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
+    });
+
+    it.each(["sub_s38", TRUNCATED_SUBMISSION_ID])(
+      "returns null for non-UUID submission id %s without calling single-item, list, or readiness",
+      async (badId) => {
+        await expect(loadSupplySubmissionDetail(badId)).resolves.toBeNull();
+        expect(
+          mockClient.getFleetPortalSupplySubmission,
+        ).not.toHaveBeenCalled();
+        expect(
+          mockClient.listFleetPortalSupplySubmissions,
+        ).not.toHaveBeenCalled();
+        expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["empty-message error", new Error("")],
+      ["503 service failure", Object.assign(new Error("API_503"), { statusCode: 503, code: "INTERNAL_ERROR" })],
+    ])(
+      "rejects %s instead of returning fallback fixture or null",
+      async (_label, error) => {
+        mockClient.getFleetPortalSupplySubmission.mockRejectedValue(error);
+
+        await expect(
+          loadSupplySubmissionDetail(SINGLE_SUBMISSION_ID),
+        ).rejects.toBe(error);
+        expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+          SINGLE_SUBMISSION_ID,
+        );
+        expect(
+          mockClient.listFleetPortalSupplySubmissions,
+        ).not.toHaveBeenCalled();
+        expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["404 NOT_FOUND", Object.assign(new Error("missing"), { statusCode: 404, code: "NOT_FOUND" })],
+      ["403 FLEET_SCOPE_DENIED", Object.assign(new Error("denied"), { statusCode: 403, code: "FLEET_SCOPE_DENIED" })],
+    ])("returns null for %s without fixture fallback", async (_label, error) => {
+      mockClient.getFleetPortalSupplySubmission.mockRejectedValue(error);
+
+      await expect(
+        loadSupplySubmissionDetail(MISSING_SUBMISSION_ID),
+      ).resolves.toBeNull();
+      expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+        MISSING_SUBMISSION_ID,
+      );
+      expect(
+        mockClient.listFleetPortalSupplySubmissions,
+      ).not.toHaveBeenCalled();
+      expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
     });
   });
 

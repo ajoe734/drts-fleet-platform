@@ -4,12 +4,21 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
+  DEV4_CASES,
+  DEV4_FINAL_SPEND_MICROS,
+  DEV4_POLICY,
+  DEV5_POLICY,
   authorizeBudget,
   callCost,
   cases,
   probeCost,
   profile,
 } from "./policy.mjs";
+
+const DEV4_BRANCH_SUFFIX = "voice-e2e-live-provider-001-dev-4";
+const DEV5_BRANCH_SUFFIX = "voice-e2e-live-provider-001-dev-5";
+export const DEV4_ARCHIVED_LAST_RUN = 34;
+export const DEV4_ARCHIVED_SPEND_MICROS = DEV4_FINAL_SPEND_MICROS;
 
 // The initial Bookworm repair followed a build failure before job creation.
 // Every subsequent run must have a verifiable receipt, including failed calls,
@@ -19,9 +28,18 @@ const buildFailure = {
   sha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
 };
 
-const JOB_NAME = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
 const CREATE_STEP_NAME = "Create a private one-task job from the image digest";
-const EXECUTE_STEP_NAME = "Run both calls without retry";
+const JOB_SPECS = Object.freeze([
+  {
+    name: "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+    executeStep: "Run both calls without retry",
+  },
+  {
+    name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+    executeStep:
+      "Run scheduled booking, change and cancellation calls without retry",
+  },
+]);
 
 // A run without a receipt artifact is zero-cost only when GitHub's own job
 // data proves the job never reached job creation/execution: the whole job
@@ -31,18 +49,22 @@ const EXECUTE_STEP_NAME = "Run both calls without retry";
 // conclusion on either step stays fail closed.
 function hasNoSpendEvidence(jobs) {
   if (!Array.isArray(jobs)) return false;
-  const job = jobs.find((j) => j?.name === JOB_NAME);
-  if (!job) return false;
-  if (job.conclusion === "skipped") return true;
-  const steps = Array.isArray(job.steps) ? job.steps : [];
-  const create = steps.find((s) => s?.name === CREATE_STEP_NAME);
-  const execute = steps.find((s) => s?.name === EXECUTE_STEP_NAME);
-  return (
-    !!create &&
-    !!execute &&
-    create.conclusion === "skipped" &&
-    execute.conclusion === "skipped"
-  );
+  for (const spec of JOB_SPECS) {
+    const job = jobs.find((j) => j?.name === spec.name);
+    if (!job) continue;
+    if (job.conclusion === "skipped") return true;
+    const steps = Array.isArray(job.steps) ? job.steps : [];
+    const create = steps.find((s) => s?.name === CREATE_STEP_NAME);
+    const execute = steps.find((s) => s?.name === spec.executeStep);
+    if (
+      !!create &&
+      !!execute &&
+      create.conclusion === "skipped" &&
+      execute.conclusion === "skipped"
+    )
+      return true;
+  }
+  return false;
 }
 
 // Artifacts expire after seven days, so the billed history can no longer be
@@ -55,6 +77,129 @@ const authorized = Object.freeze({
   number: 33,
   branch: "claude2/voice-e2e-live-provider-001-dev-4",
   micros: 4_493_165,
+});
+// DEV-5 Run #35 (52011724037, 08548de791) timed out at 1800s with 0 receipts.
+// Per Supervisor 2026-12-29 05:4xZ ruling: upper-bound estimate (not a receipt)
+// based on Google Cloud Monitoring 195,773 input + 1,137 output tokens at
+// CONSERVATIVE_PRICING_SCHEDULE max rates ($0.600963) + 1800s compute ($0.104400)
+// + TTS cap ($0.038400) = US$0.743763, rounded up to 800,000 micros.
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run35-rootcause-20261229/README.md
+export const dev5PinnedTimeoutRun35 = Object.freeze({
+  number: 35,
+  id: 52011724037,
+  sha: "08548de79170a8edf57bc07c0cb5b5e6901b3817",
+  branch: "gemini/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  micros: 800_000,
+  evidence_readme_sha256:
+    "86a040dd55918b9f8b1e1266dcbcec381c397c810022e210ab8156d6d318c0af",
+});
+// DEV-5 Run #36 (52452113605, bd8b6a7b33) finished after B02 readback failure
+// with calls_complete: false and verified receipt run_micros = 184,427.
+// Pinned individually by run id, SHA, receipt sha256, and recomputed cost;
+// validateDynamicReceipt stays strict (rejects calls_complete: false generally).
+export const dev5PinnedRun36 = Object.freeze({
+  number: 36,
+  id: 52452113605,
+  sha: "bd8b6a7b33c0f83b315232d4472734ba53e43b4f",
+  branch: "gemini/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  micros: 184_427,
+  receipt: "754ee86c2bd4e3813123d28dbc473f290cd0c76dbe363896044007d5f2f32f01",
+});
+// DEV-5 Run #37 (52541053231, 986faee7be) stopped in B02 after Vertex Live
+// returned HTTP 500 / gRPC 13 (INTERNAL) on socket 2 before terminal usage
+// flush (run_micros: null). Pinned by run id, SHA, receipt sha256, and
+// Cloud Monitoring conservative upper bound (1,435 in + 97 out = 5,469 micros
+// + 20,000 consent + 60,552 compute + 38,400 TTS = 124,421 -> 200,000 micros).
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run37-rootcause-20261229/README.md
+export const dev5PinnedRun37 = Object.freeze({
+  number: 37,
+  id: 52541053231,
+  sha: "986faee7be3f5ca367571f9594003f23151cf44d",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 984_427,
+  micros: 200_000,
+  receipt: "9446ec5149ba04fad5696dc8d2a92b5e724e9f30bc7ab689fc5cc56dc23762f3",
+  unmetered_upper_bound: true,
+  evidence_readme_sha256:
+    "8b117dd2a1552017c45b22e377f76343423186986b480b1b67f5570b41284b31",
+});
+// DEV-5 Run #38 (52623659999, be5cc7f69e) stopped in B02 after Vertex Live
+// closed socket 1 with 1011 (INTERNAL) and pre-snapshot reconnect rejected
+// socket 2 before terminal usage flush (run_micros: null, passed: false,
+// calls[0].budget_stop: true). Pinned by run id, SHA, branch, prior_micros
+// (1,184,427), receipt sha256, and Cloud Monitoring conservative upper bound
+// (1,387 in + 47 out = 4,725 micros + 20,000 consent + 58,580 compute +
+// 38,400 TTS = 121,705 -> 200,000 micros; cumulative 1,384,427 micros).
+// Upper-bound estimate only; never treated as a metered bill/invoice.
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run38-rootcause-20261229/README.md
+export const dev5PinnedRun38 = Object.freeze({
+  number: 38,
+  id: 52623659999,
+  sha: "be5cc7f69e25937a37ebaffe694777a7b1ed561f",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 1_184_427,
+  micros: 200_000,
+  receipt: "714487d5a87521ccd608e42b30b6f42f6e2a68d8b689bbb2c4173b2070af4998",
+  unmetered_upper_bound: true,
+  evidence_readme_sha256:
+    "8cc48d79e5ab5e06f4bddab5968991867fdc3308de2b75aa168f0c0f09261137",
+});
+// DEV-5 Run #39 (52695720666, bfc5fa45a5) proved PR #4980 resolved Vertex 1011
+// (socket 1 close_code 1000, 24 usage events, socket 2 confirmation close_code 1000)
+// and exited in B02 (stall_code: branch_limit) with calls_complete: false and
+// verified exact metered receipt run_micros = 396,101 (prior 1,384,427 ->
+// cumulative 1,780,528 micros). Pinned by run id, SHA, branch, prior_micros,
+// receipt sha256, and recomputed cost; validateDynamicReceipt stays strict.
+export const dev5PinnedRun39 = Object.freeze({
+  number: 39,
+  id: 52695720666,
+  sha: "bfc5fa45a53df4ae28426af171048aef9e2f665b",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 1_384_427,
+  micros: 396_101,
+  receipt: "4037e77343a66589cd3307cdf7df23c6a094348d53c5a735670fad30aed10502",
+});
+// DEV-5 Run #40 (52702183794, 1f9ed96832) reached B02 first_readback_correct:
+// true / timing_mode: "scheduled" / pickup_slot_match: true in 2 turns, then
+// lowered the single cached confirm take ("好，照這樣") 3/3 times and exited on
+// stopMicros (exit 78: budget_stop: true, usage_flush_failed: true, run_micros:
+// null, cumulative_micros: null, unclosed: ["bridge"]). Pinned conservatively at
+// 750,000 micros upper bound (615,180 observed + 20,000 consent + compute/TTS;
+// not a metered bill/invoice). Cumulative: 2,530,528 micros.
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run40-rootcause-20261230/README.md
+export const dev5PinnedRun40 = Object.freeze({
+  number: 40,
+  id: 52702183794,
+  sha: "1f9ed9683260d43b1427f77b9136d0fe763cc881",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 1_780_528,
+  micros: 750_000,
+  receipt: "bd3488880f4780276bd38cd8d836c709b459991c1fe10879e8120eb1ac9a161d",
+  unmetered_upper_bound: true,
+  expected_stall_code: null,
+  evidence_readme_sha256:
+    "36a2be46f150c62774f3c7caefa45b4811cf07295d9913f6a546baa2f600ffa3",
+});
+export const dev5PinnedRuns = Object.freeze([
+  dev5PinnedRun36,
+  dev5PinnedRun37,
+  dev5PinnedRun38,
+  dev5PinnedRun39,
+  dev5PinnedRun40,
+]);
+// Run #40 is closed and pinned above. User explicitly approved raising DEV-5
+// cap from US$5.00 to US$6.00 on 2026-12-30T21:33Z (usable ceiling 5,500,000):
+// 2,530,528 + 2,250,000 = 4,780,528 <= 5,500,000 micros.
+export const dev5Authorized = Object.freeze({
+  number: 41,
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  micros: 2_530_528,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -331,6 +476,29 @@ const pinnedRuns = Object.freeze([
   },
 ]);
 
+// Complete archived DEV-4 history (runs 1-34, final cumulative spend
+// US$4.690760). DEV-5 verifies these entries stay unchanged and starts its
+// own independent US$5 ledger from 0 at run 35.
+export const dev4ArchivedRuns = Object.freeze([
+  ...pinnedRuns,
+  {
+    number: 33,
+    id: 51738461453,
+    sha: "4000daf4e8f929e4c5f8d60692b33dc19a3eaed5",
+    owner: "claude2",
+    conclusion: "success",
+    micros: 197_595,
+  },
+  {
+    number: 34,
+    id: 51744565970,
+    sha: "b56eada438f2089a8507bb089889bd1737cc41a2",
+    owner: "claude2",
+    conclusion: "success",
+    micros: 0,
+  },
+]);
+
 function savedReceipt(run) {
   try {
     return gunzipSync(
@@ -354,7 +522,7 @@ function priceCall(call, run, scenario) {
 }
 
 // A transcription probe places no call. Its cost is that of its judgments.
-function receiptCost(receipt, run) {
+function receiptCost(receipt, run, expectedCases = DEV4_CASES) {
   if (receipt.mode === "transcription_probe") {
     if (receipt.calls.length !== 0 || receipt.passed !== false)
       throw Error("budget_receipt_invalid");
@@ -365,7 +533,7 @@ function receiptCost(receipt, run) {
   if (receipt.probe !== undefined) throw Error("budget_receipt_invalid");
   let cost = 0;
   for (const [i, call] of receipt.calls.entries())
-    cost += priceCall(call, run, cases[i]);
+    cost += priceCall(call, run, expectedCases[i]);
   return cost;
 }
 
@@ -396,7 +564,7 @@ function pinnedCost(run, spent, { receiptFor, savedFor, jobsFor }) {
   // The bytes are the original. Recompute the cost anyway, and require each
   // receipt that carries totals to continue from the runs before it.
   const receipt = JSON.parse(bytes);
-  const cost = receiptCost(receipt, run);
+  const cost = receiptCost(receipt, run, DEV4_CASES);
   if (
     receipt.run_id !== String(run.databaseId) ||
     receipt.candidate_sha !== run.headSha ||
@@ -409,6 +577,150 @@ function pinnedCost(run, spent, { receiptFor, savedFor, jobsFor }) {
   return cost;
 }
 
+function assertMatchesDev4Archive(run) {
+  const pin = dev4ArchivedRuns[run.number - 1];
+  if (
+    run.number !== pin?.number ||
+    run.databaseId !== pin.id ||
+    run.headSha !== pin.sha ||
+    run.headBranch !== `${pin.owner}/${DEV4_BRANCH_SUFFIX}` ||
+    run.conclusion !== pin.conclusion
+  )
+    throw Error("budget_history_invalid");
+}
+
+function validateDynamicReceipt(
+  run,
+  spent,
+  receiptFor,
+  jobsFor,
+  expectedCases,
+  { allowPrefix = false } = {},
+) {
+  const bytes = receiptFor(run);
+  if (bytes == null) {
+    if (!hasNoSpendEvidence(jobsFor(run)))
+      throw Error("budget_receipt_invalid");
+    return 0;
+  }
+  const receipt = JSON.parse(bytes);
+  if (
+    receipt.sim_channel !== "full_booking" ||
+    receipt.run_id !== String(run.databaseId) ||
+    receipt.candidate_sha !== run.headSha
+  )
+    throw Error("budget_receipt_invalid");
+  // run.mjs only creates a call once corpus() (stage "synthesis", with the
+  // caller's own "caller_check" sub-stage) finishes without throwing. A
+  // receipt stuck at either stage, with no calls yet and the budget gate's
+  // own prior/cumulative figures unchanged, proves gcloud never dialed —
+  // the same zero-cost guarantee hasNoSpendEvidence gives a missing
+  // receipt, so this stays the only pre-dial shortcut; every other stage
+  // (including "calls" and "budget_stop") still requires a full receipt.
+  if (
+    receipt.stage === "midnight_guard" ||
+    receipt.stage === "synthesis" ||
+    receipt.stage === "caller_check"
+  ) {
+    if (
+      !Array.isArray(receipt.calls) ||
+      receipt.calls.length !== 0 ||
+      receipt.run_micros !== 0 ||
+      receipt.prior_micros !== receipt.cumulative_micros ||
+      receipt.prior_micros !== spent
+    )
+      throw Error("budget_receipt_invalid");
+    return 0;
+  }
+  if (!Array.isArray(receipt.calls)) throw Error("budget_receipt_invalid");
+  if (
+    receipt.calls_complete === false ||
+    receipt.run_micros === null ||
+    receipt.cumulative_micros === null
+  )
+    throw Error("budget_receipt_invalid");
+  if (receipt.mode !== "transcription_probe") {
+    const validLength = allowPrefix
+      ? receipt.calls.length >= 1 &&
+        receipt.calls.length <= expectedCases.length
+      : receipt.calls.length === expectedCases.length;
+    if (receipt.stage !== "finished" || !validLength)
+      throw Error("budget_receipt_invalid");
+  }
+  if (receipt.calls.some((call) => call.budget_stop))
+    throw Error("budget_call_invalid");
+  return receiptCost(receipt, run, expectedCases);
+}
+
+function verifyPinnedDev5Receipt(run, pin, spent, { receiptFor, savedFor }) {
+  if (
+    run.number !== pin.number ||
+    run.databaseId !== pin.id ||
+    run.headSha !== pin.sha ||
+    run.headBranch !== pin.branch ||
+    run.conclusion !== pin.conclusion
+  )
+    throw Error("budget_history_invalid");
+  if (pin.prior_micros !== undefined && spent !== pin.prior_micros)
+    throw Error("budget_spend_mismatch");
+  const live = receiptFor(run);
+  const bytes = live ?? savedFor(run);
+  if (bytes == null || (typeof bytes !== "string" && !Buffer.isBuffer(bytes)))
+    throw Error("budget_receipt_invalid");
+  if (createHash("sha256").update(bytes).digest("hex") !== pin.receipt)
+    throw Error("budget_receipt_invalid");
+  let receipt;
+  try {
+    receipt = JSON.parse(bytes);
+  } catch {
+    throw Error("budget_receipt_invalid");
+  }
+  if (
+    !receipt ||
+    receipt.sim_channel !== "full_booking" ||
+    receipt.mode !== "full_booking" ||
+    receipt.run_id !== String(pin.id) ||
+    receipt.candidate_sha !== pin.sha ||
+    receipt.stage !== "finished" ||
+    receipt.passed !== false ||
+    receipt.calls_complete !== false ||
+    receipt.unauthorized_mutation_observed !== false ||
+    (pin.prior_micros !== undefined &&
+      receipt.prior_micros !== pin.prior_micros) ||
+    !Array.isArray(receipt.calls) ||
+    receipt.calls.length !== 1
+  )
+    throw Error("budget_receipt_invalid");
+  if (pin.unmetered_upper_bound === true) {
+    const expectedStall =
+      pin.expected_stall_code === undefined
+        ? "handoff_wait"
+        : pin.expected_stall_code;
+    const stallValid =
+      expectedStall === null
+        ? receipt.calls[0]?.stall_code === undefined &&
+          receipt.calls[0]?.diagnostics?.usage_flush_failed === true
+        : receipt.calls[0]?.stall_code === expectedStall;
+    if (
+      receipt.run_micros !== null ||
+      receipt.cumulative_micros !== null ||
+      receipt.calls[0]?.cost_micros !== null ||
+      receipt.calls[0]?.budget_stop !== true ||
+      !stallValid ||
+      typeof pin.evidence_readme_sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(pin.evidence_readme_sha256)
+    )
+      throw Error("budget_receipt_invalid");
+    return pin.micros;
+  }
+  if (receipt.calls.some((call) => call?.budget_stop))
+    throw Error("budget_receipt_invalid");
+  const cost = receiptCost(receipt, run, cases);
+  if (cost !== pin.micros || receipt.run_micros !== pin.micros)
+    throw Error("budget_receipt_invalid");
+  return pin.micros;
+}
+
 // receiptFor returns the exact bytes of a live receipt, or null when GitHub
 // no longer has one. It throws when it cannot tell.
 export function priorSpend(
@@ -417,6 +729,13 @@ export function priorSpend(
   receiptFor,
   jobsFor,
   savedFor = savedReceipt,
+  {
+    dev5Auth = dev5Authorized,
+    dev5PinnedTimeoutRun = dev5Auth === dev5Authorized
+      ? dev5PinnedTimeoutRun35
+      : null,
+    dev5PinnedReceiptRuns = dev5Auth === dev5Authorized ? dev5PinnedRuns : [],
+  } = {},
 ) {
   const number = Number(env.GITHUB_RUN_NUMBER);
   // Accept any owner prefix for this task's branch suffix instead of a
@@ -427,11 +746,117 @@ export function priorSpend(
     String(env.GITHUB_HEAD_REF),
   );
   if (!headRef) throw Error("budget_history_invalid");
-  const branchPattern = new RegExp(`^[a-z0-9]+/${headRef[2]}$`);
+  const suffix = headRef[2];
+  const isDev4 = suffix === DEV4_BRANCH_SUFFIX;
+  const isDev5 = suffix === DEV5_BRANCH_SUFFIX;
+  const branchPattern = new RegExp(`^[a-z0-9]+/${suffix}$`);
+
+  if (isDev5) {
+    if (
+      !Number.isSafeInteger(number) ||
+      number <= DEV4_ARCHIVED_LAST_RUN ||
+      !dev5Auth ||
+      !Number.isSafeInteger(dev5Auth.number) ||
+      dev5Auth.number <= DEV4_ARCHIVED_LAST_RUN ||
+      !Number.isSafeInteger(dev5Auth.micros) ||
+      dev5Auth.micros < 0 ||
+      number !== dev5Auth.number ||
+      env.GITHUB_HEAD_REF !== dev5Auth.branch
+    )
+      throw Error("budget_run_unauthorized");
+    const history = runs
+      .filter((r) => r.number < number)
+      .sort((a, b) => a.number - b.number);
+    if (history.length !== number - 1) throw Error("budget_history_missing");
+    // DEV-5's own ledger starts from 0 after DEV-4's archived run 34.
+    const pinnedNumbers = new Set();
+    const pinnedIds = new Set();
+    if (dev5PinnedTimeoutRun) {
+      if (
+        !Number.isSafeInteger(dev5PinnedTimeoutRun.number) ||
+        !Number.isSafeInteger(dev5PinnedTimeoutRun.id)
+      )
+        throw Error("budget_history_invalid");
+      pinnedNumbers.add(dev5PinnedTimeoutRun.number);
+      pinnedIds.add(dev5PinnedTimeoutRun.id);
+    }
+    if (Array.isArray(dev5PinnedReceiptRuns)) {
+      for (const pin of dev5PinnedReceiptRuns) {
+        if (
+          !pin ||
+          !Number.isSafeInteger(pin.number) ||
+          !Number.isSafeInteger(pin.id) ||
+          pinnedNumbers.has(pin.number) ||
+          pinnedIds.has(pin.id)
+        )
+          throw Error("budget_history_invalid");
+        pinnedNumbers.add(pin.number);
+        pinnedIds.add(pin.id);
+      }
+    }
+    const seenDatabaseIds = new Set();
+    let spent = 0;
+    for (const [index, run] of history.entries()) {
+      if (
+        run.number !== index + 1 ||
+        run.attempt !== 1 ||
+        run.status !== "completed" ||
+        run.event !== "pull_request" ||
+        !Number.isSafeInteger(run.databaseId) ||
+        seenDatabaseIds.has(run.databaseId) ||
+        !/^[a-f0-9]{40}$/.test(run.headSha)
+      )
+        throw Error("budget_history_invalid");
+      seenDatabaseIds.add(run.databaseId);
+      if (run.number <= DEV4_ARCHIVED_LAST_RUN) {
+        assertMatchesDev4Archive(run);
+        continue;
+      }
+      if (!branchPattern.test(run.headBranch)) {
+        if (!hasNoSpendEvidence(jobsFor(run)))
+          throw Error("budget_history_invalid");
+        continue;
+      }
+      if (
+        dev5PinnedTimeoutRun &&
+        run.number === dev5PinnedTimeoutRun.number &&
+        run.databaseId === dev5PinnedTimeoutRun.id &&
+        run.headSha === dev5PinnedTimeoutRun.sha &&
+        run.headBranch === dev5PinnedTimeoutRun.branch &&
+        run.conclusion === dev5PinnedTimeoutRun.conclusion &&
+        receiptFor(run) == null
+      ) {
+        spent += dev5PinnedTimeoutRun.micros;
+        continue;
+      }
+      const pinnedReceipt = Array.isArray(dev5PinnedReceiptRuns)
+        ? dev5PinnedReceiptRuns.find((pin) => pin?.number === run.number)
+        : undefined;
+      if (pinnedReceipt) {
+        spent += verifyPinnedDev5Receipt(run, pinnedReceipt, spent, {
+          receiptFor,
+          savedFor,
+        });
+        continue;
+      }
+      spent += validateDynamicReceipt(run, spent, receiptFor, jobsFor, cases, {
+        allowPrefix: true,
+      });
+    }
+    if (spent !== dev5Auth.micros) throw Error("budget_spend_mismatch");
+    return authorizeBudget(
+      env.GITHUB_RUN_NUMBER,
+      env.GITHUB_RUN_ATTEMPT,
+      spent,
+      { policy: DEV5_POLICY },
+    );
+  }
+
   const history = runs
     .filter((r) => r.number < number)
     .sort((a, b) => a.number - b.number);
   if (history.length !== number - 1) throw Error("budget_history_missing");
+
   const authorizedRun =
     number === authorized.number && env.GITHUB_HEAD_REF === authorized.branch;
   let spent = 0;
@@ -470,14 +895,11 @@ export function priorSpend(
       receipt.candidate_sha !== run.headSha
     )
       throw Error("budget_receipt_invalid");
-    // run.mjs only creates a call once corpus() (stage "synthesis", with the
-    // caller's own "caller_check" sub-stage) finishes without throwing. A
-    // receipt stuck at either stage, with no calls yet and the budget gate's
-    // own prior/cumulative figures unchanged, proves gcloud never dialed —
-    // the same zero-cost guarantee hasNoSpendEvidence gives a missing
-    // receipt, so this stays the only pre-dial shortcut; every other stage
-    // (including "calls" and "budget_stop") still requires a full receipt.
-    if (receipt.stage === "synthesis" || receipt.stage === "caller_check") {
+    if (
+      receipt.stage === "midnight_guard" ||
+      receipt.stage === "synthesis" ||
+      receipt.stage === "caller_check"
+    ) {
       if (
         !Array.isArray(receipt.calls) ||
         receipt.calls.length !== 0 ||
@@ -488,19 +910,30 @@ export function priorSpend(
         throw Error("budget_receipt_invalid");
       continue;
     }
+    const expectedCases =
+      isDev4 || receipt.calls?.[0]?.scenario === DEV4_CASES[0]
+        ? DEV4_CASES
+        : cases;
     if (
       !Array.isArray(receipt.calls) ||
       (receipt.mode !== "transcription_probe" &&
-        (receipt.stage !== "finished" || receipt.calls.length !== cases.length))
+        (receipt.stage !== "finished" ||
+          receipt.calls.length !== expectedCases.length))
     )
       throw Error("budget_receipt_invalid");
     if (receipt.calls.some((call) => call.budget_stop))
       throw Error("budget_call_invalid");
-    spent += receiptCost(receipt, run);
+    spent += receiptCost(receipt, run, expectedCases);
   }
   if (authorizedRun && spent !== authorized.micros)
     throw Error("budget_history_invalid");
-  return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
+  const budgetOptions = { policy: DEV4_POLICY };
+  return authorizeBudget(
+    env.GITHUB_RUN_NUMBER,
+    env.GITHUB_RUN_ATTEMPT,
+    spent,
+    budgetOptions,
+  );
 }
 
 const runGh = (...args) =>
@@ -526,6 +959,14 @@ function attempt(read) {
 // Run only on the hosted runner, before cloud auth. Never echo artifact data
 // or gh output to the public log. Download by exact run ID and head SHA.
 export function checkHistory(env, gh = runGh) {
+  const headRef = String(env.GITHUB_HEAD_REF ?? "");
+  if (
+    headRef.endsWith(`/${DEV5_BRANCH_SUFFIX}`) &&
+    (!Number.isSafeInteger(dev5Authorized.number) ||
+      Number(env.GITHUB_RUN_NUMBER) !== dev5Authorized.number ||
+      headRef !== dev5Authorized.branch)
+  )
+    throw Error("budget_run_unauthorized");
   const actions = `repos/${env.GITHUB_REPOSITORY}/actions/runs`;
   const runs = attempt(() =>
     JSON.parse(

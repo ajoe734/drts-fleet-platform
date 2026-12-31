@@ -6,18 +6,14 @@ import { join } from "node:path";
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   check,
-  caseShape,
   controlledArtifact,
   digestBytes,
-  hash,
   LIVE,
   manifestBytes,
   manifestSha256,
-  planShape,
   providerInputDeliveryProjection,
-  runShape,
 } from "./format.mjs";
-import { validateBundle } from "./validate.mjs";
+import { decodeStoredBundle, validateBundle } from "./validate.mjs";
 
 // Load the worker's shared decoder from its CommonJS package with Node 22.
 const {
@@ -30,7 +26,6 @@ const {
 
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 const filePath = (root, kind, sha256) => join(root, kind, `${sha256}.json`);
-const manifests = { runs: runShape, cases: caseShape, plans: planShape };
 
 export function verifyArtifactBytes(reference, bytes) {
   controlledArtifact(reference, "artifact");
@@ -477,8 +472,7 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   };
 }
 
-async function readManifest(root, kind, sha256) {
-  hash(sha256, "sha256");
+async function readManifestBytes(root, kind, sha256) {
   const path = filePath(root, kind, sha256);
   const file = await open(
     path,
@@ -496,21 +490,8 @@ async function readManifest(root, kind, sha256) {
   } finally {
     await file.close();
   }
-  check(
-    bytes.length <= MAX_MANIFEST_BYTES && digestBytes(bytes) === sha256,
-    kind,
-    "manifest_file_digest_mismatch",
-  );
-  let value;
-  try {
-    value = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    check(false, kind, "invalid_manifest_json");
-  }
-  manifests[kind](value, kind);
-  // This rejects duplicate keys, unsafe numbers, and same-value alternate encodings.
-  check(bytes.equals(manifestBytes(value)), kind, "noncanonical_manifest_file");
-  return value;
+  check(bytes.length <= MAX_MANIFEST_BYTES, kind, "invalid_manifest_file");
+  return bytes;
 }
 
 async function writeManifest(root, kind, value) {
@@ -538,7 +519,8 @@ async function writeManifest(root, kind, value) {
       await link(temporary, path);
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      await readManifest(root, kind, sha256);
+      const existing = await readManifestBytes(root, kind, sha256);
+      check(existing.equals(bytes), kind, "manifest_file_digest_mismatch");
     }
   } finally {
     await unlink(temporary);
@@ -566,11 +548,7 @@ export async function publishBundle(root, bundle, pins) {
 }
 
 export async function readBundle(root, runSha256, pins) {
-  const run = await readManifest(root, "runs", runSha256);
-  const plan = await readManifest(root, "plans", run.planSha256);
-  const cases = [];
-  for (const entry of run.cases)
-    cases.push(await readManifest(root, "cases", entry.caseSha256));
-  const summary = validateBundle({ run, plan, cases }, pins);
-  return { run, plan, cases, summary };
+  return decodeStoredBundle(runSha256, pins, (kind, sha256) =>
+    readManifestBytes(root, kind, sha256),
+  );
 }

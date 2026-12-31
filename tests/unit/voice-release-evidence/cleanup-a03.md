@@ -66,3 +66,22 @@ timeout 240 pnpm exec vitest run "$D" --maxWorkers=1
 ```
 
 DEV-7 的開發 VM 證據沿用主工作區 `.local/voice-3502-continue-20261226/observer/` 中的 `dev-7-<基線 SHA>/`。正式合併後應按實際合併版本再次核對清單、註冊與未解引用。
+
+### DEV-8 隔離 PBX 與來電片段
+
+`VCS-RELEASE-001-DEV-8` 續 #4819、#4878。依盤點 I11，舊的通用轉接入口已移除。N12 保留帶有兩個識別碼的具名 PBX 協定。#4961 的合併版 `b31d3cb8eb0c905a3028c0bf51c71a66f071a16b` 與 #4962 的 `f789f7ced1905ce0c5dc41cffd55e63f7e67a5e4` 各有 678 筆引用，舊版退出 1。以下八筆原列 `test_dependency`，依各自的語法位置重新分類。
+
+| 位置與用途                                                                                                         | 筆數 | 處置依據                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------ | ---: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [隔離閘道](../../e2e/voice-audio/asterisk/isolated/api-seat.mjs) 的 `MEDIA_ACK` 和 `createSeatProbe` 內的 `signal` |    2 | `isolated_media_ack` 核對有首尾錨點的完整正規表示式，以及送到 [recordPbxMediaAck](../../../apps/api/src/modules/voice-booking/voice-booking.controller.ts) 的完整 URL、參數綁定和 POST 選項。閘道用兩個捕獲群組讀出工作階段與轉接識別碼。 |
+| [閘道測試](../../e2e/voice-audio/scenario/api-seat.test.mjs) 的 `ACK_PATH`                                         |    1 | `isolated_media_ack` 僅辨認頂層常數內含兩個固定識別碼的完整測試路徑。                                                                                                                                                                     |
+| [來電片段表](../../e2e/voice-audio/scenario/audio-triggers.mjs) 的 `ROWS`                                          |    4 | `caller_clip_role` 標出 H06、H07、H11 的首個 `first` 和 H09 展開 `bookThenConfirm()` 後的 `onPrompt`。角色只作為第一個字串參數，來源均為 `askForAgent()`。H09 另核對 `operation_accepted`。                                               |
+| [H06 測試](../../e2e/voice-audio/scenario/trigger-execution.test.mjs) 的預期片段順序                               |    1 | `caller_clip_role` 僅辨認測試本體直接對 `result.commands` 角色序列做的正向 `assert.deepEqual`，核對兩個預期角色及 `slice(0, clips)`。                                                                                                     |
+
+兩個座席檔的路徑比對失敗時仍列待解，避免錯誤識別碼落入通用 PBX 規則。逐處檢查同檔的其他呼叫。合成輸入集中在既有 `examples`，保留測試資料與掃描條件本身的引用。重跑時先在同一基線對照新舊報告，再掃描候選本身，將測試與掃描器新增的引用分開列帳。語法檢查採保守比對，運算式改寫後可能需要重新判讀。
+
+#4967 合併後複驗發現，改用 `alternateApi: api`、`api = send()` 或 `otherGate: gate` 時，原檢查器仍接受 POST。[呼叫端](../../e2e/voice-audio/asterisk/isolated/run.mjs) 具名匯入同步函式 `createSeatProbe`，傳入含 `api`、`gate` 的物件。檢查器要求該函式只接收一個物件解構參數，欄位須為不重複的同名簡寫，無預設值或剩餘參數。變更綁定只會使 POST 列為 `test_dependency`，閘道的 `MEDIA_ACK` 仍獨立判讀。
+
+核對 POST 時也檢查外層函式及 `signal` 內的宣告和寫入，涵蓋兩個外層欄位、`session`、`handoff`、`capability` 與請求用到的全域名稱。外層初始化可能在 `signal` 宣告後才執行，因此兩個函式本體都會檢查。巢狀函式的區域宣告不影響判讀，但對同名目標的寫入仍保守列待解。這項靜態檢查不推算執行順序或追蹤任意別名。`MEDIA_ACK`、`response`、`ACK_PATH` 和 `ROWS` 均須為單一 `const` 宣告，`await using` 不符合。
+
+開發 VM 的重現指令、版本、逐筆差異及去識別雜湊見主工作區 `.local/voice-closeout-20261226/dec29/control-and-speech/d1-current/VCS-RELEASE-001-DEV-8/`。合併後以實際 merge SHA 和獨立取得的 `--expect` 重跑。結果只涵蓋靜態引用，無法證明整個 VA-A03、D2 live、D3 或發布驗收通過。

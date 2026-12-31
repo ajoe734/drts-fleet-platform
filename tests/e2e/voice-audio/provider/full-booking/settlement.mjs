@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { ulawToPcm16Le } from "../../sip-to-llm-sim/audio-synth.mjs";
 import { until } from "./conversation.mjs";
 import { digitTone } from "./keypad.mjs";
+import { scheduledDispatchExpectation } from "./policy.mjs";
 
 // The Worker has 12 s to read the capture and 5 s to repeat its closure. The
 // API polls and repeats its work with growing pauses of up to 16 s.
@@ -150,8 +151,14 @@ export async function settle({
   signal,
   store,
   timeoutMs = settleMs,
+  lifecycle = null,
+  dispatchExpectation = scheduledDispatchExpectation,
 }) {
-  const booked = report.scenario === "B01";
+  const scenario = report.scenario;
+  const booked = scenario === "B01" || scenario === "B02";
+  const needsDispatch =
+    scenario === "B01" ||
+    (scenario === "B02" && dispatchExpectation === "immediate_offer");
   const started = performance.now();
   const row = (report.settlement = {
     recording: null,
@@ -177,7 +184,8 @@ export async function settle({
         if (status === "failed" || status === "dead_letter")
           throw Error("work_failed");
       if (row.recording !== "completed" || !state.evidenceRef) return;
-      if (booked && (row.dispatch !== "completed" || !row.order_bound)) return;
+      if (needsDispatch && row.dispatch !== "completed") return;
+      if (booked && !row.order_bound) return;
       return state;
     });
   } catch (error) {
@@ -196,24 +204,108 @@ export async function settle({
       readback: live.readback ?? Buffer.alloc(0),
     });
   }
-  if (!booked) return;
-  report.stage = "createdBooking";
-  const slot = await store.readSlot(
-    run,
-    fixture,
-    live.channel,
-    live.booking.presented,
-  );
-  report.booking = await store.offered(
-    run,
-    fixture,
-    slot,
-    live.booking.presentation,
-    {
-      voiceSessionId: live.mediaSession,
-      pbxCarrierLegId: last.legId,
-      endedAt: recorder.final.endedAt,
-      endMs: recorder.final.endMs,
-    },
-  );
+  if (scenario === "B01-reject") return;
+  if (scenario === "B01") {
+    report.stage = "createdBooking";
+    const slot = await store.readSlot(
+      run,
+      fixture,
+      live.channel,
+      live.booking.presented,
+    );
+    report.booking = await store.offered(
+      run,
+      fixture,
+      slot,
+      live.booking.presentation,
+      {
+        voiceSessionId: live.mediaSession,
+        pbxCarrierLegId: last.legId,
+        endedAt: recorder.final.endedAt,
+        endMs: recorder.final.endMs,
+      },
+    );
+    return;
+  }
+  if (scenario === "B02") {
+    report.stage = "readScheduledBooking";
+    const slot = await store.readSlot(
+      run,
+      fixture,
+      live.channel,
+      live.booking.presented,
+      { purpose: "create_booking" },
+    );
+    const result = await store.readScheduledBooking(run, fixture, {
+      slot,
+      presentation: live.booking.presentation,
+      hangup: {
+        voiceSessionId: live.mediaSession,
+        pbxCarrierLegId: last.legId,
+        endedAt: recorder.final.endedAt,
+        endMs: recorder.final.endMs,
+      },
+      expectedPickupAt: lifecycle.b02PickupAt,
+      dispatchExpectation,
+    });
+    report.booking = result.summary;
+    return {
+      orderId: result.orderId,
+      orderVersion: result.orderVersion,
+      orderStatus: result.orderStatus,
+      b02ProposalRef: result.proposalRef,
+      taskId: result.taskId,
+      pickupAt: result.pickupAt,
+      passengerHash: result.passengerHash,
+    };
+  }
+  if (scenario === "B03") {
+    report.stage = "readChangedBooking";
+    const slot = await store.readSlot(
+      run,
+      fixture,
+      live.channel,
+      live.booking.presented,
+      { purpose: "change_booking", orderId: lifecycle.orderId },
+    );
+    const result = await store.readChangedBooking(run, fixture, {
+      slot,
+      previousOrderId: lifecycle.orderId,
+      previousOrderVersion: lifecycle.orderVersion,
+      previousProposalRef: lifecycle.b02ProposalRef,
+      expectedPickupAt: lifecycle.b03PickupAt,
+      dispatchExpectation,
+      requireCrossCallGrant: true,
+    });
+    report.change = result.summary;
+    return {
+      orderVersion: result.orderVersion,
+      orderStatus: result.orderStatus,
+      pickupAt: result.pickupAt,
+      passengerHash: result.passengerHash,
+    };
+  }
+  if (scenario === "C01-B04") {
+    report.stage = "readCancelledBooking";
+    const slot = await store.readSlot(
+      run,
+      fixture,
+      live.channel,
+      live.booking.presented,
+      { purpose: "cancel_booking", orderId: lifecycle.orderId },
+    );
+    const result = await store.readCancelledBooking(run, fixture, {
+      slot,
+      previousOrderId: lifecycle.orderId,
+      previousOrderVersion: lifecycle.orderVersion,
+      requireCrossCallGrant: true,
+    });
+    report.cancel = result.summary;
+    return {
+      orderVersion: result.orderVersion,
+      orderStatus: result.orderStatus,
+      pickupAt: result.pickupAt,
+      passengerHash: result.passengerHash,
+    };
+  }
 }

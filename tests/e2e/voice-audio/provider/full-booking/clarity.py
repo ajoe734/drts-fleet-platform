@@ -41,4 +41,5 @@ for line in sys.stdin:
     audio = base64.b64decode(request["pcm"])
     if request["rate"] != 16000:
         audio, _ = audioop.ratecv(audio, 2, 1, request["rate"], 16000, None)
-    print(json.dumps([by_vosk(audio), by_sense_voice(audio)]), flush=True)
+    vosk_text = "" if request.get("only") == "sense" else by_vosk(audio)
+    print(json.dumps([vosk_text, by_sense_voice(audio)]), flush=True)

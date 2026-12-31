@@ -14,6 +14,8 @@ import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-p
 import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 import {
   calibrationSeeds,
+  callerSegments,
+  environmentLines,
   espeakArgs,
   espeakVoice,
   proceduralNoiseWav,
@@ -74,9 +76,23 @@ function seedWav(seed, input, tmp, runEspeak) {
   return readFileSync(wavFile);
 }
 
+// A turn with two lines says which one this is and which call it belongs to.
+function segmentOf({ turnId, role }) {
+  if (role === undefined) return {};
+  const { scenario } = [...callerSegments, ...environmentLines].find(
+    (row) => row.turnId === turnId && row.role === role,
+  );
+  return { segment: { scenario, role } };
+}
+
 function buildSeed(seed, tmp, runEspeak) {
   const noise = seed.source === "procedural_noise";
-  const input = synthesisInput(seed.source, seed.caseId, seed.turnId);
+  const input = synthesisInput(
+    seed.source,
+    seed.caseId,
+    seed.turnId,
+    seed.role,
+  );
   if (!input) throw new Error("seed_source_input_unavailable");
   const wav = seedWav(seed, input, tmp, runEspeak);
   const recipe = noise
@@ -92,6 +108,7 @@ function buildSeed(seed, tmp, runEspeak) {
       utterance_id: opaque("utt", seed.name),
       case_id: seed.caseId,
       turn_id: seed.turnId,
+      ...segmentOf(seed),
       speaker_id: opaque("spk", recipe.version + voice),
       script_family_id: opaque("script", seed.name),
       recording_session_id: opaque("rec", recipe.version),
@@ -155,6 +172,9 @@ async function main(mode) {
     for (const { wav, pcmu, entry } of [...seeds, ...calibration]) {
       files.set(entry.original.location, wav);
       files.set(entry.transcoded.location, pcmu);
+      // Validation below compares an extra lexicon with its fixed hash.
+      for (const name of Object.keys(entry.synthesis.lexicon_files ?? {}))
+        files.set(name, readFileSync(new URL(name, here)));
     }
     for (const [name, bytes] of files) writeFileSync(join(tmp, name), bytes);
     await validateCorpus(manifest, { assetRoot: tmp });

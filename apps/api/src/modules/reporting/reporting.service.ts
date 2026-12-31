@@ -1247,6 +1247,10 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
 
     const firstDispatch = orderDispatchJobs.at(-1) ?? null;
     const firstAssignment = orderAssignments.at(-1) ?? null;
+    // A reopened order has several jobs; the ETA belongs to the assigned one.
+    const etaMinutesAtAssignment = orderDispatchJobs.find(
+      (job) => job.dispatchJobId === firstAssignment?.dispatchJobId,
+    )?.latestEtaMinutes;
     const finalDispatch = orderDispatchJobs[0] ?? null;
     const finalAssignment =
       (finalDispatch
@@ -1286,9 +1290,7 @@ export class ReportingService implements OnModuleInit, OnModuleDestroy {
         ? (vehiclePlateById.get(finalAssignment.vehicleId) ?? null)
         : null,
       etaSecondsAtAssignment:
-        firstDispatch?.latestEtaMinutes != null
-          ? firstDispatch.latestEtaMinutes * 60
-          : null,
+        etaMinutesAtAssignment != null ? etaMinutesAtAssignment * 60 : null,
       arrivedPickupAt: this.resolveEventTimestamp(
         sortedOrderTraceLogs,
         "driver.arrived_pickup",

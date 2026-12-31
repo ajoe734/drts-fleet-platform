@@ -1963,23 +1963,49 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
   private unusableLocation(
     tool: "prepare_booking" | "prepare_booking_change",
-    message: string,
     locations: Partial<Record<StopField, Record<string, unknown>>>,
     corr: string,
     errorCode: VoiceToolErrorCode = "LOCATION_AMBIGUOUS",
   ) {
     const steps = Object.values(locations);
+    const hasStatus = (status: string) =>
+      steps.some((step) => step.status === status);
+    const resolveBeforeRetry = Object.entries(locations)
+      .filter(([, step]) => !step.location_ref)
+      .map(([field]) => field);
+    // Gemini Live receives this result as its function response. Keep the
+    // instructions in sync with next_call, including a search with no ID yet.
+    const guidance = [
+      "location_ref 無效或已過期。這次未產生提案，不可用原參數重試、捏造或沿用 proposal_ref，也不可呼叫 present_confirmation。",
+      resolveBeforeRetry.length > 0 &&
+        `下一步對 ${resolveBeforeRetry.join("、")} 逐一呼叫 resolve_location。照 data.locations 各自的 next_call.args 傳送，只補 fill 列出的欄位。沒有 fill 就直接執行，不要重問。`,
+      hasStatus("search_required") &&
+        "search_required 請用來電者已說的地點填入 description，先用 mode=search 重新查詢。",
+      hasStatus("candidate_choice_required") &&
+        "candidate_choice_required 請先問清楚候選地點或接送點，不要自行挑選。",
+      hasStatus("details_required") &&
+        "details_required 請先問缺少的線索，再用 mode=refine 更新。",
+      hasStatus("caller_confirmation_required") &&
+        "caller_confirmation_required 表示來電者曾否決此地，須先取得明確肯定才能選取，否則依回答用 mode=refine 修正。",
+      resolveBeforeRetry.length > 0 &&
+        "候選明確後用 mode=select，帶入最新的 candidate_ref、location_task_ref，並將 resolution_version 填入 expected_resolution_version。只用選取成功回傳的 data.location_ref。",
+      hasStatus("already_selected") &&
+        "already_selected 只用該地點在本次回應中的 location_ref。",
+      `取得所需的有效 location_ref 後才重試 ${tool}。只有成功回傳 proposal_ref 並指示確認時，才能用該值呼叫 present_confirmation。`,
+    ]
+      .filter(Boolean)
+      .join("");
     return this.rejected(
       tool,
       errorCode,
-      steps.length
-        ? `${message} Follow data.locations for each stop: send next_call.args as given, adding only what fill lists, or reuse its location_ref. Do not ask the caller to repeat a location they already gave. Ask only when status is candidate_choice_required, details_required or caller_confirmation_required. The last one means the caller turned this place down earlier in the call: select it only after they say it is right, otherwise refine with their answer.`
-        : message,
+      guidance,
       corr,
-      steps.length ? { locations } : {},
-      steps.length && steps.every((step) => step.location_ref)
-        ? [tool]
-        : ["resolve_location"],
+      {
+        proposal_created: false,
+        resolve_before_retry: resolveBeforeRetry,
+        locations,
+      },
+      resolveBeforeRetry.length ? ["resolve_location"] : [tool],
     );
   }
 
@@ -2019,17 +2045,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       failed: Partial<Record<StopField, VoiceToolExecutionResult>> = {},
     ) => {
       const locations: Partial<Record<StopField, Record<string, unknown>>> = {};
-      if (this.booking!.repository.isEnabled?.())
-        for (const field of missing)
-          locations[field] = this.nextLocationStep(
-            field,
-            await this.currentLocationTask(sid, field),
-            refs[field],
-            failed[field],
-          );
+      for (const field of missing)
+        locations[field] = this.nextLocationStep(
+          field,
+          await this.currentLocationTask(sid, field),
+          refs[field],
+          failed[field],
+        );
       return this.unusableLocation(
         "prepare_booking",
-        "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
         locations,
         corr,
         Object.values(failed).find(
@@ -3406,7 +3430,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       targetResourceRef,
       ...details
     } = input;
-    const { taskRef, effect } = details;
+    const { effect } = details;
+    const implicitBooking =
+      tool === "prepare_booking" && stops && !stops.task_ref;
     const kind = prepareTaskKinds[tool];
     const generation = trusted.providerConnectionGeneration ?? 0;
     const proposalRef = this.deterministicRef(
@@ -3441,13 +3467,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ],
         correlation_ref: trusted.executionRef,
       };
-    const conflict = () =>
-      this.rejected(
-        tool,
-        "RESOURCE_NOT_ACCESSIBLE",
-        "Cannot bind the proposal to an unsubmitted action in this session.",
-        trusted.executionRef,
-      );
     // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: when prepare_booking's
     // pickup/dropoff stops do not already share one still-unbound task, the
     // caller retrying the identical prepare_booking call (as happened in
@@ -3463,9 +3482,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         {},
         ["resolve_location"],
       );
+    const conflict = () =>
+      tool === "prepare_booking"
+        ? taskBindingConflict()
+        : this.rejected(
+            tool,
+            "RESOURCE_NOT_ACCESSIBLE",
+            "Cannot bind the proposal to an unsubmitted action in this session.",
+            trusted.executionRef,
+          );
     const matchesIntent = (intent: VoiceIntentRecord, operationRef: string) =>
       intent.voiceSessionId === sid &&
-      intent.taskRef === taskRef &&
+      intent.taskRef === details.taskRef &&
       intent.operationRef === operationRef &&
       intent.action === action &&
       intent.effect === effect &&
@@ -3485,7 +3513,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const intent = await repo.createOrGetTaskIntent(
         {
           voiceSessionId: sid,
-          taskRef,
+          taskRef: details.taskRef,
           operationRef,
           action,
           effect,
@@ -3518,7 +3546,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (
         proposal.voiceSessionId !== sid ||
         proposal.intentId !== intent.intentId ||
-        proposal.taskRef !== taskRef ||
+        proposal.taskRef !== details.taskRef ||
         proposal.operationRef !== operationRef ||
         proposal.effect !== effect ||
         proposal.proposalRef !== proposalRef ||
@@ -3561,18 +3589,25 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       (details.payload.replaceHandoffRef || details.payload.waitingHandoffRef);
     let firstGenerationReplay = false;
     let initialWrite = false;
+    let replayIntent: string | undefined;
     if (generation <= 1) {
       // The first wire can edit an existing task too. Only a new operation
       // without an event collision can use the initial allocation path.
       const intents = await repo.listSessionIntents?.(sid);
       const existing = intents
         ? intents.find(
-            (i) => i.taskRef === taskRef || i.operationRef === newOperation,
+            (i) =>
+              i.taskRef === details.taskRef || i.operationRef === newOperation,
           )
         : await repo.findIntentByOperationRef?.(sid, newOperation);
       const event = await repo.findProposalByRef?.(proposalRef);
-      if (event && (!existing || event.intentId !== existing.intentId))
-        return conflict();
+      if (event && (!existing || event.intentId !== existing.intentId)) {
+        // An implicit correction kept the original operation. Check the
+        // stored event against that intent once we hold the call lock.
+        if (existing || !implicitBooking || event.voiceSessionId !== sid)
+          return conflict();
+        replayIntent = event.intentId;
+      }
       // Booking comparisons always require the stored trip set. A replay
       // for another tool may arrive before its first snapshot is written.
       firstGenerationReplay = tool !== "prepare_booking" && !!event;
@@ -3593,7 +3628,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         intents?.some(
           (i) => i.operationRef && (i.action === action || i.effect === effect),
         );
-      if (!existing && !priorTrip && !priorCase) {
+      if (!existing && !priorTrip && !priorCase && !replayIntent) {
         // Only the persistent store has snapshot/location rows and a call lock.
         if (!repo.isEnabled?.()) return save(newOperation);
         initialWrite = true;
@@ -3619,32 +3654,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     )
       return conflict();
     const tasks = restored?.tasks ?? [];
-    const task = tasks.find((t) => t.taskRef === taskRef);
-    const operationRef = task?.operationRef ?? newOperation;
-    const firstChange =
-      tool === "prepare_booking_change" &&
-      task?.kind === "booking" &&
-      task.status === "collecting" &&
-      !task.operationRef &&
-      !task.activeProposalRef &&
-      !task.resourceRefs?.length &&
-      stops?.task_ref === taskRef &&
-      !!input.locationEvidenceRefs.length;
-    if (
-      (task &&
-        ((!firstChange && task.kind !== kind) ||
-          !["collecting", "prepared", "awaiting_confirmation"].includes(
-            task.status,
-          ) ||
-          (!task.operationRef &&
-            (task.status !== "collecting" || task.activeProposalRef)))) ||
-      tasks.some(
-        (t) =>
-          t !== task &&
-          (t.taskRef === taskRef || t.operationRef === operationRef),
-      )
-    )
-      return conflict();
 
     // Serialize with present/respond. A confirmation may have crossed the
     // acceptance boundary since the worker read get_operation_status.
@@ -3681,6 +3690,129 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const active = await repo.findActiveSessionConfirmation(sid, tx);
       if (active?.state === "accepted") return conflict();
       const intents = await repo.listSessionIntents(sid, tx);
+      const owners = stops
+        ? await this.selectedStopOwners(tx, sid, stops, directGen1NoSnapshot)
+        : [];
+      if (
+        !owners ||
+        (stops &&
+          (owners.length !== details.locationEvidenceRefs.length ||
+            owners.some(
+              (row, index) =>
+                row.locationRef !== details.locationEvidenceRefs[index],
+            )))
+      )
+        return conflict();
+
+      // A select replaces location_ref in place. Keep its stable row and
+      // version so that a corrected stop can be distinguished from a fresh
+      // search on an unrelated task, even for a merged pair of placeholders.
+      if (tool === "prepare_booking" && owners.length === 2) {
+        details.resourceVersions = Object.fromEntries(
+          owners.map((row) => [
+            row.locationTaskRef,
+            String(row.resolutionVersion),
+          ]),
+        );
+      }
+      const declined =
+        implicitBooking &&
+        owners.length === 2 &&
+        !active &&
+        live.confirmationState === "invalidated"
+          ? await repo.findDeclinedBooking(live, tx)
+          : null;
+      // A new trip with two unrelated selections still uses normal allocation.
+      // One matching stop alone must never authorize the other.
+      const sharesStop = (prior: VoiceProposalRecord) =>
+        owners.some(
+          (row) =>
+            row.taskRef === prior.taskRef ||
+            prior.locationEvidenceRefs.includes(row.locationRef!) ||
+            Object.hasOwn(prior.resourceVersions, row.locationTaskRef),
+        );
+      const resume = declined && sharesStop(declined) ? declined : null;
+      if (resume) {
+        if (
+          isRebook(resume) ||
+          !["prepared", "invalidated"].includes(resume.status) ||
+          resume.locationEvidenceRefs.length !== 2 ||
+          resume.payload.taskRef !== resume.taskRef ||
+          !isDeepStrictEqual(
+            resume.payload.qualificationScope,
+            details.payload.qualificationScope,
+          ) ||
+          !isDeepStrictEqual(
+            resume.payload.scopeOwner,
+            details.payload.scopeOwner,
+          ) ||
+          computePayloadHash(resume.payload) !== resume.payloadHash ||
+          !owners.every((row, i) => {
+            if (
+              row.taskRef === resume.taskRef ||
+              row.locationRef === resume.locationEvidenceRefs[i]
+            )
+              return true;
+            const original = Number(
+              resume.resourceVersions[row.locationTaskRef],
+            );
+            return (
+              Number.isSafeInteger(original) &&
+              original > 0 &&
+              original < row.resolutionVersion
+            );
+          })
+        )
+          return conflict();
+        details.taskRef = resume.taskRef;
+        details.payload = { ...details.payload, taskRef: resume.taskRef };
+        details.payloadHash = computePayloadHash(details.payload);
+      }
+      if (replayIntent && replayIntent !== resume?.intentId) return conflict();
+      const taskRef = details.taskRef;
+      const task = tasks.find((t) => t.taskRef === taskRef);
+      const operationRef =
+        resume?.operationRef ?? task?.operationRef ?? newOperation;
+      const firstChange =
+        tool === "prepare_booking_change" &&
+        task?.kind === "booking" &&
+        task.status === "collecting" &&
+        !task.operationRef &&
+        !task.activeProposalRef &&
+        !task.resourceRefs?.length &&
+        stops?.task_ref === taskRef &&
+        !!input.locationEvidenceRefs.length;
+      if (
+        (task &&
+          ((!firstChange && task.kind !== kind) ||
+            !["collecting", "prepared", "awaiting_confirmation"].includes(
+              task.status,
+            ) ||
+            (!task.operationRef &&
+              (task.status !== "collecting" || task.activeProposalRef)))) ||
+        tasks.some(
+          (t) =>
+            t !== task &&
+            (t.taskRef === taskRef || t.operationRef === operationRef),
+        )
+      )
+        return conflict();
+
+      if (
+        (resume &&
+          !directGen1NoSnapshot &&
+          (task?.operationRef !== resume.operationRef ||
+            (task.activeProposalRef !== resume.proposalRef &&
+              task.activeProposalRef !== proposalRef) ||
+            task.resourceRefs?.length)) ||
+        (firstChange &&
+          !owners.every((row) =>
+            restored?.snapshot.content.locationTaskRefs?.includes(
+              row.locationTaskRef,
+            ),
+          ))
+      )
+        return conflict();
       const matches = intents.filter(
         (i) => i.taskRef === taskRef || i.operationRef === operationRef,
       );
@@ -3698,26 +3830,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         !directGen1NoSnapshot
       )
         return conflict();
-      const owners = stops
-        ? await this.selectedStopOwners(tx, sid, stops, directGen1NoSnapshot)
-        : [];
-      if (
-        !owners ||
-        (stops &&
-          (owners.length !== details.locationEvidenceRefs.length ||
-            owners.some(
-              (row, index) =>
-                row.locationRef !== details.locationEvidenceRefs[index],
-            ))) ||
-        (firstChange &&
-          !owners.every((row) =>
-            restored?.snapshot.content.locationTaskRefs?.includes(
-              row.locationTaskRef,
-            ),
-          ))
-      )
-        return conflict();
-      const sameTask = owners.every((row) => row.taskRef === taskRef);
       const orphanSeededStops =
         directGen1NoSnapshot &&
         !stops?.task_ref &&
@@ -3796,7 +3908,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         );
         return !liveClaims[0]?.claimed;
       };
+      if (resume) {
+        for (const row of owners) {
+          if (
+            row.taskRef !== taskRef &&
+            !(await unboundSelectedStopOwner(row, taskRef))
+          )
+            return conflict();
+        }
+      }
+      const sameTask =
+        !!resume || owners.every((row) => row.taskRef === taskRef);
       let unboundSelectedStops =
+        !resume &&
         tool === "prepare_booking" &&
         owners.length === 2 &&
         owners[0]!.taskRef !== owners[1]!.taskRef &&
@@ -3857,16 +3981,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // Two independently issued searches may describe the same trip.
         // The very same evidence must never issue a second action, even
         // for a snapshot written before task ownership was enforced.
-        const separate = (prior: VoiceProposalRecord) =>
-          (sameTask &&
-            (task
-              ? !task.operationRef
-              : directGen1NoSnapshot && matches.length === 0) &&
-            prior.locationEvidenceRefs.length === 2 &&
-            prior.locationEvidenceRefs.every(
-              (ref, i) => ref !== details.locationEvidenceRefs[i],
-            )) ||
-          distinctTrip(prior, input);
+        const separate = (prior: VoiceProposalRecord) => {
+          if (resume && sharesStop(prior)) return false;
+          return (
+            (sameTask &&
+              (task
+                ? !task.operationRef
+                : directGen1NoSnapshot && matches.length === 0) &&
+              prior.locationEvidenceRefs.length === 2 &&
+              prior.locationEvidenceRefs.every(
+                (ref, i) => ref !== details.locationEvidenceRefs[i],
+              )) ||
+            distinctTrip(prior, input)
+          );
+        };
         const checkDraftBooking = async (
           otherTaskRef: string,
           proposal: VoiceProposalRecord,
@@ -4067,6 +4195,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const directGen1Edit = directGen1NoSnapshot && matches.length > 0;
       if (
+        !resume &&
         !task?.operationRef &&
         !waitingEdit &&
         !firstGenerationReplay &&
@@ -4190,6 +4319,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (
         matches.length !== 1 ||
         !intent ||
+        (resume && intent.intentId !== resume.intentId) ||
         !matchesIntent(intent, operationRef) ||
         !isDraftIntent(intent)
       )
@@ -4239,6 +4369,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 p.proposal_version >= latest.proposal_version ||
                 !["invalidated", "expired"].includes(p.status),
             )
+          )
+            return conflict();
+          if (
+            resume &&
+            latest.proposal_ref !== resume.proposalRef &&
+            latest.proposal_ref !== proposalRef
           )
             return conflict();
           if (latest.proposal_ref === proposalRef) previousRef = proposalRef;
@@ -4858,7 +4994,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return this.ok(
       "prepare_booking",
       {
-        task_ref: taskRef,
+        task_ref: proposal.taskRef,
         operation_ref: proposal.operationRef,
         proposal_ref: proposal.proposalRef,
         effect: "create_booking",
@@ -5543,26 +5679,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // call here.
         const locations: Partial<Record<StopField, Record<string, unknown>>> =
           {};
-        if (repo.isEnabled?.())
-          for (const [field, ref, found] of [
-            ["pickup", args.changes.pickup_location_ref, updatedPickup],
-            ["dropoff", args.changes.dropoff_location_ref, updatedDropoff],
-          ] as const)
-            if (ref && !found)
-              locations[field] = this.nextLocationStep(
+        for (const [field, ref, found] of [
+          ["pickup", args.changes.pickup_location_ref, updatedPickup],
+          ["dropoff", args.changes.dropoff_location_ref, updatedDropoff],
+        ] as const)
+          if (ref && !found)
+            locations[field] = this.nextLocationStep(
+              field,
+              await this.currentLocationTask(
+                context.claims.voiceSessionId,
                 field,
-                await this.currentLocationTask(
-                  context.claims.voiceSessionId,
-                  field,
-                ),
-                ref,
-              );
-        return this.unusableLocation(
-          "prepare_booking_change",
-          "Updated pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
-          locations,
-          corr,
-        );
+              ),
+              ref,
+            );
+        return this.unusableLocation("prepare_booking_change", locations, corr);
       }
     }
 
