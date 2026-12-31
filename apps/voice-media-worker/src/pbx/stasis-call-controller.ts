@@ -6610,32 +6610,40 @@ export class StasisCallController extends EventEmitter {
 
   /** Whether PBX told of a later channel of this id with the name of `ref`, and
    * of no end of it. An answer without a creation time can be about that one. It
-   * is not about `ref` either if another one entered Stasis since `ref` did. */
+   * is not about `ref` either if one of another name entered Stasis, or left,
+   * since. */
   private hasLaterNamesake(ref: ExternalMediaRef): boolean {
     const notes = (this.stasisNotes.get(ref.channelId)?.notes ?? []).filter(
       (note) => isSameNode(note, ref),
     );
     const since = (one: ExternalMediaRef) =>
       one.startedAt ?? one.channel?.creationtime;
+    const isNamesake = (one: ExternalMediaRef) =>
+      one.channel?.name === ref.channel?.name;
     const next = [...this.knownUnder(ref.channelId), ...notes].filter((other) =>
       isNextOf(ref, other),
     );
-    if (notes.some((n) => n.type === "StasisStart" && isNextOf(ref, n)))
+    if (
+      notes.some(
+        (note) =>
+          note.type !== "ChannelNamed" &&
+          !isNamesake(note) &&
+          isNextOf(ref, note),
+      )
+    )
       return true;
     return [...next, ...notes].some(
       (one) =>
-        one.channel?.name === ref.channel?.name &&
+        isNamesake(one) &&
         // No channel gets its id back after another one had it.
         next.some(
           (other) => other === one || isEarlier(since(other), since(one)),
         ) &&
         !notes.some(
           (note) =>
-            // His, or that of one who had the id after him. Another one who left
-            // in the millisecond in which PBX named him had it before.
             isEnd(note) &&
-            (isEarlier(since(one), note.startedAt) ||
-              (!isEarlier(note.startedAt, since(one)) && canBeSame(note, one))),
+            canBeSame(note, one) &&
+            !isEarlier(note.startedAt, since(one)),
         ),
     );
   }

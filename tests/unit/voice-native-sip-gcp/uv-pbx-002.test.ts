@@ -39125,6 +39125,7 @@ describe("paired carrier media start phase", () => {
             "named one of another PBX",
             "named one who does not have the id",
             "named one who does not have the id, and another PBX a namesake",
+            "named one who does not have the id, and told the end of one before",
           ] as const
         ).flatMap((named) =>
           eitherTime.map((isAnswerTimed) => ({ named, isAnswerTimed })),
@@ -39148,6 +39149,7 @@ describe("paired carrier media start phase", () => {
                   asterisk_id: "node-2",
                 }),
               });
+              if (named.endsWith("one before")) await c.tell(0);
               if (named.endsWith("a namesake"))
                 await f.fireAri({
                   ...sentAt(
@@ -39307,7 +39309,9 @@ describe("paired carrier media start phase", () => {
               "by an event",
               "by its answer",
               "without that time by its answer, after another one entered",
+              "nothing about him, but that another one left in between",
               "that another one had the id in between",
+              "that another one had the id in between, after he had left",
               "that another one had the id in between and left",
               "that another one had the id in between and left when he came",
             ] as const
@@ -39348,11 +39352,14 @@ describe("paired carrier media start phase", () => {
               else {
                 const namedAt = later(he!.inbound.timestamp, -10);
                 if (told.endsWith("when he came")) before!.endedAt = namedAt;
+                if (told.endsWith("he had left")) await c.tell(0);
                 await f.fireAri(
                   sentAt(before!.held, before!.inbound.timestamp, false),
                 );
-                if (told.includes("left")) await c.tell(1);
-                await f.fireAri(sentAt(he!.held, namedAt, false));
+                if (told.includes("one left") || told.includes("and left"))
+                  await c.tell(1);
+                if (!told.startsWith("nothing"))
+                  await f.fireAri(sentAt(he!.held, namedAt, false));
               }
               pbx.held.set("chan-1", timedOrNot(he!.held, false));
               if (isDown) f.gateway.controller.beginDrain();
@@ -39515,6 +39522,43 @@ describe("paired carrier media start phase", () => {
           await eachWay(run);
         },
       );
+
+      it("is not lost with the next one, who has the name of the one before him, if PBX told when it created him only when it was asked about the first one", async () => {
+        const run = async (paired: boolean, isTimed: boolean) => {
+          const c = inTurn(paired, [
+            numbers.another,
+            numbers.earlier,
+            numbers.own,
+          ]);
+          const { f, pbx, api } = c;
+          const [first, late, he] = c.callers;
+          try {
+            late!.held.name = he!.held.name;
+            first!.inbound.args[0] = "0288009999";
+            const deny = c.holdAnswer(numbers.another);
+            await c.start(0);
+            pbx.held.set("chan-1", he!.held);
+            deny();
+            await until(f, () => pbx.script.reads === 1);
+            await pause();
+            pbx.held.set("chan-1", timedOrNot(he!.held, false));
+            await c.enterLate(1, isTimed);
+            expect(api.asked).toHaveLength(1);
+            expect(pbx.held.has("chan-1")).toBe(true);
+            await c.start(2);
+            expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+              paired,
+              isTimed,
+              ...isServedOnce,
+              asked: [numbers.another, numbers.own],
+              kept: numbers.own,
+            });
+          } finally {
+            f.cleanup();
+          }
+        };
+        await eachWay(run);
+      });
 
       it("is that of the caller whom PBX has if it told of a later namesake of his, but names him when it is asked", async () => {
         const run = async (paired: boolean, isTimed: boolean) => {
