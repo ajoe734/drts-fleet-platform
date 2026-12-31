@@ -1,10 +1,12 @@
 import contextlib
+import datetime
 import errno
 import importlib.util
 import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -13,7 +15,6 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -38,25 +39,29 @@ def showing(*processes: Path):
 
 def children() -> list[Path]:
     found = []
-    for stat in Path("/proc").glob("[0-9]*/stat"):
+    for name in filter(str.isdigit, os.listdir("/proc")):
         try:
-            with open(stat, "rb") as fields:
+            with open(f"/proc/{name}/stat", "rb") as fields:
                 parent = int(fields.read().rpartition(b")")[2].split()[1])
             if parent == os.getpid():
-                found.append(stat.parent)
+                found.append(Path("/proc") / name)
         except OSError:
             pass
     return found
 
 
-def prune(repo: Path, artifact_root: Path, *options: str) -> tuple[subprocess.CompletedProcess, dict[str, dict]]:
-    """The command itself, run here so that `showing` applies."""
-    argv = [str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "--keep", "1", *options, "prune"]
+def command(repo: Path, artifact_root: Path, *arguments: str) -> subprocess.CompletedProcess:
+    """The command itself, run here: `showing` applies, and no second Python has to start."""
+    argv = [str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), *arguments]
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.object(sys, "argv", argv), showing(*children()), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = LIFECYCLE.main()
-    result = subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+    return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
+
+def prune(repo: Path, artifact_root: Path, *options: str) -> tuple[subprocess.CompletedProcess, dict[str, dict]]:
+    with showing(*children()):
+        result = command(repo, artifact_root, "--keep", "1", *options, "prune")
     return result, {item["release"]: item for item in json.loads(result.stdout)["releases"]}
 
 
@@ -157,9 +162,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                             str(releases / name), "HEAD"], check=True)
             stamp = (releases / name).stat().st_mtime - age * 2 * 86400
             os.utime(releases / name, (stamp, stamp))
-        activated = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
-                                    "activate", "--skip-verify", release_name("live")],
-                                   capture_output=True, text=True, check=False)
+        activated = command(repo, artifact_root, "activate", "--skip-verify", release_name("live"))
         self.assertEqual(activated.returncode, 0, activated.stderr)
         return repo, artifact_root
 
@@ -227,8 +230,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                                     str(releases / name), "HEAD"], check=True)
                 for _ in range(2):  # Twice, so the first release is no longer the rollback target.
                     for name in (release_name("later"), release_name("new")):
-                        subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
-                                        "activate", "--skip-verify", name], capture_output=True, check=True)
+                        self.assertEqual(command(repo, artifact_root, "activate", "--skip-verify", name).returncode, 0)
                 manifest = artifact_root / "orchestrator-release.json"
                 state = json.loads(manifest.read_text(encoding="utf-8"))
                 manifest.write_text(json.dumps({**state, "previous": []}), encoding="utf-8")
@@ -246,7 +248,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
         """Units, scripts and workers name a release or `active` in their arguments or variables, or run inside one.
 
         Through `active` it can be any release the pointer has named since the process
-        began, unless the process also shows which one it entered.
+        began, also when the kernel shows which one it entered: it may look again later.
         """
         before, old, later, live, spare = names = [release_name(name) for name in ("before", "old", "later", "live", "spare")]
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -262,8 +264,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
             odd_name = Path(tmpdir) / "python3-儀表板"  # Cut at 15 bytes, inside the last character.
             odd_name.symlink_to(shutil.which("sh"))
 
-            began = time.time()
-            moves = [(name, began + hours * 3600, True) for name, hours in [(live, 2), (later, 0.5), (old, -1), (before, -2)]]
+            boot, uptime = LIFECYCLE.host_clock()
+            moves = [{"release": name, "made": [boot, uptime + hours * 3600]} for name, hours in [(before, -2), (old, -1), (later, 0.5), (live, 2)]]
 
             def in_use(argument: object = "", cwd: Path = repo, shell: Path | str = "sh", argv: tuple[str, ...] = (),
                        restored: bool = False, **variables: object) -> set[str]:
@@ -302,13 +304,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("the settings of a worker, at the end", {old}, {"argument": json.dumps({"cwd": str(releases / old)})}),
                 ("inside a release", {old}, {"cwd": releases / old}),
                 ("inside a release that was removed and put back", {old}, {"cwd": releases / old, "restored": True}),
-                # The pointer moved to `later` within the time that a start may take, and to `live` after it.
-                ("run-dashboard.sh, which enters the pointer first", {old, later}, {"argument": pointer / service, "cwd": releases / old, "PWD": pointer}),
-                ("run-dashboard.sh, after its release was removed and put back", {old, later}, {"argument": pointer / service, "cwd": releases / old, "PWD": pointer, "restored": True}),
+                ("run-dashboard.sh, which enters the pointer first", since, {"argument": pointer / service, "cwd": releases / old, "PWD": pointer}),
                 ("a shell that entered it before the pointer moved", {before, *since}, {"argument": pointer / service, "cwd": releases / before, "PWD": pointer}),
-                ("one that entered a release by its own name", since, {"argument": pointer / service, "cwd": releases / old, "PWD": releases / old}),
-                ("one that has left", since, {"argument": pointer / service, "PWD": pointer}),
-                ("one that has left for a folder of that name", since, {"argument": pointer / service, "cwd": other / old, "PWD": pointer}),
                 ("another pointer of that name", set(), {"argument": f"active/{service}", "cwd": other}),
                 ("a longer name", set(), {"argument": f"{pointer}-not/{service}", "PYTHONPATH": f"{releases / old}-not"}),
                 ("a prompt that quotes a relative path", set(), {"argument": f"please check .artifacts/releases/active/{service}\nand `.artifacts/releases/active`, and {old}"}),
@@ -319,103 +316,128 @@ class ReleaseLifecycleTests(unittest.TestCase):
             fork = "import os, sys\nchild = os.fork()\nif child: print(child, flush=True); os.wait()\nelse: sys.stdin.read()"
             self.assertEqual(in_use(argv=(sys.executable, "-S", "-c", fork, str(pointer / service))), set(names),
                              "a fork that never turned into another program runs what its parent had loaded")
-            dashboard = {"argument": pointer / service, "cwd": releases / old, "PWD": pointer}
-            for label, log, expected in [
-                ("it began before the log does", moves[:2], set(names)),
-                ("a move begun before it, and never made", [(later, began - 1, False), *moves[2:]], {later, old}),
-                ("a move begun while it started, and made much later", [(live, began + 7200, True), (live, began + 60, False), *moves[2:]], {live, old}),
+            undone, unknown = {"release": later, "made": None}, set(names)
+            for label, moves, expected in [
+                ("it began before the list does", moves[2:], unknown),
+                ("nothing is known", [], unknown),
+                ("a move before it that was undone", [*moves[:2], undone], {old, later}),
+                ("a move before it that may not have been made, and nothing older", [undone], unknown),
+                ("the host was started again since", [{**moves[0], "made": ["another run", uptime + 7200]}, undone], {before, later}),
+                ("made as it began, or after it", [moves[0], {**moves[1], "made": [boot, uptime + 60]}], {before, old}),
             ]:
-                moves = log
                 with self.subTest(label):
                     self.assertEqual(in_use(pointer / service), expected)
-                    self.assertEqual(in_use(**dashboard), expected)
 
-    def test_a_wait_between_two_clocks_does_not_make_a_process_older(self) -> None:
-        """It once put a worker before the activation it came after, and then every release was kept."""
-        clock, waits = {"now": 1000.0}, iter([0.13, 0, 0.02, 0.05, 0.13])
+    def test_every_move_of_the_pointer_is_known_to_retention(self) -> None:
+        """A service may start in the middle of a move, and a move may be undone. Both releases can then be in use.
 
-        def boot_time(_: int) -> float:
-            clock["now"] += next(waits)
-            return clock["now"] - 900
-
-        with mock.patch.object(time, "time", lambda: clock["now"]), mock.patch.object(time, "clock_gettime", boot_time):
-            self.assertAlmostEqual(LIFECYCLE.booted_at(), 900)
-
-    def test_a_move_of_the_pointer_is_logged_before_it_and_after_it(self) -> None:
-        """A service may start in between, and a move may be undone. Both releases can then be in use."""
+        The audit log told retention what the pointer had named. It could not be
+        written while the pointer went to a release and back, the lines around
+        that still matched, and the release a page was served from was removed.
+        """
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir).resolve()
-            log, pointer = root / ".orchestrator" / "release-lifecycle.jsonl", root / "releases" / "active"
+            manifest, pointer = root / "orchestrator-release.json", root / "releases" / "active"
             a, b, c = names = [f"orchestrator-{name}" for name in "abc"]
             for name in names:
                 (root / "releases" / name).mkdir(parents=True)
+            (root / ".orchestrator" / "release-lifecycle.jsonl").mkdir(parents=True)  # So the audit log cannot be written.
 
-            def moves(active: str) -> list[tuple[str, bool]]:
-                return [(name, made) for name, _, made in LIFECYCLE.pointer_moves(log, active)]
+            def moves() -> list[tuple[str, bool]]:
+                return [(move["release"], bool(move["made"])) for move in LIFECYCLE.pointer_moves(manifest)]
 
-            def activate(name: str, broken: str = "") -> tuple[list, list[float]]:
-                """What the pointer and the log said at each step, and when the pointer moved. One step may fail."""
-                steps, times = [], []
+            def activate(name: str, broken: str = "") -> tuple[list, list[float], str]:
+                """What the pointer and the list said at each step, when the pointer moved, and the warnings. One step may fail, once."""
+                steps, times, faults = [], [], [broken] if broken else []
                 real_replace, real_write = Path.replace, Path.write_text
 
-                def replace(path: Path, target: Path) -> Path:
-                    steps.append((target.name, os.path.exists(pointer) and pointer.resolve().name, moves(a)[:1]))
-                    if target.name == broken:
+                def fail(step: str) -> None:
+                    if step in faults:
+                        faults.remove(step)
                         raise OSError(errno.ENOSPC, "No space left on device")
-                    times.append(time.time())
+
+                def replace(path: Path, target: Path) -> Path:
+                    if not target.name.endswith(".tmp"):
+                        steps.append((target.name, os.path.exists(pointer) and pointer.resolve().name, moves()[-1:]))
+                        fail(target.name)
+                    if target == pointer:
+                        times.append(time.clock_gettime(time.CLOCK_BOOTTIME))
                     return real_replace(path, target)
 
                 def write(path: Path, *args: str, **options: str) -> int:
-                    if broken == "disk full":
-                        raise OSError(errno.ENOSPC, "No space left on device")
+                    fail("write")
                     return real_write(path, *args, **options)
 
-                argv = [str(SCRIPT), "--repo-root", str(root), "--artifact-root", str(root), "activate", "--skip-verify", name]
+                argv, errors = [str(SCRIPT), "--repo-root", str(root), "--artifact-root", str(root), "activate", "--skip-verify", name], io.StringIO()
                 with mock.patch.object(sys, "argv", argv), mock.patch.object(Path, "replace", replace), mock.patch.object(Path, "write_text", write), \
-                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(errors):
                     if broken:
                         self.assertRaises(OSError, LIFECYCLE.main)
                     else:
                         self.assertEqual(LIFECYCLE.main(), 0)
-                return steps, times
+                        self.assertEqual(json.loads(output.getvalue())["active"], name)
+                        self.assertNotIn("moves", output.getvalue())
+                self.assertEqual(faults, [])
+                return steps, times, errors.getvalue()
 
-            _, (moved, _) = activate(a)
-            (_, made, _), (_, begun, _) = LIFECYCLE.pointer_moves(log, a)
-            self.assertLessEqual(begun, moved)
+            steps, (moved,), _ = activate(a)
+            self.assertEqual(steps, [("active", False, [(a, False)]), (manifest.name, a, [(a, False)]), (manifest.name, a, [(a, True)])])
+            boot, made = LIFECYCLE.pointer_moves(manifest)[0]["made"]
+            self.assertEqual(boot, Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip())
             self.assertLessEqual(moved, made)
-
-            steps, _ = activate(b, "orchestrator-release.json")
-            self.assertEqual(steps, [("active", a, [(b, False)]), ("orchestrator-release.json", b, [(b, False)]), ("active", b, [(b, False)])])
-            self.assertEqual((pointer.resolve().name, moves(a)), (a, [(b, False), (a, True), (a, False)]))
-            self.assertEqual(activate(c, "disk full"), ([], []))
-            self.assertEqual((pointer.resolve().name, len(moves(a))), (a, 3))
-
-            activate(c)
             service = subprocess.Popen(["sh", "-c", "echo ready; read _"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             try:
                 service.stdout.readline()
-                started = LIFECYCLE.started_at(Path("/proc") / str(service.pid), LIFECYCLE.booted_at())
-                self.assertGreaterEqual(started, LIFECYCLE.pointer_moves(log, c)[0][1], "it was started after the move")
+                began, _ = LIFECYCLE.shown_by(Path("/proc") / str(service.pid))
+                self.assertGreaterEqual(began, made, "it was started after the move")
             finally:
                 service.communicate()
-            known = [(c, True), (c, False), (b, False), (a, True), (a, False)]
-            self.assertEqual(moves(c), known)
-            self.assertEqual(moves(b), [], "a move to b is not in the log")
-            text = log.read_text(encoding="utf-8")
-            for label, broken in [("a move is not in the log", text.replace(f'"previous_active": "{a}", "release": "{c}"', f'"previous_active": "{b}", "release": "{c}"')),
-                                  ("half a line", text.replace('"mode": "activate", "pointer": "active", "previous_active": null', '"mode": "activate"{'))]:
-                with self.subTest(label):
-                    self.assertNotEqual(broken, text)
-                    log.write_text(broken, encoding="utf-8")
-                    self.assertEqual(moves(c), known[:3])
-            log.unlink()
-            self.assertEqual(moves(c), [])
+
+            steps, _, _ = activate(b, manifest.name)
+            self.assertEqual(steps, [("active", a, [(b, False)]), (manifest.name, b, [(b, False)]), ("active", b, [(b, False)])])
+            self.assertEqual((pointer.resolve().name, json.loads(manifest.read_text(encoding="utf-8"))["active"]), (a, a))
+            known = [(a, True), (b, False)]
+            self.assertEqual(moves(), known, "undone, and may have been seen")
+            self.assertEqual(activate(b, "write")[0], [], "a disk that is full shows before the pointer moves")
+            self.assertEqual((pointer.resolve().name, moves()), (a, known))
+            for name in (b, a):
+                activate(name)
+            known += [(b, True), (a, True)]
+            self.assertEqual(moves(), known, "there and back, with no audit log")
+
+            # The move is made and only its time is missing: that must not undo it.
+            with mock.patch.object(LIFECYCLE, "host_clock", side_effect=OSError(errno.EIO, "Input/output error")):
+                self.assertIn("could not record when the pointer moved", activate(c)[2])
+            self.assertEqual((pointer.resolve().name, moves()), (c, [*known, (c, False)]))
+
+            # The tool of an older release leaves the list as it is.
+            text = manifest.read_text(encoding="utf-8")
+            older = json.dumps({**json.loads(text), "active": b, "activated_at": LIFECYCLE.now()})
+            for label, broken in [("moved by an older tool", older), ("half a file", text[:-20]), ("no list", '{"active": "x"}'),
+                                  ("an empty list", '{"moves": []}'), ("not a list", '{"moves": 1}'), ("not a manifest", "[]")]:
+                for name in (manifest, LIFECYCLE.pending_manifest(manifest)):
+                    with self.subTest(label, file=name.name):
+                        name.write_text(broken, encoding="utf-8")
+                        self.assertEqual(moves(), [])
+                        manifest.write_text(text, encoding="utf-8")
+            LIFECYCLE.pending_manifest(manifest).unlink()
+            manifest.write_text(older, encoding="utf-8")
+            activate(a)
+            self.assertEqual(moves(), [(a, True)], "what came before the gap is gone")
+            state = json.loads(manifest.read_text(encoding="utf-8"))
+            manifest.write_text(json.dumps({**state, "moves": state["moves"] * 100}), encoding="utf-8")
+            activate(b)
+            self.assertEqual(moves(), [(a, True)] * 99 + [(b, True)], "it does not grow for ever")
+            manifest.unlink()
+            self.assertEqual(moves(), [])
 
     def test_services_keep_their_release_and_do_not_hold_the_others(self) -> None:
         """The dashboard finds its folder once, at the start, so a removed release is a 404 for every page.
 
-        It also outlives many activations. While it kept every release there was,
-        retention removed nothing at all.
+        Between its start and that moment it may wait for the lock of the board for as
+        long as someone holds it, so no time after the start is late enough to say
+        that it has found it. It also outlives many activations, and while it kept
+        every release there was, retention removed nothing at all.
         """
         tools = Path("tools/development-orchestrator")
         scripts = [tools / "bin" / name for name in ("run-dashboard.sh", "launch-dashboard.sh", "dashboard_server.py", "lib/orch-roots.sh")]
@@ -430,7 +452,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
             releases, hold = artifact_root / "releases", Path(tmpdir) / "hold"
 
             def activate(name: str) -> None:
-                self.assertEqual(subprocess.run([str(SCRIPT), "--repo-root", str(repo), "activate", "--skip-verify", name], capture_output=True).returncode, 0)
+                self.assertEqual(command(repo, artifact_root, "activate", "--skip-verify", name).returncode, 0)
 
             def page(address: str) -> bytes:
                 for _ in range(200):
@@ -468,68 +490,96 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 manifest = artifact_root / "orchestrator-release.json"  # `old` is no longer the one to go back to.
                 manifest.write_text(json.dumps({**json.loads(manifest.read_text(encoding="utf-8")), "previous": []}), encoding="utf-8")
 
-                result, entries = prune(repo, artifact_root, "--apply")
+                class Tomorrow(datetime.datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return datetime.datetime.now(tz) + datetime.timedelta(days=1)
+
+                # Someone sets the clock. That must not make the services look younger than the moves.
+                real_time = time.time
+                with mock.patch.object(time, "time", lambda: real_time() + 86400), mock.patch.object(LIFECYCLE, "datetime", Tomorrow):
+                    result, entries = prune(repo, artifact_root, "--apply")
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
                 self.assertEqual([entries[name]["reason"] for name in (old, release_name("next"))], ["in_use"] * 2)
                 self.assertTrue(entries[spare]["removed"])
                 self.assertEqual([process.poll() for process in running], [None] * 4)
                 self.assertEqual([page(address) for address in pages], [b"the page\n"] * 3)
-
-                def leave_only(*remaining: subprocess.Popen) -> dict[str, dict]:
-                    for process in running:
-                        if process not in remaining:
-                            process.kill()
-                            process.communicate()
-                    return prune(repo, artifact_root, "--apply")[1]
-
-                entries = leave_only(running[0], running[2])
-                self.assertEqual([entries[name]["reason"] for name in (old, release_name("next"))], ["in_use"] * 2)
-                self.assertEqual([page(pages[0]), page(pages[2])], [b"the page\n"] * 2)
-
-                # The first has run for hours when the pointer moves, so it cannot have found its folder in `next`.
-                log = artifact_root / ".orchestrator" / "release-lifecycle.jsonl"
-                records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-                for record in records:
-                    if record.get("release") in (release_name("next"), release_name("live")):
-                        record["ts"] = datetime.fromtimestamp(time.time() + 7200, timezone.utc).isoformat()
-                log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
-                entries = leave_only(running[0])
-                self.assertEqual(entries[old]["reason"], "in_use")
-                self.assertTrue(entries[release_name("next")]["removed"])
-                self.assertEqual(page(pages[0]), b"the page\n")
             finally:
                 for process in running:
                     process.kill()
                     process.communicate()
 
             _, entries = prune(repo, artifact_root, "--apply")
-            self.assertTrue(entries[old]["removed"])
+            self.assertTrue(entries[old]["removed"] and entries[release_name("next")]["removed"])
 
     def test_a_failed_read_does_not_show_that_a_release_is_unused(self) -> None:
-        """A login session hides the same things and is always there, so being refused must not hold every release."""
+        """A dashboard whose command line could not be read once lost its pages."""
         named, spare = release_name("named"), release_name("spare")
         with tempfile.TemporaryDirectory() as tmpdir:
             repo, artifact_root = self._repo_with_old_releases(tmpdir, {named: None, spare: None})
-            process = subprocess.Popen(["sh", "-c", "read _", "sh", str(artifact_root / "releases" / named)], cwd=tmpdir, stdin=subprocess.PIPE)
+            releases = artifact_root / "releases"
+            process = subprocess.Popen(["sh", "-c", "echo ready; read _", "sh", str(releases / named)], cwd=tmpdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             proc = Path("/proc") / str(process.pid)
-            try:
-                for owner, method, path in [(Path, "read_bytes", proc / "cmdline"), (Path, "read_bytes", proc / "environ"), (Path, "read_bytes", proc / "stat"),
-                                            (os, "readlink", proc / "cwd"), (os, "listdir", proc / "fd"), (os, "readlink", proc / "fd" / "0")]:
-                    for code in (errno.EIO, errno.EACCES, errno.ENOENT):
-                        def read(asked, *args, real=getattr(owner, method), **options):
-                            if Path(os.fsdecode(asked)) == path:
-                                raise OSError(code, os.strerror(code), str(path))
-                            return real(asked, *args, **options)
 
-                        with self.subTest(path.name, code=errno.errorcode[code]), mock.patch.object(owner, method, read):
-                            result, entries = prune(repo, artifact_root)
-                            unknown = code == errno.EIO or (code, path.name) == (errno.EACCES, "stat")
-                            self.assertEqual((result.returncode, entries[spare]["reason"]), (1, "process_unreadable") if unknown else (0, None))
-                            if unknown:
-                                self.assertIn(f"failed to check {spare}: what process {process.pid} uses could not be read: [Errno {code}]", result.stderr)
-                                self.assertIn(entries[named]["reason"], ("in_use", "process_unreadable"))
+            @contextlib.contextmanager
+            def failing(times: int, code: int | None, *names: str):
+                """Reads of these fail that often. Without a code they read as empty."""
+                left = {proc / name: times for name in names}
+
+                def broken(real):
+                    def read(asked, *args, **options):
+                        path = Path(os.fsdecode(asked))
+                        if left.get(path):
+                            left[path] -= 1
+                            if code is None:
+                                return b""
+                            raise OSError(code, os.strerror(code), str(path))
+                        return real(asked, *args, **options)
+                    return read
+
+                with contextlib.ExitStack() as patched:
+                    patched.enter_context(mock.patch.object(time, "sleep"))
+                    for owner, method in [(Path, "read_bytes"), (os, "readlink"), (os, "listdir")]:
+                        patched.enter_context(mock.patch.object(owner, method, broken(getattr(owner, method))))
+                    yield
+
+            def in_use() -> tuple[set[str], str | None]:
+                with showing(proc):
+                    return LIFECYCLE.releases_in_use(releases, [releases / named, releases / spare], [])
+
+            try:
+                process.stdout.readline()
+                for name, codes in [("stat", (errno.EIO, errno.EACCES, errno.ENOENT)), ("cmdline", (errno.EIO, errno.EACCES, errno.ENOENT, None)),
+                                    ("environ", (errno.EIO, errno.EACCES, errno.ENOENT)), ("maps", (errno.EACCES,)), ("cwd", (errno.EACCES, errno.ENOENT)),
+                                    ("exe", (errno.EACCES,)), ("fd", (errno.EACCES, errno.ENOENT)), ("fd/0", (errno.EIO, errno.EACCES))]:
+                    for code in codes:
+                        with self.subTest(name, code=code and errno.errorcode[code]):
+                            with failing(9, code, name):
+                                self.assertRegex(in_use()[1] or "", f"^what process {process.pid} uses could not be read: ")
+                            with failing(1, code, name):
+                                self.assertEqual(in_use(), ({named}, None), "it is read again")
+                with failing(9, errno.ENOENT, "fd/0"):
+                    self.assertEqual(in_use(), ({named}, None), "it has closed a file")
+
+                with failing(9, errno.EACCES, "cmdline"):
+                    result, entries = prune(repo, artifact_root, "--apply")
+                self.assertEqual((result.returncode, [entries[name]["reason"] for name in (named, spare)]), (1, ["process_unreadable"] * 2))
+                self.assertIn(f"failed to check {spare}: what process {process.pid} uses could not be read: [Errno 13]", result.stderr)
+
+                # A login session hides these and is always there, so it must not hold every release. Its command line is open.
+                hidden = ("environ", "cwd", "exe")
+                for label, names in [("a login session", hidden), ("another user's process", (*hidden, "maps", "fd"))]:
+                    with self.subTest(label), failing(9, errno.EACCES, *names):
+                        self.assertEqual(in_use(), ({named}, None))
+
+                # It ends. Its number stays until its parent has collected it, and shows nothing.
+                os.kill(process.pid, signal.SIGKILL)
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+                self.assertEqual(in_use(), (set(), None))
             finally:
+                process.kill()
                 process.communicate()
+            self.assertEqual(in_use(), (set(), None))
 
     def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
         """Git's messages quote paths and hooks, so they need not be valid text."""
@@ -590,48 +640,53 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
     def test_one_entry_that_cannot_be_read_does_not_stop_the_rest(self) -> None:
         """Reading a directory entry can fail for a moment, and this came before any release was judged."""
-        first, stuck, old = (release_name(name) for name in ("first", "stuck", "old"))
-        for method, broken, removed in [("is_symlink", stuck, {first, old}), ("is_dir", stuck, {first, old}),
-                                        ("stat", stuck, {first, old}), ("is_symlink", "current", set()),
-                                        ("resolve", "current", set())]:
-            with self.subTest(method, broken=broken), tempfile.TemporaryDirectory() as tmpdir:
-                repo, artifact_root = self._repo_with_old_releases(tmpdir, {first: None, stuck: None, old: None})
-                releases = artifact_root / "releases"
-                (releases / "current").symlink_to(old if broken == "current" else release_name("live"))
-                real, is_dir, faults = getattr(Path, method), Path.is_dir, []
+        first, stuck, old = names = [release_name(name) for name in ("first", "stuck", "old")]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names))
+            releases = artifact_root / "releases"
+            for method, broken, options, removable in [
+                ("is_symlink", "current", ["--apply"], set()), ("resolve", "current", ["--apply"], set()),
+                ("is_symlink", stuck, [], {first, old}), ("is_dir", stuck, [], {first, old}), ("stat", stuck, ["--apply"], {first, old}),
+            ]:
+                with self.subTest(method, broken=broken):
+                    (releases / "current").unlink(missing_ok=True)
+                    (releases / "current").symlink_to(old if broken == "current" else release_name("live"))
+                    real, is_dir, faults = getattr(Path, method), Path.is_dir, []
 
-                def fail(path, *args, **options):
-                    if path == releases / broken and not faults and (method != "stat" or looked):
-                        faults.append(path)
-                        raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
-                    return real(path, *args, **options)
+                    def fail(path, *args, **options):
+                        if path == releases / broken and not faults and (method != "stat" or looked):
+                            faults.append(path)
+                            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+                        return real(path, *args, **options)
 
-                def look(path):
-                    try:
-                        return is_dir(path)
-                    finally:
-                        if path == releases / broken:
-                            looked.append(path)  # The next call reads its time.
+                    def look(path):
+                        try:
+                            return is_dir(path)
+                        finally:
+                            if path == releases / broken:
+                                looked.append(path)  # The next call reads its time.
 
-                looked: list[Path] = []
-                with mock.patch.object(Path, "is_dir", look), mock.patch.object(Path, method, fail):
-                    result, entries = prune(repo, artifact_root, "--apply")
+                    looked: list[Path] = []
+                    with mock.patch.object(Path, "is_dir", look), mock.patch.object(Path, method, fail):
+                        result, entries = prune(repo, artifact_root, *options)
 
-                self.assertEqual(len(faults), 1)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn(f"failed to check {broken}: [Errno 5]", result.stderr)
-                self.assertEqual(entries[broken]["reason"], "check_failed")
-                self.assertIn("[Errno 5]", entries[broken]["error"])
-                self.assertEqual({name for name in entries if entries[name].get("removed")}, removed)
-                self.assertEqual({name for name in (first, stuck, old) if not (releases / name).exists()}, removed)
-                last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()[-1])
-                self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
-                                 {broken: None, **dict.fromkeys(removed, True)})
-                if broken == "current":  # Which release it selects is not known, so it may be any of them.
-                    self.assertEqual({entries[name]["reason"] for name in (first, stuck, old)}, {"pointer_unreadable"})
-                    result, entries = prune(repo, artifact_root, "--apply")
-                    self.assertEqual(entries[old]["reason"], "retained_by_policy")
-                    self.assertTrue(entries[first]["removed"] and entries[stuck]["removed"])
+                    self.assertEqual(len(faults), 1)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"failed to check {broken}: [Errno 5]", result.stderr)
+                    self.assertEqual(entries[broken]["reason"], "check_failed")
+                    self.assertIn("[Errno 5]", entries[broken]["error"])
+                    self.assertEqual({name for name in entries if entries[name]["eligible"]}, removable)
+                    removed = removable if options else set()
+                    self.assertEqual({name for name in entries if entries[name].get("removed")}, removed)
+                    self.assertEqual({name for name in names if not (releases / name).exists()}, removed)
+                    if options:
+                        last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()[-1])
+                        self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
+                                         {broken: None, **dict.fromkeys(removed, True)})
+                    if broken == "current":  # Which release it selects is not known, so it may be any of them.
+                        self.assertEqual({entries[name]["reason"] for name in names}, {"pointer_unreadable"})
+                        _, entries = prune(repo, artifact_root)
+                        self.assertEqual([entries[name]["reason"] for name in names], [None, None, "retained_by_policy"])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             loop, gone = Path(tmpdir) / "loop", Path(tmpdir) / "gone"

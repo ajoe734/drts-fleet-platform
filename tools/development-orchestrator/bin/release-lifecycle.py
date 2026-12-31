@@ -27,10 +27,6 @@ SOURCE_ROOT = Path(__file__).resolve().parents[3]
 # which ORCH-HOOK-PATH-001 moved off the pointer entirely.
 POINTER_NAME = "active"
 
-# How long after it was started the dashboard may still look for its folder. It
-# takes seconds, or half a minute while the host boots.
-START_LIMIT = 3600.0
-
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -89,86 +85,104 @@ def registered_worktrees(repo_root: Path) -> dict[Path, bool]:
     return worktrees
 
 
-def booted_at() -> float:
-    """When the host started, by the wall clock, which is what /proc counts from and activation records."""
-    # On a busy host tens of milliseconds can pass between the two reads. That only
-    # ever makes the difference smaller, so the largest of a few is the closest.
-    return max(time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) for _ in range(5))
+def host_clock() -> list:
+    """Which run of the host this is, and how many seconds it has lasted: what /proc dates processes by.
+
+    The time of day will not do. It can be set, and then a service looks as if it
+    had been started after a move of the pointer that it was there to see.
+    """
+    return [Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip(), time.clock_gettime(time.CLOCK_BOOTTIME)]
 
 
-def started_at(process: Path, booted: float) -> float:
-    """The earliest a process can have loaded what it runs, as a wall-clock timestamp.
+def shown_by(process: Path) -> tuple[float, dict[str, bytes]] | None:
+    """The earliest a process can have loaded what it runs, and what it shows of the files it uses. None if it is dead.
 
-    Only a lower limit: our services come up through scripts that end in `exec`,
-    and a process keeps the time the first of them began.
+    That time is only a lower limit: our services come up through scripts that end
+    in `exec`, and a process keeps the time the first of them began.
     """
     # The command name may hold spaces and brackets, and the kernel cuts it at 15
     # bytes, which can be the middle of a character. So count from its end.
     fields = (process / "stat").read_bytes().rpartition(b")")[2].split()
-    if int(fields[6]) & 0x40:  # PF_FORKNOEXEC: it runs what its parent had loaded, whenever that was.
-        return 0.0
-    return booted + int(fields[19]) / os.sysconf("SC_CLK_TCK")
-
-
-def shown_by(process: Path) -> dict[str, bytes]:
-    """What a process shows of the files it uses: its command line, its variables, and the paths the kernel holds for it.
-
-    What it hides is left out: a login session and other users' processes hide all
-    but the command line, are always there, and none of our services is like them.
-    Any other failure is raised. It does not show that a release is unused.
-    """
-    shown: dict[str, bytes] = {}
-    names = ["cmdline", "environ", "maps", "cwd", "exe", "fd"]
+    if fields[0] in (b"Z", b"X") and int(fields[17]) < 2:
+        return None  # Nobody has collected it yet.
+    # PF_FORKNOEXEC: it runs what its parent had loaded, whenever that was.
+    began = 0.0 if int(fields[6]) & 0x40 else int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    shown = {"cmdline": (process / "cmdline").read_bytes()}
+    refused: dict[str, OSError] = {}
+    names = ["environ", "maps", "cwd", "exe", "fd"]
     for name in names:
         path = process / name
         try:
             if name == "fd":
                 names.extend(f"fd/{number}" for number in os.listdir(path))
-            elif name in ("cmdline", "environ", "maps"):
+            elif name in ("environ", "maps"):
                 shown[name] = path.read_bytes()
             else:
                 shown[name] = os.fsencode(os.readlink(path))
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            pass
-    return shown
+        except PermissionError as exc:
+            refused[name] = exc
+        except FileNotFoundError:
+            if not name.startswith("fd/"):  # That is a file it has just closed.
+                raise
+    # A login session and other users' processes hide these three together, and are
+    # always there. They still show their command line, as our services do. A read
+    # that failed in any other way does not show that a release is unused, and nor
+    # does the empty command line of one that is just turning into another program.
+    if refused.keys() >= {"environ", "cwd", "exe"}:
+        return began, shown
+    if refused:
+        raise next(iter(refused.values()))
+    if not shown["cmdline"]:
+        raise OSError("its command line is empty")
+    return began, shown
 
 
-def pointer_moves(audit_log: Path, active: str | None) -> list[tuple[str, float, bool]]:
-    """What the pointer was moved to, newest first: the release, a time, and whether it was there by then.
+def read_process(process: Path) -> tuple[float, dict[str, bytes]] | None:
+    """What `shown_by` says, asked again for as long as a process needs to start or to end. None if it is dead or gone."""
+    for wait in (0.01, 0.02, 0.04, 0.08, None):
+        try:
+            return shown_by(process)
+        except OSError:
+            if not process.exists():
+                return None
+            if wait is None:
+                raise
+            time.sleep(wait)
 
-    `activate` logs a move before it makes it and once more when it has, because
-    a service may start in between, and the move may be undone. Each made move
-    also says what the pointer named before, and the list ends where one is missing.
+
+def pending_manifest(path: Path) -> Path:
+    """The next manifest, for as long as the pointer moves. It stays if the move was undone or cut short."""
+    return path.with_suffix(path.suffix + ".tmp")
+
+
+def pointer_moves(path: Path) -> list[dict]:
+    """What the pointer was moved to, oldest first, as far back as that is known without a gap.
+
+    The manifest holds it: the pointer does not move unless that can be written,
+    and the audit log can miss a move. A tool from before this list, in a rollback,
+    does not add its own moves, but it does change `activated_at`.
     """
-    moves: list[tuple[str, float, bool]] = []
+    pending = pending_manifest(path)
     try:
-        with audit_log.open(encoding="utf-8", errors="replace") as log:
-            lines = [line for line in log if '"mode": "activat' in line]
-        for line in reversed(lines):
-            record = json.loads(line)
-            made = record["mode"] == "activate"
-            if made:
-                if record["release"] != active:
-                    break
-                active = record["previous_active"]
-            moves.append((record["release"], datetime.fromisoformat(record["ts"]).timestamp(), made))
-    except (OSError, ValueError, KeyError):
-        pass  # What came before is not known.
-    return moves
+        manifest = json.loads((pending if pending.exists() else path).read_text(encoding="utf-8"))
+        moves = manifest["moves"]
+        return moves if moves[-1]["activated_at"] == manifest["activated_at"] else []
+    except (OSError, ValueError, LookupError, TypeError):
+        return []
 
 
-def named_between(moves: list[tuple[str, float, bool]], start: float, end: float) -> set[str] | None:
-    """The releases the pointer may have named in that time, or None if the log does not go back that far."""
+def named_since(moves: list[dict], boot: str, began: float) -> set[str] | None:
+    """The releases the pointer may have named since a process of this run of the host began, or None if that is not known."""
     names = set()
-    for name, moment, made in moves:
-        if moment <= end:
-            names.add(name)
-        if made and moment <= start:
+    for move in reversed(moves):
+        names.add(move["release"])
+        # Only a move that is known to have been made, and before the process began, rules out what came before it.
+        if move["made"] and (move["made"][0] != boot or move["made"][1] <= began):
             return names
     return None
 
 
-def releases_in_use(releases_dir: Path, releases: Iterable[Path], moves: list[tuple[str, float, bool]]) -> tuple[set[str], str | None]:
+def releases_in_use(releases_dir: Path, releases: Iterable[Path], moves: list[dict]) -> tuple[set[str], str | None]:
     """Releases a live process runs from, or may run from; and why that is not known for some process.
 
     Activation moves the pointer, not the processes already running: on
@@ -187,36 +201,30 @@ def releases_in_use(releases_dir: Path, releases: Iterable[Path], moves: list[tu
     pointer = os.path.join(folder, os.fsencode(POINTER_NAME))
     through_pointer = re.compile(re.escape(pointer) + rb"(?![\w.-])")
     used: set[str] = set()
-    unread, booted = None, booted_at()
+    unread, boot = None, host_clock()[0]
     for process in Path("/proc").iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
         try:
-            shown, started = shown_by(process), started_at(process, booted)
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # It has exited.
+            found = read_process(process)
         except OSError as exc:
             unread = unread or f"what process {process.name} uses could not be read: {exc}"
             continue
-        variables, here = shown.get("environ", b""), shown.get("cwd", b"")
+        if found is None:
+            continue
+        began, shown = found
+        here = shown.get("cwd", b"")
         # A relative path is read from where the process is.
-        paths = re.split(rb"[\0=:]", shown.get("cmdline", b"") + b"\0" + variables)
+        paths = re.split(rb"[\0=:]", shown["cmdline"] + b"\0" + shown.get("environ", b""))
         relative = [os.path.normpath(os.path.join(here, path)) for path in paths if here and b"/" in path]
         text = b"\0".join([*shown.values(), *relative])
         used.update(name for name, pattern in patterns.items() if pattern.search(text))
         if not through_pointer.search(text):
             continue
         # The pointer does not say which release it named when the process went
-        # through it. It is one of those it has named since the process began.
-        named = named_between(moves, started, float("inf"))
-        # The dashboard outlives many activations and looks only while it starts.
-        # run-dashboard.sh shows that it is one: it enters the directory first, so
-        # PWD still says `active` and the kernel says which release that was. The
-        # server may be from a later one, if the pointer moved during the start.
-        inside = os.path.dirname(here) == folder and b"PWD=" + pointer in variables.split(b"\0")
-        entered = os.fsdecode(os.path.basename(here)).removesuffix(" (deleted)")
-        if inside and entered in (named or ()):
-            named = named_between(moves, started, started + START_LIMIT)
+        # through it, and nothing does: the dashboard enters a release, may wait for a
+        # lock, and only then looks for its folder. So it is any of those named since.
+        named = named_since(moves, boot, began)
         used.update(patterns if named is None else named)
     return used, unread
 
@@ -231,12 +239,11 @@ def protected_names(manifest: dict, pointed: Iterable[str], releases: Iterable[P
     return names
 
 
-def written_manifest(path: Path, manifest: dict) -> Path:
-    """The new manifest, next to the one it is to replace."""
+def write_manifest(path: Path, manifest: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return temp
+    temp.replace(path)
 
 
 def activation_lock(releases_dir: Path):
@@ -338,18 +345,20 @@ def select_release(args, target, *, verified, expected=None):
             raise RuntimeError("release selector changed")
         previous = [name for name in [old_active, *manifest.get("previous", [])] if name and name != target.name]
         manifest.update({"schema_version": 1, "active": target.name, "previous": previous[:2], "activated_at": now()})
+        move = {"release": target.name, "activated_at": manifest["activated_at"], "made": None}
+        manifest["moves"] = [*pointer_moves(args.manifest), move][-100:]
+        # First, because a service may start from this release even if the move is
+        # undone, and because a full disk shows here, before anything has moved.
+        pending = pending_manifest(args.manifest)
+        write_manifest(pending, manifest)
         pointer = args.releases_dir / POINTER_NAME
         temporary = args.releases_dir / f".{POINTER_NAME}.tmp"
         if temporary.exists() or temporary.is_symlink():
             temporary.unlink()
         temporary.symlink_to(target.name)
-        # A full disk shows here, before anything has moved.
-        written = written_manifest(args.manifest, manifest)
-        # From now on a service may start from this release, even if the move is undone.
-        _audit(args, {"ts": now(), "mode": "activating", "release": target.name, "previous_active": old_active})
         temporary.replace(pointer)
         try:
-            written.replace(args.manifest)
+            pending.replace(args.manifest)
         except OSError:
             if old_active:
                 temporary.symlink_to(old_active)
@@ -357,6 +366,13 @@ def select_release(args, target, *, verified, expected=None):
             else:
                 pointer.unlink()
             raise
+        try:
+            move["made"] = host_clock()
+            write_manifest(pending, manifest)
+            pending.replace(args.manifest)
+        except OSError as exc:
+            # The release is selected. Retention keeps the one before it for longer.
+            print(f"WARNING: could not record when the pointer moved: {exc}", file=sys.stderr)
     # `prune` has always written an audit record; `activate` never did. So the
     # one operation that decides which code runs left no trace of who ran it or
     # what moved, and a 134 KB audit log contained nothing but prunes. Pointer
@@ -370,9 +386,9 @@ def select_release(args, target, *, verified, expected=None):
         "verified": verified,
     })
     # The kernel dates a process to a hundredth of a second, rounded down. One that
-    # is started once this returns must not look older than the move.
+    # is started once this returns should not look older than the move.
     time.sleep(0.02)
-    print(json.dumps(manifest, indent=2, sort_keys=True))
+    print(json.dumps({key: value for key, value in manifest.items() if key != "moves"}, indent=2, sort_keys=True))
     return 0
 
 
@@ -391,8 +407,7 @@ def prune(args: argparse.Namespace) -> int:
     worktrees = registered_worktrees(args.repo_root)
     releases, pointed, unread = survey(args.releases_dir, worktrees)
     protected = protected_names(manifest, pointed or (), releases, args.keep)
-    moves = pointer_moves(args.audit_log, manifest.get("active"))
-    in_use, unread_process = releases_in_use(args.releases_dir, releases, moves)
+    in_use, unread_process = releases_in_use(args.releases_dir, releases, pointer_moves(args.manifest))
     candidates = []
     # What could not be read or checked stays, and the rest get their turn.
     for release in [*releases, *unread]:
