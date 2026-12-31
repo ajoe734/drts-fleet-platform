@@ -6592,8 +6592,12 @@ export class StasisCallController extends EventEmitter {
     const own = asAnswered(caller);
     const notes = this.stasisNotesOf(caller);
     return (
-      [...this.knownUnder(caller.channelId), ...notes].some((other) =>
+      this.knownUnder(caller.channelId).some((other) =>
         isNextOf(own, other, orAtOnce),
+      ) ||
+      notes.some((note) =>
+        // One who left when the caller entered had the id before him.
+        isNextOf(own, note, orAtOnce && !isEnd(note)),
       ) ||
       // PBX has sent nothing about this one yet, so it can be the later one.
       this.answeredUnder(caller.channelId).some(

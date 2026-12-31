@@ -39118,14 +39118,46 @@ describe("paired carrier media start phase", () => {
         },
       );
 
+      it.each(eitherTime.map((isEndTimed) => ({ isEndTimed })))(
+        "is asked for one who enters in the millisecond in which the one before him left before PBX is asked who has the id (creation time of that one: $isEndTimed)",
+        async ({ isEndTimed }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const readsWhenAsked: number[] = [];
+            const c = inTurn(paired, [null, numbers.own, null], {
+              whileAdmitting: () =>
+                void readsWhenAsked.push(c.pbx.script.reads),
+            });
+            const [before, he] = c.callers;
+            try {
+              before!.inbound.channel = timedOrNot(before!.held, isEndTimed);
+              before!.endedAt = he!.inbound.timestamp;
+              await c.tell(0);
+              he!.inbound.channel = timedOrNot(he!.held, isTimed);
+              await c.start(1);
+              expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+                paired,
+                isTimed,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+              expect(readsWhenAsked).toEqual([0]);
+            } finally {
+              c.f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
       it.each(
         (
           [
             "named one before him",
             "named one of another PBX",
             "named one who does not have the id",
-            "named one who does not have the id, and another PBX a namesake",
-            "named one who does not have the id, and told the end of one before",
+            "named another, another PBX a namesake",
+            "named another, one before had left",
           ] as const
         ).flatMap((named) =>
           eitherTime.map((isAnswerTimed) => ({ named, isAnswerTimed })),
@@ -39149,7 +39181,7 @@ describe("paired carrier media start phase", () => {
                   asterisk_id: "node-2",
                 }),
               });
-              if (named.endsWith("one before")) await c.tell(0);
+              if (named.endsWith("one before had left")) await c.tell(0);
               if (named.endsWith("a namesake"))
                 await f.fireAri({
                   ...sentAt(
@@ -39160,7 +39192,10 @@ describe("paired carrier media start phase", () => {
                   asterisk_id: "node-2",
                 });
               he!.inbound.channel = timedOrNot(he!.held, isTimed);
-              he!.held = timedOrNot(he!.held, isAnswerTimed);
+              if (!isAnswerTimed)
+                he!.held = timedOrNot(he!.held, false) as NonNullable<
+                  typeof he
+                >["held"];
               await c.start(1);
               expect({
                 paired,
@@ -39308,12 +39343,12 @@ describe("paired carrier media start phase", () => {
             [
               "by an event",
               "by its answer",
-              "without that time by its answer, after another one entered",
-              "nothing about him, but that another one left in between",
+              "by its answer without that time",
+              "nothing of him, but that another left",
               "that another one had the id in between",
-              "that another one had the id in between, after he had left",
-              "that another one had the id in between and left",
-              "that another one had the id in between and left when he came",
+              "that he left, then another one came",
+              "that another one came and left",
+              "that another one left when he came",
             ] as const
           ).map((told) => ({ late, told })),
         ),
@@ -39352,11 +39387,15 @@ describe("paired carrier media start phase", () => {
               else {
                 const namedAt = later(he!.inbound.timestamp, -10);
                 if (told.endsWith("when he came")) before!.endedAt = namedAt;
-                if (told.endsWith("he had left")) await c.tell(0);
+                if (told.startsWith("that he left")) await c.tell(0);
                 await f.fireAri(
                   sentAt(before!.held, before!.inbound.timestamp, false),
                 );
-                if (told.includes("one left") || told.includes("and left"))
+                if (
+                  told.includes("another left") ||
+                  told.includes("one left") ||
+                  told.endsWith("and left")
+                )
                   await c.tell(1);
                 if (!told.startsWith("nothing"))
                   await f.fireAri(sentAt(he!.held, namedAt, false));
@@ -39598,10 +39637,10 @@ describe("paired carrier media start phase", () => {
           const [refused, , he] = c.callers;
           try {
             now.mockReturnValue(begin);
-            refused!.inbound.channel = refused!.held = timedOrNot(
-              refused!.held,
-              false,
-            );
+            refused!.held = timedOrNot(refused!.held, false) as NonNullable<
+              typeof refused
+            >["held"];
+            refused!.inbound.channel = refused!.held;
             await c.start(0, true);
             await pause();
             now.mockReturnValue(begin);
