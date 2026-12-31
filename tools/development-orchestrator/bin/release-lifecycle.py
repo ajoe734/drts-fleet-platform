@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -122,9 +122,10 @@ SHORT_OPTION = re.compile(rb"-\w")  # Its value may follow it directly.
 # What separates the entries in a list of paths, and how a line begins that
 # quotes one: `PATH=/one:/two` below the first line is part of a prompt.
 LIST_MARKS, QUOTED_LIST = re.compile(rb"[:,]"), re.compile(rb"\s*-*[\w.-]+=")
-# A folder that a process has open. It has another one now, or may have exited,
-# so what follows is also read like any path that is relative to a folder.
-OPEN_FOLDER = re.compile(rb"/+(?:proc/+[^/]+/+(?:task/+[^/]+/+)?(?:cwd|root|fd/+\d+)|dev/+fd/+\d+)/+")
+# The way to a folder that a process has open, and that folder. The way is the
+# same when the process has exited, or has another folder open by now.
+WAY_TO_OPEN_FOLDER = re.compile(rb"/proc/\d+(?:/task(?:/\d+)?)?(?:/fd)?")
+OPEN_FOLDER = re.compile(rb"/proc/\d+(?:/task/\d+)?/(?:cwd|root|fd/\d+)")
 
 # Reading that fails like this has found nothing: the process has exited, or the
 # path leads nowhere. Being refused is no such answer: it may well lead somewhere.
@@ -257,48 +258,105 @@ def entries(folder: bytes, head: re.Pattern | None = None) -> frozenset[bytes] |
         return None
 
 
-def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[bytes, bytes | None], marks: re.Pattern | None) -> set[bytes]:
-    """The names in the releases directory that the path at the start of a text leads through.
+def steps(path: bytes, here: bytes | None, links: dict[bytes, bytes | None]) -> Iterator[tuple[bytes, bytes, bytes | None, list[bytes]]]:
+    """What a path leads through: each folder and the name in it, where that name leads, and what is left after it, last first.
 
     Goes link by link, as the kernel does. Resolving the path at once would only
-    tell where it leads today, and not that it went through the pointer. Any mark
-    may be part of a name or end the path, and both may be there: a folder `a:b`
-    beside a link `a` says nothing about what `a:b` meant to the process.
+    tell where it leads today, and not that it went through the pointer; and the
+    kernel answers `/proc/self` for whoever asks, which is not the process that
+    names the path. A name that is no link leads to None, one that is not there
+    to an empty path. A relative path leads through nothing if the process does
+    not say where it is.
     """
-    at, left, names, followed = b"/" if text.startswith(b"/") else here, text.split(b"/")[::-1], set(), 0
-    while left:
+    at, left, followed = b"/" if path.startswith(b"/") else here, path.split(b"/")[::-1], 0
+    while left and at:
         part = left.pop()
         if part in (b"", b"."):
             continue
         if part == b"..":
             at = os.path.dirname(at)
             continue
-        if at == releases_dir:
-            names.add(part)
-        for mark in marks.finditer(part[:256]) if marks else ():  # No name is longer.
-            inside = entries(at)
-            if inside is None or part[:mark.start()] in inside:
-                names |= names_followed(part[:mark.start()], at, releases_dir, links, None)
         folder, at = at, os.path.join(at, part)
         if at not in links:
             try:
-                links[at] = look_along(os.readlink, at) or b""  # Empty when it is not there.
+                links[at] = look_along(os.readlink, at) or b""
             except OSError as exc:
                 if exc.errno != errno.EINVAL:
                     raise
                 links[at] = None
         target = links[at]
-        if target is None:
+        yield folder, part, target, left
+        if target is None or WAY_TO_OPEN_FOLDER.fullmatch(at):
             continue
         followed += 1
         if not target or followed > 40:
             break
         at = b"/" if target.startswith(b"/") else folder
         left.extend(target.split(b"/")[::-1])
+
+
+def is_there(path: bytes, here: bytes | None, links: dict[bytes, bytes | None]) -> bool:
+    """Whether a path is there for the process that names it. A link is, wherever it leads."""
+    step = None
+    for step in steps(path, here, links):
+        if step[2] != b"" and not {*step[3]} - {b"", b".", b".."}:
+            return True
+    return step is None and (path.startswith(b"/") or here is not None)
+
+
+def readings(path: bytes, here: bytes | None, links: dict[bytes, bytes | None]) -> list[bytes]:
+    """A path, and what it says after each folder on its way that a process has open.
+
+    That process has another folder open by now, or it has exited, and then the
+    link does not say what the path meant. What follows it is read like any path
+    that is relative to a folder.
+    """
+    found = [path]
+    for path in found:  # Grows as it goes. Links may lead back to the start, so no more than the kernel follows.
+        for folder, name, _, left in steps(path, here, links):
+            if len(found) < 40 and OPEN_FOLDER.fullmatch(os.path.join(folder, name)):
+                rest = b"/".join(left[::-1]).lstrip(b"/")
+                if rest:
+                    found.append(b"/" + rest if name == b"root" else rest)
+    return found
+
+
+def names_followed(text: bytes, here: bytes | None, releases_dir: bytes, known: set[bytes], links: dict[bytes, bytes | None], marks: re.Pattern | None) -> set[bytes]:
+    """The known names in the releases directory that the path at the start of a text leads through.
+
+    Any mark may be part of a name or end the path, and both may be there: a
+    folder `a:b` beside a link `a` says nothing about what `a:b` meant to the
+    process.
+    """
+    names = set()
+    for number, path in enumerate(readings(text, here, links)):
+        if number:
+            names |= names_spelled(path, here, releases_dir, known, links, marks)
+        for folder, name, _, _ in steps(path, here, links):
+            if folder == releases_dir:
+                names.add(name)
+            for mark in marks.finditer(name[:256]) if marks else ():  # No name is longer.
+                inside = entries(folder)
+                if inside is None or name[:mark.start()] in inside:
+                    names |= names_followed(os.path.join(folder, name[:mark.start()]), here, releases_dir, known, links, None)
+    return names & known
+
+
+def names_spelled(path: bytes, here: bytes | None, releases_dir: bytes, known: set[bytes], links: dict[bytes, bytes | None], marks: re.Pattern | None) -> set[bytes]:
+    """The known names in a relative path that leads nowhere, but is spelled like the end of the path to them.
+
+    The process has moved since, or its directory is not known.
+    """
+    parts, names = os.path.normpath(path).split(b"/"), set()
+    for index, part in enumerate(parts):
+        for name in known & {part, *(part[:mark.start()] for mark in (marks.finditer(part[:256]) if marks else ()))}:
+            above = b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")
+            if releases_dir.endswith(above) and not is_there(b"/".join([*parts[:index], name]), here, links):
+                names.add(name)
     return names
 
 
-def paths_in_lines(text: bytes, starts: set[int], here: bytes | None, variable: bool) -> tuple[set[int], set[bytes]]:
+def paths_in_lines(text: bytes, starts: set[int], here: bytes | None, links: dict[bytes, bytes | None], variable: bool) -> tuple[set[int], set[bytes]]:
     """Where paths start in an argument or a variable of many lines, and those that are entries in a list.
 
     A worker's prompt is one argument of many lines, and what it quotes is not a
@@ -309,8 +367,7 @@ def paths_in_lines(text: bytes, starts: set[int], here: bytes | None, variable: 
     or holds a name with a line break that is: then it is a list to its end.
     """
     def there(start: int, end: int) -> bool:
-        path = text[start:end]
-        return (path.startswith(b"/") or here is not None) and look_along(os.lstat, os.path.join(here or b"/", path)) is not None
+        return any(is_there(path, here, links) for path in readings(text[start:end], here, links))
 
     found, listed = set(), set()
     for start in starts:
@@ -339,9 +396,7 @@ def paths_in_lines(text: bytes, starts: set[int], here: bytes | None, variable: 
 def names_used(arguments: bytes, variables: bytes, cwd: Path | None, releases_dir: Path, known: set[bytes], links: dict[bytes, bytes | None]) -> set[bytes]:
     """The known names in the releases directory that arguments or variables lead to.
 
-    A relative path is read from the process's working directory. When it leads
-    nowhere the process has moved since, or its directory is not known, so it
-    counts if it is spelled like the end of the path to that name.
+    A relative path is read from the process's working directory.
     """
     here = cwd and look(os.readlink, cwd)
     here = os.fsencode(here) if here else None
@@ -354,13 +409,13 @@ def names_used(arguments: bytes, variables: bytes, cwd: Path | None, releases_di
         marks, head = (PROGRAM_MARKS, PROGRAM_HEAD) if program else (MARKS, HEAD)
         # In a program a backslash may keep the next character from being a mark.
         texts = {word, re.sub(rb"\\(.)", rb"\1", word)} if program else {word}
-        for text in texts | {OPEN_FOLDER.sub(b"", text) for text in texts}:
+        for text in texts:
             starts, paths = {0, *(mark.end() for mark in marks.finditer(text))}, {text, *MARKS.split(text)}
             if SHORT_OPTION.match(text):
                 starts.add(2)
                 paths.add(MARKS.split(text[2:], 1)[0])
             if b"\n" in text and not program:
-                starts, paths = paths_in_lines(text, starts, here, number >= len(words))
+                starts, paths = paths_in_lines(text, starts, here, links, number >= len(words))
             for start in starts:
                 folder = b"/" if text.startswith(b"/", start) else here
                 if folder is None:
@@ -368,16 +423,10 @@ def names_used(arguments: bytes, variables: bytes, cwd: Path | None, releases_di
                 begins = entries(folder, head)
                 if begins is not None and head.match(text, start)[1] not in begins:
                     continue
-                used |= known & names_followed(text[start:start + 4096], folder, target, links, marks)
+                used |= names_followed(text[start:start + 4096], here, target, known, links, marks)
             for path in paths:
-                if path.startswith(b"/") or b"/" not in path:
-                    continue
-                parts = os.path.normpath(path).split(b"/")
-                for index, part in enumerate(parts):
-                    if part not in known or here is not None and os.path.lexists(os.path.join(here, *parts[:index + 1])):
-                        continue
-                    if target.endswith(b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")):
-                        used.add(part)
+                if b"/" in path and not path.startswith(b"/"):
+                    used |= names_spelled(path, here, target, known, links, None)
     return used
 
 

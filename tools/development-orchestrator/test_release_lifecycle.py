@@ -255,22 +255,30 @@ class ReleaseLifecycleTests(unittest.TestCase):
             (other / "active").mkdir(parents=True)
             links = Path(tmpdir) / "links"
             links.mkdir()
+            exited = f"/proc/{int(Path('/proc/sys/kernel/pid_max').read_text()) + 1}"
             for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README", "line\nbreak": releases / old, "two words": releases / old,
                                  "active": "../repo/.artifacts/releases/active", "again": "active",
                                  "through": "/proc/self/cwd/old", "thread": "/proc/thread-self/cwd/old",
+                                 "mine": "/proc/self/cwd", "process": "/proc/self", "first": "process/./cwd", "round": "/proc/self/cwd/round/on",
+                                 "left": f"{exited}/cwd", "way": "left/old", "was\nthere": "active/gone", "opened": "/proc/self/fd/3/old",
                                  "elsewhere": repo, "loop": "loop"}.items():
                 (links / name).symlink_to(target)
-            for name in ("no where\nconfig=1", "old:here", "old,here"):
+            for name in ("no where\nconfig=1", "old:here", "old,here", "way:here"):
                 (links / name).mkdir()
             shut = Path(tmpdir) / "shut"
             shut.mkdir()
             (shut / "old").symlink_to(releases / old)
             shut.chmod(0o111)  # Its names lead on, but nobody can list them.
+            ours = os.open(other, os.O_RDONLY)  # Not open in the processes below.
+            self.addCleanup(os.close, ours)
+            fooled = Path(tmpdir) / "fooled"
+            (fooled / "active").mkdir(parents=True)
+            (fooled / "releases").symlink_to(f"/proc/self/fd/{ours}")
             odd_name = Path(tmpdir) / "python3-儀表板"  # Cut at 15 bytes, inside the last character.
             odd_name.symlink_to(shutil.which("sh"))
 
             def in_use(argument: str = "", cwd: Path = Path("/"), paths: str = "", shell: str = "sh",
-                       moved: bool = False, program: str = "", argv: tuple[str, ...] = ()) -> set[str]:
+                       moved: bool | Path | None = False, program: str = "", argv: tuple[str, ...] = ()) -> set[str]:
                 process = subprocess.Popen(
                     argv or [shell, "-c", program + "echo ready; read _", "sh", argument],
                     cwd=cwd, env={"PATH": os.environ["PATH"], "PYTHONPATH": paths},
@@ -281,10 +289,11 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     said = process.stdout.readline().decode().strip()
                     if said.isdigit():
                         shown = shown.parent / said
-                    if moved:  # One that really moved would count as a user of every other run's releases.
+                    if moved is not False:  # One that really moved would count as a user of every other run's releases.
                         real, shown = shown, Path(tmpdir) / "moved" / shown.name
                         shown.mkdir(parents=True)
-                        (shown / "cwd").symlink_to("/")
+                        if moved:
+                            (shown / "cwd").symlink_to("/" if moved is True else moved)
                         for name in ("cmdline", "environ", "stat"):
                             (shown / name).symlink_to(real / name)
                     with showing(shown):
@@ -295,7 +304,6 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     process.communicate()
 
             either, service, odd = {old, spare}, "tools/service.py", f"{links}/it's a:b=c"
-            exited = f"/proc/{int(Path('/proc/sys/kernel/pid_max').read_text()) + 1}"
             attached = "-cimport sys; print('ready', flush=True); sys.stdin.read()\n"
             manifest: dict = {}  # The last activation is later than any start.
             for label, expected, start in [
@@ -304,6 +312,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("relative, up and down again", either, {"argument": f"../../.artifacts/releases/active/{service}", "cwd": releases}),
                 ("relative, and has left since", either, {"argument": f"releases/active/{service}", "cwd": artifact_root, "moved": True}),
                 ("relative to the releases, and has left since", either, {"argument": f"active/{service}", "cwd": releases, "moved": True}),
+                ("relative, and nobody knows to what", either, {"argument": f"releases/active/{service}", "cwd": artifact_root, "moved": None}),
+                ("relative, has left since, and only we find it there", either, {"argument": f"releases/active/{service}", "cwd": artifact_root, "moved": fooled}),
                 ("by another path", either, {"argument": f"{alias}/active/{service}"}),
                 ("a list of paths, relative", either, {"paths": "/nowhere:releases/active:/also", "cwd": artifact_root}),
                 ("a list of paths, first", {old}, {"paths": f"{releases / old}:{repo}"}),
@@ -337,13 +347,29 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a link with a line break, on the way", {old}, {"argument": f"--set=script={links}/line\nbreak/{service}"}),
                 ("a link with a line break, in a short option", {old}, {"argument": f"-d{links}/line\nbreak"}),
                 ("a link with a line break, in a list", {old}, {"argument": f"/nowhere,{links}/line\nbreak:/also"}),
+                ("a link with a line break, to what is gone by now", either, {"argument": f"{links}/was\nthere"}),
+                ("a link with a line break, in its own folder", {old}, {"argument": "/proc/self/./cwd/line\nbreak", "cwd": links}),
+                ("a link with a line break, in the folder of its first thread", {old}, {"argument": f"--directory=/proc/thread-self/../../cwd/line\nbreak/{service}", "cwd": links}),
+                ("a link with a line break, through a link to its own folder", {old}, {"argument": f"{links}/mine/line\nbreak", "cwd": links}),
+                ("a link with a line break, through two links to its own folder", {old}, {"paths": f"/nowhere:{links}/first/line\nbreak", "cwd": links}),
+                ("a link with a line break, through a relative link to its own folder", {old}, {"argument": "mine/line\nbreak", "cwd": links}),
+                ("a link with a line break, in an open folder", {old}, {"argument": "/proc/self/fd/3/line\nbreak", "program": f"exec 3<{links}; "}),
+                ("a link with a line break, in an open folder, by its other name", {old}, {"argument": "/dev/fd/3/line\nbreak", "program": f"exec 3<{links}; "}),
+                ("a link with a line break, in the folder of a process that has exited", {old}, {"argument": f"{exited}/./cwd/line\nbreak", "cwd": links}),
                 ("its own folder", either, {"argument": f"/proc/self/cwd/.artifacts/releases/active/{service}", "cwd": repo}),
                 ("the folder of its first thread", {old}, {"argument": "--directory=/proc/thread-self/cwd/old", "cwd": links}),
+                ("an open folder of its first thread", {old}, {"argument": "/proc/thread-self/fd/3/old", "program": f"exec 3<{links}; "}),
                 ("a link through its own folder", {old}, {"argument": f"{links}/through", "cwd": links}),
                 ("a link through the folder of its first thread", {old}, {"argument": f"{links}/thread", "cwd": links}),
                 ("the folder of a process that has exited", {old}, {"argument": f"{exited}/cwd/old", "cwd": links}),
                 ("the folder of a thread that has exited", {old}, {"argument": f"{exited}/task/1/cwd/old", "cwd": links}),
                 ("the root of a process that has exited", {old}, {"argument": f"{exited}/root{links}/old"}),
+                ("the root of a process that has exited, from elsewhere", {old}, {"argument": f"{exited}/root{links}/old", "cwd": repo}),
+                ("the folder of a process that has exited, in other words", {old}, {"argument": f"{exited}/task/../cwd//./old", "cwd": links}),
+                ("a link to the folder of a process that has exited", either, {"argument": f"{links}/left/releases/active/{service}", "cwd": artifact_root}),
+                ("a link to the folder of a process that has exited, and has left since", either, {"argument": f"{links}/left/releases/active/{service}", "cwd": artifact_root, "moved": True}),
+                ("a link through the folder of a process that has exited, and a folder has the name of two", {old}, {"argument": f"{links}/way:here", "cwd": links}),
+                ("a list of paths, in the folder of a process that has exited, and has left since", either, {"paths": f"{exited}/cwd/releases/active:/also", "cwd": artifact_root, "moved": True}),
                 ("an open folder of a process that has exited", {old}, {"argument": f"{exited}/fd/3/old", "cwd": links}),
                 ("an open folder that is closed now", {old}, {"paths": "/nowhere:/dev/fd/99/old", "cwd": links}),
                 ("the folder of a process that has exited, and has left since", either, {"argument": f"{exited}/cwd/releases/active/{service}", "cwd": artifact_root, "moved": True}),
@@ -390,6 +416,9 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a prompt that quotes a list", set(), {"argument": "please check\nPATH=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
                 ("a prompt that quotes a list, and a folder has the name of two", set(), {"argument": "please check\nPATH=/nowhere:old:here\nthanks", "cwd": links}),
                 ("a prompt that quotes the folder of a process", set(), {"argument": "run /proc/self/cwd/.artifacts/releases/active, then\nsee '/proc/self/cwd/.artifacts/releases/active/x'", "cwd": repo}),
+                ("a prompt that begins with the folder of a process", set(), {"argument": "'/proc/self/./cwd/.artifacts/releases/active' fails\nsee /proc/self/./cwd/.artifacts/releases/active, too", "cwd": repo}),
+                ("a prompt that begins with the folder of a process that has exited", set(), {"argument": f"{exited}/./cwd/.artifacts/releases/active fails\nplease check", "cwd": repo}),
+                ("a link that leads through its own folder to itself", set(), {"argument": "round/line\nbreak", "cwd": links}),
                 ("a prompt that quotes an option", set(), {"argument": "please run\n  --path=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
                 ("a prompt that quotes a variable", set(), {"argument": "see no where\nconfig=1:old", "cwd": links}),
                 ("a prompt that names a path, then quotes a list", set(), {"argument": "fails at:elsewhere:12\nPATH=/nowhere:old", "cwd": links}),
@@ -402,8 +431,9 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     self.assertEqual(in_use(**start), expected)
 
             (other / "old").symlink_to(releases / spare)
-            both = [subprocess.Popen(["sh", "-c", "read _", "sh", f"{links}/through"], cwd=folder, stdin=subprocess.PIPE) for folder in (links, other)]
+            both = [subprocess.Popen(["sh", "-c", f"exec 3<{folder}; echo ready; read _", "sh", f"{links}/opened"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) for folder in (links, other)]
             try:
+                self.assertEqual([process.stdout.readline() for process in both], [b"ready\n"] * 2)
                 with showing(*(Path("/proc") / str(process.pid) for process in both)):
                     used, unread = LIFECYCLE.releases_in_use(releases, LIFECYCLE.survey(releases, {})[0], manifest)
                 self.assertEqual((used & either, unread), (either, None), "one path, and each goes through its own folder")
@@ -425,17 +455,19 @@ class ReleaseLifecycleTests(unittest.TestCase):
     def test_a_dashboard_keeps_serving_until_it_stops(self) -> None:
         """It finds its folder once, at the start, so a removed release is a 404 for every page."""
         dashboard = str(ROOT / "tools" / "development-orchestrator" / "bin" / "dashboard_server.py")
-        linked, quoted, spare = release_name("linked"), release_name("quoted"), release_name("spare")
+        linked, quoted, broken, spare = names = [release_name(name) for name in ("linked", "quoted", "broken", "spare")]
         with tempfile.TemporaryDirectory() as tmpdir:
-            repo, artifact_root = self._repo_with_old_releases(tmpdir, {linked: None, quoted: None, spare: None})
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names))
             link = Path(tmpdir) / "pages" / "link"
             link.parent.mkdir()
             link.symlink_to(artifact_root / "releases" / linked)
+            (repo / "pages\npreview").symlink_to(artifact_root / "releases" / broken)
             program = (f"import runpy, sys; sys.argv += ['--directory', '.artifacts/releases/{quoted}']; "
                        f"runpy.run_path({dashboard!r}, run_name='__main__')")
             servers = {}
             try:
-                for name, start in {linked: [dashboard, "--directory", str(link)], quoted: ["-c", program]}.items():
+                for name, start in {linked: [dashboard, "--directory", str(link)], quoted: ["-c", program],
+                                    broken: [dashboard, "--directory", "/proc/self/./cwd/pages\npreview"]}.items():
                     with socket.socket() as free:
                         free.bind(("127.0.0.1", 0))
                         port = free.getsockname()[1]
@@ -460,7 +492,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     for mode in (0o400, 0):
                         link.parent.chmod(mode)
                         result, entries = prune(repo, artifact_root, "--apply")
-                        self.assertEqual((result.returncode, entries[quoted]["reason"]), (1, "in_use"))
+                        self.assertEqual((result.returncode, entries[quoted]["reason"], entries[broken]["reason"]), (1, "in_use", "in_use"))
                         self.assertEqual([entries[name]["reason"] for name in (linked, spare)], ["process_unreadable"] * 2)
                         self.assertEqual(page(linked), b"release test\n")
                 link.parent.chmod(0o100)  # It cannot be listed, but the link can be read.
@@ -476,8 +508,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     server.wait()
 
             _, entries = prune(repo, artifact_root, "--apply")
-            self.assertTrue(entries[linked]["removed"])
-            self.assertTrue(entries[quoted]["removed"])
+            self.assertTrue(all(entries[name]["removed"] for name in servers))
 
     def test_a_failed_read_does_not_show_that_a_release_is_unused(self) -> None:
         """Each of these processes shows its release in one place only, and that read fails.
@@ -529,7 +560,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     """Retention, while reading these fails so many times."""
                     failed: dict[tuple, int] = {}
                     with contextlib.ExitStack() as patches:
-                        for owner, method in ((Path, "read_bytes"), (Path, "iterdir"), (os, "readlink"), (os, "lstat")):
+                        for owner, method in ((Path, "read_bytes"), (Path, "iterdir"), (os, "readlink")):
                             def read(path, *args, real=getattr(owner, method), method=method, **options):
                                 fault = (method, Path(os.fsdecode(path)))
                                 if fault in faults and failed.get(fault, 0) < times:
@@ -541,7 +572,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     self.assertEqual(set(failed), set(faults))
                     return judged
 
-                evidence = [("read_bytes", proc[named] / "cmdline"), ("read_bytes", proc[listed] / "environ"), ("lstat", link), ("readlink", link),
+                evidence = [("read_bytes", proc[named] / "cmdline"), ("read_bytes", proc[listed] / "environ"), ("readlink", link),
                             ("iterdir", proc[opened] / "fd"), ("readlink", proc[opened] / "fd" / "0"), ("readlink", proc[inside] / "cwd")]
                 for fault, code in [*((fault, errno.EIO) for fault in evidence), *((fault, errno.EACCES) for fault in evidence)]:
                     with self.subTest(fault[0], path=fault[1].name, code=errno.errorcode[code]):
