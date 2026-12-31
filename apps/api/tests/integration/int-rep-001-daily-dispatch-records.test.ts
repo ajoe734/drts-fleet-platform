@@ -21,6 +21,10 @@ import { ReportingService } from "../../src/modules/reporting/reporting.service"
 import { ReportingFilingService } from "../../src/modules/reporting-filing/reporting-filing.service";
 import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { MultiTaxiRepository } from "../../src/modules/multi-taxi/multi-taxi.repository";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function flushBackgroundWork() {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -259,6 +263,7 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
       finalDriverId: "drv-demo-001",
       finalVehicleId: "veh-demo-001",
       finalPlateNo: "ABC-1001",
+      etaSecondsAtAssignment: 480,
       arrivedPickupAt: "2026-06-20T01:12:00.000Z",
       tripStartedAt: "2026-06-20T01:15:00.000Z",
       tripCompletedAt: "2026-06-20T01:40:00.000Z",
@@ -273,6 +278,7 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
       finalDriverId: "drv-demo-001",
       finalVehicleId: "veh-demo-001",
       finalPlateNo: "ABC-1001",
+      etaSecondsAtAssignment: 480,
       arrivedPickupAt: null,
       tripStartedAt: null,
       tripCompletedAt: null,
@@ -422,6 +428,301 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
       }
     });
   }
+
+  const ETA_SERVICE_DATE = "2026-08-19";
+  const ETA_PICKUP = {
+    address: "Taipei Main Station",
+    lat: 25.0478,
+    lng: 121.517,
+  };
+  const ETA_VEHICLE = { vehicleId: "veh-demo-001", driverId: "drv-demo-001" };
+
+  // Dispatch derives the ETA from the driver's last position at 30 km/h, so
+  // every minute is half a kilometre due north of the pickup.
+  async function placeDriverMinutesFromPickup(
+    registry: RegulatoryRegistryService,
+    minutes: number,
+  ) {
+    await registry.recordDriverLocation({
+      driverId: ETA_VEHICLE.driverId,
+      lat: ETA_PICKUP.lat + (minutes * 0.5) / 111.195,
+      lng: ETA_PICKUP.lng,
+      accuracyM: 10,
+      recordedAt: new Date().toISOString(),
+    });
+  }
+
+  function requireOrderTask(service: OwnedMobilityService, orderId: string) {
+    const task = service
+      .getReportingSnapshot()
+      .driverTasks.find((item) => item.orderId === orderId);
+    expect(task).toBeDefined();
+    return task!;
+  }
+
+  // The driver has no position yet, so the reservation finds no supply and goes
+  // on hold. Ops releases it once the driver is back, which opens a second job.
+  async function completeTripReopenedAfterNoSupply(
+    {
+      ownedMobilityService,
+      regulatoryRegistryService,
+    }: Pick<
+      ReturnType<typeof createHarness>,
+      "ownedMobilityService" | "regulatoryRegistryService"
+    >,
+    runId: string,
+    etaMinutes: number,
+  ) {
+    // Only the external map route and published tariff behind the booking's fare
+    // quote are stubbed; matching, hold, assignment and trip are the real flow.
+    Object.assign(ownedMobilityService, {
+      passengerRouteGeoService: createEnterpriseGeoServiceStub(),
+      referralFareRepository: createEnterpriseFareRepositoryStub(),
+    });
+    vi.setSystemTime(new Date(`${ETA_SERVICE_DATE}T02:00:00.000Z`));
+    const booking = await ownedMobilityService.createTenantBooking(
+      {
+        businessDispatchSubtype: "enterprise_dispatch",
+        reservationWindowStart: `${ETA_SERVICE_DATE}T02:20:00.000Z`,
+        reservationWindowEnd: `${ETA_SERVICE_DATE}T03:00:00.000Z`,
+        pickup: { ...ETA_PICKUP },
+        dropoff: { address: "Songshan Airport" },
+        passenger: { name: "Reopened Rider", phone: "0911777002" },
+      },
+      "tenant-demo-001",
+    );
+    const { orderId } = booking;
+    const failed = await ownedMobilityService.dispatchOrder(
+      orderId,
+      { mode: "auto" },
+      `req-reopen-dispatch-1-${runId}`,
+    );
+    expect(ownedMobilityService.getOrder(orderId).status).toBe(
+      "exception_hold",
+    );
+
+    vi.setSystemTime(new Date(`${ETA_SERVICE_DATE}T02:03:00.000Z`));
+    await placeDriverMinutesFromPickup(regulatoryRegistryService, etaMinutes);
+    await ownedMobilityService.resolveExceptionHold(
+      orderId,
+      {
+        resolution: "release_to_dispatch",
+        operatorId: "ops-user-001",
+        reason: "Supply restored",
+        traceId: `trace-reopen-${runId}`,
+      },
+      { actorType: "ops_user", actorId: "ops-user-001" } as never,
+    );
+    const reopened = await ownedMobilityService.dispatchOrder(
+      orderId,
+      { mode: "auto" },
+      `req-reopen-dispatch-2-${runId}`,
+    );
+    vi.setSystemTime(new Date(`${ETA_SERVICE_DATE}T02:04:00.000Z`));
+    await ownedMobilityService.assignDispatch(
+      { dispatchJobId: reopened.dispatchJobId, ...ETA_VEHICLE },
+      `req-reopen-assign-${runId}`,
+    );
+    const { taskId } = requireOrderTask(ownedMobilityService, orderId);
+    await ownedMobilityService.acceptDriverTask(
+      taskId,
+      { acceptedAt: `${ETA_SERVICE_DATE}T02:05:00.000Z` },
+      `req-reopen-accept-${runId}`,
+    );
+    const acceptedSnapshot = ownedMobilityService.getReportingSnapshot();
+    await ownedMobilityService.departDriverTask(
+      taskId,
+      { departedAt: `${ETA_SERVICE_DATE}T02:06:00.000Z` },
+      `req-reopen-depart-${runId}`,
+    );
+    await ownedMobilityService.arrivedPickup(
+      taskId,
+      { arrivedAt: `${ETA_SERVICE_DATE}T02:18:00.000Z` },
+      `req-reopen-arrive-${runId}`,
+    );
+    await ownedMobilityService.startDriverTask(
+      taskId,
+      { startedAt: `${ETA_SERVICE_DATE}T02:20:00.000Z` },
+      `req-reopen-start-${runId}`,
+    );
+    await ownedMobilityService.completeDriverTask(
+      taskId,
+      {
+        completedAt: `${ETA_SERVICE_DATE}T02:40:00.000Z`,
+        actualDistanceKm: 6.2,
+        actualDurationSec: 1200,
+        // Enterprise bookings require one photo to complete.
+        proof: { photos: ["data:image/png;base64,iVBORw0KGgo="] },
+      },
+      `req-reopen-complete-${runId}`,
+    );
+    const completedSnapshot = ownedMobilityService.getReportingSnapshot();
+
+    // The dispatch flow itself must store the ETA on the reopened job; without
+    // it the report would have nothing to read.
+    const jobs = completedSnapshot.dispatchJobs.filter(
+      (job) => job.orderId === orderId,
+    );
+    expect(jobs).toHaveLength(2);
+    expect(
+      jobs.find((job) => job.dispatchJobId === failed.dispatchJobId),
+    ).toMatchObject({ status: "failed", latestEtaMinutes: null });
+    expect(
+      jobs.find((job) => job.dispatchJobId === reopened.dispatchJobId),
+    ).toMatchObject({ latestEtaMinutes: etaMinutes });
+    expect(
+      completedSnapshot.dispatchAssignments
+        .filter((assignment) => assignment.orderId === orderId)
+        .map((assignment) => assignment.dispatchJobId),
+    ).toEqual([reopened.dispatchJobId]);
+
+    return { orderId, acceptedSnapshot, completedSnapshot };
+  }
+
+  function reopenedTripRecord(orderId: string, etaMinutes: number) {
+    return {
+      serviceDate: ETA_SERVICE_DATE,
+      orderId,
+      firstDispatchAt: `${ETA_SERVICE_DATE}T02:00:00.000Z`,
+      firstAssignedAt: `${ETA_SERVICE_DATE}T02:04:00.000Z`,
+      etaSecondsAtAssignment: etaMinutes * 60,
+      finalDriverId: ETA_VEHICLE.driverId,
+      finalVehicleId: ETA_VEHICLE.vehicleId,
+      finalStatus: "completed",
+      redispatchCount: 0,
+    };
+  }
+
+  it.each([
+    ["positive", 12],
+    ["zero", 0],
+  ])(
+    "reports the reopened job's %s ETA after the first dispatch found no supply",
+    async (_label, etaMinutes) => {
+      const harness = createHarness();
+      cleanups.push(harness.cleanup);
+      vi.useFakeTimers();
+
+      const { orderId } = await completeTripReopenedAfterNoSupply(
+        harness,
+        `eta-${etaMinutes}`,
+        etaMinutes,
+      );
+      vi.useRealTimers();
+
+      const query = { serviceDate: ETA_SERVICE_DATE, orderId };
+      const rebuilt =
+        await harness.reportingService.rebuildDailyDispatchRecords(query);
+      expect(rebuilt.records).toHaveLength(1);
+      expect(rebuilt.records[0]).toMatchObject(
+        reopenedTripRecord(orderId, etaMinutes),
+      );
+      const readback =
+        await harness.reportingService.listDailyDispatchRecords(query);
+      expect(readback).toHaveLength(1);
+      expect(readback[0]).toMatchObject(
+        reopenedTripRecord(orderId, etaMinutes),
+      );
+    },
+  );
+
+  it("keeps the first assignment's ETA after a redispatch and none for an order that was never assigned", async () => {
+    const {
+      ownedMobilityService,
+      regulatoryRegistryService,
+      reportingService,
+      cleanup,
+    } = createHarness();
+    cleanups.push(cleanup);
+    vi.useFakeTimers();
+    const at = (time: string) =>
+      vi.setSystemTime(new Date(`${ETA_SERVICE_DATE}T${time}.000Z`));
+    const createRide = (suffix: string) =>
+      ownedMobilityService.createCallCenterOrder({
+        callId: `call-int-rep-eta-${suffix}`,
+        agentId: "ops-agent-001",
+        recordingId: `rec-int-rep-eta-${suffix}`,
+        pickup: { ...ETA_PICKUP },
+        dropoff: { address: "Songshan Airport" },
+        passenger: { name: "ETA Rider", phone: "0911777003" },
+      });
+
+    at("02:00:00");
+    await placeDriverMinutesFromPickup(regulatoryRegistryService, 12);
+    const redispatched = await createRide("redispatched");
+    const firstJob = await ownedMobilityService.dispatchOrder(
+      redispatched.orderId,
+      { mode: "auto" },
+      "req-int-rep-eta-dispatch-1",
+    );
+    at("02:01:00");
+    await ownedMobilityService.assignDispatch(
+      { dispatchJobId: firstJob.dispatchJobId, ...ETA_VEHICLE },
+      "req-int-rep-eta-assign-1",
+    );
+    at("02:05:00");
+    await placeDriverMinutesFromPickup(regulatoryRegistryService, 3);
+    const secondJob = await ownedMobilityService.redispatchOrder(
+      redispatched.orderId,
+      { reasonCode: "operator_redispatch", operatorId: "ops-supervisor-001" },
+      "req-int-rep-eta-redispatch",
+    );
+    at("02:06:00");
+    await ownedMobilityService.assignDispatch(
+      { dispatchJobId: secondJob.dispatchJobId, ...ETA_VEHICLE },
+      "req-int-rep-eta-assign-2",
+    );
+    await ownedMobilityService.cancelOwnedOrder(
+      redispatched.orderId,
+      { reason: "passenger_cancelled" },
+      "req-int-rep-eta-cancel-1",
+    );
+
+    at("02:10:00");
+    const unassigned = await createRide("unassigned");
+    const unassignedJob = await ownedMobilityService.dispatchOrder(
+      unassigned.orderId,
+      { mode: "auto" },
+      "req-int-rep-eta-dispatch-2",
+    );
+    await ownedMobilityService.cancelOwnedOrder(
+      unassigned.orderId,
+      { reason: "passenger_cancelled" },
+      "req-int-rep-eta-cancel-2",
+    );
+    vi.useRealTimers();
+
+    const etaByJob = new Map(
+      ownedMobilityService
+        .getReportingSnapshot()
+        .dispatchJobs.map((job) => [job.dispatchJobId, job.latestEtaMinutes]),
+    );
+    expect(etaByJob.get(firstJob.dispatchJobId)).toBe(12);
+    expect(etaByJob.get(secondJob.dispatchJobId)).toBe(3);
+    expect(etaByJob.get(unassignedJob.dispatchJobId)).toBe(3);
+
+    const query = { serviceDate: ETA_SERVICE_DATE };
+    await reportingService.rebuildDailyDispatchRecords(query);
+    const records = await reportingService.listDailyDispatchRecords(query);
+    expect(
+      records.find((record) => record.orderId === redispatched.orderId),
+    ).toMatchObject({
+      firstDispatchAt: `${ETA_SERVICE_DATE}T02:00:00.000Z`,
+      firstAssignedAt: `${ETA_SERVICE_DATE}T02:01:00.000Z`,
+      etaSecondsAtAssignment: 720,
+      redispatchCount: 1,
+    });
+    expect(
+      records.find((record) => record.orderId === unassigned.orderId),
+    ).toMatchObject({
+      firstDispatchAt: `${ETA_SERVICE_DATE}T02:10:00.000Z`,
+      firstAssignedAt: null,
+      etaSecondsAtAssignment: null,
+      finalDriverId: null,
+      finalVehicleId: null,
+      redispatchCount: 0,
+    });
+  });
 
   it("enforces V0091 paired dispatch_resource_reservations invariant and awaits async completeDriverTask before snapshotting", async () => {
     const { ownedMobilityService, cleanup } = createHarness();
@@ -738,7 +1039,15 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
       query: async () => ({
         rows: [
           {
-            service_date: new Date(2026, 7, 19, 0, 0, 0, 0) as unknown as string,
+            service_date: new Date(
+              2026,
+              7,
+              19,
+              0,
+              0,
+              0,
+              0,
+            ) as unknown as string,
             order_id: order.orderId,
             order_no: order.orderNo,
             order_source: "phone" as const,
@@ -789,24 +1098,26 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
 
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-10-24T17:00:00.000Z"));
-    const taipeiMidnightOrder = await ownedMobilityService.createCallCenterOrder({
-      callId: "call-int-rep-rekey-unit-001",
-      agentId: "ops-agent-001",
-      recordingId: "rec-int-rep-rekey-unit-001",
-      pickup: { address: "Taipei Main Station" },
-      dropoff: { address: "Banqiao Station" },
-      passenger: { name: "Taipei Midnight Rider", phone: "0911666001" },
-    });
+    const taipeiMidnightOrder =
+      await ownedMobilityService.createCallCenterOrder({
+        callId: "call-int-rep-rekey-unit-001",
+        agentId: "ops-agent-001",
+        recordingId: "rec-int-rep-rekey-unit-001",
+        pickup: { address: "Taipei Main Station" },
+        dropoff: { address: "Banqiao Station" },
+        passenger: { name: "Taipei Midnight Rider", phone: "0911666001" },
+      });
 
     vi.setSystemTime(new Date("2026-10-24T02:00:00.000Z"));
-    const sameDayControlOrder = await ownedMobilityService.createCallCenterOrder({
-      callId: "call-int-rep-rekey-unit-002",
-      agentId: "ops-agent-001",
-      recordingId: "rec-int-rep-rekey-unit-002",
-      pickup: { address: "Ximen Station" },
-      dropoff: { address: "Songshan Airport" },
-      passenger: { name: "Control Day Rider", phone: "0911666002" },
-    });
+    const sameDayControlOrder =
+      await ownedMobilityService.createCallCenterOrder({
+        callId: "call-int-rep-rekey-unit-002",
+        agentId: "ops-agent-001",
+        recordingId: "rec-int-rep-rekey-unit-002",
+        pickup: { address: "Ximen Station" },
+        dropoff: { address: "Songshan Airport" },
+        passenger: { name: "Control Day Rider", phone: "0911666002" },
+      });
     vi.useRealTimers();
 
     const snapshot = ownedMobilityService.getReportingSnapshot();
@@ -970,9 +1281,7 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
           (existing) =>
             existing.order_id === orderIdParam &&
             existing.service_date ===
-              toTaipeiDay(
-                existing.reservation_time ?? existing.requested_at,
-              ) &&
+              toTaipeiDay(existing.reservation_time ?? existing.requested_at) &&
             existing.generated_at > generatedAtParam,
         );
         if (!hasNewerValidRow) {
@@ -1487,6 +1796,86 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
           "DELETE FROM ops.phase1_owned_orders WHERE order_id = $1",
           [completedOrder.orderId],
         );
+      }
+    },
+  );
+
+  it.skipIf(!process.env.DATABASE_URL)(
+    "reads the reopened job's ETA back from the official PostgreSQL schema",
+    async () => {
+      const harness = createHarness();
+      cleanups.push(harness.cleanup);
+      const database = new DatabaseService();
+      cleanups.push(() => database.onModuleDestroy());
+      const ownedMobilityRepository = new OwnedMobilityRepository(
+        database,
+        new MultiTaxiRepository(database),
+      );
+      vi.useFakeTimers();
+      const { orderId, acceptedSnapshot, completedSnapshot } =
+        await completeTripReopenedAfterNoSupply(
+          harness,
+          randomUUID().slice(0, 8),
+          12,
+        );
+      vi.useRealTimers();
+
+      try {
+        await persistCompletedTripWithPairedReservations(
+          ownedMobilityRepository,
+          acceptedSnapshot,
+          completedSnapshot,
+          orderId,
+        );
+        const memoryFallbackSpy = vi.fn(() => {
+          throw new Error("unexpected fallback to in-memory snapshot");
+        });
+        const reportingRepository = new ReportingRepository(database);
+        const createPersistedReportingService = () =>
+          new ReportingService(
+            { getReportingSnapshot: memoryFallbackSpy } as never,
+            { listComplaintCases: memoryFallbackSpy } as never,
+            harness.regulatoryRegistryService,
+            undefined,
+            reportingRepository,
+          );
+        const query = { serviceDate: ETA_SERVICE_DATE, orderId };
+        await createPersistedReportingService().rebuildDailyDispatchRecords(
+          query,
+        );
+
+        const stored = await database.query<{
+          eta_seconds_at_assignment: number | null;
+        }>(
+          "SELECT eta_seconds_at_assignment FROM reporting.dispatch_daily_records WHERE order_id = $1",
+          [orderId],
+        );
+        expect(stored.rows).toEqual([{ eta_seconds_at_assignment: 720 }]);
+        const readback =
+          await createPersistedReportingService().listDailyDispatchRecords(
+            query,
+          );
+        expect(readback).toHaveLength(1);
+        expect(readback[0]).toMatchObject(reopenedTripRecord(orderId, 12));
+        expect(memoryFallbackSpy).not.toHaveBeenCalled();
+      } finally {
+        await database.query(
+          "UPDATE ops.phase1_dispatch_assignments SET status = 'cancelled' WHERE order_id = $1 AND status IN ('assigned', 'accepted')",
+          [orderId],
+        );
+        for (const table of [
+          "reporting.dispatch_daily_records",
+          "ops.dispatch_resource_reservations",
+          "ops.phase1_dispatch_trace_logs",
+          "ops.phase1_driver_tasks",
+          "ops.phase1_dispatch_assignments",
+          "ops.phase1_dispatch_jobs",
+          "ops.phase1_owned_orders",
+        ]) {
+          await database.query(`DELETE FROM ${table} WHERE order_id = $1`, [
+            orderId,
+          ]);
+        }
       }
     },
   );
@@ -2088,9 +2477,7 @@ describe("INT-REP-001 daily record joins dispatch/task data", () => {
           [taipeiMidnightOrder.orderId],
         );
         expect(persistedAfterRescheduledSelectedDayRead.rows).toHaveLength(1);
-        expect(
-          persistedAfterRescheduledSelectedDayRead.rows[0],
-        ).toMatchObject({
+        expect(persistedAfterRescheduledSelectedDayRead.rows[0]).toMatchObject({
           service_date: "2026-11-26",
           order_id: taipeiMidnightOrder.orderId,
           final_status: "created",

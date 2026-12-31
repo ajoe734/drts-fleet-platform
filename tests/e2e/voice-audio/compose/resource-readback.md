@@ -36,27 +36,42 @@ connection string, a token or a prompt.
 `sha256` is `digestBytes` and `manifest` is `manifestSha256`, both from
 [`evidence/format.mjs`](../evidence/format.mjs).
 
-| Field               | Stage      | Read from                                                                                                      | Value                                                                              | Source exists today                                                   |
-| ------------------- | ---------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `runNamespaceHash`  | `api_db`   | Label `drts.voice-e2e.run-namespace-hash` of each running container. All must agree                            | The label                                                                          | **No.** Nothing sets the label                                        |
-| `candidateSha`      | `api_db`   | Label `org.opencontainers.image.revision` of the running API and Worker images. Both must agree                | The label                                                                          | **No.** No build sets the label                                       |
-| `apiImageDigest`    | `api_db`   | The API container and its image                                                                                | The one registry digest in the image's `RepoDigests`                               | **No.** The isolated run starts the API from a checkout, not an image |
-| `schemaVersion`     | `api_db`   | `admin.schema_migrations` in the run's database                                                                | Highest version without its `V`, now `0152`. [Proposed](#definitions-to-confirm)   | Yes                                                                   |
-| `migrationSha256`   | `api_db`   | `schema.migrationSha256` of the stage's resource                                                               | As measured by [`postgres-run.ts`](../api-db/postgres-run.ts), not calculated here | Yes                                                                   |
-| `fixtureSha256`     | `api_db`   | Bytes of `cases-86.json` that the run loaded                                                                   | `sha256`, as `fixtureSha256` in `format.mjs`                                       | Yes                                                                   |
-| `dataSha256`        | `api_db`   | Seeded rows in the run's database                                                                              | `manifest`. [Proposed](#definitions-to-confirm)                                    | Rows yes, the query is not written                                    |
-| `pbxPackageDigest`  | `asterisk` | The archive that the running PBX was unpacked from                                                             | `sha256:` and `sha256`                                                             | Yes                                                                   |
-| `pbxModuleManifest` | `asterisk` | `share/drts-build.json` of the running PBX. Each package file that the process loaded must be in it, unchanged | `artifactRef` of its `sha256`                                                      | Yes                                                                   |
-| `corpusSha256`      | `asterisk` | Corpus manifest and recordings that the run loaded for the caller                                              | `manifest`, with each recording's digest taken from the loaded bytes               | Yes                                                                   |
-| `audioProfile`      | `asterisk` | The running PBX endpoint                                                                                       | The four observed values                                                           | **In part.** Asterisk shows the codec only                            |
-| `workerImageDigest` | `worker`   | The Worker container and its image                                                                             | As `apiImageDigest`                                                                | **No.** As `apiImageDigest`                                           |
-| `configSha256`      | `worker`   | Environment of the API and Worker processes, and the running PBX's `etc/`                                      | `manifest`. [Proposed](#definitions-to-confirm)                                    | Yes                                                                   |
-| `promptSha256`      | `worker`   | Baseline instructions in the running Worker                                                                    | `sha256` of the text the Worker sends                                              | **No.** The Worker does not report it                                 |
-| `toolSchemaSha256`  | `worker`   | Tool catalog in the running Worker                                                                             | `manifest` of each tool's `name`, `description` and `parameters`, in order         | **No.** The Worker does not report it                                 |
-| `provider`          | `provider` | The provider stage's report on its session                                                                     | As reported                                                                        | **No.** Waits for `VOICE-E2E-LIVE-PROVIDER-001-DEV-4`                 |
-| `model`             | `provider` | As `provider`                                                                                                  | As reported                                                                        | **No.** As `provider`                                                 |
-| `region`            | `provider` | As `provider`                                                                                                  | As reported                                                                        | **No.** As `provider`                                                 |
-| `protocol`          | `provider` | As `provider`                                                                                                  | As reported                                                                        | **No.** As `provider`                                                 |
+| Field               | Stage      | Read from                                                                                                      | Value                                                                              | Source exists today                                    |
+| ------------------- | ---------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `runNamespaceHash`  | `api_db`   | Label `drts.voice-e2e.run-namespace-hash` of each running container. All must agree                            | The label                                                                          | Yes. The wiring sets it on the three containers        |
+| `candidateSha`      | `api_db`   | Label `org.opencontainers.image.revision` of the running API and Worker images. Both must agree                | The label                                                                          | Yes. `run-isolated.sh` sets it at the build            |
+| `apiImageDigest`    | `api_db`   | The API container and its image                                                                                | The one registry digest in the image's `RepoDigests`                               | Yes. The API runs from an image in a loopback registry |
+| `schemaVersion`     | `api_db`   | `admin.schema_migrations` in the run's database                                                                | Highest version without its `V`, now `0152`. [Proposed](#definitions-to-confirm)   | Yes                                                    |
+| `migrationSha256`   | `api_db`   | `schema.migrationSha256` of the stage's resource                                                               | As measured by [`postgres-run.ts`](../api-db/postgres-run.ts), not calculated here | Yes                                                    |
+| `fixtureSha256`     | `api_db`   | Bytes of `cases-86.json` that the run loaded                                                                   | `sha256`, as `fixtureSha256` in `format.mjs`                                       | Yes                                                    |
+| `dataSha256`        | `api_db`   | Seeded rows in the run's database                                                                              | `manifest`. [Proposed](#definitions-to-confirm)                                    | Yes. 15 tables, by the seeded IDs                      |
+| `pbxPackageDigest`  | `asterisk` | The archive that the running PBX was unpacked from                                                             | `sha256:` and `sha256`                                                             | Yes                                                    |
+| `pbxModuleManifest` | `asterisk` | `share/drts-build.json` of the running PBX. Each package file that the process loaded must be in it, unchanged | `artifactRef` of its `sha256`                                                      | Yes                                                    |
+| `corpusSha256`      | `asterisk` | Corpus manifest and recordings that the run loaded for the caller                                              | `manifest`, with each recording's digest taken from the loaded bytes               | Yes                                                    |
+| `workerImageDigest` | `worker`   | The Worker container and its image                                                                             | As `apiImageDigest`                                                                | Yes                                                    |
+| `configSha256`      | `worker`   | Process environments and the PBX's loaded configuration directory                                              | `manifest` of the [stable settings](#definitions-to-confirm)                       | Yes                                                    |
+| `audioProfile`      | `provider` | Offer and answer with the UA's Call-ID, negotiated RTP ports and consecutive caller packets                    | Static PT 0, PCMU/8000/1, observed payload and timestamp delta                     | Isolated SIP                                           |
+| `promptSha256`      | `provider` | Acknowledged Worker instructions                                                                               | Baseline SHA after verifying the production clock suffix                           | Isolated session                                       |
+| `toolSchemaSha256`  | `provider` | Acknowledged Worker tool list                                                                                  | Ordered manifest of name, description and parameters                               | Isolated session                                       |
+| `provider`          | `provider` | One open socket to the local deterministic peer                                                                | `deterministic`                                                                    | Isolated session only                                  |
+| `model`             | `provider` | Model on the actual transport request, checked against the Worker resolver                                     | Requested model in the simulated protocol                                          | No hosted inference                                    |
+| `region`            | `provider` | Local peer and loopback socket                                                                                 | `offline`                                                                          | No cloud region                                        |
+| `protocol`          | `provider` | Acknowledged Realtime GA audio formats and Worker profile                                                      | `ga`                                                                               | Isolated session only                                  |
+
+[`isolated-wiring.mjs`](./isolated-wiring.mjs) supplies the readers for all four stages. For `apiImageDigest` and `workerImageDigest` it passes on only
+digests of a registry on `127.0.0.1`, since Docker can also give a digest to an image
+that no registry holds.
+
+### Fields without a source
+
+The seven session readings are available for the isolated diagnostic.
+They cannot stand in for the hosted session. A configured model, region or
+protocol alone cannot identify a live session. `worker-profile.ts` cannot
+confirm OpenAI's deployment region or the Gemini wire version.
+`native-tool-events.ts` projects tool identities and timing. Its source
+does not publish the negotiated model or the acknowledged instructions.
+Missing data still stops the run. For the deterministic adapter, see
+[`sessionContent` and `sessionProfile`](./provider-stage.mjs).
 
 Three values look like readings and are not used, because they only repeat what
 the run was told:
@@ -91,8 +106,10 @@ already hands over.
 
 ## Definitions to confirm
 
-The repository had no definition of these. They are proposals for the independent
-review, not settled choices.
+The repository had no definition of these. The independent review of `DEV-27`
+([#4714](https://github.com/ajoe734/drts-fleet-platform/pull/4714)) accepted
+`dataSha256` and what `configSha256` covers. DEV-29 confines PBX secret masking to one line. A
+`…_USE_METADATA_TOKEN` switch retains its boolean value in the digest.
 
 **`schemaVersion`** is the highest applied migration version. `scopeShape` wants a
 leading digit, so the `V` is dropped. Older migrations that are missing show in
@@ -102,8 +119,13 @@ leading digit, so the `V` is dropped. Older migrations that are missing show in
 [`seedVoiceAudioRun`](../api-db/run-fixture.ts) writes: tenant, resource scope,
 line binding, route profile, service area, vehicle, driver, supply pair, contract,
 policy, exclusivity, driver location, service products, runtime profile policies and
-kill switch. These decide whether a booking can be made and dispatched. Rows from
-migrations are left to `migrationSha256`.
+kill switch, and the second line binding that the wiring adds for the PBX endpoint.
+These decide whether a booking can be made and dispatched. Rows from migrations are
+left to `migrationSha256`.
+
+The digest changes on 2027-01-01 without a change to the code. The seeded vehicle's
+contract, insurance and exclusivity end on 2026-12-31. After that its registry rows say
+`blocked` instead of `dispatchable`. A value frozen before that day must be frozen again.
 
 **`configSha256`** covers the settings of the API, the PBX and the Worker together,
 because a call depends on all three agreeing on ports, codec, route and features.
@@ -127,12 +149,12 @@ therefore be the same in every run.
 **Image digests** are registry digests, as in `image@sha256:…`. An image that was
 only built locally has none and is `missing`. So is one with two different digests.
 
-**Two labels** are needed, and nothing sets them yet:
+**Two labels** are needed:
 
-| Label                               | On                                                    | Set by                         | Value                                                                             |
-| ----------------------------------- | ----------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------- |
-| `drts.voice-e2e.run-namespace-hash` | The API, PBX and Worker containers. New, for this use | Whoever creates the container  | The run's namespace hash                                                          |
-| `org.opencontainers.image.revision` | The API and Worker images. A standard OCI key         | The build that makes the image | The commit that the image was built from, taken from the checkout it was built in |
+| Label                               | On                                                    | Set by                                                                        | Value                                                                             |
+| ----------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `drts.voice-e2e.run-namespace-hash` | The API, PBX and Worker containers. New, for this use | [`isolated-wiring.mjs`](./isolated-wiring.mjs), when it creates the container | The run's namespace hash                                                          |
+| `org.opencontainers.image.revision` | The API and Worker images. A standard OCI key         | [`run-isolated.sh`](./run-isolated.sh), when it builds the image              | The commit that the image was built from, taken from the checkout it was built in |
 
 The namespace label covers those three containers only. The database and the
 provider session carry none. They belong to the run because its stages opened them,
@@ -169,10 +191,21 @@ is intended.
 | --------------------------------------------------------------------------------------- | -------: | -----: | -----: | ------: | ---: |
 | The readback and three stage suites as they are now, with the comparison at `3dd1cb202` |      246 |    180 |     66 |       0 |    1 |
 | The same suites with the comparison as it is now                                        |      246 |    246 |      0 |       0 |    0 |
-| `compose/resource-readback.test.mjs`                                                    |      174 |    174 |      0 |       0 |    0 |
+| `compose/resource-readback.test.mjs`                                                    |      170 |    170 |      0 |       0 |    0 |
 | `compose/resource-pins.test.mjs` (13 existing + 4 new)                                  |       17 |     17 |      0 |       0 |    0 |
-| `compose/*.test.mjs`                                                                    |    1,406 |  1,406 |      0 |       0 |    0 |
+| `compose/*.test.mjs`                                                                    |    1,402 |  1,402 |      0 |       0 |    0 |
 | `case-map` + `ci/{hosted-plan,discovery,discovery-paths}`                               |       99 |     99 |      0 |       0 |    0 |
+
+The first two rows and the last one were counted at `7890ac50e`, when the readback
+suite had 174 cases.
+[#4587](https://github.com/ajoe734/drts-fleet-platform/pull/4587) then declared its
+subtests with `describe` and `it`. The assertions are the same and four wrappers no
+longer count as cases. The three `compose/` rows are from `4e0fce4b9`.
+
+At `4e0fce4b9` the suites of the last row did not all pass: 99 executed, 98 passed,
+1 failed, exit 1. The missing-module list still named `FAULT`, which #4619 had
+delivered. `DEV-26` corrects the list and adds cases for the workflow. With it the same
+suites give 108 executed, 108 passed, exit 0.
 
 Single faults were put into a scratch copy, one at a time: 42 into the readback and
 26 into the comparison, the harness and the table. Each made the suites fail, and the
@@ -200,23 +233,13 @@ its daemon was replaced. The tool catalog gave the same digest from
 `buildProviderToolCatalog` and `getRealtimeVoiceTools`. The schema query was not run
 against PostgreSQL. It uses the table and column that `postgres-run.ts` reads.
 
-Pull request CI does not run `compose/*.test.mjs` yet, so the review has to run them
-again. These offline results count toward neither hosted nor live acceptance.
+Pull request CI did not run `compose/*.test.mjs` at that time, so the review had to run
+them again. It does since
+[`DEV-26`](./README.md#pull-request-check-voice-e2e-compose-001-dev-26). These offline
+results count toward neither hosted nor live acceptance.
 
 ## Handback to `VOICE-E2E-COMPOSE-001`
 
-1. Wire `readback.*` into the four stages in `run.mjs`. Nothing else is needed for the
-   comparison. `runHarness` sets when each field is due.
-2. Provide the sources marked **No** in the table: run the API and Worker from images
-   pushed to a registry, set the [two labels](#definitions-to-confirm), and have the
-   Worker report its instructions and tools. The `provider` stage reports the other
-   four after `VOICE-E2E-LIVE-PROVIDER-001-DEV-4`.
-3. Find a source for the packet time. In a recorded isolated run, Asterisk 22.12.0
-   answered `pjsip show endpoint` with `allow : (ulaw)` and no packet time. Before a
-   call nothing else reports it, so `audioProfile` stays `missing`.
-4. Write the readers, then freeze the approved values from a reviewed run.
-   `smoke_and_freeze_readiness` stays open.
-
-Until 2 and 3 are done, a run with these readers stops at `api_db`, because
-`runNamespaceHash`, `candidateSha` and `apiImageDigest` are due there and have no
-source.
+See [the isolated replay](README.md#isolated-wiring) for the current verification.
+A diagnostic freeze binds a candidate to what ran locally. An independently
+approved live scope and matching native session are still required.

@@ -465,6 +465,31 @@ export function deepToCamelCase(value: unknown): unknown {
   return value;
 }
 
+export const LIVE_CASE_TIMEOUT_MS = 90_000;
+
+function decodeReportWireValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => decodeReportWireValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => {
+        const camelKey = snakeToCamelCase(k);
+        if (
+          camelKey === "complaintsByCategory" &&
+          v !== null &&
+          typeof v === "object" &&
+          !Array.isArray(v)
+        ) {
+          return [camelKey, { ...(v as Record<string, unknown>) }];
+        }
+        return [camelKey, decodeReportWireValue(v)];
+      }),
+    );
+  }
+  return value;
+}
+
 export function decodeReportJobDetailWire(
   rawJobDetail: unknown,
 ): Record<string, unknown> {
@@ -475,7 +500,7 @@ export function decodeReportJobDetailWire(
   ) {
     throw new Error("Invalid report job detail payload");
   }
-  return deepToCamelCase(rawJobDetail) as Record<string, unknown>;
+  return decodeReportWireValue(rawJobDetail) as Record<string, unknown>;
 }
 
 export interface DecodedReportFetchOptions {
@@ -1058,6 +1083,24 @@ export function requireLiveSessionValue(
 }
 
 /**
+ * Builds headers for direct API `@OpenRoute()` controlled-download requests
+ * (`/api/downloads/...`). Cloud Run Google identity tokens must travel in
+ * `x-serverless-authorization`, never `authorization`, so
+ * `BootstrapAuthGuard.populateOpenRouteIdentity` does not try to verify them
+ * as DRTS access JWTs (which returns 401 JWT_INVALID).
+ */
+export function buildControlledDownloadHeaders(
+  apiIdToken?: string | null,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const trimmedIdToken = apiIdToken?.trim();
+  if (trimmedIdToken) {
+    headers["x-serverless-authorization"] = `Bearer ${trimmedIdToken}`;
+  }
+  return headers;
+}
+
+/**
  * Builds headers for direct API calls carrying a Tenant bearer session.
  * When Cloud Run requires a Google identity token, it goes strictly in
  * `x-serverless-authorization` so it never overwrites `authorization`.
@@ -1280,7 +1323,7 @@ export async function verifyPlacardAndReportRejections(
     tenantConsoleOrigin,
     reportPath,
     validPlacardDownloadUrl,
-    placardDownloadHeaders = {},
+    placardDownloadHeaders,
     tenantSession,
     crossTenantSession,
     apiIdToken,
@@ -1373,13 +1416,16 @@ export async function verifyPlacardAndReportRejections(
     fetchImpl,
   });
 
+  const effectivePlacardDownloadHeaders =
+    placardDownloadHeaders ?? buildControlledDownloadHeaders(apiIdToken);
+
   const tamperedSubjectUrl = tamperPlacardDownloadSubjectId(
     validPlacardDownloadUrl,
   );
   const placardTamperedSubjectId = await assertRejectedResponse({
     label: "placard download tampered subjectId rejection",
     url: tamperedSubjectUrl,
-    init: { headers: placardDownloadHeaders },
+    init: { headers: effectivePlacardDownloadHeaders },
     expectedStatus: 403,
     expectedErrorCode: "CONTROLLED_DOWNLOAD_SIGNATURE_INVALID",
     expectedCandidateSha: expectedSha,
@@ -1392,7 +1438,7 @@ export async function verifyPlacardAndReportRejections(
   const placardTamperedSignature = await assertRejectedResponse({
     label: "placard download tampered sig rejection",
     url: tamperedSigUrl,
-    init: { headers: placardDownloadHeaders },
+    init: { headers: effectivePlacardDownloadHeaders },
     expectedStatus: 403,
     expectedErrorCode: "CONTROLLED_DOWNLOAD_SIGNATURE_INVALID",
     expectedCandidateSha: expectedSha,

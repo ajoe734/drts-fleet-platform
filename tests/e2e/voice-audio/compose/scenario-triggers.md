@@ -1,0 +1,61 @@
+# 共用 SIP 入口的事件語音診斷
+
+[run.mjs](../run.mjs) 走完原本十步 smoke 後，只有零費用的
+`media_only_deterministic`、前三步成功、其餘七步全為
+`live_not_authorized`，才可在同一組隔離資源上執行這批診斷。截斷回程、
+拒絕預約與並行對照各自保留原流程。每通沿用原先的期限、取消與清場機制，
+全批用十步原有的剩餘時間。診斷失敗會讓執行失敗，成功時仍是
+`blocked`、退出碼 2、零個 live 通過。
+
+## 哪些來電能撥出
+
+[scenario-triggers.mjs](./scenario-triggers.mjs) 以正式 case-map 和
+`triggerRows` 核對 `loadTriggers` 的清單。86 案中有 16 案需要事件觸發，
+其餘 70 案維持原路。另列的 `d2_api_timeout_fault_variant` 引用 VA-R04，
+保留 VA-R04 本身的 D1，分母不變。下表是目前隔離環境的素材與核准狀態。
+
+| 案號                    | 來電角色與條件                                                                     |
+| ----------------------- | ---------------------------------------------------------------------------------- |
+| A01、A02、A04、A05、R01 | 同通接妥後各播一句，僅驗媒體                                                       |
+| H06                     | `requestHandoff` 後須同通收到轉接保留並聽完提示，才播 `withdrawHandoff`            |
+| H07                     | 僅播 `requestHandoff`，驗分機響鈴與來電掛斷清場。原案故障探針仍未執行              |
+| H09、R09、S05、逾時變體 | `request` 共用的 B01 首句為 `clip_not_recognisable`                                |
+| H11、R03、R06           | `clip_missing` 分別缺 `requestCallback`、`main`、`requestFirst` 與 `requestSecond` |
+| C07、G08、G11           | `first` 和 `followUp` 各須準備器核准，缺件為 `authorization_required`              |
+
+每列先檢查素材與外部觀測，缺件會列出案號、角色與原因，連 UA 都不建立。
+有核准時，環境須把 `grantCases` 和 `grantedClips` 交給同一個
+`loadTriggers` 查驗。`triggerFeeds` 依契約訂閱提案到期安排、斷線、
+重連、快照載入、授權到期與地點候選到期。來源須保留事件發生時間、代次
+與本通雜湊。現有 VM 沒有這些額外來源，依賴它們的角色不能只靠時間放行。
+
+## 時序與讀回
+
+- 每通以 `library.playbackAssets` 建立 PJSUA2 來電端，撥號前再核對
+  PCMU。UA、ARI、Worker 與 API 的觀測匯入同一個 `createCallSource`，
+  由 `createTriggerRun` 發令。提示只選 `案號/角色` 鍵。正式提案回讀另由
+  API 與同通播放完成事件綁定。模型替身僅供隔離診斷。
+- H06、H07 先在本通的模型端收到 PCMU，再由 Worker 執行轉接工具。
+  隔離坐席領取同一筆佇列工作，核對資料庫、保留回應和 PJSUA2 響鈴。
+  只有保留回應指定的分機、來電通道、坐席與 session 全數相符，才能辨認
+  坐席的 ARI 事件。H06 另驗同一連線收到撤回語音、Worker 撤回、同次轉接
+  取消及分機釋放。兩案都讀回歸檔版本、雙向音軌及錄音告知。
+- R09 指定 `committed_unannounced`。素材合格後，須在傳回 Worker 前查到
+  同通、同提案的已提交收據及訂單，等來電端 BYE 才放回應。另讀回原來電
+  leg 結束、媒體停止、重送同一訂單、唯一效果、後續工作和封存錄音。
+  一般預約在回應前已提交，`accepted_pending` 仍未通過。逾時變體只在
+  同筆交易讀回並獲准後遺失回應，再查詢結果。兩者缺首句，本批均未撥號。
+  單元測試的替身僅驗條件，不能充當實撥證據。
+
+## 自動驗收
+
+沿用 [隔離驗收](./README.md#isolated-wiring)。`isolated-check.mjs` 讀回
+原入口的 `logs/call-*/trigger-*.json` 和逐通封包，對照同一 SHA、
+範圍、順序、角色、雜湊、實播、轉接及清場。每句須在主叫 RTP 內找到
+唯一且連續的完整素材，並按發話順序出現。結果見 `receipt.json` 的
+`scenarioTriggers`。所有案例與探針維持 `not_run`，沒有 D2 live 或 D3 證據。
+原始錄音與封包僅留在私有驗收目錄。
+
+```sh
+timeout 300s node --test tests/e2e/voice-audio/compose/{scenario-triggers,run-harness,drive-call,isolated-wiring}.test.mjs
+```

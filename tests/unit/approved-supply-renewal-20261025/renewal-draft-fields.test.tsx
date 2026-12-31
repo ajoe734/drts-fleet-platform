@@ -6,9 +6,13 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FleetSupplyRenewalTargetsResponse } from "@drts/contracts";
+import {
+  SERVICE_PRODUCT_TYPES,
+  type FleetSupplyRenewalTargetsResponse,
+} from "@drts/contracts";
 import {
   NewDriverSubmissionForm,
   NewSupplyRenewalForm,
@@ -17,13 +21,22 @@ import {
 } from "../../../apps/fleet-partner-portal-web/components/fleet-supply-workspace";
 import type { SupplySubmissionDetail } from "../../../apps/fleet-partner-portal-web/lib/fleet-portal-supply";
 import { LanguageProvider } from "../../../apps/fleet-partner-portal-web/lib/i18n";
+import SupplyReviewDetailPage from "../../../apps/platform-admin-web/app/supply-review/[submissionId]/page";
+import { LanguageProvider as AdminLanguageProvider } from "../../../apps/platform-admin-web/lib/i18n";
 
 const router = vi.hoisted(() => ({
   push: vi.fn(),
   refresh: vi.fn(),
   back: vi.fn(),
 }));
-vi.mock("next/navigation", () => ({ useRouter: () => router }));
+const admin = vi.hoisted(() => ({ client: null as unknown }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => router,
+  useParams: () => ({ submissionId: "sub-fields" }),
+}));
+vi.mock("@/lib/admin-client", () => ({
+  usePlatformAdminClient: () => admin.client,
+}));
 
 const draftScope = "fleet-fields:actor-1";
 const fleetPartnerId = "fleet-fields";
@@ -418,3 +431,329 @@ describe("shared supply draft fields", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 });
+
+type Locale = "en" | "zh";
+type RenewalKind = "driver" | "vehicle";
+
+const portalProducts: Record<Locale, string[]> = {
+  zh: ["即時叫車", "商務派車", "機場接送", "保險代步", "旅行社接送"],
+  en: [
+    "Realtime",
+    "Business dispatch",
+    "Airport transfer",
+    "Insurance replacement",
+    "Travel partner",
+  ],
+};
+// taxi_realtime already is one of the five portal options.
+const formalNames: Record<
+  (typeof SERVICE_PRODUCT_TYPES)[number],
+  Record<Locale, string>
+> = {
+  taxi_realtime: { zh: "即時叫車", en: "Realtime" },
+  taxi_reservation: { zh: "計程車預約", en: "Taxi reservation" },
+  enterprise_dispatch: { zh: "企業派車", en: "Enterprise dispatch" },
+  credit_card_airport_transfer: {
+    zh: "信用卡機場接送",
+    en: "Credit card airport transfer",
+  },
+  insurance_replacement_vehicle: {
+    zh: "保險代步車",
+    en: "Insurance replacement vehicle",
+  },
+  travel_agency_transfer: {
+    zh: "旅行社旅客接送",
+    en: "Travel agency transfer",
+  },
+  third_party_forwarded_order: {
+    zh: "第三方平台轉派單",
+    en: "Third-party forwarded order",
+  },
+};
+
+function renewalTargets(
+  ...codeLists: string[][]
+): FleetSupplyRenewalTargetsResponse {
+  return {
+    ...targets,
+    drivers: codeLists.map((codes, index) => ({
+      ...targets.drivers[0]!,
+      driverId: `drv-${index + 1}`,
+      supportedServiceProductCodes: codes,
+    })),
+    vehicles: codeLists.map((codes, index) => ({
+      ...targets.vehicles[0]!,
+      vehicleId: `veh-${index + 1}`,
+      supportedServiceProductCodes: codes,
+    })),
+  };
+}
+
+function mountRenewal(
+  kind: RenewalKind,
+  initialTargets: FleetSupplyRenewalTargetsResponse,
+  locale: Locale = "zh",
+) {
+  return render(
+    <LanguageProvider defaultLocale={locale}>
+      <NewSupplyRenewalForm
+        draftScope={draftScope}
+        initialTargets={initialTargets}
+        initialSubmissionType={
+          kind === "driver" ? "profile_correction" : "contract_update"
+        }
+      />
+    </LanguageProvider>,
+  );
+}
+
+function products(): Array<[name: string, checked: boolean]> {
+  const group = screen.getByRole("group", {
+    name: /支援服務產品|Supported service products/,
+  });
+  return within(group)
+    .getAllByRole<HTMLInputElement>("checkbox")
+    .map((box) => [box.closest("label")!.textContent!.trim(), box.checked]);
+}
+
+function toggle(name: string) {
+  fireEvent.click(screen.getByRole("checkbox", { name }));
+}
+
+async function createdCodes(kind: RenewalKind): Promise<string[]> {
+  fetcher.mockResolvedValueOnce(
+    Response.json({ data: { submission: { submissionId } } }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: /建立草稿/ }));
+  await waitFor(() => expect(router.push).toHaveBeenCalledTimes(1));
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher.mock.calls[0]?.[0]).toBe(`${submissions}/renewals`);
+  const body = JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body));
+  return body[`${kind}Draft`].supportedServiceProductCodes;
+}
+
+describe.each(["driver", "vehicle"] as const)(
+  "original service products on the %s renewal form",
+  (kind) => {
+    it.each(
+      SERVICE_PRODUCT_TYPES.flatMap((code) =>
+        (["zh", "en"] as const).map((locale) => ({ code, locale })),
+      ),
+    )("lists and checks an original $code in $locale", ({ code, locale }) => {
+      mountRenewal(kind, renewalTargets([code]), locale);
+      const name = formalNames[code][locale];
+      const shown = products();
+      expect(shown.filter(([, checked]) => checked)).toEqual([[name, true]]);
+      // The five portal options stay first and in order.
+      expect(shown.slice(0, 5).map(([label]) => label)).toEqual(
+        portalProducts[locale],
+      );
+      expect(shown).toHaveLength(code === "taxi_realtime" ? 5 : 6);
+      // Every option can be told apart by its name.
+      expect(new Set(shown.map(([label]) => label)).size).toBe(shown.length);
+    });
+
+    it("submits untouched original codes exactly as they were, known or not", async () => {
+      const codes = ["standard_taxi", "enterprise_dispatch", "taxi_realtime"];
+      mountRenewal(kind, renewalTargets(codes));
+      expect(products().filter(([, checked]) => checked)).toEqual([
+        ["即時叫車", true],
+        ["standard_taxi", true],
+        ["企業派車", true],
+      ]);
+      expect(await createdCodes(kind)).toEqual(codes);
+    });
+
+    it("keeps the original codes while another option is switched on and off", async () => {
+      mountRenewal(kind, renewalTargets(["enterprise_dispatch"]));
+      toggle("商務派車");
+      toggle("即時叫車");
+      toggle("商務派車");
+      expect(products().filter(([, checked]) => checked)).toEqual([
+        ["即時叫車", true],
+        ["企業派車", true],
+      ]);
+      expect(await createdCodes(kind)).toEqual([
+        "enterprise_dispatch",
+        "taxi_realtime",
+      ]);
+    });
+
+    it("lets an original code be removed on purpose and put back", async () => {
+      mountRenewal(
+        kind,
+        renewalTargets(["taxi_realtime", "enterprise_dispatch"]),
+      );
+      toggle("企業派車");
+      expect(products()).toContainEqual(["企業派車", false]);
+      toggle("企業派車");
+      expect(products()).toContainEqual(["企業派車", true]);
+      toggle("企業派車");
+      expect(await createdCodes(kind)).toEqual(["taxi_realtime"]);
+    });
+
+    it("does not carry one target's codes over to the next target", () => {
+      mountRenewal(
+        kind,
+        renewalTargets(["enterprise_dispatch"], ["taxi_reservation"]),
+      );
+      toggle("企業派車");
+      const subject =
+        kind === "driver" ? "subjectDriverId" : "subjectVehicleId";
+      edit(`new-renewal-${subject}`, kind === "driver" ? "drv-2" : "veh-2");
+      expect(products().map(([label]) => label)).toEqual([
+        ...portalProducts.zh,
+        "計程車預約",
+      ]);
+      expect(products().filter(([, checked]) => checked)).toEqual([
+        ["計程車預約", true],
+      ]);
+    });
+  },
+);
+
+describe("original service products on a saved renewal draft", () => {
+  it("shows and saves the original code together with an added one", async () => {
+    const saved = {
+      ...driverDetail.driverDraft!,
+      supportedServiceProductCodes: ["enterprise_dispatch"],
+    };
+    mount(
+      <SupplySubmissionDetailView
+        initialDetail={{ ...driverDetail, driverDraft: saved }}
+        source="live"
+      />,
+    );
+    expect(products().filter(([, checked]) => checked)).toEqual([
+      ["企業派車", true],
+    ]);
+    toggle("機場接送");
+    const driverDraft = {
+      ...saved,
+      supportedServiceProductCodes: ["enterprise_dispatch", "airport_transfer"],
+    };
+    const body = await saveDetail({
+      ...driverDetail,
+      driverDraft,
+      submission: { ...driverDetail.submission, revisionNo: 4 },
+    });
+    expect(body).toEqual({ expectedRevisionNo: 3, driverDraft });
+  });
+});
+
+describe.each(["zh", "en"] as const)(
+  "renewal comparison on the review page (%s)",
+  (locale) => {
+    const text = {
+      zh: {
+        name: "司機姓名",
+        mobile: "行動電話",
+        licenseNo: "職業駕照號碼",
+        licenseExpiry: "駕照到期日",
+        registrationNo: "執照號碼",
+        registrationArea: "執照區域",
+        registrationExpiry: "執照到期日",
+        products: "支援產品",
+        missing: "原值未提供",
+        onlyDiff: "只看差異",
+        all: "看全部",
+      },
+      en: {
+        name: "Driver Name · name",
+        mobile: "Mobile Phone · mobile",
+        licenseNo: "Pro License No. · license no",
+        licenseExpiry: "License Expiry · license expiry",
+        registrationNo: "Taxi Reg. No. · registration no",
+        registrationArea: "Taxi Reg. Area · registration area",
+        registrationExpiry: "Taxi Reg. Expiry · registration expiry",
+        products: "Supported Products · products",
+        missing: "Original value not provided",
+        onlyDiff: "View Diff Only",
+        all: "View All",
+      },
+    }[locale];
+
+    async function openReview(changes: Record<string, unknown> = {}) {
+      admin.client = {
+        getAdminSupplyReviewSubmission: vi.fn(async () => ({
+          submission: { ...driverDetail.submission, status: "in_review" },
+          driverDraft: {
+            ...driverDetail.driverDraft!,
+            supportedServiceProductCodes: ["enterprise_dispatch"],
+            ...changes,
+          },
+          vehicleDraft: null,
+          documents: [],
+          // Exactly the driver fields SupplyReviewService#getSubmission returns.
+          canonicalDriver: {
+            driverId: "drv-1",
+            name: driver.name,
+            supportedServiceBuckets: ["business_dispatch"],
+            workState: "available",
+            licensesValid: false,
+            lifecycleStatus: "active",
+            licenseExpiry: driver.professionalDriverLicenseExpiry,
+            professionalDriverLicenseExpiry:
+              driver.professionalDriverLicenseExpiry,
+            taxiDriverRegistrationExpiry: driver.taxiDriverRegistrationExpiry,
+          },
+        })),
+      };
+      render(
+        <AdminLanguageProvider defaultLocale={locale}>
+          <SupplyReviewDetailPage />
+        </AdminLanguageProvider>,
+      );
+      await screen.findByText(text.name);
+    }
+
+    function reviewRows() {
+      return Array.from(
+        document.querySelectorAll<HTMLElement>("[data-diff-state]"),
+      ).map((cell) => [
+        cell.textContent,
+        cell.dataset.diffState,
+        cell.nextElementSibling?.nextElementSibling?.textContent,
+      ]);
+    }
+
+    const notProvided = [
+      [text.mobile, "not_provided", text.missing],
+      [text.licenseNo, "not_provided", text.missing],
+      [text.registrationNo, "not_provided", text.missing],
+      [text.registrationArea, "not_provided", text.missing],
+    ];
+
+    it("marks nothing as different when the renewal repeats the current record", async () => {
+      await openReview();
+      expect(reviewRows()).toEqual([
+        [text.name, "same", driver.name],
+        [text.mobile, "not_provided", text.missing],
+        [text.licenseNo, "not_provided", text.missing],
+        [text.licenseExpiry, "same", "2025-10-01"],
+        [text.registrationNo, "not_provided", text.missing],
+        [text.registrationArea, "not_provided", text.missing],
+        [text.registrationExpiry, "same", "2025-10-01"],
+        [text.products, "same", "business_dispatch"],
+      ]);
+    });
+
+    it("filters to real differences and keeps the rows it cannot compare", async () => {
+      await openReview({
+        professionalDriverLicenseExpiry: "2030-06-15",
+        supportedServiceProductCodes: ["taxi_realtime"],
+      });
+      fireEvent.click(screen.getByText(text.onlyDiff));
+      expect(reviewRows()).toEqual([
+        notProvided[0],
+        notProvided[1],
+        [text.licenseExpiry, "different", "2025-10-01"],
+        notProvided[2],
+        notProvided[3],
+        [text.products, "different", "business_dispatch"],
+      ]);
+      fireEvent.click(screen.getByText(text.all));
+      expect(reviewRows()).toHaveLength(8);
+    });
+  },
+);

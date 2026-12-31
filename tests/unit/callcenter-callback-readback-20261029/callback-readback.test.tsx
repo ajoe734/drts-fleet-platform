@@ -7,8 +7,9 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import type { CallbackTaskRecord, CallSessionRecord } from "@drts/contracts";
 import * as contracts from "../../../packages/contracts/src/index";
@@ -25,6 +26,36 @@ const READ_ERROR =
 const WRITE_ERROR = "Callback claim was rejected before ACK";
 const copy = (key: string) => translate(key, "en");
 type RecordedPost = { path: string; body: unknown };
+
+let Page: React.ComponentType;
+
+// Compile the real page and API client once. Every mount still gets fresh
+// render state, fetch responses, callback data and request history.
+beforeAll(() => {
+  const modules: Record<string, unknown> = {
+    react: React,
+    "react/jsx-runtime": jsxRuntime,
+    "@drts/contracts": contracts,
+    "@drts/ui-web": canvas,
+    "@drts/ui-web/client": canvasClient,
+    "@drts/ui-tokens": tokens,
+    "next/navigation": {
+      useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+    },
+  };
+  const load = createUiModuleLoader(resolve("apps/ops-console-web"), modules);
+  // Load both actual modules with the accepted app-scoped source loader.
+  // Only fetch and the framework navigation port are simulated.
+  modules["@drts/api-client"] = load(
+    resolve("packages/api-client/src/index.ts"),
+  );
+  const { default: LoadedPage } = load<{ default: React.ComponentType }>(
+    resolve("apps/ops-console-web/app/callcenter/page.tsx"),
+  );
+  Page = LoadedPage;
+  // Match the setup budget in the open-session suite for the same real
+  // page and client. Individual test and assertion timeouts are unchanged.
+}, 60000);
 
 function mount() {
   // Hold the external background poll clock so a later read cannot hide the
@@ -145,26 +176,6 @@ function mount() {
   window.__DRTS_RUNTIME_CONFIG__ = {
     apiBaseUrl: "http://callback-ui-unit.invalid",
   };
-  const modules: Record<string, unknown> = {
-    react: React,
-    "react/jsx-runtime": jsxRuntime,
-    "@drts/contracts": contracts,
-    "@drts/ui-web": canvas,
-    "@drts/ui-web/client": canvasClient,
-    "@drts/ui-tokens": tokens,
-    "next/navigation": {
-      useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
-    },
-  };
-  const load = createUiModuleLoader(resolve("apps/ops-console-web"), modules);
-  // Load both actual modules with the accepted app-scoped source loader.
-  // Only fetch and the framework navigation port are simulated.
-  modules["@drts/api-client"] = load(
-    resolve("packages/api-client/src/index.ts"),
-  );
-  const { default: Page } = load<{ default: React.ComponentType }>(
-    resolve("apps/ops-console-web/app/callcenter/page.tsx"),
-  );
   render(<Page />);
   return {
     posts,
@@ -186,8 +197,16 @@ function mount() {
     },
   };
 }
-const claim = () =>
-  screen.getByRole("button", { name: copy("callcenter.action.claimCallback") });
+function claim() {
+  // Poll just the claim form. The page also has a field with the same label.
+  const name = copy("callcenter.action.claimCallback");
+  const button = screen.queryByText(name, { selector: "button" });
+  const form = button?.closest("form");
+  if (!form) throw new Error("Callback claim form is not ready");
+  const action = within(form).getByRole("button", { name });
+  expect(action).toBe(button);
+  return action;
+}
 async function ready() {
   await waitFor(() => expect(claim()).toHaveProperty("disabled", false));
 }

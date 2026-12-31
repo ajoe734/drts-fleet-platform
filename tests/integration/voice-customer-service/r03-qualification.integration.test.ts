@@ -35,6 +35,8 @@ import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/ow
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { AuditLogRepository } from "../../../apps/api/src/modules/audit-notification/audit-log.repository";
+import { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import {
@@ -185,6 +187,15 @@ describe.skipIf(!connectionString)(
       if (admin) await admin.end();
     });
 
+    const points = {
+      pickup: { address: "台北市中山區測試上車點", lat: 25.055, lng: 121.525 },
+      dropoff: {
+        address: "台北市信義區市府路1號",
+        lat: 25.0375,
+        lng: 121.5637,
+      },
+    };
+
     function makePorts(withCommands = true) {
       const products = new ServiceProductService(audit);
       for (const code of ["taxi_realtime", "taxi_reservation"] as const) {
@@ -208,6 +219,40 @@ describe.skipIf(!connectionString)(
         undefined,
         products,
       );
+      // External provider and provider configuration only. Use the same
+      // GeoService, location, product and service-area paths as the API.
+      const resolve = vi.fn(
+        async ({ placeId }: { placeId: keyof typeof points }) => {
+          const point = points[placeId];
+          const resolvedAt = new Date().toISOString();
+          return {
+            provider: "provider",
+            resolvedAt,
+            address: {
+              ...point,
+              placeId,
+              normalizedAddress: point.address,
+              resolvedAt,
+              coordinateSource: "provider_candidate",
+              geocodeConfidence: "exact",
+            },
+          };
+        },
+      );
+      const geo = new GeoService(
+        { resolve } as never,
+        {
+          getHealth: () => ({
+            status: "healthy",
+            failClosed: false,
+            mode: "external",
+          }),
+        } as never,
+      );
+      const areas = new ServiceAreaService({
+        loadState: async () => ({ serviceAreas: [], stopPolicies: [] }),
+        persistServiceArea: async () => undefined,
+      } as never);
       const ports = new VoiceDomainToolPorts(
         new VoiceHandoffToolPorts(repository, {} as never),
         undefined,
@@ -219,8 +264,8 @@ describe.skipIf(!connectionString)(
           repository,
           drafts: new VoiceBookingDraftService(
             repository,
-            {} as never,
-            new ServiceAreaService(),
+            new VoiceLocationService(geo),
+            areas,
             products,
           ),
           confirmation,
@@ -237,7 +282,7 @@ describe.skipIf(!connectionString)(
           vehicleMatrix,
         },
       );
-      return { ports, products };
+      return { ports, products, areas, resolve };
     }
 
     async function seedSessionWithLocations(options: {
@@ -292,12 +337,8 @@ describe.skipIf(!connectionString)(
       // The station curb is inside TPE_STATION_PICKUP_BLOCK for both products.
       const pickup = options.restrictedStationPickup
         ? { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 }
-        : { address: "台北市中山區測試上車點", lat: 25.055, lng: 121.525 };
-      const dropoff = {
-        address: "台北市信義區市府路1號",
-        lat: 25.0375,
-        lng: 121.5637,
-      };
+        : points.pickup;
+      const dropoff = points.dropoff;
       for (const [field, locationRef, status, point] of [
         ["pickup", pickupRef, options.pickupStatus, pickup],
         ["dropoff", dropoffRef, options.dropoffStatus, dropoff],
@@ -319,6 +360,7 @@ describe.skipIf(!connectionString)(
               entranceId: null,
               address: {
                 ...point,
+                placeId: field,
                 resolvedAt: new Date().toISOString(),
                 coordinateSource: "provider_candidate",
                 geocodeConfidence: "exact",
@@ -427,12 +469,15 @@ describe.skipIf(!connectionString)(
       ports: VoiceDomainToolPorts,
       session: Session,
       proposalRef: string,
+      /** Runs once the summary is on its way to the caller. */
+      whilePlaying: () => unknown = () => {},
     ) {
       const presented = await ports.executeToolCall(
         { name: "present_confirmation", args: { proposal_ref: proposalRef } },
         await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
       );
       expect(presented.outcome).toBe("ok");
+      await whilePlaying();
       const confirmationId = String(presented.data.confirmation_id);
       let completions = 0;
       const answer = await captureR03CallerEvidence(
@@ -502,19 +547,22 @@ describe.skipIf(!connectionString)(
       voiceAgentToolArgsSchemas.prepare_booking_change.shape.changes;
     type Changes = ReturnType<typeof changesSchema.parse>;
 
-    async function prepareChange(
+    async function previewChange(
       ports: VoiceDomainToolPorts,
       session: Session,
       orderId: string,
       changes: Changes,
     ) {
-      const prepared = await ports.executeToolCall(
+      return ports.executeToolCall(
         {
           name: "prepare_booking_change",
           args: { booking_ref: orderId, changes },
         },
         await ctxFor(session.voiceSessionId, `change_${randomUUID()}`),
       );
+    }
+    async function prepareChange(...args: Parameters<typeof previewChange>) {
+      const prepared = await previewChange(...args);
       expect(prepared.outcome).toBe("ok");
       expect(prepared.data.effect).toBe("change_booking");
       return requiredRef(prepared.data.proposal_ref);
@@ -565,19 +613,41 @@ describe.skipIf(!connectionString)(
       );
       expect(handoffs.rowCount).toBe(0);
     }
-    it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
-      const session = await normalSession();
-      await pool.query(
+    const authorizeMultiFleet = (session: Session) =>
+      pool.query(
         "UPDATE voice.resource_scope SET runtime_mapping = runtime_mapping || $2::jsonb WHERE scope_id=$1",
         [
           session.scopeId,
           JSON.stringify({ operatingAuthorizationId: "multi-fleet-test" }),
         ],
       );
+    it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
+      const session = await normalSession();
       const { ports } = makePorts();
       const ref = await prepare(ports, session);
-      const result = await confirm(ports, session, ref);
+      const result = await confirm(ports, session, ref, () =>
+        authorizeMultiFleet(session),
+      );
       await expectProductHandoff(session, ref, result);
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    it("does not play a summary of a service that multi-fleet authorization already excludes", async () => {
+      const session = await normalSession();
+      await authorizeMultiFleet(session);
+      const { ports } = makePorts();
+      const ref = await prepare(ports, session);
+      const presented = await ports.executeToolCall(
+        { name: "present_confirmation", args: { proposal_ref: ref } },
+        await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
+      );
+      expect(presented).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        suggested_next_actions: ["request_handoff"],
+      });
+      expect((await repository.findProposalByRef(ref))?.status).toBe(
+        "invalidated",
+      );
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it("scope version changed between prepare and confirm rejects stale qualification", async () => {
@@ -632,8 +702,9 @@ describe.skipIf(!connectionString)(
         const ref = await prepare(ports, session);
         const product =
           products.getRuntimeServiceProductByType("taxi_realtime")!;
-        products.updateServiceProduct(product.serviceProductId, patch);
-        const result = await confirm(ports, session, ref);
+        const result = await confirm(ports, session, ref, () => {
+          products.updateServiceProduct(product.serviceProductId, patch);
+        });
         await expectProductHandoff(session, ref, result);
         expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
       },
@@ -642,16 +713,80 @@ describe.skipIf(!connectionString)(
       const session = await normalSession();
       const { ports, products } = makePorts();
       const ref = await prepare(ports, session);
-      products.upsertRuntimeProfilePolicy({
-        runtimeProfileCode: "ordinary_taxi",
-        serviceProductCode: "taxi_realtime",
-        active: true,
-        effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+      const result = await confirm(ports, session, ref, () => {
+        products.upsertRuntimeProfilePolicy({
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+          active: true,
+          effectiveFrom: "2026-01-01T00:00:00.000Z",
+          effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+        });
       });
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED",
-      });
+      await expectProductHandoff(session, ref, result);
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    // The same three changes, made before the summary plays. The caller must
+    // not hear a fare for a service that has already ended.
+    it.each<[string, (products: ServiceProductService) => unknown]>([
+      [
+        "the product is switched off",
+        (products) =>
+          products.updateServiceProduct(
+            products.getRuntimeServiceProductByType("taxi_realtime")!
+              .serviceProductId,
+            { active: false },
+          ),
+      ],
+      [
+        "the product takes reservations only",
+        (products) =>
+          products.updateServiceProduct(
+            products.getRuntimeServiceProductByType("taxi_realtime")!
+              .serviceProductId,
+            { timing: "reservation" },
+          ),
+      ],
+      [
+        "the runtime policy has expired",
+        (products) =>
+          products.upsertRuntimeProfilePolicy({
+            runtimeProfileCode: "ordinary_taxi",
+            serviceProductCode: "taxi_realtime",
+            active: true,
+            effectiveFrom: "2026-01-01T00:00:00.000Z",
+            effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+          }),
+      ],
+    ])("does not play the summary once %s", async (_, end) => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const ref = await prepare(ports, session);
+      expect(
+        (await repository.findProposalByRef(ref))?.authoritativeReadback,
+      ).toContain("預估費率依跳表計費");
+      end(products);
+      // The second try finds the proposal retired, not only the service gone.
+      for (const refusal of [
+        {
+          error_code: "CAPABILITY_UNAVAILABLE",
+          suggested_next_actions: ["request_handoff"],
+        },
+        { error_code: "PROPOSAL_EXPIRED" },
+      ]) {
+        const presented = await ports.executeToolCall(
+          { name: "present_confirmation", args: { proposal_ref: ref } },
+          await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
+        );
+        expect(presented).toMatchObject({ outcome: "rejected", ...refusal });
+      }
+      expect((await repository.findProposalByRef(ref))?.status).toBe(
+        "invalidated",
+      );
+      const confirmations = await pool.query(
+        "SELECT 1 FROM voice.confirmation WHERE voice_session_id=$1",
+        [session.voiceSessionId],
+      );
+      expect(confirmations.rowCount).toBe(0);
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it("rejects location evidence that expires after prepare", async () => {
@@ -679,7 +814,7 @@ describe.skipIf(!connectionString)(
         WHERE voice_session_id=$1 AND location_ref=$2`,
         [session.voiceSessionId, session.pickupRef],
       );
-      const result = await change(ports, session, id, {
+      const result = await previewChange(ports, session, id, {
         pickup_location_ref: session.pickupRef,
         timing: {
           mode: "scheduled",
@@ -691,6 +826,161 @@ describe.skipIf(!connectionString)(
       expect((await owned.getOrderForRead(id)).bookingQualification).toEqual(
         before.bookingQualification,
       );
+    });
+    it.each(["expired", "outside"])(
+      "rejects a changed pickup that becomes %s after preview without renewing the selection",
+      async (failure) => {
+        const session = await normalSession();
+        const { ports, resolve } = makePorts();
+        const id = await create(ports, session);
+        const before = await readChangeOrder(session, id);
+        const ref = await prepareChange(ports, session, id, {
+          pickup_location_ref: session.pickupRef,
+        });
+        const baseline = await counts(session);
+        // Keep the task eligible. Expire just its selected evidence, or move
+        // the selected stop outside the active boundary before the answer.
+        const patch =
+          failure === "expired"
+            ? { validUntil: new Date(Date.now() - 1000).toISOString() }
+            : { address: { ...before.record.pickup, lat: 23 } };
+        await pool.query(
+          "UPDATE voice.location_task SET resolved_location=resolved_location || $3::jsonb WHERE voice_session_id=$1 AND location_ref=$2",
+          [session.voiceSessionId, session.pickupRef, JSON.stringify(patch)],
+        );
+        expect(await confirm(ports, session, ref)).toMatchObject({
+          outcome: "rejected",
+          error_code:
+            failure === "expired"
+              ? "PROPOSAL_EXPIRED"
+              : "PICKUP_NOT_SERVICEABLE",
+          data: { receipt_status: "failed" },
+        });
+        expect(resolve).not.toHaveBeenCalled();
+        expect(await counts(session)).toEqual(baseline);
+        expect(await readChangeOrder(session, id)).toStrictEqual(before);
+        expect((await repository.findProposalByRef(ref))?.status).toBe(
+          "consumed",
+        );
+      },
+    );
+    it("revalidates both committed stops for a time-only change after two minutes", async () => {
+      const session = await normalSession();
+      const { ports, resolve } = makePorts();
+      const id = await create(ports, session);
+      const before = await readChangeOrder(session, id);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(Date.now() + 130_000);
+        for (const field of ["pickup", "dropoff"] as const) {
+          expect(
+            Date.parse(before.record.bookingQualification![field].validUntil),
+          ).toBeLessThan(Date.now());
+        }
+        const pickup_at = new Date(Date.now() + 3600000).toISOString();
+        const result = await change(ports, session, id, {
+          timing: { mode: "scheduled", pickup_at, time_zone: "Asia/Taipei" },
+        });
+        expect(result).toMatchObject({
+          outcome: "ok",
+          data: { receipt_status: "succeeded" },
+        });
+        expect(resolve.mock.calls.map(([req]) => req.placeId)).toEqual([
+          "pickup",
+          "dropoff",
+          "pickup",
+          "dropoff",
+        ]);
+        const after = await readChangeOrder(session, id);
+        expect(after.aggregate_version).toBe(before.aggregate_version + 1);
+        expect(after.record.reservationWindowStart).toBe(pickup_at);
+        for (const field of ["pickup", "dropoff"] as const) {
+          const location = after.record.bookingQualification![field];
+          expect(Date.parse(location.validUntil)).toBeGreaterThan(Date.now());
+          expect(location.resolutionVersion).not.toBe(
+            before.record.bookingQualification![field].resolutionVersion,
+          );
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it.each(["preview", "confirm"])(
+      "refuses an expired route outside the current area at %s",
+      async (stage) => {
+        const session = await normalSession();
+        const { ports, areas, resolve } = makePorts();
+        // Load an independent copy of the seed boundaries for retirement.
+        await areas.onModuleInit();
+        const id = await create(ports, session);
+        const before = await readChangeOrder(session, id);
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(Date.now() + 130_000);
+          const changes = {
+            timing: {
+              mode: "scheduled",
+              pickup_at: new Date(Date.now() + 3600000).toISOString(),
+              time_zone: "Asia/Taipei",
+            },
+          } as const;
+          const ref =
+            stage === "confirm"
+              ? await prepareChange(ports, session, id, changes)
+              : null;
+          const baseline = await counts(session);
+          const taipei = areas
+            .listServiceAreas()
+            .find((area) => area.areaCode === "TAIPEI_CORE")!;
+          await areas.retireServiceArea(
+            taipei.serviceAreaId,
+            {},
+            { actorId: null, actorType: "system" },
+          );
+          resolve.mockClear();
+          const result = ref
+            ? await confirm(ports, session, ref)
+            : await previewChange(ports, session, id, changes);
+          expect(result).toMatchObject({
+            outcome: "rejected",
+            error_code: "PICKUP_NOT_SERVICEABLE",
+          });
+          expect(resolve).toHaveBeenCalledTimes(2);
+          expect(await counts(session)).toEqual(baseline);
+          expect(await readChangeOrder(session, id)).toStrictEqual(before);
+          if (ref) {
+            expect((await repository.findProposalByRef(ref))?.status).toBe(
+              "consumed",
+            );
+            expect(
+              (await repository.findSessionById(session.voiceSessionId))
+                ?.activeConfirmationId,
+            ).toBeNull();
+          }
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+    it("rejects a disabled product before offering a time change", async () => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const id = await create(ports, session);
+      const before = await readChangeOrder(session, id);
+      const baseline = await counts(session);
+      const product = products.getRuntimeServiceProductByType("taxi_realtime")!;
+      products.updateServiceProduct(product.serviceProductId, {
+        active: false,
+      });
+      const result = await previewChange(ports, session, id, {
+        timing: { mode: "on_demand" },
+      });
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+      });
+      expect(await counts(session)).toEqual(baseline);
+      expect(await readChangeOrder(session, id)).toStrictEqual(before);
     });
     it("valid schedule, time and passenger changes persist requalified snapshots", async () => {
       const session = await normalSession();
@@ -797,34 +1087,56 @@ describe.skipIf(!connectionString)(
         );
       }
       const pickupAt = new Date(Date.now() + 3_600_000).toISOString();
-      // Pair each legal input from #4244 with its persisted order projection.
+      // Pair each legal input from #4244 with its persisted order projection and
+      // with what the caller hears before agreeing to it.
       const examples = {
         pickup_location_ref: [
           session.pickupRef,
           { pickup: { addressId: stop } },
+          /：上車地點改為 [^。]+。/u,
         ],
-        pickup_point_ref: [point, { pickup: { addressId: point } }],
+        pickup_point_ref: [
+          point,
+          { pickup: { addressId: point } },
+          /：上車地點改為 [^。]+。/u,
+        ],
         dropoff_location_ref: [
           session.dropoffRef,
           { dropoff: { addressId: stop } },
+          /：下車地點改為 [^。]+。/u,
         ],
         timing: [
           { mode: "scheduled", pickup_at: pickupAt, time_zone: "Asia/Taipei" },
           { reservationWindowStart: pickupAt },
+          /：乘車時間改為 \d+月\d+日[^。]+。/u,
         ],
-        passenger_count: [3, { bookingRequirements: { passengerCount: 3 } }],
-        luggage_count: [2, { bookingRequirements: { luggageCount: 2 } }],
+        passenger_count: [
+          3,
+          { bookingRequirements: { passengerCount: 3 } },
+          /：乘客人數改為 3 位。/u,
+        ],
+        luggage_count: [
+          2,
+          { bookingRequirements: { luggageCount: 2 } },
+          /：行李數改為 2 件。/u,
+        ],
         luggage_size: [
           "standard",
           { bookingRequirements: { luggageSize: "standard" } },
+          /：行李尺寸改為 標準。/u,
         ],
         required_capabilities: [
           [],
           { bookingRequirements: { requiredCapabilities: [] } },
+          /：特殊需求改為 無。/u,
         ],
-        passenger_instructions: ["請在北門等候", { notes: "請在北門等候" }],
-      } satisfies { [K in keyof Changes]-?: [Changes[K], object] };
-      const [value, expectedOrder] = examples[field];
+        passenger_instructions: [
+          "請在北門等候",
+          { notes: "請在北門等候" },
+          /：接送指示改為 請在北門等候。/u,
+        ],
+      } satisfies { [K in keyof Changes]-?: [Changes[K], object, RegExp] };
+      const [value, expectedOrder, heard] = examples[field];
       const changes = changesSchema.parse({ [field]: value });
       const ref = await prepareChange(ports, session, id, changes);
       const proposal = await repository.findProposalByRef(ref);
@@ -838,6 +1150,7 @@ describe.skipIf(!connectionString)(
         },
       });
       expect(proposal?.payload.changes).toStrictEqual(changes);
+      expect(proposal?.authoritativeReadback).toMatch(heard);
       expect(await readChangeOrder(session, id)).toStrictEqual(original);
 
       // Creation writes a command receipt. An ordinary change instead exposes
@@ -1282,8 +1595,11 @@ describe.skipIf(!connectionString)(
       const id = await create(ports, session);
       const before = await owned.getOrderForRead(id);
       expect(
-        (await change(ports, session, id, { pickup_point_ref: "forged-point" }))
-          .error_code,
+        (
+          await previewChange(ports, session, id, {
+            pickup_point_ref: "forged-point",
+          })
+        ).error_code,
       ).toBe("LOCATION_AMBIGUOUS");
       expect((await owned.getOrderForRead(id)).aggregateVersion).toBe(
         before.aggregateVersion,

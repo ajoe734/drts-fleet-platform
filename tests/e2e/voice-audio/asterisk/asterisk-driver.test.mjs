@@ -28,6 +28,13 @@ const SYNTHETIC_LIB_DIR = `${SYNTHETIC_STAGE_ROOT}/opt/drts-pbx/lib`;
 const SYNTHETIC_CONF = `${SYNTHETIC_STAGE_ROOT}/etc/asterisk.conf`;
 const SYNTHETIC_CTL = `${SYNTHETIC_STAGE_ROOT}/run/asterisk.ctl`;
 
+// Limits for the normal stops in this file. runtime.mjs times a stop with the real
+// clock, not the injected one, so a short limit fails at random on a loaded
+// machine. FakeProcess exits as soon as it is signalled, so these are never waited
+// out. No case here checks a stop deadline.
+const STOP_GRACE_MS = 5_000;
+const STOP_TIMEOUT_MS = 10_000;
+
 function h(label) {
   return digestBytes(Buffer.from(label));
 }
@@ -342,6 +349,7 @@ function makeHarness({
     spawnProcess,
     runCommand,
     clock,
+    stopGraceMs: STOP_GRACE_MS,
     ...driverOverrides,
   });
 
@@ -504,7 +512,7 @@ test("spawn rejects reusing the same raw child across distinct driver instances 
     build: validBuild(ns1),
     driver: driver1,
     readyTimeoutMs: 10000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(started1.ok, true);
   assert.equal(started1.status, "ready");
@@ -532,7 +540,7 @@ test("spawn rejects reusing the same raw child across distinct driver instances 
     build: validBuild(ns2),
     driver: driver2,
     readyTimeoutMs: 10000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(started2.ok, false);
   assert.equal(started2.status, "failed");
@@ -553,7 +561,7 @@ test("driver plugs directly into startRuntime, queries staging socket with -r be
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 10000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
 
   assert.equal(started.ok, true);
@@ -621,7 +629,7 @@ test("startRuntime retries when poll 1 socket is unavailable and reaches ready o
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 10000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
 
   assert.equal(started.ok, true);
@@ -657,7 +665,7 @@ function makeLifecycleRequest(
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 10000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
     signal,
     onCallActive,
     ua: {
@@ -853,7 +861,7 @@ test("checkPreStart rejects wrong core show version passed through by driver", a
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 5000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
 
   assert.equal(started.ok, false);
@@ -881,7 +889,7 @@ test("checkPreStart rejects missing required module", async () => {
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 5000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
 
   assert.equal(started.ok, false);
@@ -909,7 +917,7 @@ test("checkPreStart rejects extra unexpected Running module", async () => {
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 5000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
 
   assert.equal(started.ok, false);
@@ -955,7 +963,7 @@ test("driver excludes Not Running modules so checkPreStart rejects them", async 
     build: validBuild(ns2),
     driver: d2,
     readyTimeoutMs: 5000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(started.ok, false);
   assert.equal(started.reason, "pre_start_rejected");
@@ -982,7 +990,7 @@ test("driver emits empty moduleShow when all modules are Not Running and checkPr
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 5000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
 
   assert.equal(started.ok, false);
@@ -1029,7 +1037,7 @@ for (const [iface, expectedModule] of [
       build: validBuild(ns2),
       driver: d2,
       readyTimeoutMs: 5000,
-      stopTimeoutMs: 200,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     });
     assert.equal(started.ok, false);
     assert.equal(started.reason, "pre_start_rejected");
@@ -1067,7 +1075,7 @@ test("CLI command timeout via sleep, timedOut flag, or late clock return never r
       build: validBuild(ns),
       driver,
       readyTimeoutMs: 200,
-      stopTimeoutMs: 200,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     });
     assert.equal(started.ok, false);
     assert.equal(started.reason, "ready_timeout");
@@ -1277,7 +1285,7 @@ for (const [label, override] of [
       build: validBuild(ns),
       driver,
       readyTimeoutMs: 200,
-      stopTimeoutMs: 200,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     });
     assert.equal(started.ok, false);
     assert.equal(started.reason, "ready_timeout");
@@ -1646,7 +1654,7 @@ async function startWith(responses) {
     build: validBuild(ns),
     driver,
     readyTimeoutMs: 5000,
-    stopTimeoutMs: 200,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   if (started.ok) {
     assert.equal((await stopRuntime(ns)).ok, true);

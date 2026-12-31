@@ -16,6 +16,7 @@ import {
   integer,
   JourneyFailure,
   object,
+  OPS_EVENT_STREAM_PATH,
   records,
   requireFact,
   text,
@@ -2662,6 +2663,10 @@ export async function runOwnedDailyReportDownloads(
           !parsedUrl.password,
         "daily-report-ops-origin-isolation",
       );
+      if (method === "GET" && parsedUrl.pathname === OPS_EVENT_STREAM_PATH) {
+        await route.fulfill({ status: 204 }).catch(() => undefined);
+        return;
+      }
       const authHeaders = opsHeaders(url);
       const response = await route.fetch({
         headers: {
@@ -2672,46 +2677,52 @@ export async function runOwnedDailyReportDownloads(
         maxRetries: 0,
         timeout: 15_000,
       });
-      failurePhase = "body";
-      const bytes = await response.body();
-      failurePhase = "validate";
-      const status = response.status();
-      const responseUrl = response.url();
-      const headers = response.headers();
-      const servedSha = headers["x-drts-candidate-sha"] ?? "";
+      try {
+        failurePhase = "body";
+        const bytes = await response.body();
+        failurePhase = "validate";
+        const status = response.status();
+        const responseUrl = response.url();
+        const headers = response.headers();
+        const servedSha = headers["x-drts-candidate-sha"] ?? "";
 
-      const isDocumentOrProxy =
-        parsedUrl.pathname === "/reports" ||
-        parsedUrl.pathname.startsWith("/control-plane-proxy/");
-      if (isDocumentOrProxy) {
-        requireFact(
-          servedSha === runtimeSha,
-          "daily-report-ops-runtime-sha-mismatch",
-        );
-      }
-
-      const exchange: CapturedOpsExchange = Object.freeze({
-        method,
-        url,
-        pathname: parsedUrl.pathname,
-        searchParams: parsedUrl.searchParams,
-        requestBody,
-        status,
-        responseUrl,
-        headers: Object.freeze({ ...headers }),
-        runtimeSha: servedSha,
-        bytes,
-      });
-
-      await route.fulfill({ response, body: bytes }).catch(() => undefined);
-
-      for (let i = 0; i < waiters.length; i += 1) {
-        const waiter = waiters[i]!;
-        if (waiter.predicate(exchange)) {
-          waiters.splice(i, 1);
-          waiter.resolve(exchange);
-          break;
+        const isDocumentOrProxy =
+          parsedUrl.pathname === "/reports" ||
+          parsedUrl.pathname.startsWith("/control-plane-proxy/");
+        if (isDocumentOrProxy) {
+          requireFact(
+            servedSha === runtimeSha,
+            "daily-report-ops-runtime-sha-mismatch",
+          );
         }
+
+        const exchange: CapturedOpsExchange = Object.freeze({
+          method,
+          url,
+          pathname: parsedUrl.pathname,
+          searchParams: parsedUrl.searchParams,
+          requestBody,
+          status,
+          responseUrl,
+          headers: Object.freeze({ ...headers }),
+          runtimeSha: servedSha,
+          bytes,
+        });
+
+        await route.fulfill({ response, body: bytes }).catch(() => undefined);
+
+        for (let i = 0; i < waiters.length; i += 1) {
+          const waiter = waiters[i]!;
+          if (waiter.predicate(exchange)) {
+            waiters.splice(i, 1);
+            waiter.resolve(exchange);
+            break;
+          }
+        }
+      } finally {
+        await (response as { dispose?: () => Promise<void> })
+          .dispose?.()
+          .catch(() => undefined);
       }
     } catch (error) {
       // Classify only with closed labels; never persist request identities,

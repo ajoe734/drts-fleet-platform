@@ -17,6 +17,7 @@ import {
   REVIEW_PAYMENT_SYNC_INTERVAL_MS,
   ReviewRideControls,
 } from "../../../apps/passenger-app-web/components/review-demo/ride-controls";
+import { PassengerLocaleProvider } from "../../../apps/passenger-app-web/lib/i18n";
 
 vi.mock(
   "../../../apps/passenger-app-web/components/review-demo/review-context",
@@ -202,5 +203,35 @@ describe("ReviewRideControls same-order payment authority sync", () => {
     releaseA?.();
     await flush();
     expect(statusText()).toBe("");
+  });
+
+  it("ignores a cross-order /record payload even when it reports captured", async () => {
+    authority[orderA] = { status: "failed" };
+    renderComponent(<ReviewRideControls orderId={orderA} />);
+    await flush();
+    expect(statusText()).toBe("扣款失敗");
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        ride: { order: { orderId: orderB }, payment: { status: "captured" } },
+      }),
+    );
+    await flush(REVIEW_PAYMENT_SYNC_INTERVAL_MS);
+    expect(statusText()).toBe("扣款失敗");
+  });
+
+  it("renders authoritative status labels in en-US without changing payment truth", async () => {
+    authority[orderA] = { status: "failed" };
+    renderComponent(
+      <PassengerLocaleProvider initialLocale="en-US">
+        <ReviewRideControls orderId={orderA} />
+      </PassengerLocaleProvider>,
+    );
+    await flush();
+    expect(statusText()).toBe("Payment failed");
+
+    authority[orderA] = { status: "captured" };
+    await flush(REVIEW_PAYMENT_SYNC_INTERVAL_MS);
+    expect(statusText()).toBe("Payment complete");
   });
 });

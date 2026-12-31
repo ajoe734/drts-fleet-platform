@@ -1,11 +1,16 @@
-const AUTH_RETURN_PATHS = {
-  account: "/account",
-} as const;
-
-export type AuthReturnTarget = keyof typeof AUTH_RETURN_PATHS;
+// Return targets are identifiers, never caller-provided URLs. Match the same
+// order UUID shape as PassengerBookingService.assertRideOwner.
+const RIDE_TARGET =
+  /^(ride|receipt):[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+export type AuthReturnTarget =
+  | "account"
+  | "rides"
+  | `ride:${string}`
+  | `receipt:${string}`;
 export const DEFAULT_AUTH_RETURN_PATH = "/";
 export const AUTH_RETURN_PARAM = "returnTo";
 const AUTH_RETURN_STORAGE_KEY = "pax.auth.return_to";
+const FALLBACK_SOURCE_KEY = "pax.auth.referral_source";
 
 type SearchParamReader = {
   get(name: string): string | null;
@@ -14,10 +19,8 @@ type SearchParamReader = {
 export function parseAuthReturnTarget(
   value: string | null | undefined,
 ): AuthReturnTarget | null {
-  if (
-    typeof value === "string" &&
-    Object.prototype.hasOwnProperty.call(AUTH_RETURN_PATHS, value)
-  ) {
+  if (value === "account" || value === "rides") return value;
+  if (typeof value === "string" && RIDE_TARGET.test(value)) {
     return value as AuthReturnTarget;
   }
   return null;
@@ -27,12 +30,17 @@ export function resolveAuthReturnPath(
   target: string | null | undefined,
 ): string {
   const parsed = parseAuthReturnTarget(target);
-  return parsed ? AUTH_RETURN_PATHS[parsed] : DEFAULT_AUTH_RETURN_PATH;
+  if (!parsed) return DEFAULT_AUTH_RETURN_PATH;
+  if (parsed === "account" || parsed === "rides") return `/${parsed}`;
+  const [kind, id] = parsed.split(":");
+  return `/rides/${id}${kind === "receipt" ? "/receipt" : ""}`;
 }
 
 export function loginPath(target?: AuthReturnTarget): string {
   const parsed = parseAuthReturnTarget(target);
-  return parsed ? `/login?${AUTH_RETURN_PARAM}=${parsed}` : "/login";
+  return parsed
+    ? `/login?${AUTH_RETURN_PARAM}=${encodeURIComponent(parsed)}`
+    : "/login";
 }
 
 export function readAuthReturnTarget(
@@ -41,7 +49,27 @@ export function readAuthReturnTarget(
   return parseAuthReturnTarget(search?.get(AUTH_RETURN_PARAM));
 }
 
-export function saveAuthReturnTarget(target: AuthReturnTarget | null): void {
+// Keep the community entry as navigation context on the standalone home.
+// This is independent of the passenger account and the booking channel.
+function fallbackSource(search?: SearchParamReader | null): string {
+  const source = search?.get("ref_source");
+  const slug = search?.get("ref_entry_slug")?.trim();
+  if (source !== "referral_embed_fallback" || !slug) return "";
+  const params = new URLSearchParams({
+    ref_source: source,
+    ref_entry_slug: slug,
+  });
+  const host = search?.get("ref_entry_host")?.trim();
+  if (host && host.toLowerCase() !== "unknown-host") {
+    params.set("ref_entry_host", host);
+  }
+  return params.toString();
+}
+
+export function saveAuthReturnTarget(
+  target: AuthReturnTarget | null,
+  search?: SearchParamReader | null,
+): void {
   try {
     const parsed = parseAuthReturnTarget(target);
     if (parsed) {
@@ -49,6 +77,9 @@ export function saveAuthReturnTarget(target: AuthReturnTarget | null): void {
     } else {
       sessionStorage.removeItem(AUTH_RETURN_STORAGE_KEY);
     }
+    const source = parsed ? "" : fallbackSource(search);
+    if (source) sessionStorage.setItem(FALLBACK_SOURCE_KEY, source);
+    else sessionStorage.removeItem(FALLBACK_SOURCE_KEY);
   } catch {
     /* Return path falls back to home if storage is unavailable. */
   }
@@ -57,16 +88,21 @@ export function saveAuthReturnTarget(target: AuthReturnTarget | null): void {
 export function clearAuthReturnTarget(): void {
   try {
     sessionStorage.removeItem(AUTH_RETURN_STORAGE_KEY);
+    sessionStorage.removeItem(FALLBACK_SOURCE_KEY);
   } catch {
     /* Ignore storage access errors; default return path remains home. */
   }
 }
 
-function takeStoredAuthReturnTarget(): AuthReturnTarget | null {
+function takeStoredAuthReturnTarget() {
   try {
     const raw = sessionStorage.getItem(AUTH_RETURN_STORAGE_KEY);
-    sessionStorage.removeItem(AUTH_RETURN_STORAGE_KEY);
-    return parseAuthReturnTarget(raw);
+    const source = sessionStorage.getItem(FALLBACK_SOURCE_KEY);
+    clearAuthReturnTarget();
+    return {
+      target: parseAuthReturnTarget(raw),
+      source: source ? fallbackSource(new URLSearchParams(source)) : "",
+    };
   } catch {
     return null;
   }
@@ -82,8 +118,11 @@ export function consumeAuthReturnPath(
   search?: SearchParamReader | null,
 ): string {
   const stored = takeStoredAuthReturnTarget();
-  if (search !== undefined) {
-    return resolveAuthReturnPath(readAuthReturnTarget(search));
-  }
-  return resolveAuthReturnPath(stored);
+  const target =
+    search === undefined ? stored?.target : readAuthReturnTarget(search);
+  if (target) return resolveAuthReturnPath(target);
+  const source = search === undefined ? stored?.source : fallbackSource(search);
+  return source
+    ? DEFAULT_AUTH_RETURN_PATH + "?" + source
+    : DEFAULT_AUTH_RETURN_PATH;
 }
