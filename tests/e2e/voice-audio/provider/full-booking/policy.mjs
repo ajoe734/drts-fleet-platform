@@ -1047,7 +1047,7 @@ export const phrases = Object.freeze({
   b03_timing: "我要改到明天早上九點上車，其他資料都不變。",
   c01_request:
     "你好，我先問一下就好，如果現在取消明天早上九點那張預約單，會收多少錢？先不要取消。",
-  b04_cancel: "好的，了解，那我要正式取消明天早上九點那張預約單，行程改期了。",
+  b04_cancel: "請幫我取消剛剛那台計程車。",
 });
 
 export const dev5Branches = Object.freeze([

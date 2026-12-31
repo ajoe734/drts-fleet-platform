@@ -1004,6 +1004,12 @@ export async function exercise({
         assignment_status: acceptedBaseline.activeAssignmentStatus,
         task_status: acceptedBaseline.activeTaskStatus,
         hold_status: acceptedBaseline.holdStatus,
+        hold_id_sha256: createHash("sha256")
+          .update(String(acceptedBaseline.holdId))
+          .digest("hex"),
+        hold_expires_at_sha256: createHash("sha256")
+          .update(String(acceptedBaseline.holdExpiresAt))
+          .digest("hex"),
       };
       lifecycleDelta = {
         ...lifecycleDelta,

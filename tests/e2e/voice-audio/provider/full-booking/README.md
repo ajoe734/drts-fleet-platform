@@ -1742,3 +1742,11 @@ GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/
 - `tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
 - `git diff --check`：exit 0
 - 合計：**265 pass、0 fail、0 skip**。
+
+### Supervisor 2026-12-31 裁定方案一（`b04_cancel` 換句與收據 DB 讀回補齊）
+
+- 依 Supervisor 2026-12-31 00:50:18Z 裁定方案一，僅替換主對話取消請求句 `phrases.b04_cancel`（原 27 字失敗紀錄保留於 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report.md` 第 5 節）：改用預先登記並通過快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 雙辨識整句相符（`speed=1.0`、第 1 take、Kokoro v1.1 人聲 A `sid=93`）的候選辛「請幫我取消剛剛那台計程車。」。其餘台詞、人聲、`isExplicitConsent` 與雙辨識整句比對規則皆不變。
+- `provider-trace.mjs` 的 `lettersOf` 補齊簡繁同字對照（`请/帮/刚/计`）。
+- `offline.mjs` 驗證新句與原句對 `isExplicitConsent`（`undefined`／`create_booking`／`change_booking`／`cancel_booking`）皆為 `false`，經正式 `createNativeToolCallExecutor` 仍降為 `unclear`，且單獨說出 `b04_cancel` 未經覆誦與明確同意不得成立取消並被 `verdict()` 拒絕。
+- `database.ts`、`runtime.mjs`、`conversation.mjs` 補齊收據去識別資料庫讀回欄位（`hold_expires_matches_release`、`presentation_matches_db`、`requirements_match_proposal`、`qualification_matches_proposal`、`dispatch_qualification_matches_order`、`timing_only_change`、`change_keys`、`immutable_fields_unchanged`、`previous_proposal_consumed`、`order_cancellation_fee_minor`、`fee_matches_order_policy` 等與對應雜湊），並由 `verdict()` 強制要求；`c01_preview` 仍只存布林值與 `fee_answer_sha256`，不含任何原文或漢字。
+- 付費閘門維持鎖定 `dev5Authorized.number = 41`（先前累計 `2_980_813` micros、單通預留 `750_000`、上限 US$5）。

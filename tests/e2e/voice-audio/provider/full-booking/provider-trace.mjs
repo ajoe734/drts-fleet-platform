@@ -697,6 +697,10 @@ const traditional = {
   变: "變",
   张: "張",
   单: "單",
+  请: "請",
+  帮: "幫",
+  刚: "剛",
+  计: "計",
 };
 export const lettersOf = (text) =>
   text

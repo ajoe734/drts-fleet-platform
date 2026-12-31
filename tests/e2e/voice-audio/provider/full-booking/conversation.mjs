@@ -947,6 +947,11 @@ export function verdict(
       report.booking.timing_mode === "scheduled" &&
       report.booking.dispatch_semantics === "reservation" &&
       report.booking.pickup_matches_taipei === true &&
+      report.booking.presentation_matches_db === true &&
+      report.booking.requirements_match_proposal === true &&
+      report.booking.qualification_matches_proposal === true &&
+      (!needsOffer ||
+        report.booking.dispatch_qualification_matches_order === true) &&
       report.booking.hold_status === (needsOffer ? "released" : "requested") &&
       (needsOffer
         ? report.booking.hold_expires_matches_release === true
@@ -977,6 +982,9 @@ export function verdict(
       !!report.change &&
       report.change.order_version === report.change.previous_version + 1 &&
       report.change.pickup_matches_taipei === true &&
+      report.change.timing_only_change === true &&
+      report.change.immutable_fields_unchanged === true &&
+      report.change.previous_proposal_consumed === true &&
       report.change.hold_status === expectedHold &&
       (dispatchExpectation === "immediate_offer"
         ? report.change.hold_expires_matches_release === true
@@ -999,12 +1007,14 @@ export function verdict(
       report.c01_preview.confirmation_count === 0 &&
       report.c01_preview.cancel_receipt_count === 0 &&
       report.c01_preview.fee_answer_verified === true &&
+      report.c01_preview.fee_matches_order_policy === true &&
       typeof report.c01_preview.fee_answer_sha256 === "string" &&
       /^[a-f0-9]{64}$/.test(report.c01_preview.fee_answer_sha256) &&
       !!report.cancel &&
       report.cancel.order_status === "cancelled" &&
       report.cancel.order_version === report.cancel.previous_version + 1 &&
       report.cancel.hold_status === "released" &&
+      report.cancel.fee_matches_order_policy === true &&
       report.cancel.jobs_released === true &&
       report.cancel.assignments_released === true &&
       report.cancel.tasks_released === true &&

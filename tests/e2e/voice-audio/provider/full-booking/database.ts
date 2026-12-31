@@ -715,6 +715,10 @@ export function assertCancelPolicyFields(
     fee_known: expectedFeeKnown,
     fee_minor: expectedFeeMinor,
     amount_basis: expectedAmountBasis,
+    order_cancellation_fee_minor: expectedFeeKnown ? expectedFeeMinor : null,
+    order_runtime_profile_code: runtimeProfile,
+    proposal_amount_minor: proposal.amount_minor,
+    fee_matches_order_policy: true,
   };
 }
 
@@ -1364,6 +1368,7 @@ export async function readScheduledBooking(
     const deadlinesNull =
       rec.modifiableUntil === null && rec.cancelableUntil === null;
     if (!deadlinesNull) throw Error("unexpected_reservation_deadlines");
+    const orderSnapshot = extractOrderImmutableSnapshot(rec);
     const summary = {
       order_sha256: hash(order.order_id),
       proposal_sha256: hash(slot.proposal_ref!),
@@ -1373,9 +1378,30 @@ export async function readScheduledBooking(
       timing_mode: rec.timingMode,
       dispatch_semantics: rec.dispatchSemantics,
       service_product_code: rec.serviceProductCode,
+      runtime_profile_code: String(rec.runtimeProfileCode),
       pickup_matches_taipei: true,
       deadlines_null: deadlinesNull,
       dispatch_expectation: dispatchExpectation,
+      presentation_matches_db: true,
+      requirements_match_proposal: true,
+      qualification_matches_proposal: true,
+      dispatch_qualification_matches_order:
+        dispatchExpectation === "immediate_offer" ? true : null,
+      passenger_count: Number(req.passengerCount),
+      luggage_count: Number(req.luggageCount),
+      luggage_size: String(req.luggageSize),
+      required_capabilities_count: Array.isArray(req.requiredCapabilities)
+        ? req.requiredCapabilities.length
+        : 0,
+      scope_version: scopeVersion,
+      location_evidence_count: locRefs.length,
+      hold_id_sha256: hash(String(rec.reservationHoldId)),
+      hold_expires_at_sha256: hash(String(rec.reservationHoldExpiresAt)),
+      assignment_created_at_sha256:
+        dispatchExpectation === "immediate_offer"
+          ? hash(String(assignments[0]?.record?.createdAt ?? ""))
+          : null,
+      order_immutable_sha256: hash(JSON.stringify(orderSnapshot)),
       ...hold,
       jobs: jobs.length,
       assignments: assignments.length,
@@ -1399,7 +1425,7 @@ export async function readScheduledBooking(
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
       holdId: String(rec.reservationHoldId),
       holdExpiresAt: String(rec.reservationHoldExpiresAt),
-      orderSnapshot: extractOrderImmutableSnapshot(rec),
+      orderSnapshot,
     };
   });
 }
@@ -1637,6 +1663,32 @@ export async function readChangedBooking(
       order_status: order.status,
       pickup_matches_taipei: true,
       deadlines_null: deadlinesNull,
+      timing_only_change: true,
+      change_keys: Object.keys(asRecord(newProposal.payload?.changes)).sort(),
+      location_evidence_count: Array.isArray(newProposal.location_evidence_refs)
+        ? newProposal.location_evidence_refs.length
+        : 0,
+      previous_proposal_consumed: true,
+      immutable_fields_unchanged: true,
+      order_immutable_sha256: hash(JSON.stringify(currentSnap)),
+      previous_order_immutable_sha256: previousOrder
+        ? hash(JSON.stringify(previousOrder))
+        : null,
+      hold_id_sha256: hash(String(rec.reservationHoldId)),
+      hold_expires_at_sha256: hash(String(rec.reservationHoldExpiresAt)),
+      hold_id_unchanged: previousHold
+        ? String(rec.reservationHoldId) === previousHold.holdId
+        : null,
+      hold_expires_unchanged: previousHold
+        ? matchesTaipeiSlot(
+            String(rec.reservationHoldExpiresAt),
+            previousHold.holdExpiresAt,
+          )
+        : null,
+      assignment_created_at_sha256:
+        dispatchExpectation === "immediate_offer"
+          ? hash(String(activeAssignments[0]?.record?.createdAt ?? ""))
+          : null,
       assignment_matches_order: assignmentMatches,
       task_matches_order: taskMatches,
       dispatch_expectation: dispatchExpectation,

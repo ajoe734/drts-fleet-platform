@@ -180,6 +180,7 @@ import sessions from "../../../../../apps/api/src/modules/voice-booking/voice-se
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import maps from "../../../../../apps/api/src/common/map-provider/map-provider-config.ts";
 import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
+import consent from "../../../../../apps/voice-media-worker/src/providers/native-voice/spoken-consent.ts";
 import {
   answerStartObserver,
   answerSummary,
@@ -7234,6 +7235,10 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       timing_mode: "scheduled",
       dispatch_semantics: "reservation",
       pickup_matches_taipei: true,
+      presentation_matches_db: true,
+      requirements_match_proposal: true,
+      qualification_matches_proposal: true,
+      dispatch_qualification_matches_order: true,
       hold_status: "released",
       hold_expires_matches_release: true,
       hold_expires_matches_window_end: false,
@@ -7270,6 +7275,29 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     ),
     false,
   );
+  for (const field of [
+    "presentation_matches_db",
+    "requirements_match_proposal",
+    "qualification_matches_proposal",
+    "dispatch_qualification_matches_order",
+  ]) {
+    assert.equal(
+      verdict(
+        { ...b02, booking: { ...b02.booking, [field]: false } },
+        { dispatchExpectation: "immediate_offer" },
+      ),
+      false,
+      field,
+    );
+    assert.equal(
+      verdict(
+        { ...b02, booking: { ...b02.booking, [field]: undefined } },
+        { dispatchExpectation: "immediate_offer" },
+      ),
+      false,
+      field,
+    );
+  }
   assert.equal(verdict({ ...b02, unauthorized_mutation: true }), false);
   assert.equal(verdict({ ...b02, dispatch_state_changed: true }), false);
   assert.equal(
@@ -7329,6 +7357,9 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       previous_version: 3,
       order_version: 4,
       pickup_matches_taipei: true,
+      timing_only_change: true,
+      immutable_fields_unchanged: true,
+      previous_proposal_consumed: true,
       hold_status: "released",
       hold_expires_matches_release: true,
       hold_expires_matches_window_end: false,
@@ -7353,6 +7384,22 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     }),
     false,
   );
+  for (const field of [
+    "timing_only_change",
+    "immutable_fields_unchanged",
+    "previous_proposal_consumed",
+  ]) {
+    assert.equal(
+      verdict({ ...b03, change: { ...b03.change, [field]: false } }),
+      false,
+      field,
+    );
+    assert.equal(
+      verdict({ ...b03, change: { ...b03.change, [field]: undefined } }),
+      false,
+      field,
+    );
+  }
   assert.equal(
     verdict({ ...b03, change: { ...b03.change, hold_status: "requested" } }),
     false,
@@ -7386,6 +7433,7 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       confirmation_count: 0,
       cancel_receipt_count: 0,
       fee_answer_verified: true,
+      fee_matches_order_policy: true,
       fee_answer_sha256: "d".repeat(64),
     },
     cancel: {
@@ -7393,6 +7441,7 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       previous_version: 4,
       order_version: 5,
       hold_status: "released",
+      fee_matches_order_policy: true,
       jobs_released: true,
       assignments_released: true,
       tasks_released: true,
@@ -7401,6 +7450,20 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     },
   };
   assert.equal(verdict(c01), true);
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: { ...c01.c01_preview, fee_matches_order_policy: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      cancel: { ...c01.cancel, fee_matches_order_policy: false },
+    }),
+    false,
+  );
   assert.equal(verdict({ ...c01, preview_verified: false }), false);
   assert.equal(
     verdict({
@@ -9085,6 +9148,10 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
       timing_mode: "scheduled",
       dispatch_semantics: "reservation",
       pickup_matches_taipei: true,
+      presentation_matches_db: true,
+      requirements_match_proposal: true,
+      qualification_matches_proposal: true,
+      dispatch_qualification_matches_order: true,
       hold_status: "released",
       hold_expires_matches_release: true,
       hold_expires_matches_window_end: false,
@@ -10670,6 +10737,23 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   const okChange = await runChangeRead(validPayload, baseOrderRec);
   assert.equal(okChange.orderVersion, 5);
   assert.equal(okChange.holdId, "hold-1");
+  assert.equal(okChange.summary.timing_only_change, true);
+  assert.deepEqual(okChange.summary.change_keys, ["timing"]);
+  assert.equal(okChange.summary.location_evidence_count, 0);
+  assert.equal(okChange.summary.previous_proposal_consumed, true);
+  assert.equal(okChange.summary.immutable_fields_unchanged, true);
+  assert.equal(okChange.summary.hold_id_unchanged, true);
+  assert.equal(okChange.summary.hold_expires_unchanged, true);
+  assert.equal(okChange.summary.hold_expires_matches_release, true);
+  assert.match(okChange.summary.hold_id_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.hold_expires_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.assignment_created_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.order_immutable_sha256, /^[a-f0-9]{64}$/);
+  assert.equal(
+    okChange.summary.order_immutable_sha256,
+    okChange.summary.previous_order_immutable_sha256,
+  );
+  assert.doesNotMatch(formatSafeStructuredLog(okChange.summary), /\p{Script=Han}/u);
   await assert.rejects(
     runChangeRead(
       { ...validPayload, changes: { ...validPayload.changes, passenger_count: 2 } },
@@ -11017,6 +11101,20 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
   const okScheduled = await runScheduled();
   assert.equal(okScheduled.orderVersion, 3);
   assert.equal(okScheduled.holdId, "hold-1");
+  assert.equal(okScheduled.summary.presentation_matches_db, true);
+  assert.equal(okScheduled.summary.requirements_match_proposal, true);
+  assert.equal(okScheduled.summary.qualification_matches_proposal, true);
+  assert.equal(okScheduled.summary.dispatch_qualification_matches_order, true);
+  assert.equal(okScheduled.summary.hold_expires_matches_release, true);
+  assert.equal(okScheduled.summary.passenger_count, 1);
+  assert.equal(okScheduled.summary.luggage_count, 0);
+  assert.equal(okScheduled.summary.scope_version, 1);
+  assert.equal(okScheduled.summary.location_evidence_count, 2);
+  assert.match(okScheduled.summary.hold_id_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okScheduled.summary.hold_expires_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okScheduled.summary.assignment_created_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okScheduled.summary.order_immutable_sha256, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(formatSafeStructuredLog(okScheduled.summary), /\p{Script=Han}/u);
   await assert.rejects(
     runScheduled({
       orderRec: {
@@ -11198,6 +11296,10 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
         fee_known: true,
         fee_minor: amount,
         amount_basis: "fixed",
+        order_cancellation_fee_minor: amount,
+        order_runtime_profile_code: "ordinary_taxi",
+        proposal_amount_minor: amount,
+        fee_matches_order_policy: true,
       },
     );
   }
@@ -11209,6 +11311,10 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
       fee_known: true,
       fee_minor: 0,
       amount_basis: "fixed",
+      order_cancellation_fee_minor: 0,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: 0,
+      fee_matches_order_policy: true,
     },
   );
   assert.deepEqual(
@@ -11222,6 +11328,10 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
       fee_known: false,
       fee_minor: null,
       amount_basis: "estimate",
+      order_cancellation_fee_minor: null,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: null,
+      fee_matches_order_policy: true,
     },
   );
 
@@ -11467,7 +11577,7 @@ test("DEV-5 round-1 rework F6: state-driven speech check enforces <8s cut on awa
   const simplified = {
     b02_timing: "明天早上六点半出发预约明天早上六点半",
     b03_timing: "我要改到明天早上九点上车其他资料都不变",
-    b04_cancel: "好的了解那我要正式取消明天早上九点那张预约单行程改期了",
+    b04_cancel: "请帮我取消刚刚那台计程车",
   };
   for (const [branch, simp] of Object.entries(simplified)) {
     let cuts = 0;
@@ -11747,4 +11857,226 @@ test("DEV-5 pins Run #41 receipt and zero-spend Run #42, and requires job-list p
   );
   assert.equal(hasNoSpendEvidence(skippedTwoJob43), true);
   assert.equal(hasNoSpendEvidence([skippedTwoJob43[0]]), false);
+});
+
+test("DEV-5 2026-12-31 ruling Option 1: replacement b04_cancel matches original isExplicitConsent=false and cannot commit cancel alone", async () => {
+  const originalB04Cancel =
+    "好的，了解，那我要正式取消明天早上九點那張預約單，行程改期了。";
+  const simplifiedB04Cancel = "请帮我取消刚刚那台计程车。";
+  assert.equal(phrases.b04_cancel, "請幫我取消剛剛那台計程車。");
+  assert.equal(
+    intelligible("b04_cancel", [simplifiedB04Cancel, phrases.b04_cancel]),
+    true,
+  );
+  for (const effect of [
+    undefined,
+    "create_booking",
+    "change_booking",
+    "cancel_booking",
+  ]) {
+    assert.equal(consent.isExplicitConsent(originalB04Cancel, effect), false);
+    assert.equal(consent.isExplicitConsent(phrases.b04_cancel, effect), false);
+    assert.equal(consent.isExplicitConsent(simplifiedB04Cancel, effect), false);
+    assert.equal(
+      consent.isExplicitConsent(phrases.b04_cancel, effect),
+      consent.isExplicitConsent(originalB04Cancel, effect),
+    );
+  }
+
+  // Production executor must downgrade a model confirm to unclear when only
+  // b04_cancel was heard under cancel_booking effect.
+  const executed = [];
+  const execute = wiring.createNativeToolCallExecutor({
+    getSession: async () => ({
+      session: {
+        voiceSessionId: "s-b04",
+        resourceScopeId: "scope-b04",
+        sessionVersion: 1,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+      },
+    }),
+    issueCapability: async () => ({ token: "cap-b04" }),
+    executeToolCall: async (_sessionId, _token, req) => {
+      executed.push(req);
+      return {
+        tool: req.toolCall.name,
+        outcome: "ok",
+        retryable: false,
+        suggested_next_actions: [],
+        data: { decision_status: "unclear" },
+        correlation_ref: "corr-b04",
+      };
+    },
+  });
+  await execute(
+    "s-b04",
+    {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: "prop-cancel-1", decision: "confirm" },
+    },
+    "call-b04",
+    AbortSignal.timeout(5000),
+    {
+      isolatedConfirmation: true,
+      confirmationEffect: "cancel_booking",
+      confirmationUtterance: {
+        utteranceRef: "utt-1",
+        startedAtMs: 0,
+        endedAtMs: 1000,
+        audioSha256: "a".repeat(64),
+      },
+      isConfirmationCurrent: () => true,
+      confirmationTranscript: async () => phrases.b04_cancel,
+    },
+  );
+  assert.equal(executed.length, 1);
+  assert.equal(executed[0].toolCall.args.decision, "unclear");
+
+  // Harness check: saying only b04_cancel without subsequent readback +
+  // explicit confirm produces 0 cancel commits and fails verdict().
+  const onlyCancelPhrase = {
+    scenario: "C01-B04",
+    invite: 200,
+    bye: 200,
+    tx: { audible: 10 },
+    rx: { audible: 10, lost: 0, packets: 20 },
+    forwarded: 20,
+    playback: {
+      received_frames: 20,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+    answers: { given: 0, answers: [] },
+    turns: [
+      { branch: "c01_request", after_rx_packets: 1 },
+      { branch: "b04_cancel", after_rx_packets: 10 },
+    ],
+    decision: null,
+    final_session: { handoff_queued: false },
+    diagnostics: {
+      connections_by_role: { dialogue: 1, confirmation: 0 },
+      tool_calls: [],
+      decisions: [],
+    },
+    connections: 1,
+    session: { session_sha256: "sess" },
+    api: [
+      { kind: "pbx_admission", status_code: 200 },
+      {
+        tool_name: "prepare_booking_cancellation",
+        session_sha256: "sess",
+        outcome: "ok",
+      },
+    ],
+    tools: [{ kind: "tool_call", toolName: "prepare_booking_cancellation" }],
+    recording: { verified: true },
+    settlement: { recording: "completed", dispatch: null, order_bound: null },
+    consent: { connections: 0 },
+    protocol_observed: true,
+    usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
+    budget_stop: false,
+    collector_errors: 0,
+    counts: { orders: 1, cancel_receipts: 0, consumed: 2 },
+    preview_verified: true,
+    c01_preview: {
+      confirmation_count: 0,
+      cancel_receipt_count: 0,
+      fee_answer_verified: true,
+      fee_matches_order_policy: true,
+      fee_answer_sha256: "d".repeat(64),
+    },
+    cancel: null,
+  };
+  assert.equal(verdict(onlyCancelPhrase), false);
+});
+
+test("DEV-5 2026-12-31 ruling item 5: Run #41 receipt still fails B02/B03 verdict due to missing fields", () => {
+  const run41 = JSON.parse(
+    gunzipSync(
+      readFileSync(new URL("receipts/52846159590.json.gz", import.meta.url)),
+    ).toString("utf8"),
+  );
+  const b02 = run41.calls.find((c) => c.scenario === "B02");
+  const b03 = run41.calls.find((c) => c.scenario === "B03");
+  assert.equal(b02.booking.hold_expires_matches_release, undefined);
+  assert.equal(b03.change.hold_expires_matches_release, undefined);
+  assert.equal(verdict(b02, { dispatchExpectation: "immediate_offer" }), false);
+  assert.equal(verdict(b03, { dispatchExpectation: "immediate_offer" }), false);
+});
+
+test("DEV-5 2026-12-31 ruling item 5: new DB readback fields survive sanitizeCallSnapshot without Han chars", () => {
+  const cleanCall = {
+    scenario: "B02",
+    passed: true,
+    media_path: "ari_loopback",
+    candidate_sha: "a".repeat(40),
+    booking: {
+      timing_mode: "scheduled",
+      dispatch_semantics: "reservation",
+      service_product_code: "taxi_reservation",
+      runtime_profile_code: "ordinary_taxi",
+      presentation_matches_db: true,
+      requirements_match_proposal: true,
+      qualification_matches_proposal: true,
+      dispatch_qualification_matches_order: true,
+      hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
+      passenger_count: 1,
+      luggage_count: 0,
+      luggage_size: "standard",
+      required_capabilities_count: 0,
+      scope_version: 1,
+      location_evidence_count: 2,
+      hold_id_sha256: "1".repeat(64),
+      hold_expires_at_sha256: "2".repeat(64),
+      assignment_created_at_sha256: "3".repeat(64),
+      order_immutable_sha256: "4".repeat(64),
+    },
+    driver_acceptance: {
+      accepted: true,
+      order_status: "driver_accepted",
+      order_version: 3,
+      assignment_status: "accepted",
+      task_status: "accepted",
+      hold_status: "released",
+      hold_id_sha256: "1".repeat(64),
+      hold_expires_at_sha256: "2".repeat(64),
+    },
+    change: {
+      timing_only_change: true,
+      change_keys: ["timing"],
+      location_evidence_count: 0,
+      previous_proposal_consumed: true,
+      immutable_fields_unchanged: true,
+      hold_id_unchanged: true,
+      hold_expires_unchanged: true,
+      hold_expires_matches_release: true,
+      order_immutable_sha256: "4".repeat(64),
+      previous_order_immutable_sha256: "4".repeat(64),
+    },
+    c01_preview: {
+      fee_answer_verified: true,
+      fee_answer_sha256: "d".repeat(64),
+      fee_matches_order_policy: true,
+      order_cancellation_fee_minor: null,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: null,
+    },
+    cancel: {
+      fee_matches_order_policy: true,
+      order_cancellation_fee_minor: null,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: null,
+    },
+  };
+  const sanitized = sanitizeCallSnapshot(cleanCall);
+  assert.ok(sanitized);
+  assert.equal(sanitized.booking.hold_expires_matches_release, true);
+  assert.equal(sanitized.change.timing_only_change, true);
+  assert.deepEqual(sanitized.change.change_keys, ["timing"]);
+  assert.equal(sanitized.c01_preview.fee_matches_order_policy, true);
+  assert.equal(sanitized.cancel.fee_matches_order_policy, true);
+  assert.doesNotMatch(formatSafeStructuredLog(sanitized), /\p{Script=Han}/u);
 });
