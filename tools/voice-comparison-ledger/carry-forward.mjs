@@ -79,6 +79,7 @@ function stopReason(section, reason) {
   const code = reason.replace(/^provider_egress_blocked:/, "");
   check(
     /^[a-z][a-z0-9_]{0,99}$/.test(code) ||
+      code === "hangup_grace_exceeded:max_responses_per_call_reached" ||
       /^(?:provider_error|provider_transcription_failed):[A-Za-z0-9._:-]{1,96}$/.test(
         code,
       ) ||
