@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  type ExecutionContext,
   Get,
   Headers,
   Optional,
@@ -10,6 +11,7 @@ import {
   Req,
   Res,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import {
   VoiceCapabilityScopeSchema,
   VoiceContactCorrectionSchema,
@@ -18,6 +20,7 @@ import {
   voiceRecordingManifestRefSchema,
   voiceRecordingScopeSchema,
   type VoiceCapabilityScope,
+  type VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
 
 import {
@@ -32,6 +35,11 @@ import {
   CurrentIdentity,
 } from "../../common/auth";
 import type { BootstrapRequestIdentity } from "../../common/auth";
+import {
+  GLOBAL_RATE_LIMIT,
+  VOICE_INTERNAL_RATE_LIMIT,
+  VOICE_OPS_RATE_LIMIT,
+} from "../../common/throttling/rate-limit.constants";
 import { IdempotencyService } from "../../common/idempotency";
 import {
   VoiceCapabilityService,
@@ -452,7 +460,97 @@ function readPbxCallbackEvidence(
   };
 }
 
+function firstHeaderValue(header: unknown): string | null {
+  if (typeof header === "string") {
+    const value = header.trim();
+    return value.length > 0 ? value : null;
+  }
+  if (Array.isArray(header)) {
+    for (const item of header) {
+      if (typeof item !== "string") continue;
+      const value = item.trim();
+      if (value.length > 0) return value;
+    }
+  }
+  return null;
+}
+
+const voiceCapabilityVerifier = new VoiceCapabilityService();
+const verifiedCapabilityCache = new WeakMap<
+  object,
+  {
+    rawAuth: string | null;
+    checkedAtMs: number;
+    claims: VoiceCapabilityTokenClaims | null;
+  }
+>();
+
+function verifiedVoiceCapability(
+  req: Record<string, unknown> | undefined,
+): VoiceCapabilityTokenClaims | null {
+  if (!req || typeof req !== "object") {
+    return null;
+  }
+  const headers = req.headers as Record<string, unknown> | undefined;
+  const rawAuth =
+    firstHeaderValue(headers?.authorization) ??
+    firstHeaderValue(headers?.Authorization);
+  const nowMs = Date.now();
+  const cached = verifiedCapabilityCache.get(req);
+  if (cached && cached.rawAuth === rawAuth && cached.checkedAtMs === nowMs) {
+    return cached.claims;
+  }
+
+  let claims: VoiceCapabilityTokenClaims | null = null;
+  if (rawAuth) {
+    const token = /^Bearer\s+(.+)$/i.exec(rawAuth)?.[1]?.trim();
+    if (token) {
+      try {
+        claims = voiceCapabilityVerifier.verify(token);
+      } catch {
+        claims = null;
+      }
+    }
+  }
+
+  verifiedCapabilityCache.set(req, { rawAuth, checkedAtMs: nowMs, claims });
+  return claims;
+}
+
+const VOICE_CAPABILITY_ROUTE_RATE_LIMIT = {
+  default: {
+    ttl: VOICE_INTERNAL_RATE_LIMIT.default.ttl,
+    limit: (context: ExecutionContext) =>
+      verifiedVoiceCapability(
+        context.switchToHttp().getRequest<Record<string, unknown>>(),
+      )
+        ? VOICE_INTERNAL_RATE_LIMIT.default.limit
+        : GLOBAL_RATE_LIMIT[0].limit,
+    blockDuration: (context: ExecutionContext) =>
+      verifiedVoiceCapability(
+        context.switchToHttp().getRequest<Record<string, unknown>>(),
+      )
+        ? VOICE_INTERNAL_RATE_LIMIT.default.blockDuration
+        : GLOBAL_RATE_LIMIT[0].blockDuration,
+    getTracker: (req: Record<string, unknown>) => {
+      const claims = verifiedVoiceCapability(req);
+      if (claims) {
+        return `voice-capability:${claims.servicePrincipalId}`;
+      }
+      const headers = req?.headers as Record<string, unknown> | undefined;
+      const forwarded = firstHeaderValue(headers?.["x-forwarded-for"]);
+      const clientIp = forwarded?.split(",")[0]?.trim() ?? "";
+      const fallbackIp =
+        typeof req?.ip === "string" && req.ip.trim().length > 0
+          ? req.ip.trim()
+          : "";
+      return `unauth:ip:${clientIp || fallbackIp || "unknown"}`;
+    },
+  },
+};
+
 @Controller("callcenter/voice")
+@Throttle(VOICE_INTERNAL_RATE_LIMIT)
 export class VoiceBookingController {
   constructor(
     private readonly voiceBookingMetricsService: VoiceBookingMetricsService,
@@ -550,6 +648,7 @@ export class VoiceBookingController {
 
   @Get("metrics/cohort")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async getCohortMetrics(
     @Query("windowStart") windowStart?: string,
     @Query("windowEnd") windowEnd?: string,
@@ -586,6 +685,7 @@ export class VoiceBookingController {
 
   @Get("usage/records")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   listUsageRecords(
     @Query("voiceSessionId") voiceSessionId?: string,
     @Query("admissionId") admissionId?: string,
@@ -615,6 +715,7 @@ export class VoiceBookingController {
 
   @Get("usage/rate-cards")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   listRateCards(@Headers("x-request-id") requestId?: string) {
     const cards = this.voiceUsageService.listRateCards();
     return toApiSuccessEnvelope({ items: cards }, requestId);
@@ -622,6 +723,7 @@ export class VoiceBookingController {
 
   @Post("usage/reconcile")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   reconcileInvoice(
     @Body()
     body: {
@@ -643,6 +745,7 @@ export class VoiceBookingController {
 
   @Post("work-items/:workId/repair")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async repairWorkItem(
     @Param("workId") workId: string,
     @Body()
@@ -894,6 +997,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async returnHandoffToAi(
     @Param("sessionId") sessionId: string,
     @Param("handoffId") handoffId: string,
@@ -1855,6 +1959,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/recording-checkpoints")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async createRecordingCheckpoint(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -1974,6 +2079,7 @@ export class VoiceBookingController {
 
   @Get("sessions/:sessionId/contacts")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async getContacts(
     @Param("sessionId") sessionId: string,
     @Headers("x-request-id") requestId?: string,
@@ -1990,6 +2096,7 @@ export class VoiceBookingController {
 
   @Post("sessions/:sessionId/contacts")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async writeContacts(
     @Param("sessionId") sessionId: string,
     @Body() body: unknown,
@@ -2049,6 +2156,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/input-resolutions")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async resolveInput(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2105,6 +2213,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/events")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async recordControlEvent(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2204,6 +2313,7 @@ export class VoiceBookingController {
   @Post("recording-confirmation-evidence/query")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async readPbxRecordingConfirmation(
     @Headers("authorization") credential: string,
     @Body()
@@ -2663,6 +2773,7 @@ export class VoiceBookingController {
   ])
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async readPbxBookingReceipt(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string | undefined,
@@ -2908,6 +3019,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/tool-executions")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async executeToolCall(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3062,6 +3174,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/confirmations/:confirmationId/readback-completed")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async markConfirmationReadbackCompleted(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string,
@@ -3225,6 +3338,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async persistDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3294,6 +3408,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/dialogue-snapshot/resolve")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async resolveDialogueSnapshotOutcome(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3347,6 +3462,7 @@ export class VoiceBookingController {
   @Get("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async getDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,

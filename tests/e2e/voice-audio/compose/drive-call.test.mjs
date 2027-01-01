@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { digestBytes } from "../evidence/format.mjs";
 import {
+  API_LIMIT,
+  apiRoom,
   driveCall,
+  observeBookingApi,
   packetProfile,
   checkBridge,
   bookingReadback,
@@ -16,7 +22,10 @@ test("trigger routing refuses a live profile, a smoke step, the original D1 refe
   const resource = {
     runId: "isolated",
     candidateSha: "a".repeat(40),
-    triggerScenario() {
+    triggerScenario(id, signal, race) {
+      assert.equal(signal, input.signal);
+      if (id === "VA-H11") assert.equal(race, "agent_first");
+      else assert.equal(race, undefined);
       calls++;
     },
   };
@@ -34,6 +43,9 @@ test("trigger routing refuses a live profile, a smoke step, the original D1 refe
     { step: { id: "sip_basic", order: 1 } },
     { scenarioId: "VA-R04" },
     { scenarioId: "VA-B01" },
+    { scenarioId: "VA-H11" },
+    { scenarioId: "VA-H11", race: "unknown" },
+    { race: "agent_first" },
     { runId: "elsewhere" },
     { candidateSha: "b".repeat(40) },
   ])
@@ -46,7 +58,114 @@ test("trigger routing refuses a live profile, a smoke step, the original D1 refe
   });
   assert.equal(calls, 0);
   assert.deepEqual(await driveCall(input), { status: "not_run" });
-  assert.equal(calls, 1);
+  assert.deepEqual(
+    await driveCall({ ...input, scenarioId: "VA-H11", race: "agent_first" }),
+    { status: "not_run" },
+  );
+  assert.equal(calls, 2);
+});
+
+test("the next dial waits until no API route can exceed the limit the API enforces", () => {
+  const limits = readFileSync(
+    new URL(
+      "../../../../apps/api/src/common/throttling/rate-limit.constants.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(
+    limits,
+    /GLOBAL_RATE_LIMIT = \[\s*\{\s*ttl: minutes\(1\),\s*limit: 60,/u,
+  );
+  assert.deepEqual(API_LIMIT, { requests: 60, windowMs: 60_000 });
+
+  let at = 0;
+  const room = apiRoom(() => at);
+  const session = (n) =>
+    "/api/callcenter/voice/sessions/" +
+    String(n).padStart(8, "0") +
+    "-0000-4000-8000-000000000000";
+  assert.equal(room.delay("VA-H11"), 0);
+  // One read a second, each for a different call: the limit is per route.
+  for (; at < 46_000; at += 1000) room.count("GET", session(at));
+  // Other routes and methods have limits of their own.
+  for (let n = 0; n < 40; n++) room.count("POST", session(n));
+  for (let n = 0; n < 40; n++)
+    room.count("GET", session(n) + "/recording-events");
+  // The fifteenth request of A04 is sent seven seconds after its dial or
+  // later. Only by then must the first of the 46 reads have expired.
+  assert.equal(room.delay("VA-A04"), 8_000);
+  assert.equal(room.delay("VA-H06"), 48_000);
+  assert.equal(room.delay("VA-H11"), 48_000);
+  at += 8_000;
+  assert.equal(room.delay("VA-A04"), 0);
+  assert.equal(room.delay("VA-H11"), 40_000);
+  at += 40_000;
+  assert.equal(room.delay("VA-H11"), 0);
+});
+
+test("ten diagnostic calls that send as fast as allowed for stay within the limit in every minute", () => {
+  const requests = { "VA-H06": 25, "VA-H07": 25, "VA-H11": 40 };
+  const ids = ["VA-H06", "VA-H07", "VA-H11", "VA-H11", "VA-H11", "VA-R01"];
+  ids.push("VA-A01", "VA-A02", "VA-A04", "VA-A05");
+  let at = 0;
+  const sent = [];
+  const room = apiRoom(() => at);
+  for (const id of ids) {
+    at += room.delay(id);
+    const dialed = at;
+    for (let n = 1; n <= (requests[id] ?? 15); n++) {
+      at = dialed + Math.max(0, n - 8) * 1000;
+      room.count("GET", "/api/callcenter/voice/sessions/s");
+      sent.push(at);
+    }
+  }
+  assert.equal(sent.length, 245);
+  for (const end of sent)
+    assert.ok(
+      sent.filter((ms) => ms > end - API_LIMIT.windowMs && ms <= end).length <=
+        API_LIMIT.requests,
+    );
+  // 245 requests need four full minutes and five requests more. The isolated
+  // check has 900 s in all, so the pacing must stay close to that.
+  assert.ok(at < 260_000, String(at));
+});
+
+test("the API observer counts every request, also one that the API refuses", async () => {
+  const candidateSha = "a".repeat(40);
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(429, {
+      "content-type": "application/json",
+      "x-drts-candidate-sha": candidateSha,
+    });
+    res.end("{}");
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const origin = "http://127.0.0.1:";
+  const observer = await observeBookingApi({
+    baseUrl: origin + upstream.address().port + "/api",
+    candidateSha,
+    port: 0,
+  });
+  try {
+    assert.equal(observer.dialDelay("VA-H11"), 0);
+    for (let n = 0; n < 21; n++) {
+      const reply = await fetch(
+        origin + observer.port + "/api/callcenter/voice/sessions/s",
+      );
+      assert.equal(reply.status, 429);
+      await reply.arrayBuffer();
+    }
+    const delay = observer.dialDelay("VA-H11");
+    assert.ok(delay > 20_000 && delay <= 29_000, String(delay));
+    assert.equal(observer.dialDelay("VA-A04"), 0);
+  } finally {
+    await observer.close();
+    upstream.close();
+    upstream.closeAllConnections();
+  }
 });
 
 function packets({

@@ -953,6 +953,10 @@ export function confirmedBooking(booking, dispatch) {
     dispatch: 1,
     receipts: 1,
     consumed: 1,
+    // A new booking must not change or cancel one, or verify an identity.
+    change_receipts: 0,
+    cancel_receipts: 0,
+    identity_grants: 0,
   };
   const { paired, consent } = booking ?? {};
   const offer = dispatch?.offer;
