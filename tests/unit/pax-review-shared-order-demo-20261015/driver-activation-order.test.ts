@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { runInThisContext } from "node:vm";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { dispatchResponseDiagnostic } from "../../e2e/pax-review-shared-order/dispatch-diagnostic";
+import { trackInterruptedRehearsal } from "../../e2e/pax-review-shared-order/interrupted-rehearsal-finalizer";
 import {
   observeSharedOrderDriverTasks,
   sharedOrderDriverSession,
@@ -21,18 +23,55 @@ const readSource = (file: string) =>
   sourceRef ? git("show", `${sourceRef}:${file}`) : readFileSync(file, "utf8");
 
 const demoSpec = "tests/e2e/pax-review-shared-order-demo.spec.ts";
+const { outputText } = ts.transpileModule(readSource(demoSpec), {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.CommonJS,
+  },
+});
 
 // ---------------------------------------------------------------------------
 // The actual three-order journey against a fake clock
 // ---------------------------------------------------------------------------
 
 /** DISPATCH_ACCEPTANCE_TIMEOUT_MS default in owned-mobility.service.ts. */
-const ACCEPTANCE_SECONDS = 60;
+const ACCEPTANCE_MS = 60_000;
 /** Invitation, activation link and first jobs page: 45 seconds in total. */
-const SLOW_ACTIVATION = { invite: 30, link: 10, jobs: 5 };
-const NORMAL_ACTIVATION = { invite: 1, link: 1, jobs: 1 };
+const SLOW_ACTIVATION = { invite: 30_000, link: 10_000, jobs: 5_000 };
+const NORMAL_ACTIVATION = { invite: 1000, link: 1000, jobs: 1000 };
 /** One page or API read. The failed run took 10.7, 11.6 and 15.2 seconds. */
-const READ_SECONDS = 10;
+const READ_MS = 10_000;
+
+// Milliseconds from report.json startTime to the job's [shared-order] lines.
+// The checkpoints are fixed. Individual browser delays between checkpoints
+// and the continuation (5s to load candidates, 3s to enable Ops) are fixtures.
+const deployments = [
+  {
+    run: "53103444823",
+    afterA: 544_139,
+    afterB: 870_666,
+    historical: 880_678,
+    bookC: 883_983,
+    startC: 902_930,
+    inviteC: 949_556,
+    // Invitation passed at 953772, link at 955033 and jobs at 955132.
+    activation: { invite: 4216, link: 1261, jobs: 99 },
+    disabledMs: 0,
+    interrupted: "candidate loading",
+  },
+  {
+    run: "53127901739",
+    afterA: 561_237,
+    afterB: 889_053,
+    historical: 902_095,
+    bookC: 903_566,
+    startC: 912_857,
+    inviteC: 957_447,
+    activation: NORMAL_ACTIVATION,
+    disabledMs: 3000,
+    interrupted: "driver selection",
+  },
+] as const;
 
 type Label = "A" | "B" | "C";
 type Order = {
@@ -47,6 +86,8 @@ type Reply = {
   url(): string;
   status(): number;
   json(): Promise<unknown>;
+  text(): Promise<string>;
+  finished(): Promise<null>;
   request(): {
     method(): string;
     allHeaders(): Promise<Record<string, string>>;
@@ -55,7 +96,22 @@ type Reply = {
 type Options = {
   slow?: Label[];
   activationFails?: Label;
+  timing?: (typeof deployments)[number];
   candidateDelayMs?: number;
+  extraBeforeCMs?: number;
+  bReadMs?: number;
+  failure?:
+    | "HTTP refusal"
+    | "offline"
+    | "disabled"
+    | "cancel"
+    | "ops"
+    | "driver"
+    | "record"
+    | "capture"
+    | "rating"
+    | "history"
+    | "close";
 };
 
 const env = {
@@ -73,27 +129,53 @@ const env = {
 async function runJourney(options: Options = {}) {
   let now = 0;
   let overallBudgetMs = 0;
-  let activationEndMs = 0;
+  let phaseDeadline = Infinity;
+  const { timing, failure } = options;
   let waitingForAssignment = false;
-  const totalTimeout = new Error("Playwright total timeout");
+  const attachments = new Map<string, string>();
+  const closed = new Set<FakePage>();
   const orders: Order[] = [];
   const events: { at: number; order: Label; event: string }[] = [];
   const devices: FakePage[] = [];
   let currentToken = "";
   let supply = true;
+  let controlsReadyAt = 0;
+  let selectionStartedAt: number | undefined;
   let ids = 0;
   const uuid = () =>
     `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}`;
   const current = () => orders.at(-1);
+  const readMs = () =>
+    current()?.label === "B" ? (options.bReadMs ?? READ_MS) : READ_MS;
   // A's device is activated before any order exists.
   const activatingFor = (): Label =>
     (["A", "B", "C"] as const)[devices.length - 1]!;
   const activationCost = () =>
-    options.slow?.includes(activatingFor())
-      ? SLOW_ACTIVATION
-      : NORMAL_ACTIVATION;
+    timing && activatingFor() === "C"
+      ? timing.activation
+      : options.slow?.includes(activatingFor())
+        ? SLOW_ACTIVATION
+        : NORMAL_ACTIVATION;
   const log = (event: string, order = current()!.label) =>
     events.push({ at: now, order, event });
+  // The runner and nested test.step() count the same elapsed time. Never
+  // derive a fixture's elapsed time from either limit or rewind the clock.
+  function advance(ms: number, operation: string, timeout = Infinity) {
+    if (ms < 0 || !Number.isFinite(ms))
+      throw new Error(`Invalid time at ${operation}`);
+    const deadline = Math.min(overallBudgetMs, phaseDeadline, now + timeout);
+    if (now + ms >= deadline) {
+      now = deadline;
+      const limit =
+        deadline === overallBudgetMs
+          ? "total"
+          : deadline === phaseDeadline
+            ? "C step"
+            : "action";
+      throw new Error(`${limit} timeout at ${now} ms during ${operation}`);
+    }
+    now += ms;
+  }
   const byId = (id: string) => {
     const order = orders.find((entry) => entry.id === id);
     if (!order) throw new Error(`Unknown order ${id}`);
@@ -104,7 +186,7 @@ async function runJourney(options: Options = {}) {
     for (const order of orders)
       if (
         order.status === "assigned" &&
-        now - order.assignedAt! > ACCEPTANCE_SECONDS
+        now - order.assignedAt! >= ACCEPTANCE_MS
       ) {
         order.status = "dispatch_timeout";
         events.push({ at: now, order: order.label, event: "timed out" });
@@ -120,6 +202,8 @@ async function runJourney(options: Options = {}) {
     url: () => url,
     status: () => status,
     json: async () => ({ data }),
+    text: async () => JSON.stringify({ data }),
+    finished: async () => null,
     request: () => ({ method: () => method, allHeaders: async () => headers }),
   });
   const offered = () => {
@@ -141,11 +225,12 @@ async function runJourney(options: Options = {}) {
     // Driver page
     token = "";
     trip = "";
+    readonly traffic = new EventEmitter();
+    on = this.traffic.on.bind(this.traffic);
+    off = this.traffic.off.bind(this.traffic);
     constructor(readonly role: "pax" | "ops" | "driver") {}
-    on() {}
-    off() {}
     isClosed() {
-      return false;
+      return closed.has(this);
     }
     url() {
       return this.currentURL;
@@ -173,6 +258,7 @@ async function runJourney(options: Options = {}) {
       );
     }
     emit(response: Reply) {
+      this.traffic.emit("response", response);
       this.waiting = this.waiting.filter(({ matches, resolve }) => {
         if (!matches(response)) return true;
         resolve(response);
@@ -183,10 +269,25 @@ async function runJourney(options: Options = {}) {
       get: async (url: string) => {
         settle();
         const { pathname } = new URL(url);
+        if (pathname === "/api/passenger-app/rides") {
+          log("history read");
+          advance(READ_MS, "history read");
+          const rows = failure === "history" ? orders.slice(0, 2) : orders;
+          return reply("GET", url, {
+            items: rows.map(({ id }) => ({ order_id: id })),
+          });
+        }
+        if (pathname.endsWith("/driver/tasks"))
+          return reply("GET", url, { items: [] });
         const id = pathname
           .split("/")
           .find((part) => /^[0-9a-f-]{36}$/.test(part));
         if (pathname.endsWith("/candidates")) {
+          if (timing)
+            advance(
+              timing.inviteC - timing.startC,
+              "queued reservation and empty candidates",
+            );
           log(supply ? "candidates read" : "empty candidates read");
           return reply("GET", url, {
             items: supply ? ["pax-review-driver-a", "pax-review-driver-b"] : [],
@@ -203,7 +304,7 @@ async function runJourney(options: Options = {}) {
                 ? "redispatch_queue"
                 : "requested",
           });
-        now += READ_SECONDS;
+        advance(READ_MS, "passenger authority");
         return reply("GET", url, {
           ride: {
             order: { order_id: order.id, status: order.status },
@@ -216,9 +317,11 @@ async function runJourney(options: Options = {}) {
     };
     async goto(url: string) {
       this.currentURL = url;
+      if (this.role === "pax" && url.endsWith("/rides"))
+        advance(READ_MS, "history navigation");
       if (this.role !== "driver") return;
       if (url.includes("/driver-activate#token=")) {
-        now += activationCost().link;
+        advance(activationCost().link, "driver activation");
         currentToken = this.token = `device-${devices.length}`;
         this.currentURL = url.replace(/driver-activate.*$/, "");
         this.emit(
@@ -236,7 +339,7 @@ async function runJourney(options: Options = {}) {
       }
       if (this.token !== currentToken)
         throw new Error("This device's session was replaced");
-      now += READ_SECONDS;
+      advance(readMs(), "driver jobs");
       const task = offered();
       this.emit(
         reply(
@@ -257,11 +360,50 @@ async function runJourney(options: Options = {}) {
         ),
       );
     }
+    async waitForFunction(_read: unknown, path: string) {
+      expect(path).toBe(`/api/passenger-app/rides/${current()!.id}`);
+      advance(READ_MS, "passenger cancellation read");
+    }
+    async reload() {
+      if (this.role === "pax") {
+        if (this.currentURL.endsWith("/rides")) {
+          advance(9900, "history reload");
+          return log("history refreshed");
+        }
+        advance(READ_MS, "cancelled ride reload");
+        return log("passenger refreshed");
+      }
+      const order = byId(this.trip);
+      advance(READ_MS, "cancelled task reload");
+      this.emit(
+        reply(
+          "GET",
+          `${env.PAX_REVIEW_DRIVER_ORIGIN}/api/review-driver-api/api/driver/tasks`,
+          {
+            items: [
+              {
+                task_id: order.taskId,
+                order_id: order.id,
+                driver_id: "pax-review-driver-a",
+                status:
+                  failure === "driver" ? "pending_acceptance" : order.status,
+              },
+            ],
+          },
+          { authorization: `Bearer ${this.token}` },
+        ),
+      );
+    }
     getByLabel(label: string) {
       return new FakeLocator(this, label);
     }
-    getByText(label: string) {
-      return new FakeLocator(this, label);
+    getByText(label: string | RegExp) {
+      return new FakeLocator(
+        this,
+        label instanceof RegExp && label.test("已取消")
+          ? "已取消"
+          : String(label),
+      );
     }
     getByTestId(id: string) {
       return new FakeLocator(this, id);
@@ -282,6 +424,13 @@ async function runJourney(options: Options = {}) {
     first() {
       return this;
     }
+    all() {
+      return [this];
+    }
+    getByText(text: string) {
+      expect(this.name).toBe(`a[href="/rides/${current()!.id}"]`);
+      return new FakeLocator(this.page, text);
+    }
     async isVisible() {
       return false;
     }
@@ -290,6 +439,7 @@ async function runJourney(options: Options = {}) {
     }
     async selectOption(value: string) {
       expect(value).toBe("pax-review-driver-a");
+      await this.waitForEnabled();
     }
     async fill(value: string) {
       this.page.entered = value;
@@ -299,34 +449,55 @@ async function runJourney(options: Options = {}) {
     }
     text() {
       const { shown, trip } = this.page;
+      const order = current()!;
+      const historyOrder = orders.find(
+        ({ id }) => this.name === `a[href="/rides/${id}"]`,
+      );
+      if (historyOrder && this.page.url().endsWith("/rides")) {
+        log("history link", historyOrder.label);
+        return historyOrder.id;
+      }
       const texts: Record<string, string | undefined> = {
         "ops-review-order-id": shown?.id,
-        "ops-review-order-status": shown?.status,
+        "ops-review-order-status":
+          failure === "ops" && shown?.status === "cancelled"
+            ? "assigned"
+            : shown?.status,
         "ops-review-job-id": shown?.jobId,
         [`driver-trip-order-${trip}`]: trip || undefined,
+        [`driver-trip-task-${order.taskId}`]:
+          trip === order.id ? order.taskId : undefined,
+        此行程已取消: order.status === "cancelled" ? "此行程已取消" : undefined,
+        已取消: order.status === "cancelled" ? "已取消" : undefined,
+        乘客取消: order.status === "cancelled" ? "乘客取消" : undefined,
       };
       const text = texts[this.name];
       if (text === undefined)
         throw new Error(`${this.name} is not on the page`);
       return text;
     }
-    async waitForCandidate() {
+    async waitForEnabled(timeout = 30_000) {
+      if (this.name === "演練司機" || this.name === "發出司機裝置啟用連結") {
+        if (current()?.label === "C") selectionStartedAt ??= now;
+        advance(
+          Math.max(0, controlsReadyAt - now),
+          "driver selection",
+          timeout,
+        );
+        return;
+      }
       if (
         this.name !== "指派 pax-review-driver-a" ||
         current()?.label !== "C" ||
         this.page.candidates.length
       )
         return;
-      now += options.candidateDelayMs! / 1000;
-      if (now * 1000 >= overallBudgetMs) {
-        log("total timeout");
-        throw totalTimeout;
-      }
+      advance(options.candidateDelayMs ?? 5000, "candidate loading", timeout);
       this.page.candidates = ["pax-review-driver-a"];
       log("candidate loaded");
     }
     async click() {
-      await this.waitForCandidate();
+      await this.waitForEnabled();
       const { page, name } = this;
       settle();
       const post = (path: string, data: unknown) =>
@@ -346,42 +517,73 @@ async function runJourney(options: Options = {}) {
         page.candidates = supply ? ["pax-review-driver-a"] : [];
         post(`/orders/${order.id}/${path}`, {});
       };
+      if (
+        page.role === "driver" &&
+        name === `driver-job-task-${current()?.taskId}`
+      ) {
+        const task = offered();
+        if (!task) throw new Error("Missing pending task");
+        advance(READ_MS, "open assigned task");
+        page.trip = task.id;
+        page.currentURL = page.currentURL.replace(/jobs$/, "trip");
+        return;
+      }
       switch (`${page.role}: ${name}`) {
         case "ops: 發出司機裝置啟用連結": {
           const order = activatingFor();
           log("activation started", order);
           if (options.activationFails === order) throw activationFailure;
-          now += activationCost().invite;
+          advance(activationCost().invite, "invitation");
           return post("/auth/driver/device/invite", {
             activation_token: "fixture",
           });
         }
         case "driver: 任務":
-          now += activationCost().jobs;
-          if (activatingFor() === "C" && options.candidateDelayMs) {
-            activationEndMs = overallBudgetMs - 4868;
-            now = activationEndMs / 1000;
-          }
+          advance(activationCost().jobs, "first jobs page");
           page.currentURL += "jobs";
           return log("activation finished", activatingFor());
         case "ops: 隱藏啟用連結":
           return;
         case "ops: 讀回同單":
           page.shown = byId(page.entered);
+          if (page.shown.status === "cancelled") {
+            advance(READ_MS, "Ops cancellation read");
+            log("Ops refreshed");
+          }
           return;
         case "ops: 建立同單派遣":
           return openJob("dispatch");
         case "ops: 依原流程重新派遣":
           log("redispatched");
           openJob("redispatch");
-          if (options.candidateDelayMs) page.candidates = [];
+          if (timing || options.candidateDelayMs) page.candidates = [];
           return;
         case "ops: 暫停演練供給":
           supply = false;
           return log("supply paused");
         case "ops: 恢復演練供給":
-          supply = true;
-          return log("supply restored");
+          supply = failure !== "HTTP refusal" && failure !== "offline";
+          controlsReadyAt =
+            now + (failure === "disabled" ? 30_001 : (timing?.disabledMs ?? 0));
+          for (const suffix of ["a", "b"]) {
+            const id = `pax-review-driver-${suffix}`;
+            page.emit(
+              reply(
+                "POST",
+                `${env.PAX_REVIEW_OPS_ORIGIN}/control-plane-proxy/regulatory-registry/drivers/${id}/work-state`,
+                {
+                  driver_id: id,
+                  work_state:
+                    failure === "offline" && suffix === "a"
+                      ? "offline"
+                      : "available",
+                },
+                {},
+                failure === "HTTP refusal" && suffix === "b" ? 503 : 201,
+              ),
+            );
+          }
+          return log("restore requested");
         case "ops: 指派 pax-review-driver-a": {
           const order = page.shown!;
           if (!page.candidates.includes("pax-review-driver-a"))
@@ -400,7 +602,7 @@ async function runJourney(options: Options = {}) {
         case "driver: 開啟目前行程": {
           const task = offered();
           if (!task) throw new Error("The driver has no current trip");
-          now += READ_SECONDS;
+          advance(readMs(), "open current trip");
           page.trip = task.id;
           page.currentURL = page.currentURL.replace(/jobs$/, "trip");
           return;
@@ -418,6 +620,20 @@ async function runJourney(options: Options = {}) {
             ),
           );
         }
+        case "pax: 取消行程": {
+          const order = current()!;
+          expect(order.status).toBe("assigned");
+          log("cancel requested");
+          const url = `${env.PAX_REVIEW_PASSENGER_ORIGIN}/api/passenger-app/rides/${order.id}/cancel`;
+          page.traffic.emit("request", {
+            url: () => url,
+            method: () => "POST",
+          });
+          if (failure !== "cancel") order.status = "cancelled";
+          return page.emit(
+            reply("POST", url, {}, {}, failure === "cancel" ? 409 : 201),
+          );
+        }
         default:
           throw new Error(`Unexpected click on ${page.role}: ${name}`);
       }
@@ -425,14 +641,19 @@ async function runJourney(options: Options = {}) {
   }
 
   const activationFailure = new Error("controlled activation failure");
-  const reachedPendingC = new Error("C's pending task was read");
-  /** Playwright's own matchers for the fakes; Vitest's for plain values. */
+  /** Model Playwright locators and use Vitest for plain values. */
   const pageExpect = Object.assign(
     (actual: unknown, message?: string) => {
       if (actual instanceof FakeLocator)
         return {
           toBeVisible: async () => void actual.text(),
-          toBeEnabled: () => actual.waitForCandidate(),
+          toBeEnabled: (options?: { timeout?: number }) =>
+            actual.waitForEnabled(options?.timeout),
+          toBeDisabled: async () => {
+            expect(actual.page.role).toBe("driver");
+            expect(current()!.status).toBe("cancelled");
+            log(`disabled ${actual.name}`);
+          },
           toHaveText: async (text: string) => expect(actual.text()).toBe(text),
         };
       if (actual instanceof FakePage) {
@@ -456,39 +677,72 @@ async function runJourney(options: Options = {}) {
     },
   );
 
-  // Setup, payment, rating and history work on neither side of an activation.
-  // Every other step below runs the journey's own code.
+  // Fixture the earlier setup, bookings and A/B completion work at their
+  // recorded boundaries. Execute the actual activations, B acceptance and
+  // every step from C's dispatch through the final three-order history.
+  let passenger: FakePage;
   const step = async (label: string, action: () => Promise<unknown>) => {
+    if (timing) {
+      if (label.startsWith("A Platform Admin")) {
+        advance(timing.afterA - now, label);
+        log("original trip readback");
+      }
+      if (label.startsWith("B Platform Admin")) {
+        advance(timing.afterB - now, label);
+        log("original trip readback");
+      }
+      if (label.startsWith("Platform Admin exact")) {
+        advance(timing.historical - now, label);
+        log("historical readback");
+      }
+      if (label === "C Passenger book") advance(timing.bookC - now, label);
+    }
     if (label.endsWith("Passenger book")) {
       orders.push({
         label: label[0] as Label,
         id: uuid(),
         status: "ready_for_dispatch",
       });
+      passenger.currentURL = `${env.PAX_REVIEW_PASSENGER_ORIGIN}/rides/${current()!.id}`;
+      passenger.emit(
+        reply(
+          "POST",
+          `${env.PAX_REVIEW_PASSENGER_ORIGIN}/api/passenger-app/rides`,
+          { ride: { order: { order_id: current()!.id } } },
+          {},
+          201,
+        ),
+      );
       log("booked");
+      if (label === "C Passenger book" && timing)
+        advance(timing.startC - now + (options.extraBeforeCMs ?? 0), label);
       return current()!.id;
     }
     if (label === "Driver start") {
       current()!.status = "on_trip";
       return;
     }
-    if (label === "C Driver reads assigned task in jobs") {
-      await action();
-      log("pending task read");
-      throw reachedPendingC;
+    if (label.startsWith("Driver meter input and complete")) {
+      current()!.status = "completed";
+      return;
     }
-    const orderSteps = [
-      "B Ops create dispatch and assign",
-      "C no supply, redispatch and cancellation across roles",
-      "C redispatch and load the same order's candidate",
-      "C Ops assign the loaded candidate",
-    ];
+    if (current()?.label === "C") {
+      if (label.startsWith("C no supply")) log("cancellation phase started");
+      const result = await action();
+      if (label === "C Driver reads assigned task in jobs")
+        log("pending task read");
+      if (label === "C Driver reload reads the same cancelled task")
+        log("cancelled task read");
+      if (label.startsWith("All three independent orders"))
+        log("history checked");
+      return result;
+    }
     if (
       label.endsWith("browser context") ||
       /^(?:Ops invite driver device|Driver opens the activation link|Driver open jobs after registration)$/.test(
         label,
       ) ||
-      orderSteps.includes(label) ||
+      label === "B Ops create dispatch and assign" ||
       (current()?.label === "B" &&
         /^Driver (?:read assigned trip|navigate to|open current|verify assigned|submit acceptance)/.test(
           label,
@@ -510,10 +764,22 @@ async function runJourney(options: Options = {}) {
       beforeEach: (hook: Setup) => {
         initialize = hook;
       },
-      step: (_label: string, action: () => Promise<unknown>) => action(),
+      step: async (
+        _label: string,
+        action: () => Promise<unknown>,
+        { timeout }: { timeout: number },
+      ) => {
+        phaseDeadline = now + timeout;
+        try {
+          return await action();
+        } finally {
+          phaseDeadline = Infinity;
+        }
+      },
     },
   );
-  const handedOver: { drivers: { page: unknown }[] }[] = [];
+  type Finalizer = typeof trackInterruptedRehearsal;
+  const handedOver: NonNullable<Parameters<ReturnType<Finalizer>>[0]>[] = [];
   const modules: Record<string, unknown> = {
     "@playwright/test": { expect: pageExpect, test: register },
     "node:fs/promises": {},
@@ -528,24 +794,43 @@ async function runJourney(options: Options = {}) {
       createJourneyProgress: () => ({ step, response: () => {} }),
     },
     "./pax-review-shared-order/interrupted-rehearsal-finalizer": {
-      trackInterruptedRehearsal:
-        () => async (started: (typeof handedOver)[number]) =>
-          void handedOver.push(started),
+      trackInterruptedRehearsal: (page, info, origin) => {
+        const finish = trackInterruptedRehearsal(page, info, origin, {
+          read: async (id) => ({
+            order: { orderId: id, status: byId(id).status },
+          }),
+          cancel: async (id) => {
+            log("cleanup cancel", byId(id).label);
+            byId(id).status = "cancelled";
+          },
+        });
+        return (started) => {
+          if (started) handedOver.push(started);
+          return finish(started);
+        };
+      },
+    } satisfies { trackInterruptedRehearsal: Finalizer },
+    "./pax-review-shared-order/evidence": {
+      recordOrderEvidence: async (id: string, stage: string) => {
+        expect(stage).toBe("C-cancelled-history");
+        expect(id).toBe(current()!.id);
+        advance(READ_MS, "cancelled order evidence");
+        log("cancellation evidence");
+        return [
+          {
+            order_id: failure === "record" ? orders[0]!.id : id,
+            payment_status: failure === "capture" ? "captured" : undefined,
+            rating_id: failure === "rating" ? uuid() : undefined,
+          },
+        ];
+      },
     },
     "./pax-review-shared-order/passenger-ride-and-receipt": {
       assertPassengerAssignedRideDom: async () => {
-        now += READ_SECONDS;
+        advance(readMs(), "passenger assigned ride");
       },
     },
   };
-  const { outputText } = ts.transpileModule(readSource(demoSpec), {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.CommonJS,
-    },
-  });
-  // Helpers that only skipped steps use are left out; reaching one fails with
-  // "is not a function" instead of passing quietly.
   runInThisContext(`(function (require, exports, process) {${outputText}\n})`)(
     (name: string) => modules[name] ?? {},
     {},
@@ -569,15 +854,22 @@ async function runJourney(options: Options = {}) {
   const roles = ["pax", "ops"] as const;
   let opened = 0;
   const browser = {
-    newContext: async () => ({
-      route: async () => {},
-      close: async () => {},
-      newPage: async () => {
-        const page = new FakePage(roles[opened++] ?? "driver");
-        if (page.role === "driver") devices.push(page);
-        return page;
-      },
-    }),
+    newContext: async () => {
+      const page = new FakePage(roles[opened++] ?? "driver");
+      return {
+        route: async () => {},
+        close: async () => {
+          if (failure === "close" && page.role === "ops")
+            throw new Error("Ops context did not close");
+          closed.add(page);
+        },
+        newPage: async () => {
+          if (page.role === "pax") passenger = page;
+          if (page.role === "driver") devices.push(page);
+          return page;
+        },
+      };
+    },
   };
   let error: unknown;
   try {
@@ -585,7 +877,8 @@ async function runJourney(options: Options = {}) {
       { browser },
       {
         outputPath: (name: string) => name,
-        attach: async () => {},
+        attach: async (name: string, { body }: { body: string }) =>
+          attachments.set(name, body),
         attachments: [],
       },
     );
@@ -596,19 +889,22 @@ async function runJourney(options: Options = {}) {
     events.find((entry) => entry.order === order && entry.event === event)?.at;
   return {
     error,
-    reachedPendingC,
     overallBudgetMs,
-    activationEndMs,
+    selectionStartedAt,
+    at,
+    now,
+    orders,
+    closed,
+    attachments,
     waitingForAssignment,
-    totalTimeout,
     activationFailure,
     events,
     devices,
     handedOver,
-    /** Seconds from the assignment to the driver's answer or first read. */
+    /** Milliseconds from the assignment to the driver's answer or first read. */
     answered: (order: Label, event: string) =>
       (at(order, event) ?? Number.NaN) - (at(order, "assigned") ?? Number.NaN),
-    activationSeconds: (order: Label) =>
+    activationMs: (order: Label) =>
       at(order, "activation finished")! - at(order, "activation started")!,
   };
 }
@@ -625,28 +921,13 @@ describe("a 45-second device activation in the actual three-order journey", () =
       expect(run.events.filter(({ event }) => event === "timed out")).toEqual(
         [],
       );
-      expect(run.error).toBe(run.reachedPendingC);
-      for (const label of slow) expect(run.activationSeconds(label)).toBe(45);
+      expect(run.error).toBeUndefined();
+      for (const label of slow) expect(run.activationMs(label)).toBe(45_000);
       // B: passenger check, jobs and trip. C: passenger read and jobs.
-      expect(run.answered("B", "accepted")).toBe(3 * READ_SECONDS);
-      expect(run.answered("C", "pending task read")).toBe(2 * READ_SECONDS);
+      expect(run.answered("B", "accepted")).toBe(3 * READ_MS);
+      expect(run.answered("C", "pending task read")).toBe(2 * READ_MS);
     },
   );
-
-  it("53103444823 runs out of total time during C candidate loading without starting an assignment waiter", async () => {
-    const run = await runJourney({ candidateDelayMs: 5000 });
-    expect(run.overallBudgetMs).toBe(960000);
-    expect(run.activationEndMs).toBe(955132);
-    expect(run.error).toBe(run.totalTimeout);
-    expect(
-      run.events
-        .filter((e) => e.order === "C")
-        .slice(-2)
-        .map((e) => e.event),
-    ).toEqual(["redispatched", "total timeout"]);
-    expect(run.handedOver).toHaveLength(1);
-    expect(run.waitingForAssignment).toBe(false);
-  });
 
   it("activates each device after the previous order and before its own assignment", async () => {
     const run = await runJourney();
@@ -661,14 +942,28 @@ describe("a 45-second device activation in the actual three-order journey", () =
       "B assigned",
       "B accepted",
       "C booked",
+      "C cancellation phase started",
       "C supply paused",
       "C empty candidates read",
-      "C supply restored",
+      "C restore requested",
       "C activation started",
       "C activation finished",
       "C redispatched",
       "C assigned",
       "C pending task read",
+      "C cancel requested",
+      "C passenger refreshed",
+      "C Ops refreshed",
+      "C cancelled task read",
+      "C disabled 接受任務",
+      "C disabled 開始行程",
+      "C disabled 完成行程",
+      "C cancellation evidence",
+      "C history read",
+      "C history refreshed",
+      "B history link",
+      "C history link",
+      "C history checked",
     ]);
   });
 
@@ -685,6 +980,162 @@ describe("a 45-second device activation in the actual three-order journey", () =
       expect(run.devices).toHaveLength(device + 1);
     },
   );
+});
+
+describe("shared deployment three-order deadlines", () => {
+  it.each(deployments)(
+    "finishes $run after the old interruption during $interrupted",
+    async (timing) => {
+      const run = await runJourney({ timing });
+      expect(run.at("A", "original trip readback")).toBe(timing.afterA);
+      expect(run.at("B", "original trip readback")).toBe(timing.afterB);
+      expect(run.at("B", "historical readback")).toBe(timing.historical);
+      expect(run.at("C", "booked")).toBe(timing.bookC);
+      expect(run.at("C", "cancellation phase started")).toBe(timing.startC);
+      expect(run.selectionStartedAt).toBe(timing.inviteC);
+      if (timing.run === "53103444823")
+        expect(run.at("C", "activation finished")).toBe(955_132);
+      expect(run.error).toBeUndefined();
+      expect(run.overallBudgetMs - timing.startC).toBeGreaterThanOrEqual(
+        150_000 + 30_000,
+      );
+      expect(run.at("C", "candidate loaded")).toBeLessThanOrEqual(
+        run.at("C", "assigned")!,
+      );
+      expect(run.at("C", "cancelled task read")).toBeDefined();
+      expect(run.at("C", "cancellation evidence")).toBeDefined();
+      expect(run.at("C", "history checked")).toBe(run.now);
+      expect(run.attachments.has("history-after-refresh")).toBe(true);
+      expect(run.orders.map(({ status }) => status)).toEqual([
+        "completed",
+        "completed",
+        "cancelled",
+      ]);
+      for (const event of ["booked", "history link"])
+        expect(
+          run.events.filter((e) => e.event === event).map((e) => e.order),
+        ).toEqual(["A", "B", "C"]);
+      expect(
+        run.events.filter((e) => e.event === "cancel requested"),
+      ).toHaveLength(1);
+      expect(run.handedOver).toHaveLength(0);
+      expect(run.closed.size).toBe(5);
+    },
+  );
+
+  it("still enforces the total deadline during the final history refresh", async () => {
+    const run = await runJourney({
+      timing: deployments[1],
+      extraBeforeCMs: 60_000,
+    });
+    expect(run.error).toEqual(
+      new Error("total timeout at 1140000 ms during history reload"),
+    );
+    expect(run.at("C", "cancellation evidence")).toBeDefined();
+    expect(run.attachments.has("history-after-refresh")).toBe(false);
+    expect(run.handedOver).toHaveLength(1);
+  });
+
+  it("stops at the 150s cancellation step even with time left on the test", async () => {
+    const timing = deployments[0];
+    const run = await runJourney({ timing, candidateDelayMs: 10_000 });
+    expect(run.error).toEqual(
+      new Error("C step timeout at 1052930 ms during cancelled order evidence"),
+    );
+    expect(run.now - timing.startC).toBe(150_000);
+    expect(run.now).toBeLessThan(run.overallBudgetMs);
+    expect(run.at("C", "history read")).toBeUndefined();
+  });
+
+  it("times out on the missing candidate before starting an assignment waiter", async () => {
+    const run = await runJourney({
+      timing: deployments[0],
+      candidateDelayMs: 30_001,
+    });
+    expect(run.error).toEqual(
+      new Error("action timeout at 985132 ms during candidate loading"),
+    );
+    expect(run.waitingForAssignment).toBe(false);
+    expect(run.at("C", "assigned")).toBeUndefined();
+    expect(run.handedOver).toHaveLength(1);
+  });
+
+  it("withdraws a B offer when the three reads take sixty seconds", async () => {
+    const run = await runJourney({ bReadMs: 20_000 });
+    expect(run.answered("B", "timed out")).toBe(60_000);
+    expect(run.error).toEqual(new Error("The offer has already timed out"));
+    expect(run.at("B", "accepted")).toBeUndefined();
+    expect(run.at("C", "booked")).toBeUndefined();
+  });
+
+  it.each([
+    ["HTTP refusal", "Restore pax-review-driver-b supply"],
+    ["offline", "Restore pax-review-driver-a did not confirm availability"],
+    ["disabled", "action timeout at 987447 ms during driver selection"],
+  ] as const)(
+    "reports %s during supply restoration before sending an invitation",
+    async (failure, message) => {
+      const run = await runJourney({ timing: deployments[1], failure });
+      expect(run.error).toMatchObject({
+        message: expect.stringContaining(message),
+      });
+      expect(run.at("C", "activation started")).toBeUndefined();
+      expect(run.at("C", "redispatched")).toBeUndefined();
+      expect(run.handedOver).toHaveLength(1);
+      expect(run.closed.size).toBe(4);
+    },
+  );
+
+  it("keeps a refused cancellation unresolved without a second submission or history credit", async () => {
+    const run = await runJourney({ timing: deployments[1], failure: "cancel" });
+    expect(run.error).toMatchObject({
+      message: expect.stringContaining("409"),
+    });
+    expect(
+      run.events.filter((e) => e.event === "cancel requested"),
+    ).toHaveLength(1);
+    expect(run.at("C", "cleanup cancel")).toBeUndefined();
+    expect(
+      JSON.parse(run.attachments.get("interrupted-rehearsal-finalization")!),
+    ).toMatchObject({
+      originalJourneyStillFailed: true,
+      unknownAcknowledgements: 0,
+      results: run.orders.map(({ id, label }) => ({
+        orderId: id,
+        outcome: label === "C" ? "unresolved" : "already_terminal",
+      })),
+    });
+    expect(run.at("C", "history read")).toBeUndefined();
+    expect(run.closed.size).toBe(5);
+  });
+
+  it.each([
+    ["ops", "assigned"],
+    ["driver", "Driver task readback status mismatch"],
+    ["record", "cancelled order"],
+    ["capture", "cancelled order"],
+    ["rating", "cancelled order"],
+    ["history", "to contain"],
+  ] as const)(
+    "rejects invalid %s evidence even after the original cancellation succeeded",
+    async (failure, message) => {
+      const run = await runJourney({ timing: deployments[0], failure });
+      expect(run.error).toMatchObject({
+        message: expect.stringContaining(message),
+      });
+      expect(run.at("C", "cancel requested")).toBeDefined();
+      expect(run.at("C", "history checked")).toBeUndefined();
+      expect(run.handedOver).toHaveLength(1);
+      expect(run.closed.size).toBe(5);
+    },
+  );
+
+  it("cannot pass if an original context fails to close after history", async () => {
+    const run = await runJourney({ timing: deployments[1], failure: "close" });
+    expect(run.at("C", "history checked")).toBeDefined();
+    expect(run.error).toEqual(new Error("Ops context did not close"));
+    expect(run.closed.size).toBe(4);
+  });
 });
 
 // ---------------------------------------------------------------------------

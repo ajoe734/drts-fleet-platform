@@ -1516,12 +1516,11 @@ const threeRoleJourney =
 // Playwright requires a destructured fixture argument even when only info is used.
 // eslint-disable-next-line no-empty-pattern
 test.beforeEach(async ({}, info) => {
-  // Hosted a75: A/B reached C at 674.9s, leaving only 45.1s of the 720s
-  // total. C cancelled successfully but its post-reload assertion was cut off.
-  // Reserve 150s for C plus 30s for history; retain all per-action deadlines.
-  // The two passing runs on 12-21 took 702s and 780s. The GPS-stale wait grew
-  // from 105s to 150s, so the total grows by the same 45s plus 15s of margin.
-  if (info.title === threeRoleJourney) info.setTimeout(960_000);
+  // Shared runs 53103444823 and 53127901739 entered the cancellation
+  // step at 902.930s and 912.857s, including C's booking. Allow up to the
+  // previous 960s for that work, then 150s for C and 30s for history.
+  if (info.title === threeRoleJourney)
+    info.setTimeout(sharedDev ? 960_000 + 150_000 + 30_000 : 960_000);
 });
 
 // Shared dev only, and first: until this trip ends, driver A cannot take the
@@ -2133,7 +2132,46 @@ test(threeRoleJourney, async ({ browser }, info) => {
         );
         expect(noCandidates.status()).toBe(200);
         expect(camel(await noCandidates.json()).data.items).toEqual([]);
-        await ops.getByRole("button", { name: "恢復演練供給" }).click();
+        // Ops posts one work-state change per driver, in sequence, and
+        // releases the controls even if a command fails. Observe both
+        // acknowledgements separately from the page becoming usable.
+        await step("C Ops restore both drivers' supply", async () => {
+          const restored = ["pax-review-driver-a", "pax-review-driver-b"].map(
+            async (driverId) => {
+              const response = await ops.waitForResponse(
+                (r) =>
+                  new URL(r.url()).pathname ===
+                    `/control-plane-proxy/regulatory-registry/drivers/${driverId}/work-state` &&
+                  r.request().method() === "POST",
+                { timeout: 30_000 },
+              );
+              expect(response.status(), `Restore ${driverId} supply`).toBe(201);
+              const driver = camel(await response.json()).data;
+              expect(
+                driver?.driverId === driverId &&
+                  driver.workState === "available",
+                `Restore ${driverId} did not confirm availability`,
+              ).toBe(true);
+            },
+          );
+          await Promise.all([
+            ...restored,
+            ops
+              .getByRole("button", { name: "恢復演練供給", exact: true })
+              .click(),
+          ]);
+        });
+        await step("C Ops enable driver selection and invitation", async () => {
+          await expect(
+            ops.getByLabel("演練司機", { exact: true }),
+          ).toBeEnabled();
+          await expect(
+            ops.getByRole("button", {
+              name: "發出司機裝置啟用連結",
+              exact: true,
+            }),
+          ).toBeEnabled();
+        });
         // B rebound the driver's account on another device. Open the new
         // activation link in a fresh context with no cached session, before
         // the assignment starts the driver's sixty seconds.
@@ -2254,6 +2292,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
           pax.getByText("此行程已取消", { exact: false }).first(),
         ).toBeVisible();
         await opsRead(ops, cancelled);
+        await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
+          "cancelled",
+        );
         await step("C Driver reload reads the same cancelled task", () =>
           observeSharedOrderDriverTasks(
             driver,
@@ -2295,8 +2336,12 @@ test(threeRoleJourney, async ({ browser }, info) => {
         expect(cancelledFacts.length).toBeGreaterThan(0);
         expect(
           cancelledFacts.every(
-            (r) => r.payment_status !== "captured" && r.rating_id == null,
+            (r) =>
+              r.order_id === cancelled &&
+              r.payment_status !== "captured" &&
+              r.rating_id == null,
           ),
+          "Expected only the cancelled order without capture or rating",
         ).toBe(true);
       },
     );
