@@ -649,6 +649,8 @@ const BOOKING_BOUND = {
   type: "string",
   description: `YYYY-MM-DD (inclusive Asia/Taipei calendar day) or an instant (from inclusive, to exclusive). ${OFFSET_TIME.description}`,
 };
+export const VOICE_BOOKING_LOOKUP_GUIDANCE =
+  "Prefer precise from/to bounds. On needs_input for a hint, clarify or retry without hint using those bounds or read-only list_bookings({}) for authorized trips. Ask the caller to confirm which trip. Never auto-select, change or cancel from a lookup, or use resolve_location to find an existing booking.";
 const POSITIVE_INTEGER = {
   type: "integer",
   description: "1-9007199254740991.",
@@ -853,8 +855,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   list_bookings: {
     name: "list_bookings",
     argSchema: voiceAgentToolArgsSchemas.list_bookings,
-    description:
-      "List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. If a hint does not identify one trip, ask for a time or place.",
+    description: `List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. ${VOICE_BOOKING_LOOKUP_GUIDANCE}`,
     executionMode: "read",
     allowedInHandoffWait: true,
     concurrency: "parallel_read",
@@ -869,7 +870,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
         },
         hint: {
           ...TEXT,
-          description: `${TEXT.description} One trip only. Use an exact booking_ref, pickup/dropoff address fragment or Taipei day (昨天, 今天, 明天, 後天, e.g. 明天那一趟).`,
+          description: `${TEXT.description} One trip only. Use an exact booking_ref, a pickup/dropoff address fragment, or a Taipei day (昨天, 今天, 明天, 後天) with optional period and pickup time, e.g. 明天早上九點那張預約單, 明天下午 or 明天09:30. For time plus place use from/to and an address hint.`,
         },
       },
       additionalProperties: false,
@@ -1297,7 +1298,7 @@ function argumentGuidance(
       ].join(" ");
     }
     case "list_bookings":
-      return `Optional from, to, status, hint. For from and to use ${BOOKING_BOUND.description} Ask the caller to clarify an invalid date.`;
+      return `Optional from, to, status, hint. For from and to use ${BOOKING_BOUND.description} Ask the caller to clarify an invalid date. ${VOICE_BOOKING_LOOKUP_GUIDANCE}`;
     case "begin_identity_verification":
       return `${fields} target — ${targetFields.guidance(args.target)} phone — ${PHONE_RULE}`;
     case "complete_identity_verification":
