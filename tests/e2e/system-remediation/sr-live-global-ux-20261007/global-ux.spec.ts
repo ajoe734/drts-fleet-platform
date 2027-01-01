@@ -341,6 +341,14 @@ for (const c of cases(inventory)) {
       const focus = await measureKeyboard(page);
       stage = "contrast";
       const contrast = await measureContrast(page);
+      writeJson(`${output}/measurements/${id}.json`, {
+        metrics,
+        focus,
+        contrast,
+        tool: "Playwright Chromium DOM/computed-style probes; not full WCAG",
+        manual: "pending",
+      });
+      if (contrast.status === "failed") throw new Error(stage);
       stage = "locale-format-probes";
       for (const probe of recipe.formats[c.locale])
         await expect(page.locator(probe.selector)).toHaveText(
@@ -373,13 +381,13 @@ for (const c of cases(inventory)) {
       writeFileSync(destination, bytes);
       row.screenshot = screenshot;
       row.screenshotHash = hash(bytes);
-      writeJson(`${output}/measurements/${id}.json`, {
-        metrics,
-        focus,
-        contrast,
-        tool: "Playwright Chromium DOM/computed-style probes; not full WCAG",
-        manual: "pending",
-      });
+      if (contrast.status === "unmeasured" || contrast.status === "partial") {
+        // Keep the masked screenshot for follow-up. Unsupported backgrounds
+        // are a gap in the evidence, never a low-contrast finding.
+        stage =
+          "contrast-" + contrast.status + "-pixel-or-manual-evidence-missing";
+        throw new Error(stage);
+      }
       row.checks = [...automatedChecks];
       row.status = "passed";
     } catch {

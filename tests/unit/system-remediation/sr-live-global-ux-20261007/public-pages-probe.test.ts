@@ -3,10 +3,12 @@ import {
   type BrowserContext,
   type Page,
 } from "@playwright/test";
+import { JSDOM } from "jsdom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as browserChecks from "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks";
 import type { Recipe } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/model";
 import {
+  batchPassed,
   fenceContext,
   probeCases,
   runBatch,
@@ -22,12 +24,16 @@ import {
 // repeats before it opens shared dev.
 vi.mock(
   "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks",
-  () => ({
-    keyboardSteps: vi.fn(),
-    measurePage: vi.fn(),
-    measureKeyboard: vi.fn(),
-    measureContrast: vi.fn(),
-  }),
+  async (importOriginal) => {
+    const actual = await importOriginal<typeof browserChecks>();
+    return {
+      ...actual,
+      keyboardSteps: vi.fn(),
+      measurePage: vi.fn(),
+      measureKeyboard: vi.fn(),
+      measureContrast: vi.fn(actual.measureContrast),
+    };
+  },
 );
 const checks = vi.mocked(browserChecks);
 
@@ -37,6 +43,17 @@ const apps = ["api", ...new Set(targets.map((target) => target.app))];
 const versions = (value: string | null = sha): VersionRow[] =>
   apps.map((app) => ({ app, status: 200, sha: value }));
 const passed = { status: "passed" } as const;
+const solid = {
+  measured: 1,
+  unmeasured: 0,
+  failed: 0,
+  minimum: 7,
+  reasons: {},
+  failures: [],
+  status: "passed" as const,
+  followUp: null,
+};
+const contrastPass = { ...passed, measured: solid };
 const recordFor = (
   c: (typeof probeCases)[number],
   change: Partial<CaseRecord> = {},
@@ -56,7 +73,7 @@ const recordFor = (
     state: c.target.recipeKey ? passed : { status: "n/a" },
     page: passed,
     keyboard: passed,
-    contrast: passed,
+    contrast: contrastPass,
   },
   facts: null,
   translationSourceError: null,
@@ -187,7 +204,7 @@ describe("batch verdict", () => {
         state: { status: "n/a" },
         page: passed,
         keyboard: { status: "failed" },
-        contrast: passed,
+        contrast: contrastPass,
       },
       consoleErrors: 2,
       staleResponses: 1,
@@ -203,6 +220,10 @@ describe("batch verdict", () => {
       page: 90,
       keyboard: 89,
       contrast: 90,
+      contrastFailed: 0,
+      contrastUnmeasured: 0,
+      contrastPartial: 0,
+      contrastSamples: { measured: 90, unmeasured: 0, failed: 0 },
       console: 89,
       stale: 89,
       blockedWrites: 89,
@@ -228,7 +249,7 @@ describe("batch verdict", () => {
           state: { status: "n/a" },
           page: passed,
           keyboard: { status: "not-run" },
-          contrast: passed,
+          contrast: contrastPass,
         },
       },
       `checks-not-run: ${target}`,
@@ -305,7 +326,10 @@ describe("batch verdict", () => {
 });
 
 describe("measurement", () => {
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => {
+    vi.resetAllMocks();
+    checks.measureContrast.mockResolvedValue(solid);
+  });
   const tab = (value: unknown = null) =>
     ({ evaluate: vi.fn(async () => value) }) as unknown as Page;
   const failedExpectation = () => playwrightExpect(1).toBe(2);
@@ -313,12 +337,12 @@ describe("measurement", () => {
   it("takes every verdict from browser-checks.ts, in the harness order", async () => {
     checks.measurePage.mockResolvedValue({ overflow: 0 } as never);
     checks.measureKeyboard.mockResolvedValue([{}, {}] as never);
-    checks.measureContrast.mockResolvedValue({ minimum: 7 } as never);
+    checks.measureContrast.mockResolvedValue(solid);
     expect(await runChecks(tab(), "en-US", ["a.b"], undefined)).toEqual({
       state: { status: "n/a" },
       page: { status: "passed", measured: { overflow: 0 } },
       keyboard: { status: "passed", measured: { tabStops: 2 } },
-      contrast: { status: "passed", measured: { minimum: 7 } },
+      contrast: contrastPass,
     });
     expect(checks.measurePage.mock.calls[0]!.slice(1)).toEqual([
       "en-US",
@@ -363,6 +387,140 @@ describe("measurement", () => {
       expect(checks.measurePage).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("solid-text probe through the public batch and CLI verdict", () => {
+  // jsdom supplies CSS values. Supply missing layout and browser defaults,
+  // then execute the production evaluate callbacks in the isolated window.
+  async function measure(body: string) {
+    const { window } = new JSDOM(
+      `<style>
+      * { opacity: 1; filter: none; mix-blend-mode: normal; background-image: none }
+      body { color: black; background-color: white }
+    </style><body>${body}</body>`,
+      { runScripts: "outside-only" },
+    );
+    window.HTMLElement.prototype.getClientRects = () =>
+      [new window.DOMRect(0, 0, 90, 18)] as unknown as DOMRectList;
+    window.HTMLElement.prototype.checkVisibility = function () {
+      return !this.closest("details:not([open])") || this.tagName === "SUMMARY";
+    };
+    const tab = {
+      evaluate: async (callback: (arg: never) => unknown, arg?: unknown) =>
+        window.eval(`(${callback.toString()})(${JSON.stringify(arg)})`),
+    } as unknown as Page;
+    vi.resetAllMocks();
+    checks.measureKeyboard.mockResolvedValue([]);
+    try {
+      return await runChecks(tab, "en-US", [], undefined);
+    } finally {
+      window.close();
+    }
+  }
+
+  const gradient =
+    '<p style="background-image: linear-gradient(white, black)">manual</p>';
+  const good = '<p style="color: black">readable</p>';
+  const low = '<p style="color: silver">low</p>';
+
+  it.each([
+    [gradient, "unmeasured", 0, 1, 0],
+    [gradient + good, "partial", 1, 1, 0],
+    [good, "passed", 1, 0, 0],
+    [low, "failed", 1, 0, 1],
+    [gradient + low, "failed", 1, 1, 1],
+    ["", "unmeasured", 0, 0, 0],
+  ] as const)(
+    "counts %s as %s",
+    async (body, status, measured, unmeasured, failed) => {
+      const checks = await measure(body);
+      const result = checks.contrast;
+      expect(result).toMatchObject({
+        status,
+        measured: {
+          measured,
+          unmeasured,
+          failed,
+          minimum: measured ? expect.any(Number) : null,
+          followUp: unmeasured || !measured ? "pixel-or-manual" : null,
+          reasons: unmeasured
+            ? { "background-image": 1 }
+            : measured
+              ? {}
+              : { "no-visible-text": 1 },
+        },
+      });
+      if (failed)
+        expect(result).toMatchObject({
+          located: [{ text: "low", threshold: 4.5 }],
+        });
+      else expect(result).not.toHaveProperty("located");
+      const { probe, result: batchResult } = batchWith({ checks });
+      const batch = await batchResult;
+      expect(probe).toHaveBeenCalledTimes(90);
+      expect(batch.totals).toMatchObject({
+        cases: 90,
+        contrast: status === "passed" ? 90 : 89,
+        contrastFailed: failed,
+        contrastPartial: Number(status === "partial"),
+        contrastUnmeasured: Number(status === "unmeasured"),
+        contrastSamples: { measured: 89 + measured, unmeasured, failed },
+      });
+      expect(batch.firstPassTotals).toEqual(batch.totals);
+      expect(batchPassed(batch.totals!)).toBe(status === "passed");
+    },
+  );
+
+  it("rechecks an old zero-sample pass in both sets of totals", async () => {
+    const checks = recordFor(probeCases[0]!).checks;
+    checks.contrast = {
+      status: "passed",
+      measured: { ...solid, measured: 0, unmeasured: 12, minimum: 21 },
+    };
+    const batch = await batchWith({ checks }).result;
+    expect(batch.totals).toMatchObject({
+      contrast: 89,
+      contrastUnmeasured: 1,
+      contrastFailed: 0,
+    });
+    expect(batch.firstPassTotals).toEqual(batch.totals);
+    expect(batchPassed(batch.totals!)).toBe(false);
+  });
+
+  it("uses the large-text threshold and stops background lookup at an opaque card", async () => {
+    const { contrast } =
+      await measure(`<div style="background-image:linear-gradient(white,black)">
+      <section style="background-color:white;color:rgb(130,130,130)">
+        <p style="font-size:24px">large</p><p style="font-size:19px;font-weight:700">bold</p>
+        <p style="font-size:18px">small</p>
+        <details><summary>summary</summary><span>hidden</span></details>
+      </section></div>`);
+    expect(contrast).toMatchObject({
+      status: "failed",
+      measured: { measured: 4, failed: 2, unmeasured: 0 },
+      located: [{ text: "small" }, { text: "summary" }],
+    });
+  });
+
+  it("retains alpha and group effects for pixel or manual follow-up", async () => {
+    const { contrast } = await measure(`<div style="opacity:0.5">${good}</div>
+      <p style="background-color:rgba(10,20,30,.5)">alpha</p>
+      <p style="color:rgba(0,0,0,.2)">faint</p>
+      <div style="filter:blur(2px)">${good}</div>`);
+    expect(contrast).toMatchObject({
+      status: "unmeasured",
+      measured: {
+        failed: 0,
+        minimum: null,
+        reasons: {
+          opacity: 1,
+          "background-color": 1,
+          foreground: 1,
+          filter: 1,
+        },
+      },
+    });
+  });
 });
 
 describe("sanitize", () => {
