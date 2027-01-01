@@ -1699,3 +1699,80 @@
 | `round13-ci-53032751477-rerun-audit.json` | `27,901` | `69d02c5d8749954d5967b3d10ea7f0ab0fb82c76678673bf08bfa622f4036dd8` |
 
 - **後續與邊界聲明**：今日**不手動部署、不建立工具分支、不送出續期 A**；以 `blocker` 註明「**等 `2027-01-01T03:00Z` 夜間發布**」結束工作階段。`attempt 1` 失敗紀錄仍不得計入通過；`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.16 2027-01-01 夜間發布（`nightly-publish.yml`）與部署（`deploy-dev.yml`）唯讀查證（尚未觸發、無 `2027-01-01` 快照，禁止重送部署，以 blocker 交回）
+
+本小節接續 §10.15，依交接指示唯讀核對 `2027-01-01` `nightly-publish.yml`、`deploy-dev.yml`、GitHub 共享環境變數、並行占用與線上服務版本。舊節（第一至九節與 10.1–10.15）零改動。本輪**未重送部署**、**未手動觸發 `nightly-publish.yml`**、**未派送任何 `ci-integ.yml` 讀回或收證工作流程**、**未建立工具分支**、**未執行 `gcloud` 互動命令**、**未修改任何其他追蹤檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.16.1 必讀文件、GitHub 共享環境變數與並行占用唯讀核對
+
+- **已讀規範文件**：`.github/workflows/deploy-dev.yml`、`docs/ops/branch-strategy.md`、`docs/03-runbooks/smarttransport-tw-custom-domains.md`、`.github/workflows/nightly-publish.yml`、`AI_COLLABORATION_GUIDE.md`。
+- **Live GitHub 變數（`gh variable list` 唯讀確認，非自舊文件推斷）**：
+  - `DEV_GCP_PROJECT_ID`：`drts-dev-devcc-20260825`
+  - `DEV_GCP_REGION`：`us-central1`
+  - `DEV_GCP_CLOUDSQL_INSTANCE`：`drts-dev-devcc-20260825:us-central1:drts-dev-db`
+  - `DEV_ARTIFACT_PROJECT_ID`：`drts-dev-devcc-20260825`、`DEV_ARTIFACT_REGION`：`us-central1`
+  - `DEV_GCP_RUNTIME_SERVICE_ACCOUNT`：`drts-dev-runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com`
+  - `DEV_GCP_MIGRATION_JOB`：`drts-dev-migrate`
+- **磁碟與 API 額度（`2027-01-01T04:47:52Z`）**：`/` 可用 `30,615 MiB`（`30G`／`88%`）；`gh api rate_limit`：`core 4,387/5,000`、`graphql 4,751/5,000`。
+- **共享環境並行占用查核（`in_progress` / `queued` / `waiting`）**：
+  - 衝突工作流程（`deploy-dev.yml`、`nightly-publish.yml`、`shared-dev-noncore-journey-acceptance.yml`、`shared-dev-password-journey.yml`、`shared-dev-demo-supply-renewal.yml`、`shared-dev-finish-line-acceptance.yml`、`live-document-acceptance.yml`、`passenger-interrupted-rehearsal-recovery.yml` 及 `workflow_dispatch` `ci-integ.yml`）：**`0` 筆**。
+  - 隔離 CI／PR 執行（分列，不衝突）：`10` 筆（含 `push/dev` `ci-integ.yml` `53089613336` @ `8ea60196f0` `in_progress`、`pull_request` `ci-integ.yml` `53083829904` `in_progress` 及 `8` 筆 `pull_request` `ci-integ.yml` `waiting`）；另先於 `04:45Z` 觀測到 `push/dev` `voice-audio-e2e.yml` `53089613372` `in_progress`（`04:47:52Z` 快照時已不在 `in_progress`/`queued`/`waiting` 清單）。
+
+#### 10.16.2 2027-01-01 `nightly-publish.yml` 與 `deploy-dev.yml` 查證（第一個缺席／略過階段）
+
+- **Workflow**：`.github/workflows/nightly-publish.yml`（ID `278232584`，`state: active`，`cron: "0 3 * * *"`，default branch `main`）。
+- **第一個缺席／略過階段**：**`2027-01-01` 排程觸發尚未發生**（`2027-01-01` 共 **`0` 筆** run，`publish/v2027*` 分支 **`0` 個**，`release/v2027*` 標籤 **`0` 個**），因此後續 `green`、`delta`、快照切版與 `deploy-dev.yml` 交接皆尚未執行。
+
+| 檢查階段 | `2027-01-01` 結果（截至 `2027-01-01T04:47:52Z`） | 說明 |
+| --- | --- | --- |
+| `nightly-publish.yml` run / attempt | **無（尚未觸發）** | 最新 run 仍為 `52947484565`（attempt `1`，`schedule`，`2026-12-31T10:23:45Z → 10:24:16Z`，`success`） |
+| `green`（選最新 `ci-integ` 綠燈提交） | **無（尚未觸發）** | 未執行 |
+| `delta`（與上一版快照比對差異） | **無（尚未觸發）** | 未執行 |
+| 快照（`publish/v2027.*`、`release/v2027.*`） | **無（`0` 個 ref）** | 最新快照仍為 `publish/v2026.12.31.0` @ `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` |
+| `deploy-dev.yml` 交接（排隊／執行中／完成） | **無（`0` 筆）** | 最新 run 仍為 `52947550071`（attempt `1`，`push` `publish/v2026.12.31.0` @ `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，`2026-12-31T10:24:14Z → 11:04:14Z`，`failure`） |
+
+- **近 5 日 GitHub Actions `schedule` 實際觸發時間規律（延遲約 `7–8` 小時）**：
+  - `2026-12-27T09:56:05Z`（`52091246748`）
+  - `2026-12-28T10:58:52Z`（`52280690730`）
+  - `2026-12-29T10:36:23Z`（`52502405169`）
+  - `2026-12-30T10:25:43Z`（`52730516097`）
+  - `2026-12-31T10:23:45Z`（`52947484565`）
+  - 推估 `2027-01-01` 排程觸發仍可能落在約 **`09:56Z–10:58Z`**（未以 `sleep`/輪詢等待，亦禁止擅自重送部署）。
+
+#### 10.16.3 線上共享環境版本探測與 `origin/dev` 綠燈候選對照（不得以 dev CI 充當部署）
+
+即時無憑證 HTTP 標頭探測（不跟隨重導向，`2027-01-01T04:47:59Z–04:48:08Z`）：
+
+| 端點 | HTTP 狀態 | `x-drts-candidate-sha` | 備註 |
+| --- | --- | --- | --- |
+| `https://api.smarttransport.tw/health` | `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 仍為 `2026-12-31` 部署版 |
+| `https://drts-dev-api-r6ykdme3wa-uc.a.run.app/health` | `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `https://drts-dev-api-r6ykdme3wa-uc.a.run.app/api/health` | `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `https://drts-dev-fleet-partner-portal-web-r6ykdme3wa-uc.a.run.app/api/health` | `307` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 預期轉登入，SHA 一致 |
+| `https://drts-dev-referral-embed-web-r6ykdme3wa-uc.a.run.app/api/health` | `404` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 預期無該路徑，SHA 一致 |
+| `https://drts-dev-ops-console-web-r6ykdme3wa-uc.a.run.app/api/health` | `403` | （私有服務無標頭） | 本機 `gcloud` 需重新驗證，未互動登入 |
+| `https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app/api/health` | `403` | （私有服務無標頭） | 本機 `gcloud` 需重新驗證，未互動登入 |
+
+- **必要修正祖先核對（`git merge-base --is-ancestor`）**：
+
+| 必要提交 | 線上現版 `684f24d8beb6` | `origin/dev` 最新綠燈 `a28af71d997d`（僅供參考，**未部署**） |
+| --- | --- | --- |
+| `7fd27e2a888e781340f209a93becb75718246f7d`（PR `#5017` 日報 ETA 修正） | **是** | **是** |
+| `d832f0f60405c947b18d1e69f43ab85f31a54e3c`（PR `#5032` `DEV-FIX-A078FBD48770D2DF`） | **否** | **是** |
+| `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`（PR `#5036` `DEV-FIX-728DEC031F239D3A`） | **否** | **是** |
+
+- **`origin/dev` 狀態說明（嚴禁將 `dev` CI 當成部署）**：
+  - `origin/dev` HEAD：`8ea60196f0d4b579cb5b9550c5b47c3b3af31d24`（`ci-integ` `53089613336` `in_progress`）。
+  - 最新具 `ci-integ` 綠燈之 `origin/dev` 提交：`a28af71d997d2e85cc78b758b4b62e0e015d0c73`（Run `53081068657` attempt `1`，`completed/success`，`2027-01-01T03:16:46Z → 03:52:28Z`），相對 `publish/v2026.12.31.0` 有實質差異（`77 files changed, 59776 insertions(+), 1144 deletions(-)`），**但尚未切版亦尚未部署**，不能充當新部署證據。
+
+#### 10.16.4 本機增量證據索引、處置決定與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round14-20270101-nightly-publish-audit.json` | `15,226` | `c79b062cb92aa3800c4282f843a91106cf7493530726924bc6fe74be28a41107` |
+
+- **處置決定與下一步**：因 `2027-01-01` 排程 `nightly-publish.yml` 尚未觸發、線上仍停在缺少 `#5032`／`#5036` 的 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，且依規禁止重送部署，故以 **`blocker`** 交回（`waiting_for` 依 `ai-status.sh` 允許值填指定 reviewer `Claude2`，實際等待 `2027-01-01` 夜間發布排程約 `09:56Z–10:58Z` 與自動觸發的 `deploy-dev.yml` 完成，或待 `Supervisor` 裁定）。待新部署成功且確認含 `7fd27e2a888e`、`#5032`、`#5036` 後，再執行十三服務／掃描／遷移讀回、排程匯出、續期 A（全新受控目標）、機關與雙語、九身分（`0900000610`–`0900000618`）、機場與旅行社、四入口與跨 UTC 日續期 B，並重算兩套 G1–G8 共 16 列。
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
