@@ -76,3 +76,31 @@ test("the isolated driver accounts for the ordered plan without granting D2 cred
   await assert.rejects(wiring.driveCall(first), { name: "AbortError" });
   assert.equal(calls, 1);
 });
+
+for (const mode of ["--d2-execute", "--d2-finalize"]) {
+  test(`${mode} accepts no candidate source, control file or preflight artifact`, () => {
+    for (const extra of [
+      [],
+      ["--control", "d2-preflight.json"],
+      ["--d2-preflight"],
+    ]) {
+      const result = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL("../run.mjs", import.meta.url)), mode, ...extra],
+        {
+          encoding: "utf8",
+          timeout: 15000,
+          env: {
+            GITHUB_EVENT_NAME: "pull_request",
+            D2_CONTROL: "private-receipt",
+            GH_TOKEN: "private-token",
+          },
+        },
+      );
+      assert.equal(result.status, 2);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /D2 .*refused/u);
+      assert.doesNotMatch(result.stderr, /private-|d2-preflight\.json/u);
+    }
+  });
+}

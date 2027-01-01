@@ -19,6 +19,7 @@ import {
 import { EvidenceError } from "./evidence/format.mjs";
 
 // The protected CLI never imports the execution adapters or constructs stages.
+const protectedMode = (argv) => argv.some((arg) => arg.startsWith("--d2-"));
 const self = fileURLToPath(import.meta.url);
 const invoked = process.argv[1] && realpathSync(process.argv[1]) === self;
 async function executionWiring() {
@@ -40,7 +41,7 @@ async function executionWiring() {
   });
 }
 export const wiring =
-  invoked && process.argv.includes("--d2-preflight")
+  invoked && protectedMode(process.argv.slice(2))
     ? {}
     : await executionWiring();
 
@@ -80,7 +81,11 @@ export async function main(
 ) {
   // Only the protected controller checkout runs this command. The scoped
   // credentials and the untrusted candidate never reach a stage factory.
-  if (argv.includes("--d2-preflight")) {
+  if (protectedMode(argv)) {
+    if (argv[0] !== "--d2-preflight") {
+      console.error("D2 control refused: invalid_dispatch");
+      return EXIT_CODES.blocked;
+    }
     let reason = "invalid_dispatch";
     try {
       if (argv.length === 1) {
