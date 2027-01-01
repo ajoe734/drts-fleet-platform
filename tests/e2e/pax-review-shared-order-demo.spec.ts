@@ -1,6 +1,7 @@
 import {
   bindReviewCard,
   paymentEvidence,
+  reviewProvider,
 } from "./pax-review-shared-order/payment-binding";
 import {
   expect,
@@ -313,6 +314,8 @@ async function freeCardSlots(page: Page, needed: number) {
   // last card backwards, so the next candidate is always `count - 1 - held`.
   let held = 0;
   let count = await remove.count();
+  // Check the active profile before deleting any earlier rehearsal card.
+  if (count > 5 - needed) await reviewProvider(page, PAX);
   while (count > 5 - needed && held < count) {
     await remove.nth(count - 1 - held).click();
     const removed = page.waitForResponse(

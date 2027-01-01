@@ -1,4 +1,4 @@
-import { bindReviewCard } from "./payment-binding";
+import { bindReviewCard, reviewProvider } from "./payment-binding";
 import { safeRequest } from "./safe-request";
 import { expect, type Page, type TestInfo } from "@playwright/test";
 import { createJourneyProgress } from "./progress";
@@ -87,7 +87,10 @@ async function freeOneCardSlot(page: Page) {
   await expect(
     remove.first().or(page.getByText("尚未設定付款卡片", { exact: true })),
   ).toBeVisible();
-  for (let count = await remove.count(); count >= 5; ) {
+  let count = await remove.count();
+  // Binding also rechecks this profile after the destructive operation.
+  if (count >= 5) await reviewProvider(page, PAX);
+  while (count >= 5) {
     let freed = false;
     for (let index = 1; index < count; index += 1) {
       await remove.nth(index).click();
