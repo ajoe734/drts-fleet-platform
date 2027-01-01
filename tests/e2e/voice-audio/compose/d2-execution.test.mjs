@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { readFile, readdir, mkdtemp, rm } from "node:fs/promises";
 import { test } from "node:test";
 import { main } from "../run.mjs";
-import { LIVE, artifactRef, manifestSha256 } from "../evidence/format.mjs";
+import {
+  LIVE,
+  artifactRef,
+  manifestSha256,
+  manifestBytes,
+} from "../evidence/format.mjs";
 import { PINNED_FIELDS } from "./resource-pins.mjs";
 import { loadSmokePlan } from "./smoke-plan.mjs";
 
@@ -17,11 +27,11 @@ const builders = (await readFile(url, "utf8"))
     /from "(\.{1,2}\/[^"\n]+)"/gu,
     (_, path) => `from "${new URL(path, url).href}"`,
   );
-const { fixture, sealBill } = await import(
+const { fixture, sealBill, grant, publish, stage } = await import(
   "data:text/javascript;base64," +
-    Buffer.from(builders + "\nexport { fixture, sealBill };\n").toString(
-      "base64",
-    )
+    Buffer.from(
+      builders + "\nexport { fixture, sealBill, grant, publish, stage };\n",
+    ).toString("base64")
 );
 
 const hold = 4_000_000;
@@ -649,4 +659,397 @@ test("failed cleanup never turns an executor success into a verified settlement"
   s.d2.cleanup = cleanup;
   assert.equal(await s.finalize(), 1);
   assert.equal(s.holds[0].accountedUsdMicros, hold);
+});
+
+// Reuse the protected reader's synthetic PBX build for a grant that can pass
+// both the real transport checks and the settlement verifier in separate CLIs.
+const readerURL = new URL("../ci/d2-control.test.mjs", import.meta.url);
+const reader = await readFile(readerURL, "utf8");
+const pbxBuilder = (
+  reader.split("// Let Node")[0] +
+  reader.slice(
+    reader.indexOf("const now ="),
+    reader.indexOf("function proposal("),
+  ) +
+  "export {pbxManifest, PINS};"
+)
+  .replaceAll("import.meta.url", JSON.stringify(readerURL.href))
+  .replace(
+    /from "(\.{1,2}\/[^"\n]+)"/gu,
+    (_, path) => `from "${new URL(path, readerURL).href}"`,
+  );
+const { pbxManifest, PINS } = await import(
+  "data:text/javascript;base64," + Buffer.from(pbxBuilder).toString("base64")
+);
+
+async function privateSources(conclusion) {
+  const s = await setup(conclusion);
+  const { control, evidence, bill, pin } = s.f;
+  const { runId, attempt, candidateSha, controllerSha } = control;
+  const run = { runId, attempt };
+  const { scope, cases } = control.request.provider.run;
+  scope.pbxModuleManifest = stage(manifestBytes(pbxManifest()));
+  Object.assign(control, grant(run, candidateSha, scope, cases));
+  const { request, preflight } = control;
+  const { hosted, environment, approval, capabilities } = preflight;
+  const { executionAuthorization } = hosted.provider;
+  const {
+    runNamespaceHash,
+    costCeilingUsdMicros,
+    provider,
+    model,
+    region,
+    protocol,
+  } = scope;
+  const { projectIdHash, runnerIdHash, runtimePrincipalHash } =
+    request.provider.run;
+  const { history, ...authority } = approval;
+  Object.assign(evidence.source.bundle.run.scope, {
+    pbxModuleManifest: scope.pbxModuleManifest,
+    executionAuthorization,
+  });
+  bill.authorizationSha256 = control.authorizationSha256;
+  await publish(s.f);
+  const resources = Object.fromEntries(PINNED_FIELDS.map((k) => [k, scope[k]]));
+  const deployment = {
+    run,
+    resources,
+    projectIdHash,
+    runnerIdHash,
+    runtimePrincipalHash,
+    capabilities,
+    build: {
+      runNamespaceHash,
+      sourceCommit: PINS.sourceCommit,
+      asteriskVersion: PINS.asteriskVersion,
+      pjprojectVersion: PINS.pjprojectVersion,
+      srtpVersion: PINS.srtpVersion,
+      requiredTimingModule: PINS.requiredTimingModule,
+      preflightExitCode: 0,
+    },
+  };
+  const refs = (map) =>
+    [...map.keys()].map((uri) => artifactRef(uri.slice(-64)));
+  const objects = {
+    "plan/runs/31/1/plan.json": {
+      run,
+      candidateSha,
+      controllerSha,
+      provider: request.provider,
+    },
+    "grant/runs/31/1/grant.json": {
+      run,
+      candidateSha,
+      runNamespaceHash,
+      costCeilingUsdMicros,
+      approverVerified: true,
+      revoked: false,
+      executionAuthorization,
+      approval: authority,
+    },
+    "rates/runs/31/1/rates.json": {
+      provider,
+      model,
+      region,
+      protocol,
+      pricing: hosted.pricing,
+    },
+    "deployment/runs/31/1/deployment.json": deployment,
+    "artifacts/runs/31/1/artifacts.json": {
+      totalCount: hosted.artifacts.size,
+      rows: refs(hosted.artifacts),
+    },
+    "records/records.json": { totalCount: 0, rows: [] },
+    "pins/pins.json": { totalCount: 0, rows: [] },
+    "publication/runs/31/1/310/publication.json": control.uploadControl,
+    "archive/runs/31/1/310/archive.json": {
+      source: evidence.source,
+      upload: evidence.upload,
+      references: refs(evidence.artifacts),
+    },
+    "billing/runs/31/1/310/billing.json": control.costReceipt,
+    "records/runs/31/1/310/records.json": evidence.record,
+    "pins/runs/31/1/310/pins.json": pin,
+    ["receipts/sha256/" + evidence.record.settlementReceipt.sha256]:
+      evidence.receiptBytes,
+    ["billing/sha256/" + control.costReceipt.sha256]: evidence.costBytes,
+    "journal/d2-journal.json": { pending: null, settlements: [] },
+  };
+  for (const [role, map] of [
+    ["artifacts", hosted.artifacts],
+    ["archive", evidence.artifacts],
+  ])
+    for (const [uri, bytes] of map)
+      objects[role + "/sha256/" + uri.slice(-64)] = bytes;
+  const env = {
+    ...s.d2.env,
+    D2_EXECUTE: "true",
+    D2_BROKER_HOST: "private-runner.us-central1.run.app",
+    D2_LAUNCH_TOKEN: "private-launch",
+    D2_STOP_TOKEN: "private-stop",
+  };
+  for (const key of Object.keys(objects)) {
+    const role = key.split("/")[0];
+    env["D2_" + role.toUpperCase() + "_BUCKET"] = "private-" + role;
+    env["D2_" + role.toUpperCase() + "_TOKEN"] = "private-" + role;
+  }
+  let generation = 1;
+  const events = [];
+  const journal = () => objects["journal/d2-journal.json"];
+  function respond({ url, method, body, headers }, phase, child) {
+    const auth = headers.Authorization;
+    const path = new URL(url);
+    if (path.hostname === "api.github.com") {
+      assert.equal(method, "GET");
+      assert.equal(auth, "Bearer private-controller");
+      const root = "/repos/ajoe734/drts-fleet-platform/";
+      assert.ok(path.pathname.startsWith(root));
+      const key = path.pathname.slice(root.length) + path.search;
+      const job =
+        phase === "finalize"
+          ? evidence.job
+          : { ...evidence.job, status: "in_progress", conclusion: null };
+      const jobs = [
+        job,
+        { ...job, id: 311, name: "D2 cleanup and settlement" },
+      ];
+      const api = {
+        "actions/runs/31": { ...evidence.run, status: "in_progress" },
+        "actions/runs/31/approvals": history,
+        "environments/voice-audio-d2": environment.settings,
+        "environments/voice-audio-d2/deployment-branch-policies": {
+          total_count: 1,
+          branch_policies: [{ name: "main", type: "branch" }],
+        },
+        "actions/workflows/voice-audio-e2e.yml/runs?per_page=100&page=1": {
+          total_count: 1,
+          workflow_runs: [evidence.run],
+        },
+        "actions/runs/31/attempts/1/jobs?per_page=100&page=1": {
+          total_count: jobs.length,
+          jobs,
+        },
+      };
+      assert.ok(api[key], key);
+      return api[key];
+    }
+    if (path.hostname === env.D2_BROKER_HOST) {
+      assert.equal(method, "POST");
+      assert.equal(path.pathname, "/v1/d2");
+      const command = JSON.parse(body);
+      const { action, key, plan } = command;
+      events.push(action);
+      if (["stop", "cleanup"].includes(action)) {
+        assert.equal(auth, "Bearer private-stop");
+        return { ...key, billingStopped: true, cleanupConclusion: "success" };
+      }
+      assert.equal(phase, "execute");
+      assert.equal(auth, "Bearer private-launch");
+      assert.doesNotMatch(
+        body.toString(),
+        /private|approval|budget|pricing|token|receipt|authorization|controllerSha/iu,
+      );
+      assert.deepEqual(plan.cases, cases);
+      assert.deepEqual(plan.pins, resources);
+      assert.equal(journal().pending.row.reservedUsdMicros, hold);
+      if (action === "case" && s.kill) {
+        child.kill("SIGKILL");
+        return;
+      }
+      return s.d2.isolated(command);
+    }
+    assert.equal(path.hostname, "storage.googleapis.com");
+    if (method === "POST") {
+      assert.equal(auth, "Bearer private-journal");
+      assert.equal(path.pathname, "/upload/storage/v1/b/private-journal/o");
+      assert.equal(
+        path.search,
+        "?uploadType=multipart&ifGenerationMatch=" + generation,
+      );
+      const parts = body.split("\r\n\r\n");
+      const state = JSON.parse(parts[2].split("\r\n")[0]);
+      if (s.conflict) return null;
+      generation++;
+      objects["journal/d2-journal.json"] = state;
+      if (s.revoke) objects["grant/runs/31/1/grant.json"].revoked = true;
+      return {};
+    }
+    assert.equal(method, "GET");
+    const [, role, encoded] =
+      /^\/storage\/v1\/b\/private-([a-z]+)\/o\/(.+)$/u.exec(path.pathname);
+    assert.equal(auth, "Bearer private-" + role);
+    const key = role + "/" + decodeURIComponent(encoded);
+    assert.ok(Object.hasOwn(objects, key), key);
+    return objects[key];
+  }
+  async function cli(phase) {
+    const dir = await mkdtemp(join(tmpdir(), "d2-"));
+    const errors = [];
+    try {
+      // Replace only HTTPS and wall time. The controller reads real byte maps,
+      // validates GitHub, writes the journal, and reopens it in another process.
+      const intercept = `
+        Date.now=()=>Date.parse("${hosted.provider.now}");
+        let seq=0;
+        const pending=new Map();
+        process.on("message",({id,bytes,generation})=>pending.get(id)(new Response(bytes,{status:bytes?200:412,headers:{
+          "cache-control":"private, no-store","x-goog-generation":String(generation),date:new Date(Date.now()).toUTCString()
+        }})));
+        globalThis.fetch=(url,{method,body,headers,redirect,signal,cache})=>{
+          if(!url.startsWith("https://") || redirect!=="error" || !signal || cache!=="no-store")throw Error("transport");
+          const id=++seq;
+          process.send({id,url,method,body,headers});
+          return new Promise(resolve=>pending.set(id,resolve));
+        };
+      `;
+      const childEnv = { ...env, RUNNER_TEMP: dir };
+      if (phase === "finalize") delete childEnv.D2_LAUNCH_TOKEN;
+      const child = spawn(
+        process.execPath,
+        [
+          "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+          "--import=data:text/javascript," + encodeURIComponent(intercept),
+          fileURLToPath(new URL("../run.mjs", import.meta.url)),
+          "--d2-" + phase,
+        ],
+        {
+          cwd: dir,
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
+          serialization: "advanced",
+          timeout: 15000,
+          killSignal: "SIGKILL",
+        },
+      );
+      let out = "",
+        err = "";
+      child.stdout.on("data", (chunk) => {
+        out += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        err += chunk;
+      });
+      child.on("message", (request) => {
+        try {
+          const value = respond(request, phase, child);
+          if (value === undefined) return;
+          const bytes =
+            value === null || value instanceof Uint8Array
+              ? value
+              : manifestBytes(value);
+          child.send({ id: request.id, bytes, generation });
+        } catch (error) {
+          errors.push(error);
+          child.kill("SIGKILL");
+        }
+      });
+      const [code, signal] = await once(child, "close");
+      if (errors.length) throw errors[0];
+      assert.equal(out, "");
+      assert.doesNotMatch(err, /private|Bearer|voice-evidence/iu);
+      const files = await readdir(dir);
+      if (files.length) {
+        assert.notEqual(phase, "finalize");
+        assert.deepEqual(files, ["d2-preflight.json"]);
+        const summary = JSON.parse(await readFile(join(dir, files[0]), "utf8"));
+        assert.equal(summary.liveAuthorized, false);
+        assert.equal(summary.livePasses, 0);
+        assert.doesNotMatch(
+          JSON.stringify(summary),
+          /private|history|receipt|token/iu,
+        );
+      }
+      return signal ?? code;
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  }
+  return Object.assign(s, { cli, objects, env, journal, events });
+}
+
+test("protected CLI keeps its snapshot private across the original job and recovery and commits exactly once", async () => {
+  const s = await privateSources("success");
+  assert.equal(await s.cli("preflight"), 0);
+  assert.equal(s.journal().pending, null);
+  assert.deepEqual(s.events, []);
+  assert.equal(await s.cli("execute"), 0);
+  const { control } = s.journal().pending;
+  assert.equal(
+    control.preflight.approval.history[0].comment,
+    "private-comment",
+  );
+  assert.deepEqual(control.budgetReservation, s.f.control.budgetReservation);
+  assert.deepEqual(s.events.slice(-8), [
+    "readonly",
+    "case",
+    "release",
+    "release",
+    "release",
+    "release",
+    "stop",
+    "cleanup",
+  ]);
+  assert.equal(await s.cli("finalize"), 0);
+  assert.deepEqual(s.journal(), {
+    pending: null,
+    settlements: [
+      {
+        record: s.f.evidence.record,
+        receiptBytes: s.f.evidence.receiptBytes.toString("base64"),
+        pin: s.f.pin,
+      },
+    ],
+  });
+  assert.equal(await s.cli("execute"), 2);
+  assert.equal(s.events.filter((action) => action === "case").length, 1);
+});
+
+test("SIGKILL during an isolated case leaves only the private lock for the next controller", async () => {
+  const s = await privateSources("cancelled");
+  s.kill = true;
+  assert.equal(await s.cli("execute"), "SIGKILL");
+  assert.equal(s.events.at(-1), "case");
+  assert.equal(s.journal().pending.outcome, undefined);
+  assert.equal(await s.cli("finalize"), 1);
+  assert.deepEqual(s.events.slice(-2), ["stop", "cleanup"]);
+  const { anomaly, row } = s.journal().pending;
+  assert.equal(row.reservedUsdMicros, hold);
+  assert.equal(anomaly.accountedUsdMicros, hold);
+  assert.equal(anomaly.originalConclusion, "cancelled");
+  assert.equal(await s.cli("execute"), 2);
+  assert.equal(s.events.filter((action) => action === "case").length, 1);
+});
+
+test("a failed conditional write or revoked grant never admits an isolated runner", async () => {
+  const s = await privateSources("failure");
+  s.conflict = true;
+  assert.equal(await s.cli("execute"), 2);
+  assert.equal(s.journal().pending, null);
+  s.conflict = false;
+  s.revoke = true;
+  assert.equal(await s.cli("execute"), 1);
+  assert.deepEqual(s.events, ["stop", "cleanup"]);
+  assert.equal(s.journal().pending.row.reservedUsdMicros, hold);
+});
+
+test("a missing pin and excess bill stay locked, including after another finalize", async () => {
+  const s = await privateSources("failure");
+  assert.equal(await s.cli("execute"), 1);
+  const { bill, control, evidence } = s.f;
+  bill.billedUsdMicros = hold + 200;
+  sealBill(s.f);
+  s.objects["billing/runs/31/1/310/billing.json"] = control.costReceipt;
+  s.objects["billing/sha256/" + control.costReceipt.sha256] =
+    evidence.costBytes;
+  delete s.env.D2_PINS_TOKEN;
+  assert.equal(await s.cli("finalize"), 1);
+  const { anomaly } = s.journal().pending;
+  assert.equal(anomaly.reason, "budget_exceeded");
+  assert.equal(anomaly.accountedUsdMicros, hold + 200);
+  assert.equal(anomaly.costBytes, evidence.costBytes.toString("base64"));
+  s.env.D2_PINS_TOKEN = "private-pins";
+  assert.equal(await s.cli("finalize"), 1);
+  assert.equal(s.journal().pending.anomaly.accountedUsdMicros, hold + 200);
+  assert.equal(await s.cli("execute"), 2);
+  assert.equal(s.events.filter((a) => a === "case").length, 1);
 });
