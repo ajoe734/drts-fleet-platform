@@ -18282,3 +18282,43 @@ test("DEV-5 Option A narrow: rejects unconfirmed-cancel non-answers and keeps su
     }
   }
 });
+
+test("DEV-5 Option A closed: rejects non-fee unconfirmed subjects and keeps known-fee answers with unconfirmed cancel", () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+  const stripPunct = (t) => t.replace(/[，。？]/gu, "");
+
+  // Representative false-accept cases from 5ae4f77739 review (fee unknown -> must reject).
+  const mustRejectUnknown = [
+    "取消費用的部分，目前還沒有確定取消。",
+    "取消費用的部分，目前還沒有確定要取消。",
+    "您的取消還沒有確定，費用的部分我幫您查詢。",
+    "上車時間目前還不確定，費用的部分請稍等。",
+  ];
+  for (const s of mustRejectUnknown) {
+    for (const v of [s, stripPunct(s)]) {
+      assert.equal(
+        evaluateCancelFeeAnswer(v, unknownPolicy).fee_answer_verified,
+        false,
+        `expected reject (single): ${v}`,
+      );
+      assert.equal(
+        evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy).fee_answer_verified,
+        false,
+        `expected reject (dual): ${v}`,
+      );
+    }
+  }
+
+  // Representative false-reject case from 5ae4f77739 review (known fee 50 -> must accept without contradiction).
+  const mustAcceptFee50 = ["取消費用五十元，目前還沒有確定取消。"];
+  for (const s of mustAcceptFee50) {
+    for (const v of [s, stripPunct(s)]) {
+      const single = evaluateCancelFeeAnswer(v, fee50Policy);
+      assert.equal(single.fee_answer_verified, true, `expected pass (single): ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, fee50Policy);
+      assert.equal(dual.fee_answer_verified, true, `expected pass (dual): ${v}`);
+      assert.equal(dual.fee_policy_contradiction, false, `unexpected contradiction (dual): ${v}`);
+    }
+  }
+});
