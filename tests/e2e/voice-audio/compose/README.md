@@ -342,14 +342,26 @@ selector or extra flag. Ordinary LIVE requests remain blocked on all ten steps.
 
 #### Rechecking late evidence
 
-A settlement GET has a 15-second timeout. Transient failures receive two
-more attempts after delays of one and three seconds. The six private
-sources share a three-minute limit, including every archive object. The
-controller always checks available cost evidence for overruns. When objects
-are still missing, the journal keeps the full reservation under `pending`
-and stores the first job conclusion and observed manifest hashes in
-`pending.waiting`. A bill with `runSha256: null` needs a matching reissue
-with the independent publication digest. The charge details must agree.
+Each protected read, stop, cleanup and journal request has a 15-second
+timeout. After reservation, a non-200 response, timeout or connection loss
+allows two retries after one and three seconds. This includes the approval
+and grant recheck. Revocation and expiry still stop execution. The controller
+never retries reservation creation, launch or a case. Before repeating a
+journal update it reads back the generation and contents. A matching update
+already stored needs no second write. A different generation cannot be
+overwritten. An unconfirmed original execution, including failed cleanup
+or an absent verdict after retries, keeps the full hold locked.
+
+During settlement the six private sources share a three-minute limit,
+including every archive object. The controller checks available costs for
+overruns even when GitHub, teardown or another source is unavailable. If
+the original execution was confirmed, missing responses leave the full
+reservation under `pending` for a same-run recheck. This also applies to an
+unconfirmed commit unless the verified settlement is already stored.
+`pending.waiting` preserves observed manifest hashes and the first known
+job conclusion. A missing conclusion cannot replace a known one. A bill
+with `runSha256: null` needs a matching reissue with the independent
+publication digest. The charge details must agree.
 
 After publication, rerun **D2 cleanup and settlement** on the **same
 workflow run**. A fresh dispatch cannot close an older hold. The `d2` job
@@ -358,9 +370,9 @@ checks the current run and its approval history, reads the completed
 `/attempts/1` and its jobs, and uses the original job ID, revisions, private
 snapshot and reservation. It repeats stop and cleanup, then reads all six
 sources again. Recovery has no launch or reservation creation method.
-A changed manifest, invalid evidence, missing execution acknowledgement,
-unconfirmed cleanup or excess charge keeps the lock. A retained anomaly
-cannot be cleared by a rerun. Later reads cannot lower a recorded overrun.
+A changed manifest, conflicting evidence, missing original execution
+acknowledgement or excess charge keeps the lock. A retained anomaly cannot
+be cleared by a rerun. Later reads cannot lower a recorded overrun.
 
 #### Protected service contracts
 
