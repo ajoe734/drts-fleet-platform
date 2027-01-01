@@ -523,6 +523,48 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
         data: { bookings: [{ booking_ref }] },
       });
 
+      function tomorrowAt(time: string) {
+        return reservation(`trip-${time}`, `2027-01-02T${time}+08:00`);
+      }
+
+      it.each([
+        ["明天早上那張預約單", "05:30", "09:00"],
+        ["明天中午", "11:30", "12:30"],
+        ["明天中午", "12:00", "13:00"],
+        ["明天下午", "15:00", "18:00"],
+        ["明天晚上", "17:30", "20:00"],
+      ])(
+        "clarifies %s without revealing either %s or %s",
+        async (hint, first, second) => {
+          const { list } = reservations(tomorrowAt(first), tomorrowAt(second));
+          const result = await list({ hint });
+          expect(result).toMatchObject(clarify);
+          expect(result).toEqual(await list({ hint: "不存在" }));
+        },
+      );
+
+      it.each([
+        ["明天早上五點半", "05:30"],
+        ["明天早上5:30", "05:30"],
+        ["明天下午六點", "18:00"],
+        ["明天下午六點半", "18:30"],
+        ["明天晚上五點半", "17:30"],
+        ["明天中午十一點半", "11:30"],
+        ["明天中午一點", "13:00"],
+      ])("matches %s at the overlapping hour %s", async (hint, time) => {
+        const trip = tomorrowAt(time);
+        const { list } = reservations(trip);
+        expect(await list({ hint })).toMatchObject(unique(trip.orderId));
+      });
+
+      it.each([
+        ["明天早上十點", "09:00"],
+        ["明天9:00", "21:00"],
+      ])("rejects %s when the only pickup is %s", async (hint, time) => {
+        const { list } = reservations(tomorrowAt(time));
+        expect(await list({ hint })).toMatchObject(clarify);
+      });
+
       it.each([
         "明天早上九點那張預約單",
         "明天早上9點",
