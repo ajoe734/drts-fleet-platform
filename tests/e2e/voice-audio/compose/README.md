@@ -374,6 +374,20 @@ A changed manifest, conflicting evidence, missing original execution
 acknowledgement or excess charge keeps the lock. A retained anomaly cannot
 be cleared by a rerun. Later reads cannot lower a recorded overrun.
 
+#### Recording reruns in the historical ledger
+
+Keep the original record and independent pin for attempt 1. On attempt 2
+or later, omit both rows for a completed `d2` job only when GitHub reports
+`skipped` with an empty steps array, or when the start and finish timestamps,
+conclusion and complete steps match attempt 1. GitHub can assign a new job
+ID to that copy. Registering another row for it would duplicate the charge
+and the exact inventory check rejects extra rows.
+
+For any other later `d2` job, register its own ID in the independent pin and
+its full reservation in the ledger. Missing or changed times and steps do
+not prove a copy. Missing required records block preflight. The first-attempt
+rules, US$5 per run and US$20 cumulative limits still apply.
+
 #### Protected service contracts
 
 These bindings describe the external boundary for `VOICE-E2E-CI-001`.
@@ -452,7 +466,10 @@ Evidence stays in the **main workspace** at
 `/home/lupin/workspace/drts-fleet-platform/.local/VOICE-E2E-COMPOSE-001-DEV-53/`.
 The first review and reproductions are under
 `13ad96f2253519bd50a845215eb860aa68be534d/review-claude/` and the adjacent
-`rework-codex2/` directory. Resolve `<SHA>` below to the full PR head.
+`rework-codex2/` directory. The second review is under
+`a06782bda93189967b31e5a763714e8049f0a305/review-claude/`. Compare its
+adjacent `rework-codex2/before.log` with `<SHA>/retry-probes.log` for
+transport failures and rerun spending. Resolve `<SHA>` to the full PR head.
 
 | Trigger on the development VM                                                       | Evidence                                                                                                                                                                                                       |
 | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

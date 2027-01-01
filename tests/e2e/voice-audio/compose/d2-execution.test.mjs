@@ -911,6 +911,7 @@ async function privateSources(conclusion) {
     return objects[key];
   }
   async function cli(phase) {
+    s.summary = undefined;
     const dir = await mkdtemp(join(tmpdir(), "d2-"));
     const errors = [];
     try {
@@ -1017,6 +1018,7 @@ async function privateSources(conclusion) {
         assert.notEqual(phase, "finalize");
         assert.deepEqual(files, ["d2-preflight.json"]);
         const summary = JSON.parse(await readFile(join(dir, files[0]), "utf8"));
+        s.summary = summary;
         assert.equal(summary.liveAuthorized, false);
         assert.equal(summary.livePasses, 0);
         assert.doesNotMatch(
