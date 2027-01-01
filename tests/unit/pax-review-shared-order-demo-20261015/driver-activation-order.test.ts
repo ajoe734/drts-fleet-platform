@@ -23,6 +23,12 @@ const readSource = (file: string) =>
   sourceRef ? git("show", `${sourceRef}:${file}`) : readFileSync(file, "utf8");
 
 const demoSpec = "tests/e2e/pax-review-shared-order-demo.spec.ts";
+const { outputText } = ts.transpileModule(readSource(demoSpec), {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.CommonJS,
+  },
+});
 
 // ---------------------------------------------------------------------------
 // The actual three-order journey against a fake clock
@@ -37,8 +43,8 @@ const NORMAL_ACTIVATION = { invite: 1000, link: 1000, jobs: 1000 };
 const READ_MS = 10_000;
 
 // Milliseconds from report.json startTime to the job's [shared-order] lines.
-// The runs stopped in different operations. Only the continuation beyond the
-// last observation is synthetic: 5s to load candidates, or 3s to enable Ops.
+// The checkpoints are fixed. Individual browser delays between checkpoints
+// and the continuation (5s to load candidates, 3s to enable Ops) are fixtures.
 const deployments = [
   {
     run: "53103444823",
@@ -93,12 +99,15 @@ type Options = {
   timing?: (typeof deployments)[number];
   candidateDelayMs?: number;
   extraBeforeCMs?: number;
-  acceptDelayMs?: number;
+  bReadMs?: number;
   failure?:
-    | "restore"
+    | "HTTP refusal"
+    | "offline"
     | "disabled"
     | "cancel"
+    | "ops"
     | "driver"
+    | "record"
     | "capture"
     | "rating"
     | "history"
@@ -124,17 +133,20 @@ async function runJourney(options: Options = {}) {
   const { timing, failure } = options;
   let waitingForAssignment = false;
   const attachments = new Map<string, string>();
-  const closed: FakePage[] = [];
+  const closed = new Set<FakePage>();
   const orders: Order[] = [];
   const events: { at: number; order: Label; event: string }[] = [];
   const devices: FakePage[] = [];
   let currentToken = "";
   let supply = true;
   let controlsReadyAt = 0;
+  let selectionStartedAt: number | undefined;
   let ids = 0;
   const uuid = () =>
     `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}`;
   const current = () => orders.at(-1);
+  const readMs = () =>
+    current()?.label === "B" ? (options.bReadMs ?? READ_MS) : READ_MS;
   // A's device is activated before any order exists.
   const activatingFor = (): Label =>
     (["A", "B", "C"] as const)[devices.length - 1]!;
@@ -218,7 +230,7 @@ async function runJourney(options: Options = {}) {
     off = this.traffic.off.bind(this.traffic);
     constructor(readonly role: "pax" | "ops" | "driver") {}
     isClosed() {
-      return closed.includes(this);
+      return closed.has(this);
     }
     url() {
       return this.currentURL;
@@ -271,6 +283,11 @@ async function runJourney(options: Options = {}) {
           .split("/")
           .find((part) => /^[0-9a-f-]{36}$/.test(part));
         if (pathname.endsWith("/candidates")) {
+          if (timing)
+            advance(
+              timing.inviteC - timing.startC,
+              "queued reservation and empty candidates",
+            );
           log(supply ? "candidates read" : "empty candidates read");
           return reply("GET", url, {
             items: supply ? ["pax-review-driver-a", "pax-review-driver-b"] : [],
@@ -322,7 +339,7 @@ async function runJourney(options: Options = {}) {
       }
       if (this.token !== currentToken)
         throw new Error("This device's session was replaced");
-      advance(READ_MS, "driver jobs");
+      advance(readMs(), "driver jobs");
       const task = offered();
       this.emit(
         reply(
@@ -442,7 +459,10 @@ async function runJourney(options: Options = {}) {
       }
       const texts: Record<string, string | undefined> = {
         "ops-review-order-id": shown?.id,
-        "ops-review-order-status": shown?.status,
+        "ops-review-order-status":
+          failure === "ops" && shown?.status === "cancelled"
+            ? "assigned"
+            : shown?.status,
         "ops-review-job-id": shown?.jobId,
         [`driver-trip-order-${trip}`]: trip || undefined,
         [`driver-trip-task-${order.taskId}`]:
@@ -458,6 +478,7 @@ async function runJourney(options: Options = {}) {
     }
     async waitForEnabled(timeout = 30_000) {
       if (this.name === "演練司機" || this.name === "發出司機裝置啟用連結") {
+        if (current()?.label === "C") selectionStartedAt ??= now;
         advance(
           Math.max(0, controlsReadyAt - now),
           "driver selection",
@@ -541,12 +562,7 @@ async function runJourney(options: Options = {}) {
           supply = false;
           return log("supply paused");
         case "ops: 恢復演練供給":
-          if (timing)
-            advance(
-              timing.inviteC - timing.startC,
-              "queued reservation and empty candidates",
-            );
-          supply = failure !== "restore";
+          supply = failure !== "HTTP refusal" && failure !== "offline";
           controlsReadyAt =
             now + (failure === "disabled" ? 30_001 : (timing?.disabledMs ?? 0));
           for (const suffix of ["a", "b"]) {
@@ -555,13 +571,19 @@ async function runJourney(options: Options = {}) {
               reply(
                 "POST",
                 `${env.PAX_REVIEW_OPS_ORIGIN}/control-plane-proxy/regulatory-registry/drivers/${id}/work-state`,
-                { driver_id: id, work_state: "available" },
+                {
+                  driver_id: id,
+                  work_state:
+                    failure === "offline" && suffix === "a"
+                      ? "offline"
+                      : "available",
+                },
                 {},
-                !supply && suffix === "b" ? 503 : 201,
+                failure === "HTTP refusal" && suffix === "b" ? 503 : 201,
               ),
             );
           }
-          return log("supply restored");
+          return log("restore requested");
         case "ops: 指派 pax-review-driver-a": {
           const order = page.shown!;
           if (!page.candidates.includes("pax-review-driver-a"))
@@ -580,13 +602,12 @@ async function runJourney(options: Options = {}) {
         case "driver: 開啟目前行程": {
           const task = offered();
           if (!task) throw new Error("The driver has no current trip");
-          advance(READ_MS, "open current trip");
+          advance(readMs(), "open current trip");
           page.trip = task.id;
           page.currentURL = page.currentURL.replace(/jobs$/, "trip");
           return;
         }
         case "driver: 接受任務": {
-          advance(options.acceptDelayMs ?? 0, "driver acceptance");
           const task = offered();
           if (!task) throw new Error("The offer has already timed out");
           task.status = "driver_accepted";
@@ -620,7 +641,7 @@ async function runJourney(options: Options = {}) {
   }
 
   const activationFailure = new Error("controlled activation failure");
-  /** Playwright's own matchers for the fakes; Vitest's for plain values. */
+  /** Model Playwright locators and use Vitest for plain values. */
   const pageExpect = Object.assign(
     (actual: unknown, message?: string) => {
       if (actual instanceof FakeLocator)
@@ -662,12 +683,18 @@ async function runJourney(options: Options = {}) {
   let passenger: FakePage;
   const step = async (label: string, action: () => Promise<unknown>) => {
     if (timing) {
-      if (label.startsWith("A Platform Admin"))
+      if (label.startsWith("A Platform Admin")) {
         advance(timing.afterA - now, label);
-      if (label.startsWith("B Platform Admin"))
+        log("original trip readback");
+      }
+      if (label.startsWith("B Platform Admin")) {
         advance(timing.afterB - now, label);
-      if (label.startsWith("Platform Admin exact"))
+        log("original trip readback");
+      }
+      if (label.startsWith("Platform Admin exact")) {
         advance(timing.historical - now, label);
+        log("historical readback");
+      }
       if (label === "C Passenger book") advance(timing.bookC - now, label);
     }
     if (label.endsWith("Passenger book")) {
@@ -791,7 +818,7 @@ async function runJourney(options: Options = {}) {
         log("cancellation evidence");
         return [
           {
-            order_id: id,
+            order_id: failure === "record" ? orders[0]!.id : id,
             payment_status: failure === "capture" ? "captured" : undefined,
             rating_id: failure === "rating" ? uuid() : undefined,
           },
@@ -800,16 +827,10 @@ async function runJourney(options: Options = {}) {
     },
     "./pax-review-shared-order/passenger-ride-and-receipt": {
       assertPassengerAssignedRideDom: async () => {
-        advance(READ_MS, "passenger assigned ride");
+        advance(readMs(), "passenger assigned ride");
       },
     },
   };
-  const { outputText } = ts.transpileModule(readSource(demoSpec), {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.CommonJS,
-    },
-  });
   runInThisContext(`(function (require, exports, process) {${outputText}\n})`)(
     (name: string) => modules[name] ?? {},
     {},
@@ -838,9 +859,9 @@ async function runJourney(options: Options = {}) {
       return {
         route: async () => {},
         close: async () => {
-          closed.push(page);
           if (failure === "close" && page.role === "ops")
             throw new Error("Ops context did not close");
+          closed.add(page);
         },
         newPage: async () => {
           if (page.role === "pax") passenger = page;
@@ -869,6 +890,7 @@ async function runJourney(options: Options = {}) {
   return {
     error,
     overallBudgetMs,
+    selectionStartedAt,
     at,
     now,
     orders,
@@ -923,7 +945,7 @@ describe("a 45-second device activation in the actual three-order journey", () =
       "C cancellation phase started",
       "C supply paused",
       "C empty candidates read",
-      "C supply restored",
+      "C restore requested",
       "C activation started",
       "C activation finished",
       "C redispatched",
@@ -965,8 +987,12 @@ describe("shared deployment three-order deadlines", () => {
     "finishes $run after the old interruption during $interrupted",
     async (timing) => {
       const run = await runJourney({ timing });
+      expect(run.at("A", "original trip readback")).toBe(timing.afterA);
+      expect(run.at("B", "original trip readback")).toBe(timing.afterB);
+      expect(run.at("B", "historical readback")).toBe(timing.historical);
+      expect(run.at("C", "booked")).toBe(timing.bookC);
       expect(run.at("C", "cancellation phase started")).toBe(timing.startC);
-      expect(run.at("C", "supply restored")).toBe(timing.inviteC);
+      expect(run.selectionStartedAt).toBe(timing.inviteC);
       if (timing.run === "53103444823")
         expect(run.at("C", "activation finished")).toBe(955_132);
       expect(run.error).toBeUndefined();
@@ -993,9 +1019,123 @@ describe("shared deployment three-order deadlines", () => {
         run.events.filter((e) => e.event === "cancel requested"),
       ).toHaveLength(1);
       expect(run.handedOver).toHaveLength(0);
-      expect(run.closed).toHaveLength(5);
+      expect(run.closed.size).toBe(5);
     },
   );
+
+  it("still enforces the total deadline during the final history refresh", async () => {
+    const run = await runJourney({
+      timing: deployments[1],
+      extraBeforeCMs: 60_000,
+    });
+    expect(run.error).toEqual(
+      new Error("total timeout at 1140000 ms during history reload"),
+    );
+    expect(run.at("C", "cancellation evidence")).toBeDefined();
+    expect(run.attachments.has("history-after-refresh")).toBe(false);
+    expect(run.handedOver).toHaveLength(1);
+  });
+
+  it("stops at the 150s cancellation step even with time left on the test", async () => {
+    const timing = deployments[0];
+    const run = await runJourney({ timing, candidateDelayMs: 10_000 });
+    expect(run.error).toEqual(
+      new Error("C step timeout at 1052930 ms during cancelled order evidence"),
+    );
+    expect(run.now - timing.startC).toBe(150_000);
+    expect(run.now).toBeLessThan(run.overallBudgetMs);
+    expect(run.at("C", "history read")).toBeUndefined();
+  });
+
+  it("times out on the missing candidate before starting an assignment waiter", async () => {
+    const run = await runJourney({
+      timing: deployments[0],
+      candidateDelayMs: 30_001,
+    });
+    expect(run.error).toEqual(
+      new Error("action timeout at 985132 ms during candidate loading"),
+    );
+    expect(run.waitingForAssignment).toBe(false);
+    expect(run.at("C", "assigned")).toBeUndefined();
+    expect(run.handedOver).toHaveLength(1);
+  });
+
+  it("withdraws a B offer when the three reads take sixty seconds", async () => {
+    const run = await runJourney({ bReadMs: 20_000 });
+    expect(run.answered("B", "timed out")).toBe(60_000);
+    expect(run.error).toEqual(new Error("The offer has already timed out"));
+    expect(run.at("B", "accepted")).toBeUndefined();
+    expect(run.at("C", "booked")).toBeUndefined();
+  });
+
+  it.each([
+    ["HTTP refusal", "Restore pax-review-driver-b supply"],
+    ["offline", "Restore pax-review-driver-a did not confirm availability"],
+    ["disabled", "action timeout at 987447 ms during driver selection"],
+  ] as const)(
+    "reports %s during supply restoration before sending an invitation",
+    async (failure, message) => {
+      const run = await runJourney({ timing: deployments[1], failure });
+      expect(run.error).toMatchObject({
+        message: expect.stringContaining(message),
+      });
+      expect(run.at("C", "activation started")).toBeUndefined();
+      expect(run.at("C", "redispatched")).toBeUndefined();
+      expect(run.handedOver).toHaveLength(1);
+      expect(run.closed.size).toBe(4);
+    },
+  );
+
+  it("keeps a refused cancellation unresolved without a second submission or history credit", async () => {
+    const run = await runJourney({ timing: deployments[1], failure: "cancel" });
+    expect(run.error).toMatchObject({
+      message: expect.stringContaining("409"),
+    });
+    expect(
+      run.events.filter((e) => e.event === "cancel requested"),
+    ).toHaveLength(1);
+    expect(run.at("C", "cleanup cancel")).toBeUndefined();
+    expect(
+      JSON.parse(run.attachments.get("interrupted-rehearsal-finalization")!),
+    ).toMatchObject({
+      originalJourneyStillFailed: true,
+      unknownAcknowledgements: 0,
+      results: run.orders.map(({ id, label }) => ({
+        orderId: id,
+        outcome: label === "C" ? "unresolved" : "already_terminal",
+      })),
+    });
+    expect(run.at("C", "history read")).toBeUndefined();
+    expect(run.closed.size).toBe(5);
+  });
+
+  it.each([
+    ["ops", "assigned"],
+    ["driver", "Driver task readback status mismatch"],
+    ["record", "cancelled order"],
+    ["capture", "cancelled order"],
+    ["rating", "cancelled order"],
+    ["history", "to contain"],
+  ] as const)(
+    "rejects invalid %s evidence even after the original cancellation succeeded",
+    async (failure, message) => {
+      const run = await runJourney({ timing: deployments[0], failure });
+      expect(run.error).toMatchObject({
+        message: expect.stringContaining(message),
+      });
+      expect(run.at("C", "cancel requested")).toBeDefined();
+      expect(run.at("C", "history checked")).toBeUndefined();
+      expect(run.handedOver).toHaveLength(1);
+      expect(run.closed.size).toBe(5);
+    },
+  );
+
+  it("cannot pass if an original context fails to close after history", async () => {
+    const run = await runJourney({ timing: deployments[1], failure: "close" });
+    expect(run.at("C", "history checked")).toBeDefined();
+    expect(run.error).toEqual(new Error("Ops context did not close"));
+    expect(run.closed.size).toBe(4);
+  });
 });
 
 // ---------------------------------------------------------------------------

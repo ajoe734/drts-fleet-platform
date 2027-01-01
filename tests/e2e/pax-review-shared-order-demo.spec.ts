@@ -2341,6 +2341,7 @@ test(threeRoleJourney, async ({ browser }, info) => {
               r.payment_status !== "captured" &&
               r.rating_id == null,
           ),
+          "Expected only the cancelled order without capture or rating",
         ).toBe(true);
       },
     );
