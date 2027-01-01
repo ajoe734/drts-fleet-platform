@@ -419,7 +419,7 @@ const jobsOf = (text) =>
       .filter((job) => job.trim() !== "")
       .map((job) => [job.slice(0, job.indexOf(":")), job]),
   );
-const { offline: offlineJob, d2: d2Job } = jobsOf(workflow);
+const { offline: offlineJob, d2: d2Job, settle } = jobsOf(workflow);
 
 // The dedented body of every `run: |` block, in order.
 function scripts(job) {
@@ -441,9 +441,9 @@ const missingModules = offlineJob.match(/^ +MISSING_MODULES: (.+)$/mu)[1];
 const runList = scripts(offlineJob).at(-1);
 
 test("the manual D2 preflight is separate from the PR and push offline list", () => {
-  assert.deepEqual(Object.keys(jobsOf(workflow)), ["offline", "d2"]);
+  assert.deepEqual(Object.keys(jobsOf(workflow)), ["offline", "d2", "settle"]);
   assert.match(workflow, /^permissions:\n {2}contents: read\n\n/mu);
-  assert.equal(workflow.match(/permissions:/gu).length, 2);
+  assert.equal(workflow.match(/permissions:/gu).length, 3);
   assert.doesNotMatch(
     workflow,
     /id-token|: write|services:|continue-on-error|\|\| true|^concurrency:/mu,
@@ -468,7 +468,12 @@ test("the manual D2 preflight is separate from the PR and push offline list", ()
   assert.deepEqual(inputs.match(/^ {6}\w+:/gmu), [
     "      candidate_sha:",
     "      profile:",
+    "      execute:",
   ]);
+  assert.match(
+    inputs,
+    /execute:\n {8}type: boolean\n {8}required: false\n {8}default: false\n/u,
+  );
   assert.match(inputs, /candidate_sha:\n {8}type: string\n {8}required: true/u);
   assert.match(
     inputs,
@@ -496,9 +501,18 @@ test("the manual D2 preflight is separate from the PR and push offline list", ()
   ]);
 });
 
-test("only a manual D2 job can read approvals, with one protected environment and no cancellation", () => {
+const protectedCLI =
+  "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs ";
+const stopBindings = [
+  "JOURNAL_BUCKET",
+  "JOURNAL_TOKEN",
+  "BROKER_HOST",
+  "STOP_TOKEN",
+];
+
+test("manual D2 defaults to preflight and only an explicit opt-in receives launch credentials", () => {
   assert.deepEqual(d2Job.match(/^ +(?:- )?if:.+$/gmu), [
-    "    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'",
+    "    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && github.run_attempt == '1'",
   ]);
   assert.match(
     d2Job,
@@ -538,10 +552,21 @@ test("only a manual D2 job can read approvals, with one protected environment an
     /secrets\.|GH_TOKEN/u,
   );
   assert.doesNotMatch(d2Job, /D2_CONTROL|NODE_OPTIONS|vars\./u);
-  assert.equal(
-    scripts(d2Job)[2].trim(),
-    "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs --d2-preflight",
-  );
+  const dispatch = scripts(d2Job)[2];
+  const stub = 'function exec { printf "%s" "$*"; }\n';
+  for (const [value, mode] of [
+    ["false", "preflight"],
+    ["true", "execute"],
+  ]) {
+    const result = shell(dispatch, { D2_EXECUTE: value }, stub);
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, protectedCLI + "--d2-" + mode);
+  }
+  for (const value of ["", "1", "true --control file", "TRUE"]) {
+    const result = shell(dispatch, { D2_EXECUTE: value }, stub);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, "");
+  }
   assert.deepEqual(
     d2Job.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
     [
@@ -566,6 +591,15 @@ test("only a manual D2 job can read approvals, with one protected environment an
           return key + ": ${{ secrets.VOICE_AUDIO_" + key + " }}";
         }),
       ),
+      "D2_EXECUTE: ${{ inputs.execute }}",
+      ...[...stopBindings, "LAUNCH_TOKEN"].map(
+        (key) =>
+          "D2_" +
+          key +
+          ": ${{ inputs.execute && secrets.VOICE_AUDIO_D2_" +
+          key +
+          " || '' }}",
+      ),
       "name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
       "path: ${{ runner.temp }}/d2-preflight.json",
     ],
@@ -577,13 +611,77 @@ test("only a manual D2 job can read approvals, with one protected environment an
   assert.equal(d2Job.match(/persist-credentials: false/gu).length, 2);
   assert.match(
     d2Job,
-    /d2-preflight\.json\n +if-no-files-found: error\n +retention-days: 7\n$/u,
+    /d2-preflight\.json\n +if-no-files-found: error\n +retention-days: 7\n+$/u,
+  );
+});
+
+test("protected cleanup follows the original job even on cancellation and has no launch identity", () => {
+  assert.match(
+    settle,
+    /^ {4}name: D2 cleanup and settlement\n {4}needs: d2$/mu,
+  );
+  assert.deepEqual(settle.match(/^ +(?:- )?if:.+$/gmu), [
+    "    if: always() && github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && inputs.execute && github.ref == 'refs/heads/main' && github.ref_protected",
+  ]);
+  assert.match(
+    settle,
+    /^ {4}environment: voice-audio-d2-recovery\n {4}permissions:\n {6}contents: read\n {6}actions: read\n {4}runs-on: ubuntu-24.04$/mu,
+  );
+  assert.equal(
+    settle.slice(
+      settle.indexOf("    env:"),
+      settle.indexOf("      - name: Stop billing"),
+    ),
+    d2Job
+      .slice(
+        d2Job.indexOf("    env:"),
+        d2Job.indexOf("      - name: Verify this run"),
+      )
+      .replace(
+        "Require protected main and a first attempt",
+        "Require protected main for original job recovery",
+      )
+      .replace(
+        '$GITHUB_RUN_ATTEMPT" == 1',
+        '$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$',
+      ),
+  );
+  assert.doesNotMatch(
+    settle,
+    /LAUNCH|D2_CONTROL|NODE_OPTIONS|vars\.|upload-artifact|--d2-execute/u,
+  );
+  assert.equal(scripts(settle).length, 3);
+  assert.equal(
+    scripts(settle)[2].trim(),
+    "exec " + protectedCLI + "--d2-finalize",
+  );
+  const step = settle.split("      - name: Stop billing")[1];
+  assert.deepEqual(
+    step.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
+    [
+      "CHECKOUT_SHA: ${{ steps.measured.outputs.candidate }}",
+      "GH_TOKEN: ${{ secrets.VOICE_AUDIO_D2_GITHUB_TOKEN }}",
+      "D2_EXECUTE: ${{ inputs.execute }}",
+      ...[
+        ...stopBindings,
+        ...[
+          "PUBLICATION",
+          "ARCHIVE",
+          "BILLING",
+          "RECORDS",
+          "PINS",
+          "RECEIPTS",
+        ].flatMap((role) => [role + "_BUCKET", role + "_TOKEN"]),
+      ].map(
+        (key) => "D2_" + key + ": ${{ secrets.VOICE_AUDIO_D2_" + key + " }}",
+      ),
+    ],
   );
 });
 
 test("the D2 guard rejects other events, branches, profiles, attempts and malformed candidates before checkout", () => {
-  const validate = (change) =>
-    shell(scripts(d2Job)[0], {
+  const validate = (change, job = d2Job) =>
+    shell(scripts(job)[0], {
       GITHUB_EVENT_NAME: "workflow_dispatch",
       PROFILE: LIVE,
       GITHUB_REF: "refs/heads/main",
@@ -594,6 +692,12 @@ test("the D2 guard rejects other events, branches, profiles, attempts and malfor
       ...change,
     });
   assert.equal(validate().status, 0);
+  for (const attempt of ["1", "2", "3", "01", "0", "", "1/2"]) {
+    assert.equal(
+      validate({ GITHUB_RUN_ATTEMPT: attempt }, settle).status,
+      ["1", "2", "3"].includes(attempt) ? 0 : 1,
+    );
+  }
   for (const change of [
     { GITHUB_EVENT_NAME: "pull_request" },
     { GITHUB_EVENT_NAME: "push" },
@@ -1175,7 +1279,7 @@ for (const [name, partial] of partlyWired) {
   });
 }
 
-test("all four factories and the driver are wired, but preflight alone cannot retire COMPOSE", () => {
+test("the controlled handoff alone cannot retire COMPOSE without same-call provider evidence", () => {
   assert.deepEqual(Object.keys(wiring.stageFactories), REQUIRED_STAGE_IDS);
   assert.equal(drivesCalls(wiring), true);
   const input = moduleInputs([]);

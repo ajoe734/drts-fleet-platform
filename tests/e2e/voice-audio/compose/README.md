@@ -265,7 +265,7 @@ live execution and dispatch requirements.
 
 [`run.mjs`](../run.mjs) is the single entry point for the composed voice audio
 E2E run. It parses the request, calls [`runHarness`](./run-harness.mjs) and
-prints one JSON result on stdout.
+prints one JSON result on stdout for ordinary diagnostic requests.
 
 **DEV-29 and DEV-30** wire the four factories and [driveCall](./drive-call.mjs) into this
 entry. Run the [isolated check](#isolated-wiring) for a free media diagnostic.
@@ -289,7 +289,198 @@ controller and must never be copied from the request:
   ([`scopeShape`](../evidence/format.mjs)) that every stage is
   [pinned](./resource-pins.md) to.
 
-### Order of a run
+### Protected D2 handoff (VOICE-E2E-COMPOSE-001-DEV-53)
+
+F20 uses the [single entry](../run.mjs) in the protected main checkout.
+The [workflow](../../../../.github/workflows/voice-audio-e2e.yml) keeps PR
+and push runs offline. Manual dispatch defaults to `--d2-preflight`. Only
+the opt-in `execute` input requests execution. The existing environment,
+explicit named approval, first attempt, protected main and two measured
+checkouts still apply. The only public artifact is the preflight summary.
+It grants no permission. No protected command accepts a file, URL, module
+selector or extra flag. Ordinary LIVE requests remain blocked on all ten steps.
+
+1. `--d2-execute` runs the [protected reader](../ci/d2-sources.mjs) again
+   from scratch. The two preflights must agree before passing the private
+   `request` and `preflight` snapshots to [executeD2](d2-execution.mjs).
+   This includes the original clock, grant, approval history, environment,
+   deployment, rates and prior receipts. GitHub supplies the in-progress job
+   ID. The private journal must cover every launch from the first dispatch.
+   An outstanding reservation blocks execution even below the cumulative
+   limit. A bare ledger row with no journal entry can represent a pure
+   preflight, a refusal or a job with no steps. It still counts at the
+   full ceiling toward US$20. Only the original guard proof and receipt can
+   establish zero. The single-run limit remains US$5.
+2. The controller conditionally reserves the full approved ceiling, reads back
+   the private v1 row, reference and snapshot, and rechecks approval, grant
+   and time windows. Only this invocation of [runHarness](run-harness.mjs)
+   consumes the in-memory admission. The harness checks the 19 measured
+   resource pins through [runLifecycle](lifecycle.mjs). It pins the unchanged
+   ten-step smoke plan, runs the non-mutating `sip_basic` gate via
+   [driveCall](drive-call.mjs) with zero provider sessions, then runs just
+   the priced cases in approved order. A single VA-R03 grant cannot trigger
+   booking, dispatch or other smoke cases.
+3. The first failure stops the batch. The controller bounds the task by the
+   provider envelope, releases acquired stages in reverse order, requests a
+   billing stop and cleanup, and records the original verdict separately.
+   The workflow uses `exec node` so the step PID handles SIGINT and SIGTERM.
+   A lost acknowledgement, failed release or lost process leaves a pending
+   hold. The broker must still enforce its own stop deadline.
+4. `--d2-finalize` runs in the protected `settle` job after `d2`, including
+   failure, timeout and cancellation. It has no launch token. It repeats the
+   idempotent stop and cleanup before independently reading the original
+   job, publication, private bundle, upload, bill, record, receipt and pin.
+   If the journal is unreadable, only the verified original GitHub job can
+   supply a fallback cleanup key. No settlement occurs in that path.
+5. [verifyD2Settlement](../ci/d2-settlement.md) checks each connection.
+   Reduction requires matching acknowledged cases, terminal verdict and
+   confirmed cleanup. The journal stores the original call and GitHub job
+   conclusions separately. Success requires GitHub success. An acknowledged
+   failure, cancellation or timeout exits 1 and can match GitHub failure.
+   A GitHub cancellation or timeout must match the same call verdict.
+   Settlement of a failed call still exits unsuccessfully.
+
+#### Rechecking late evidence
+
+Each protected read, stop, cleanup and journal request has a 15-second
+timeout. After reservation, a non-200 response, timeout or connection loss
+allows two retries after one and three seconds. This includes the approval
+and grant recheck. Revocation and expiry still stop execution. The controller
+never retries reservation creation, launch or a case. Before repeating a
+journal update it reads back the generation and contents. A matching update
+already stored needs no second write. A different generation cannot be
+overwritten. An unconfirmed original execution, including failed cleanup
+or an absent verdict after retries, keeps the full hold locked.
+
+During settlement the six private sources share a three-minute limit,
+including every archive object. The controller checks available costs for
+overruns even when GitHub, teardown or another source is unavailable. If
+the original execution was confirmed, missing responses leave the full
+reservation under `pending` for a same-run recheck. This also applies to an
+unconfirmed commit unless the verified settlement is already stored.
+`pending.waiting` preserves observed manifest hashes and the first known
+job conclusion. A missing conclusion cannot replace a known one. A bill
+with `runSha256: null` needs a matching reissue with the independent
+publication digest. The charge details must agree.
+
+After publication, rerun **D2 cleanup and settlement** on the **same
+workflow run**. A fresh dispatch cannot close an older hold. The `d2` job
+is restricted to attempt 1. On later attempts the recovery controller
+checks the current run and its approval history, reads the completed
+`/attempts/1` and its jobs, and uses the original job ID, revisions, private
+snapshot and reservation. It repeats stop and cleanup, then reads all six
+sources again. Recovery has no launch or reservation creation method.
+A changed manifest, conflicting evidence, missing original execution
+acknowledgement or excess charge keeps the lock. A retained anomaly cannot
+be cleared by a rerun. Later reads cannot lower a recorded overrun.
+
+#### Recording reruns in the historical ledger
+
+Keep the original record and independent pin for attempt 1. On attempt 2
+or later, omit both rows for a completed `d2` job only when GitHub reports
+`skipped` with an empty steps array, or when the start and finish timestamps,
+conclusion and complete steps match attempt 1. GitHub can assign a new job
+ID to that copy. Registering another row for it would duplicate the charge
+and the exact inventory check rejects extra rows.
+
+For any other later `d2` job, register its own ID in the independent pin and
+its full reservation in the ledger. Missing or changed times and steps do
+not prove a copy. Missing required records block preflight. The first-attempt
+rules, US$5 per run and US$20 cumulative limits still apply.
+
+#### Protected service contracts
+
+These bindings describe the external boundary for `VOICE-E2E-CI-001`.
+The repository does not provision the services or authorize spending.
+Use two main-only environments with separate credentials. The workflow
+uses the `VOICE_AUDIO_` prefix for each secret named below. Secrets,
+history and billing data stay outside the candidate and the isolated stage
+messages.
+
+- `voice-audio-d2` keeps its named reviewer and the [existing eight
+  read-only sources](../ci/d2-sources.md). Only an explicit execute request
+  binds the journal, broker and launch and stop identities.
+- `VOICE-E2E-CI-001` provisions `voice-audio-d2-recovery` with a main-only
+  branch policy, no required reviewer and no wait timer. Give it a read-only
+  `D2_GITHUB_TOKEN` for run, job, approval and environment checks, the six
+  read-only settlement bindings, the broker host, a stop-only token and
+  conditional update access to the single journal object. Exclude launch,
+  grant, deployment and provider credentials. Verify those hosted settings
+  before any paid use. The execution job still requires its own approval.
+
+- `D2_JOURNAL_BUCKET` and `D2_JOURNAL_TOKEN` are dedicated to one private
+  `d2-journal.json`. Its initial canonical JSON has `pending` equal to null
+  and an empty `settlements` array. Absence is an error. Each replacement
+  uses the observed GCS generation and checks the saved bytes. The pending
+  entry contains the row and full snapshot. Its two byte maps use URI and
+  base64 pairs. Provision it before the first manual dispatch and preserve
+  its history. Never reset the object to clear a hold. Only a verified
+  commit can replace that entry with the original outcome, job conclusion,
+  record, receipt bytes and independent pin in one write. Every positive
+  settlement must agree in both directions with the historical records,
+  receipts and pins at the generation used for the next reservation.
+- `D2_BROKER_HOST` identifies a protected HTTPS broker in us-central1.
+  Its `/v1/d2` endpoint must authenticate `D2_LAUNCH_TOKEN` and
+  `D2_STOP_TOKEN` separately outside the candidate. Enforce one task,
+  no replay or retries, an independent hard deadline and automatic teardown
+  even if GitHub cannot schedule recovery. The launch body contains the
+  projected plan (run, attempt, job, candidate, ordered cases, smoke digest,
+  pins), action and applicable stage or case ID. Each response must include
+  `ok` and the original `requestSha256`. The four stages use `acquire`,
+  `observe` (returns measured `resources`) and `release`. The `readonly`
+  response must confirm `nonMutating` and zero `providerSessions`. A `case`
+  returns its `conclusion`. The stop identity permits only `stop` and
+  `cleanup` keyed by run, attempt, original job and both revisions. Return
+  that key with `billingStopped` or `cleanupConclusion`. Use canonical
+  manifest bytes and private, no-store responses.
+- For each settlement role, `D2_<ROLE>_BUCKET` and `D2_<ROLE>_TOKEN` give
+  independent read access to `runs/<run>/1/<job>/<role>.json` (lowercase).
+  PUBLICATION holds upload control, ARCHIVE holds source, upload and the
+  controlled references array, BILLING holds the cost reference, RECORDS
+  holds the proposed v1 row and PINS holds the independent pin. Read raw
+  bundle objects, bills and settlement receipts from `sha256/<digest>` in
+  ARCHIVE, BILLING and RECEIPTS respectively. Preserve the private originals
+  and publish only the verified journal entries into history.
+
+#### Reproduction and review
+
+Run the following from the repository root with Node 22.23.2.
+
+```sh
+v=tests/e2e/voice-audio
+TMPDIR=/tmp timeout -k 10s 600s node --test --test-concurrency=2 \
+  "$v"/compose/*.test.mjs "$v"/ci/d2-*.test.mjs "$v"/ci/hosted-plan.test.mjs \
+  "$v"/ci/upload-*.test.mjs "$v"/provider/preflight.test.mjs "$v"/evidence/evidence.test.mjs
+timeout 410s python3 -B -m unittest -v tools.ci.test_voice_audio_pr_checks
+```
+
+[CLI regressions](d2-execution.test.mjs) replace HTTPS and the clock in
+fresh processes. The synthetic services and v2 audio exercise the actual
+controller, journal, harness and settlement verifier, including a SIGKILL.
+The deployed broker, IAM, hosted approval and same-call provider audio
+remain unverified. Keep `MISSING_MODULES: COMPOSE` and zero live credit.
+The parent `VOICE-E2E-COMPOSE-001` retains the same-build SIP, booking,
+dispatch and return-audio acceptance.
+
+Evidence stays in the **main workspace** at
+`/home/lupin/workspace/drts-fleet-platform/.local/VOICE-E2E-COMPOSE-001-DEV-53/`.
+The first review and reproductions are under
+`13ad96f2253519bd50a845215eb860aa68be534d/review-claude/` and the adjacent
+`rework-codex2/` directory. The second review is under
+`a06782bda93189967b31e5a763714e8049f0a305/review-claude/`. Compare its
+adjacent `rework-codex2/before.log` with `<SHA>/retry-probes.log` for
+transport failures and rerun spending. Resolve `<SHA>` to the full PR head.
+
+| Trigger on the development VM                                                       | Evidence                                                                                                                                                                                                       |
+| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| At `a28af71d997d2e85cc78b758b4b62e0e015d0c73` the workflow stopped after preflight. | `<SHA>/entrypoints.log` compares the original paths with the two protected commands and the settlement caller.                                                                                                 |
+| A pure preflight, refusal or job with no steps blocked every subsequent execution.  | `rework-codex2/body.log` and `body3.log` show A1, A3 and A6. `<SHA>/probes.log` repeats those cases. `<SHA>/focus.log` covers journal disagreement and the cumulative cap.                                     |
+| Late evidence locked a reservation permanently.                                     | The B probes in the same logs compare the two reads. `<SHA>/focus.log` covers all six roles, partial archives, a provisional bill, same-run rechecks, changed evidence and excess charges.                     |
+| Cancellation reached only the shell and recovery needed a second approval.          | `review-claude/sig.out` and `rework-codex2/signal-before.log` record the old behavior. `<SHA>/focus.log` includes both signals to the actual step PID, SIGKILL recovery and the recovery environment contract. |
+| A cancelled or timed-out call could never settle against a failed job.              | D probes in `rework-codex2/body.log` and `<SHA>/probes.log` compare settlement counts. `<SHA>/focus.log` also covers mismatched successes and failures.                                                        |
+| Same-version regression and review                                                  | `<SHA>/evidence.md` records commands, denominators, receipt verification and limits. Independent review, required CI and dev merge follow the candidate lifecycle.                                             |
+
+### Order of a diagnostic run
 
 1. Select the ten steps with `loadSmokePlan()` and check the request with
    `preflightHostedPlan`. Refuse any live run, a candidate mismatch, a missing
@@ -629,7 +820,7 @@ booking, recording or dispatch commands on behalf of the Worker. It reuses
 the C04 database verifier and versioned bucket. C04's simulated bridge and
 recorder cannot supply the recording for this call. The original
 `VOICE-E2E-COMPOSE-001` retains the live run and hosted receipts. The
-protected controller calls `run.mjs --d2-preflight` only.
+protected controller defaults to `run.mjs --d2-preflight`.
 
 #### DEV-37 same-call playback and private replay
 
@@ -1034,8 +1225,8 @@ fields. [What each field still needs](./resource-readback.md#fields-without-a-so
 The [workflow](../../../../.github/workflows/voice-audio-e2e.yml) now binds the
 manual `d2` job to `voice-audio-d2`. [Controller inputs](../ci/d2-approval.md#手動預檢)
 must come from the independent controller. The job checks the user's approval
-and the US$5 per run and US$20 cumulative limits. It has no provider credentials,
-call driver or paid step. Live passes remain zero.
+and the US$5 per run and US$20 cumulative limits. The default preflight has no
+provider credentials, call driver or paid step. Live passes remain zero.
 
 The baseline was `origin/dev` at `1524bb18b553e9dd117feca695e88d60ceef8109`.
 The code and tests are at `f71a83253c1c2beb6a689c142bdd1fefb9ac3031`.

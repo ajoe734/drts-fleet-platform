@@ -85,16 +85,18 @@ const ratesShape = shape({
   pricing: shape({ sha256: hash, validFrom: timestamp, validUntil: timestamp }),
 });
 
+function workflowNumber(id) {
+  positive(Number(id), "workflowId");
+  need(String(Number(id)) === id);
+}
+
 const workflowFields = {
   GITHUB_REPOSITORY: oneOf("ajoe734/drts-fleet-platform"),
   GITHUB_EVENT_NAME: oneOf("workflow_dispatch"),
   GITHUB_REF: oneOf("refs/heads/main"),
   GITHUB_REF_PROTECTED: oneOf("true"),
   GITHUB_SHA: commitSha,
-  GITHUB_RUN_ID: (id) => {
-    positive(Number(id), "runId");
-    need(String(Number(id)) === id);
-  },
+  GITHUB_RUN_ID: workflowNumber,
   GITHUB_RUN_ATTEMPT: oneOf("1"),
   CANDIDATE_SHA: commitSha,
   CHECKOUT_SHA: commitSha,
@@ -103,19 +105,32 @@ const workflowFields = {
     need(typeof token === "string" && /^[!-~]+$/u.test(token)),
 };
 
-function checkWorkflow(env) {
-  shape(workflowFields)(env, "workflow");
+function checkWorkflow(env, fields = workflowFields) {
+  shape(fields)(env, "workflow");
   need(env.CANDIDATE_SHA === env.CHECKOUT_SHA);
   need(![env.CANDIDATE_SHA, env.GITHUB_SHA].includes("0".repeat(40)));
 }
 
 // The protected reader validates the same eleven fields before the first GET.
-export function selectD2Workflow(env) {
+function selectWorkflow(env, fields) {
   const workflow = Object.fromEntries(
-    Object.keys(workflowFields).map((key) => [key, env[key]]),
+    Object.keys(fields).map((key) => [key, env[key]]),
   );
-  checkWorkflow(workflow);
+  checkWorkflow(workflow, fields);
   return workflow;
+}
+
+export function selectD2Workflow(env) {
+  return selectWorkflow(env, workflowFields);
+}
+
+// Recovery can run again, but its subject is always the first attempt.
+// Keep this validator out of all approval, preflight and execution paths.
+export function selectD2Recovery(env) {
+  return selectWorkflow(env, {
+    ...workflowFields,
+    GITHUB_RUN_ATTEMPT: workflowNumber,
+  });
 }
 
 function checkBindings(plan, grant, deployment, rates) {
@@ -198,7 +213,7 @@ async function checkedLedger(request, control, sources, reads) {
       recordSha256,
     })),
   ];
-  return { result, spend: { readAt: started, runs, records, receipts } };
+  return { result, pins, spend: { readAt: started, runs, records, receipts } };
 }
 
 const catalog = { ASTERISK_REQUIRED_MODULES, ASTERISK_PILOT_CUSTOM_MODULES };
@@ -399,7 +414,7 @@ function githubReader(transport, plan, reads) {
 }
 
 /** Protected controller only. No default transport, ambient env or staging sink. */
-export async function preflightD2Control(workflow, sources) {
+export async function preflightD2Control(workflow, sources, capture) {
   let reason = "invalid_control";
   try {
     const env = structuredClone(workflow);
@@ -438,7 +453,7 @@ export async function preflightD2Control(workflow, sources) {
       approval: grant.approval,
       capabilities: deployment.capabilities,
     };
-    const { result, spend } = await checkedLedger(
+    const { result, spend, pins } = await checkedLedger(
       { candidateSha, profile: LIVE, provider },
       {
         ...control,
@@ -469,10 +484,15 @@ export async function preflightD2Control(workflow, sources) {
     reason = "unsafe_control";
     const D2_CONTROL = stage(provider, { ...control, spend });
     if (!fresh()) return denied("stale_control");
+    let verified;
     const dispatch = await preflightD2Dispatch(
       { ...env, D2_CONTROL },
       get,
       clock,
+      capture &&
+        ((snapshot) => {
+          verified = snapshot;
+        }),
     );
     if (!dispatch.ok) return dispatch;
     if (!fresh()) return denied("stale_control");
@@ -485,6 +505,10 @@ export async function preflightD2Control(workflow, sources) {
     ]) {
       need(summary[field] === result[field]);
     }
+    // Both independent verdicts and the common freshness bound must agree.
+    // Keep the job IDs from the independent inventory for the journal CAS.
+    // They are private and are not part of the v1 spend or public summary.
+    capture?.({ ...verified, pins });
     return dispatch;
   } catch {
     return denied(reason);
