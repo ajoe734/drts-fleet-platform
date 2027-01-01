@@ -261,6 +261,11 @@ function launch(
   });
   running.push(dom);
   const { window } = dom;
+  // jsdom cannot lay out glyphs. Supply the browser font-load result so the
+  // icon loader does not poll for glyph width while testing navigation.
+  Object.defineProperty(window.document, "fonts", {
+    value: { load: async (family: string) => [{ family }] },
+  });
   if (options.signedIn) {
     window.sessionStorage.setItem(
       "drts.driver.session",

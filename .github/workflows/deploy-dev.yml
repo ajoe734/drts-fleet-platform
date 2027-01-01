@@ -1203,7 +1203,7 @@ jobs:
           # metadata only (never create, read, or print secret values) via the
           # deployment helper for DRIVER_ONBOARDING_CODE_PEPPER (at least 32
           # bytes), DRIVER_ONBOARDING_DELIVERY_KEY (64 hex), complete Remote
-          # SMTP, complete Twilio SMS, and Android/iOS App Links variables.
+          # SMTP, Mitake SMS credentials, and Android/iOS App Links variables.
           driver_onboarding_mounts="$(operations/deployment/resolve-driver-onboarding-secret-mounts.sh "$secret_prefix" "$project_id" "$smtp_secret_count")"
           if [[ -n "$driver_onboarding_mounts" ]]; then
             secret_args="${secret_args},${driver_onboarding_mounts}"

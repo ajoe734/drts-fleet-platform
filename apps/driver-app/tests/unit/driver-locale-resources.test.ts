@@ -100,7 +100,7 @@ describe("complete Driver language resources", () => {
   it("provides every nested display resource while preserving all 22 canonical option codes", () => {
     const zh = leaves(getDriverStringResources("zh-TW"));
     const en = leaves(getDriverStringResources("en"));
-    expect(zh).toHaveLength(296);
+    expect(zh).toHaveLength(293);
     expect(en.map((leaf) => leaf.path)).toEqual(zh.map((leaf) => leaf.path));
     const canonicalFields = new Set(["id", "value", "state", "variant"]);
     let canonicalCount = 0;
@@ -121,11 +121,19 @@ describe("complete Driver language resources", () => {
 
   it("keeps the complete UI catalog ordered with matching placeholders and numeric facts", () => {
     const entries = Object.entries(DRIVER_UI_MESSAGES);
+    // Keep every surviving message at its original ID.
+    const retiredActivationMessages = new Set([
+      "m1391",
+      "m1589",
+      "m1590",
+      "m1591",
+      "m1858",
+    ]);
     expect(entries.map(([key]) => key)).toEqual(
       Array.from(
         { length: 2105 },
         (_, index) => `m${String(index + 1).padStart(4, "0")}`,
-      ),
+      ).filter((key) => !retiredActivationMessages.has(key)),
     );
     for (const [key, message] of entries) {
       expect(message.zhTW.trim(), key).not.toBe("");

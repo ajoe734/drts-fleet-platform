@@ -3,8 +3,8 @@
 // fixture: frozen plan, read-only cloud calls, every deploy/IAM/migrate
 // command and the rejection message for each removed or unsafe input.
 // prod-outputs.golden.json was produced by this collector against the
-// origin/dev 99cbd71fd rail sources (before the staging tier existed), so a
-// match proves production behaviour did not move.
+// origin/dev 99cbd71fd rail sources (before the staging tier existed).
+// The driver-onboarding variant now includes the Mitake cutover.
 const path = require("node:path");
 const {
   fixture,
@@ -31,9 +31,8 @@ const VARIANTS = {
       PROD_REMOTE_SMTP_PASSWORD_SECRET: "drts-prod-smtp-password",
     });
     Object.assign(f.values, {
-      "drts-prod-twilio-account-sid": `AC${"a".repeat(32)}`,
-      "drts-prod-twilio-api-key-sid": `SK${"b".repeat(32)}`,
-      "drts-prod-twilio-from-number": "+15005550006",
+      "drts-prod-mitake-username": "fixture-user",
+      "drts-prod-mitake-password": "fixture-password",
     });
   },
   "google-maps-password-login": (f) => {

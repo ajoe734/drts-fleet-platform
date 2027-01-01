@@ -98,9 +98,8 @@ function driverOnboardingFixture() {
     PROD_REMOTE_SMTP_PASSWORD_SECRET: "drts-prod-smtp-password",
   });
   Object.assign(f.values, {
-    "drts-prod-twilio-account-sid": `AC${"a".repeat(32)}`,
-    "drts-prod-twilio-api-key-sid": `SK${"b".repeat(32)}`,
-    "drts-prod-twilio-from-number": "+15005550006",
+    "drts-prod-mitake-username": "fixture-mitake-user",
+    "drts-prod-mitake-password": "fixture-mitake-password-value",
   });
   return f;
 }
@@ -119,10 +118,8 @@ describe("driver onboarding normal production release configuration", () => {
     for (const [key, suffix] of [
       ["DRIVER_ONBOARDING_CODE_PEPPER", "driver-onboarding-code-pepper"],
       ["DRIVER_ONBOARDING_DELIVERY_KEY", "driver-onboarding-delivery-key"],
-      ["TWILIO_ACCOUNT_SID", "twilio-account-sid"],
-      ["TWILIO_API_KEY_SID", "twilio-api-key-sid"],
-      ["TWILIO_API_KEY_SECRET", "twilio-api-key-secret"],
-      ["TWILIO_FROM_NUMBER", "twilio-from-number"],
+      ["MITAKE_USERNAME", "mitake-username"],
+      ["MITAKE_PASSWORD", "mitake-password"],
     ] as const) {
       expect(built.services[0].secrets[key]).toBe(`drts-prod-${suffix}`);
       expect(api.secrets[key]).toBe(`drts-prod-${suffix}:7`);
@@ -169,7 +166,7 @@ describe("driver onboarding normal production release configuration", () => {
           .filter((call: string[]) => call[0] === "read")
           .flat()
           .join(" "),
-      ).not.toMatch(/driver-onboarding|twilio|smtp/);
+      ).not.toMatch(/driver-onboarding|mitake|twilio|smtp/);
     },
   );
   it.each(["yes", "1", " true "])(
@@ -222,10 +219,8 @@ describe("driver onboarding normal production release configuration", () => {
       "g".repeat(64),
       "DRIVER_ONBOARDING_DELIVERY_KEY",
     ],
-    ["twilio-account-sid", "invalid", "Twilio SMS"],
-    ["twilio-api-key-sid", "invalid", "Twilio SMS"],
-    ["twilio-api-key-secret", "short", "Twilio SMS"],
-    ["twilio-from-number", "+not-a-number", "Twilio SMS"],
+    ["mitake-username", "invalid\nuser", "Mitake SMS"],
+    ["mitake-password", "invalid\npassword", "Mitake SMS"],
   ])(
     "rejects unusable %s via the real runtime validation",
     (suffix, value, control) => {
@@ -248,9 +243,12 @@ describe("driver onboarding normal production release configuration", () => {
   );
   it("preserves explicit provider references and notification mode, and freezes each resolved version", () => {
     const f = driverOnboardingFixture();
-    f.vars.PROD_TWILIO_ACCOUNT_SID_SECRET = "operator-selected-twilio-sid";
-    f.values["operator-selected-twilio-sid"] =
-      f.values["drts-prod-twilio-account-sid"];
+    f.vars.PROD_MITAKE_USERNAME_SECRET = "operator-selected-mitake-user";
+    f.values["operator-selected-mitake-user"] =
+      f.values["drts-prod-mitake-username"];
+    f.vars.PROD_MITAKE_API_URL_SECRET = "operator-selected-mitake-endpoint";
+    f.values["operator-selected-mitake-endpoint"] =
+      "https://sms.example.test/SmSend";
     f.vars.PROD_NOTIFICATION_OUTBOX_TYPE = "postgres";
     const readSecret = f.cloud.readSecret;
     f.cloud.readSecret = (name: string, project: string) => ({
@@ -266,8 +264,9 @@ describe("driver onboarding normal production release configuration", () => {
     expect(api.env.NOTIFICATION_OUTBOX_TYPE).toBe("postgres");
     expect(api.env.REMOTE_SMTP_HOST).toBe(f.vars.PROD_REMOTE_SMTP_HOST);
     expect(api.secrets.REMOTE_SMTP_USERNAME).toBe("drts-prod-smtp-user:7");
-    expect(api.secrets.TWILIO_ACCOUNT_SID).toBe(
-      "operator-selected-twilio-sid:7",
+    expect(api.secrets.MITAKE_USERNAME).toBe("operator-selected-mitake-user:7");
+    expect(api.secrets.MITAKE_API_URL).toBe(
+      "operator-selected-mitake-endpoint:7",
     );
     expect(api.secrets.DRIVER_ONBOARDING_CODE_PEPPER).toBe(
       "drts-prod-driver-onboarding-code-pepper:11",
@@ -296,7 +295,8 @@ describe("driver onboarding normal production release configuration", () => {
   it.each([
     "driver-onboarding-code-pepper",
     "driver-onboarding-delivery-key",
-    "twilio-account-sid",
+    "mitake-username",
+    "mitake-password",
   ])("fails on absent or unresolved %s without publishing a plan", (suffix) => {
     for (const mode of ["absent", "disabled-version"]) {
       const f = driverOnboardingFixture();
@@ -354,7 +354,7 @@ describe("driver onboarding normal production release configuration", () => {
     const api = buildPlan(f.vars, SHA, TAG, DEPLOYER).services[0];
     expect(api.env.DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED).toBe("false");
     expect(api.secrets).not.toHaveProperty("DRIVER_ONBOARDING_DELIVERY_KEY");
-    expect(api.secrets).not.toHaveProperty("TWILIO_ACCOUNT_SID");
+    expect(api.secrets).not.toHaveProperty("MITAKE_USERNAME");
   });
 });
 function publicResponse(service: any, pathname: string) {

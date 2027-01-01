@@ -12,7 +12,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   createSmsPortFromEnv,
   MitakeSmsAdapter,
-  TwilioSmsAdapter,
 } from "../../apps/api/src/modules/passenger-app/otp/sms.port";
 
 const repoRoot = path.resolve(__dirname, "../..");
@@ -123,18 +122,23 @@ const SMTP_SECRETS = [
   "drts-dev-smtp-recipient-allowlist",
 ] as const;
 
-const DRIVER_ONBOARDING_SECRETS = [
+const DRIVER_KEY_SECRETS = [
   "drts-dev-driver-onboarding-code-pepper",
   "drts-dev-driver-onboarding-delivery-key",
+] as const;
+const MITAKE_CREDENTIAL_SECRETS = [
+  "drts-dev-mitake-username",
+  "drts-dev-mitake-password",
+] as const;
+const DRIVER_ONBOARDING_SECRETS = [
+  ...DRIVER_KEY_SECRETS,
+  ...MITAKE_CREDENTIAL_SECRETS,
+] as const;
+const TWILIO_SECRETS = [
   "drts-dev-twilio-account-sid",
   "drts-dev-twilio-api-key-sid",
   "drts-dev-twilio-api-key-secret",
   "drts-dev-twilio-from-number",
-] as const;
-
-const MITAKE_CREDENTIAL_SECRETS = [
-  "drts-dev-mitake-username",
-  "drts-dev-mitake-password",
 ] as const;
 const MITAKE_API_URL_SECRET = "drts-dev-mitake-api-url";
 const PASSENGER_OTP_PEPPER_SECRET = "drts-dev-passenger-otp-pepper";
@@ -481,7 +485,7 @@ assert any(s.get("id") == "api_secrets" for s in steps)
     },
   );
 
-  it("mounts DRIVER_ONBOARDING_CODE_PEPPER, DRIVER_ONBOARDING_DELIVERY_KEY, and complete TWILIO_* secrets when enabled and deduplicates shared TWILIO_* mounts in Deploy — api", () => {
+  it("accepts spaced valid App Links variables and mounts only Mitake for driver SMS", () => {
     const { result, outputs, gcloudCalls } = runResolveApiSecretMountsStep({
       availableSecrets: [
         ...REQUIRED_BASE_SECRETS,
@@ -503,52 +507,10 @@ assert any(s.get("id") == "api_secrets" for s in steps)
     expect(outputs.api).toContain(
       "DRIVER_ONBOARDING_DELIVERY_KEY=drts-dev-driver-onboarding-delivery-key:latest",
     );
-    for (const twilioVar of [
-      "TWILIO_ACCOUNT_SID=drts-dev-twilio-account-sid:latest",
-      "TWILIO_API_KEY_SID=drts-dev-twilio-api-key-sid:latest",
-      "TWILIO_API_KEY_SECRET=drts-dev-twilio-api-key-secret:latest",
-      "TWILIO_FROM_NUMBER=drts-dev-twilio-from-number:latest",
-    ]) {
-      expect(outputs.api).toContain(twilioVar);
-    }
+    expect(smsMounts(outputs.api!)).toEqual(MITAKE_MOUNTS);
     expect(
       gcloudCalls.every((call) => call.startsWith("secrets describe ")),
     ).toBe(true);
-
-    // Verify Deploy — api deduplicates TWILIO_* mounts when passenger_secrets also resolves Twilio SMS.
-    const passengerTwilio =
-      "TWILIO_ACCOUNT_SID=drts-dev-twilio-account-sid:latest,TWILIO_API_KEY_SID=drts-dev-twilio-api-key-sid:latest,TWILIO_API_KEY_SECRET=drts-dev-twilio-api-key-secret:latest,TWILIO_FROM_NUMBER=drts-dev-twilio-from-number:latest,PASSENGER_OTP_PEPPER=drts-dev-passenger-otp-pepper:latest";
-    const dedupeProbe = spawnSync(
-      "bash",
-      [
-        "-euo",
-        "pipefail",
-        "-c",
-        `
-        api_secrets="$1"
-        passenger_secrets="$2"
-        if [[ -n "$passenger_secrets" ]]; then
-          api_secrets="\${api_secrets},\${passenger_secrets}"
-          api_secrets="$(printf '%s' "$api_secrets" | tr ',' '\\n' | awk 'NF && !seen[$0]++' | paste -sd, -)"
-        fi
-        printf '%s' "$api_secrets"
-        `,
-        "_",
-        outputs.api!,
-        passengerTwilio,
-      ],
-      { encoding: "utf8" },
-    );
-    expect(dedupeProbe.status).toBe(0);
-    const mergedSecrets = dedupeProbe.stdout.split(",");
-    expect(
-      mergedSecrets.filter((entry) => entry.startsWith("TWILIO_ACCOUNT_SID=")),
-    ).toHaveLength(1);
-    expect(
-      mergedSecrets.filter((entry) =>
-        entry.startsWith("PASSENGER_OTP_PEPPER="),
-      ),
-    ).toHaveLength(1);
   });
 });
 
@@ -557,8 +519,6 @@ const ENABLED_ENV = {
   DEV_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS: VALID_FINGERPRINT_A,
   DEV_DRIVER_ONBOARDING_IOS_APP_ID: VALID_IOS_APP_ID,
 } as const;
-const DRIVER_KEY_SECRETS = DRIVER_ONBOARDING_SECRETS.slice(0, 2);
-const TWILIO_SECRETS = DRIVER_ONBOARDING_SECRETS.slice(2);
 const BASE_SECRETS_WITHOUT_SMS = [
   ...REQUIRED_BASE_SECRETS,
   ...SMTP_SECRETS,
@@ -567,12 +527,6 @@ const BASE_SECRETS_WITHOUT_SMS = [
 const DRIVER_KEY_MOUNTS = [
   "DRIVER_ONBOARDING_CODE_PEPPER=drts-dev-driver-onboarding-code-pepper:latest",
   "DRIVER_ONBOARDING_DELIVERY_KEY=drts-dev-driver-onboarding-delivery-key:latest",
-];
-const TWILIO_MOUNTS = [
-  "TWILIO_ACCOUNT_SID=drts-dev-twilio-account-sid:latest",
-  "TWILIO_API_KEY_SID=drts-dev-twilio-api-key-sid:latest",
-  "TWILIO_API_KEY_SECRET=drts-dev-twilio-api-key-secret:latest",
-  "TWILIO_FROM_NUMBER=drts-dev-twilio-from-number:latest",
 ];
 const MITAKE_MOUNTS = [
   "MITAKE_USERNAME=drts-dev-mitake-username:latest",
@@ -614,7 +568,7 @@ function mergeDeployApiSecrets(api: string, passenger: string): string[] {
   return merged.stdout.split(",");
 }
 
-describe("DRV-ONB-012-DEV-3: driver onboarding follows the shared Mitake/Twilio provider choice", () => {
+describe("driver onboarding requires Mitake for SMS", () => {
   it.each([
     {
       name: "Mitake only",
@@ -640,16 +594,6 @@ describe("DRV-ONB-012-DEV-3: driver onboarding follows the shared Mitake/Twilio 
       ],
       expected: [...MITAKE_MOUNTS, MITAKE_API_URL_MOUNT],
     },
-    {
-      name: "Twilio only",
-      sms: [...TWILIO_SECRETS],
-      expected: TWILIO_MOUNTS,
-    },
-    {
-      name: "Twilio with a Mitake API URL but no Mitake credential",
-      sms: [MITAKE_API_URL_SECRET, ...TWILIO_SECRETS],
-      expected: TWILIO_MOUNTS,
-    },
   ])("mounts exactly one SMS provider for $name", ({ sms, expected }) => {
     const { result, outputs, gcloudCalls } = runResolveApiSecretMountsStep({
       availableSecrets: [...BASE_SECRETS_WITHOUT_SMS, ...sms],
@@ -665,6 +609,7 @@ describe("DRV-ONB-012-DEV-3: driver onboarding follows the shared Mitake/Twilio 
 
     // Metadata probes only, and nothing but secret references in the output.
     for (const call of gcloudCalls) {
+      expect(call).not.toContain("-twilio-");
       expect(call).toMatch(
         /^secrets describe drts-dev-[a-z0-9-]+ --project drts-dev-devcc-20260825$/,
       );
@@ -707,40 +652,38 @@ describe("DRV-ONB-012-DEV-3: driver onboarding follows the shared Mitake/Twilio 
   it.each([
     { name: "no SMS secret", sms: [] as string[] },
     { name: "only a Mitake API URL", sms: [MITAKE_API_URL_SECRET] },
-  ])("keeps the complete-Twilio requirement with $name", ({ sms }) => {
-    const { result, outputs } = runResolveApiSecretMountsStep({
+    { name: "Twilio credentials only", sms: [...TWILIO_SECRETS] },
+    {
+      name: "Twilio credentials and a Mitake URL",
+      sms: [...TWILIO_SECRETS, MITAKE_API_URL_SECRET],
+    },
+  ])("rejects $name without probing another provider", ({ sms }) => {
+    const { result, outputs, gcloudCalls } = runResolveApiSecretMountsStep({
       availableSecrets: [...BASE_SECRETS_WITHOUT_SMS, ...sms],
       env: ENABLED_ENV,
     });
     expect(result.status).toBe(1);
     expect(result.stdout + result.stderr).toContain(
-      "::error::Enabling DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED requires complete Twilio SMS secrets (missing drts-dev-twilio-account-sid).",
+      "::error::Enabling DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED requires complete Mitake SMS secrets (missing drts-dev-mitake-username).",
     );
     expect(outputs.api).toBeUndefined();
+    expect(gcloudCalls.some((call) => call.includes("-twilio-"))).toBe(false);
   });
 
   it.each([
     {
       name: "Mitake",
       sms: [...MITAKE_CREDENTIAL_SECRETS, MITAKE_API_URL_SECRET],
-      adapter: MitakeSmsAdapter,
       expected: [...MITAKE_MOUNTS, MITAKE_API_URL_MOUNT],
     },
     {
       name: "both providers",
       sms: [...MITAKE_CREDENTIAL_SECRETS, ...TWILIO_SECRETS],
-      adapter: MitakeSmsAdapter,
       expected: MITAKE_MOUNTS,
-    },
-    {
-      name: "Twilio",
-      sms: [...TWILIO_SECRETS],
-      adapter: TwilioSmsAdapter,
-      expected: TWILIO_MOUNTS,
     },
   ])(
     "agrees with passenger SMS and the API on $name and mounts each variable once",
-    ({ sms, adapter, expected }) => {
+    ({ sms, expected }) => {
       const availableSecrets = [
         ...BASE_SECRETS_WITHOUT_SMS,
         PASSENGER_OTP_PEPPER_SECRET,
@@ -773,7 +716,7 @@ describe("DRV-ONB-012-DEV-3: driver onboarding follows the shared Mitake/Twilio 
       const mountedEnv = Object.fromEntries(
         names.map((name) => [name, "placeholder"]),
       );
-      expect(createSmsPortFromEnv(mountedEnv)).toBeInstanceOf(adapter);
+      expect(createSmsPortFromEnv(mountedEnv)).toBeInstanceOf(MitakeSmsAdapter);
     },
     20000,
   );

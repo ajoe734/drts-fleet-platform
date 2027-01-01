@@ -10,13 +10,8 @@ set -euo pipefail
 # - Secret Manager metadata exists (probed via gcloud secrets describe only;
 #   never creating, reading, or printing secret values) for
 #   DRIVER_ONBOARDING_CODE_PEPPER (at least 32 bytes),
-#   DRIVER_ONBOARDING_DELIVERY_KEY (64 hex), and one complete SMS provider:
-#   - Mitake when either MITAKE_USERNAME or MITAKE_PASSWORD exists. Both are
-#     then required; MITAKE_API_URL is mounted only when it exists.
-#   - Twilio otherwise (TWILIO_ACCOUNT_SID, TWILIO_API_KEY_SID,
-#     TWILIO_API_KEY_SECRET, TWILIO_FROM_NUMBER; all four required).
-#   This is the same choice made by the passenger SMS mounts in deploy-dev.yml
-#   and by createSmsPortFromEnv in the API, so only one provider is mounted.
+#   DRIVER_ONBOARDING_DELIVERY_KEY (64 hex), MITAKE_USERNAME and MITAKE_PASSWORD.
+#   MITAKE_API_URL is mounted when present. Passenger SMS is resolved separately.
 
 if [[ $# -lt 2 ]]; then
   echo "Usage: $0 <secret_prefix> <project_id> [smtp_secret_count]" >&2
@@ -79,26 +74,17 @@ if [[ "$driver_onboarding_notifications_enabled" == true ]]; then
     echo "::error::Enabling DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED requires Secret Manager secret ${driver_onboarding_delivery_key_secret} (DRIVER_ONBOARDING_DELIVERY_KEY, 64 hex)." >&2
     exit 1
   fi
-  if gcloud secrets describe "${secret_prefix}-mitake-username" --project "$project_id" >/dev/null 2>&1 \
-    || gcloud secrets describe "${secret_prefix}-mitake-password" --project "$project_id" >/dev/null 2>&1; then
-    sms_provider="Mitake"
-    sms_settings=(MITAKE_USERNAME MITAKE_PASSWORD)
-  else
-    sms_provider="Twilio"
-    sms_settings=(TWILIO_ACCOUNT_SID TWILIO_API_KEY_SID TWILIO_API_KEY_SECRET TWILIO_FROM_NUMBER)
-  fi
   driver_onboarding_sms_mounts=""
-  for sms_setting in "${sms_settings[@]}"; do
+  for sms_setting in MITAKE_USERNAME MITAKE_PASSWORD; do
     sms_suffix="$(printf '%s' "$sms_setting" | tr '[:upper:]_' '[:lower:]-')"
     sms_secret="${secret_prefix}-${sms_suffix}"
     if ! gcloud secrets describe "$sms_secret" --project "$project_id" >/dev/null 2>&1; then
-      echo "::error::Enabling DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED requires complete ${sms_provider} SMS secrets (missing ${sms_secret})." >&2
+      echo "::error::Enabling DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED requires complete Mitake SMS secrets (missing ${sms_secret})." >&2
       exit 1
     fi
     driver_onboarding_sms_mounts="${driver_onboarding_sms_mounts},${sms_setting}=${sms_secret}:latest"
   done
-  if [[ "$sms_provider" == "Mitake" ]] \
-    && gcloud secrets describe "${secret_prefix}-mitake-api-url" --project "$project_id" >/dev/null 2>&1; then
+  if gcloud secrets describe "${secret_prefix}-mitake-api-url" --project "$project_id" >/dev/null 2>&1; then
     driver_onboarding_sms_mounts="${driver_onboarding_sms_mounts},MITAKE_API_URL=${secret_prefix}-mitake-api-url:latest"
   fi
   driver_onboarding_mounts="DRIVER_ONBOARDING_CODE_PEPPER=${driver_onboarding_code_pepper_secret}:latest,DRIVER_ONBOARDING_DELIVERY_KEY=${driver_onboarding_delivery_key_secret}:latest${driver_onboarding_sms_mounts}"

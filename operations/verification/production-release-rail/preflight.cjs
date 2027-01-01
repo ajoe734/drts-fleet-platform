@@ -59,6 +59,9 @@ function validators() {
       .otpOptionsFromEnv,
     mail: load("modules/notification-delivery/smtp-mail.transport.ts")
       .createMailTransportFromEnv,
+    driverOnboardingSms: (env) =>
+      load("modules/driver-onboarding/driver-onboarding-transport.ts")
+        .createDriverOnboardingSms(env),
     smsAvailability: (env) =>
       load("modules/passenger-app/otp/sms.port.ts")
         .createSmsPortFromEnv(env)

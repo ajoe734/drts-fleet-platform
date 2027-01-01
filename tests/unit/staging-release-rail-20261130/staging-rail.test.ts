@@ -1126,11 +1126,12 @@ describe("staging verify", () => {
 });
 
 describe("production stays on its existing front door", () => {
-  it("reproduces the pre-staging origin/dev production outputs exactly", () => {
+  it("reproduces the expected production outputs for all three configurations", () => {
     // prod-outputs.golden.json came from the same collector run against the
     // origin/dev 99cbd71fd rail sources: frozen plans, cloud reads, every
     // deploy/IAM/migrate command and 84 rejection messages, for the base,
-    // driver-onboarding and Google-maps/password-login fixtures.
+    // driver-onboarding and Google-maps/password-login fixtures. The driver
+    // variant now expects the two Mitake secret mounts and their cloud reads.
     const golden = JSON.parse(
       readFileSync(path.join(__dirname, "prod-outputs.golden.json"), "utf8"),
     );

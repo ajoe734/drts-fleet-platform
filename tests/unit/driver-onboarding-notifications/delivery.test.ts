@@ -258,21 +258,14 @@ describe("driver onboarding delivery", () => {
 
   it("keeps synthetic development SMS inside the rehearsal while sending ordinary numbers", async () => {
     const send = vi
-      .fn()
-      .mockImplementation(() =>
-        Response.json(
-          { sid: `SM${"a".repeat(32)}`, status: "queued" },
-          { status: 201 },
-        ),
-      );
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response("[1]\nmsgid=fixture-id\nstatuscode=0"));
     vi.stubGlobal("fetch", send);
     try {
       const transport = createDriverOnboardingTransport({
         DRTS_ENV: "development",
-        TWILIO_ACCOUNT_SID: `AC${"a".repeat(32)}`,
-        TWILIO_API_KEY_SID: `SK${"b".repeat(32)}`,
-        TWILIO_API_KEY_SECRET: "c".repeat(32),
-        TWILIO_FROM_NUMBER: "+12025550100",
+        MITAKE_USERNAME: "fixture-user",
+        MITAKE_PASSWORD: "fixture-password",
       });
       const payload = { activationToken, registrationCode, expiresAt };
       await expect(
@@ -292,10 +285,56 @@ describe("driver onboarding delivery", () => {
         }),
       ).resolves.toEqual({ status: "accepted" });
       expect(send).toHaveBeenCalledTimes(1);
+      const [url, request] = send.mock.calls[0]!;
+      expect(String(url)).toBe(
+        "https://smsapi.mitake.com.tw/api/mtk/SmSend?CharsetURL=UTF8",
+      );
+      const form = new URLSearchParams(String(request?.body));
+      expect(form.get("dstaddr")).toBe("0912345678");
+      expect(form.get("smbody")).toContain(registrationCode);
+      expect(form.get("smbody")).toContain(
+        `https://api.smarttransport.tw/driver-activate#token=${activationToken}`,
+      );
     } finally {
       vi.unstubAllGlobals();
     }
   });
+
+  it.each([
+    {},
+    { MITAKE_USERNAME: "fixture-user" },
+    { MITAKE_PASSWORD: "fixture-password" },
+  ])(
+    "requires both Mitake credentials even when previous provider credentials exist",
+    async (partial) => {
+      const send = vi.fn();
+      vi.stubGlobal("fetch", send);
+      try {
+        const transport = createDriverOnboardingTransport({
+          TWILIO_ACCOUNT_SID: `AC${"a".repeat(32)}`,
+          TWILIO_API_KEY_SID: `SK${"b".repeat(32)}`,
+          TWILIO_API_KEY_SECRET: "c".repeat(32),
+          TWILIO_FROM_NUMBER: "+12025550100",
+          ...partial,
+        });
+        await expect(
+          transport.send("sms", "fixture", {
+            activationToken,
+            registrationCode,
+            expiresAt,
+            recipient: input.mobile,
+          }),
+        ).resolves.toEqual({
+          status: "failed",
+          reasonCode: "transport_unavailable",
+          retryable: false,
+        });
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("only lets the dedicated OIDC system grant drain the queue", async () => {
     const drain = vi.fn().mockResolvedValue({ enabled: true, processed: 0 });
