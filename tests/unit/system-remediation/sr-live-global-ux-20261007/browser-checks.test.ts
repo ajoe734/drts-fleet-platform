@@ -1,7 +1,10 @@
 import type { Page } from "@playwright/test";
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
-import { measureKeyboard } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks";
+import {
+  contrastStatus,
+  measureKeyboard,
+} from "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks";
 
 // Offline check of the tab-stop arithmetic only. jsdom has no layout and no Tab
 // navigation and does not compute outlines, so those are stubbed and every case states the order Chromium
@@ -362,4 +365,30 @@ describe("measureKeyboard sequential focus starting point reset", () => {
     ]);
     expect(fake.body.getAttribute("tabindex")).toBe("-1");
   });
+});
+
+describe("solid-text contrast verdict", () => {
+  it.each([null, 21])(
+    "refuses zero samples even with a legacy minimum of %s",
+    (minimum) => {
+      expect(
+        contrastStatus({ measured: 0, unmeasured: 12, failed: 0, minimum }),
+      ).toBe("unmeasured");
+    },
+  );
+
+  it("keeps an observed failure even when other text needs follow-up", () => {
+    expect(
+      contrastStatus({ measured: 1, unmeasured: 1, failed: 1, minimum: 2 }),
+    ).toBe("failed");
+  });
+
+  it.each([null, NaN, Infinity, 0])(
+    "rejects an invalid minimum %s",
+    (minimum) => {
+      expect(
+        contrastStatus({ measured: 1, unmeasured: 0, failed: 0, minimum }),
+      ).toBe("unmeasured");
+    },
+  );
 });

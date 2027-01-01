@@ -193,7 +193,7 @@ export default async function LoginPage({
               paddingTop: 16,
               borderTop: `1px solid ${th.border}`,
               fontSize: 12,
-              color: th.textDim,
+              color: th.textMuted,
               lineHeight: 1.6,
             }}
           >

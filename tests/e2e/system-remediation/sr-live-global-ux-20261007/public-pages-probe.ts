@@ -5,7 +5,7 @@
 //   pnpm exec tsx <this file> <full deployed SHA> <new result file>
 //   pnpm exec tsx <this file> fence-check      (local server only, no shared dev)
 //
-// Exit code: 0 every check passed, 1 complete with failed checks, 2 no usable
+// Exit code: 0 every check passed, 1 checks failed or need follow-up, 2 no usable
 // result. It never signs in, clicks, types or submits, and it does not replace
 // the signed-in acceptance in global-ux.spec.ts.
 import {
@@ -22,6 +22,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { stripVTControlCharacters } from "node:util";
 import {
+  contrastStatus,
   keyboardSteps,
   measureContrast,
   measureKeyboard,
@@ -114,7 +115,16 @@ export type Check = {
   located?: unknown;
 };
 const checkNames = ["state", "page", "keyboard", "contrast"] as const;
-export type Checks = Record<(typeof checkNames)[number], Check>;
+type Contrast = Awaited<ReturnType<typeof measureContrast>>;
+type ContrastCheck =
+  | { status: "not-run" }
+  | { status: Contrast["status"]; measured: Contrast; located?: unknown };
+export type Checks = {
+  state: Check;
+  page: Check;
+  keyboard: Check;
+  contrast: ContrastCheck;
+};
 export type CaseRecord = {
   caseId: string;
   app: string;
@@ -144,8 +154,21 @@ const versionApps = ["api", ...new Set(targets.map((target) => target.app))];
 export function totalsOf(records: readonly CaseRecord[]) {
   const count = (test: (record: CaseRecord) => boolean) =>
     records.filter(test).length;
-  const passed = (name: keyof Checks) =>
+  const passed = (name: Exclude<keyof Checks, "contrast">) =>
     count((record) => record.checks[name].status === "passed");
+  const contrast = { passed: 0, failed: 0, partial: 0, unmeasured: 0 };
+  const samples = { measured: 0, unmeasured: 0, failed: 0 };
+  for (const record of records) {
+    const check = record.checks.contrast;
+    if (check.status === "not-run") continue;
+    const result = check.measured;
+    const status =
+      check.status === "passed" ? contrastStatus(result) : check.status;
+    contrast[status]++;
+    samples.measured += result.measured;
+    samples.unmeasured += result.unmeasured;
+    samples.failed += result.failed;
+  }
   return {
     cases: records.length,
     ready: count((record) => record.ready),
@@ -153,7 +176,11 @@ export function totalsOf(records: readonly CaseRecord[]) {
     stateApplicable: count((record) => record.checks.state.status !== "n/a"),
     page: passed("page"),
     keyboard: passed("keyboard"),
-    contrast: passed("contrast"),
+    contrast: contrast.passed,
+    contrastFailed: contrast.failed,
+    contrastPartial: contrast.partial,
+    contrastUnmeasured: contrast.unmeasured,
+    contrastSamples: samples,
     console: count((record) => record.consoleErrors === 0),
     stale: count((record) => record.staleResponses === 0),
     blockedWrites: count((record) => record.blockedWrites === 0),
@@ -375,7 +402,7 @@ const message = (error: unknown) =>
 const networkFailure =
   /net::ERR_(?:NETWORK_CHANGED|INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE|TIMED_OUT|CONNECTION_[A-Z_]+|SOCKET_NOT_CONNECTED|EMPTY_RESPONSE)/;
 
-// browser-checks.ts throws without the numbers behind a failure. Keep what its
+// Page and keyboard assertions throw without their measured values. Keep what its
 // own page.evaluate() returned instead of measuring a second time here.
 function recording(target: Page) {
   let last: unknown;
@@ -445,7 +472,7 @@ export async function runChecks(
       async (page) => ({ tabStops: (await measureKeyboard(page)).length }),
       () => focusedElement(tab),
     ),
-    contrast: await runCheck(tab, measureContrast, () => lowContrastText(tab)),
+    contrast: await checkContrast(tab),
   };
 }
 
@@ -509,44 +536,59 @@ const focusedElement = (tab: Page) =>
     };
   });
 
-// Shows one text element at a time and lets measureContrast() judge it alone.
-async function lowContrastText(tab: Page) {
-  const found: unknown[] = [];
-  const total = await tab.evaluate(() => {
-    const all = [...document.querySelectorAll<HTMLElement>("body *")];
-    for (const el of all) {
-      el.style.setProperty("transition", "none", "important");
-      el.style.setProperty("visibility", "hidden", "important");
-    }
-    return all.length;
-  });
-  for (let index = 0; index < total; index++) {
-    const facts = await tab.evaluate((index) => {
-      const all = [...document.querySelectorAll<HTMLElement>("body *")];
-      all[index - 1]?.style.setProperty("visibility", "hidden", "important");
-      const el = all[index];
-      if (![...(el?.childNodes ?? [])].some((n) => n.nodeName === "#text"))
-        return null;
-      el!.style.setProperty("visibility", "visible", "important");
-      const style = getComputedStyle(el!);
+async function checkContrast(tab: Page): Promise<ContrastCheck> {
+  const measured = await measureContrast(tab);
+  const { failures } = measured;
+  const status = contrastStatus(measured);
+  if (status !== "failed") return { status, measured };
+  // Only the public probe can report text. Describe the original failing
+  // samples without hiding nodes or re-measuring a different page.
+  const located = await tab.evaluate((failures) => {
+    const elements = document.querySelectorAll<HTMLElement>("body *");
+    return failures.map(({ index, ratio, threshold }) => {
+      const el = elements[index];
+      if (!el) return { index, ratio, threshold };
+      const { color, fontSize, fontWeight } = getComputedStyle(el);
       return {
-        tag: el!.tagName,
-        text: el!.textContent?.trim() ?? "",
-        color: style.color,
-        fontSize: style.fontSize,
-        fontWeight: style.fontWeight,
+        tag: el.tagName,
+        text: el.textContent?.trim() ?? "",
+        color,
+        fontSize,
+        fontWeight,
+        ratio,
+        threshold,
       };
-    }, index);
-    if (!facts) continue;
-    const alone = recording(tab);
-    try {
-      await measureContrast(alone.page);
-    } catch {
-      const { minimum } = alone.last() as { minimum: number };
-      found.push({ ...facts, ratio: Number(minimum.toFixed(2)) });
-    }
-  }
-  return found;
+    });
+  }, failures);
+  return { status, measured, located };
+}
+
+export async function waitForStableLayout(tab: Page) {
+  // The passenger demo banner can arrive after the redirect and push the
+  // whole login form down. Wait for fonts and stable geometry on the final page.
+  await tab.evaluate(() => document.fonts.ready.then(() => undefined));
+  let previous = "";
+  await expect
+    .poll(
+      async () => {
+        const layout = await tab.evaluate(() =>
+          JSON.stringify([
+            document.body.scrollHeight,
+            ...[...document.querySelectorAll("main, h1, aside, button")].map(
+              (el) => {
+                const { x, y, width, height } = el.getBoundingClientRect();
+                return [x, y, width, height];
+              },
+            ),
+          ]),
+        );
+        const stable = layout === previous;
+        previous = layout;
+        return stable;
+      },
+      { intervals: [300], timeout: 5_000 },
+    )
+    .toBe(true);
 }
 
 async function probeCase(
@@ -559,7 +601,7 @@ async function probeCase(
   const { target, locale, width } = c;
   const origin = originOf(target.app);
   const shortLocale = locale === "zh-TW" ? "zh" : "en";
-  const notRun: Check = { status: "not-run" };
+  const notRun = { status: "not-run" } as const;
   const record: CaseRecord = {
     caseId: c.caseId,
     app: target.app,
@@ -650,7 +692,6 @@ async function probeCase(
     await tab
       .waitForLoadState("networkidle", { timeout: 5_000 })
       .catch(() => {});
-    await tab.waitForTimeout(300);
     assert.equal(record.httpStatus, 200, "document status");
     assert.equal(record.headerSha, expectedSha, "document version");
     await tab.waitForURL(
@@ -662,6 +703,7 @@ async function probeCase(
     await expect(tab.locator(recipe?.ready ?? "main, h1").first()).toBeVisible({
       timeout: 8_000,
     });
+    await waitForStableLayout(tab);
     record.facts = await pageFacts(tab);
     record.checks = await runChecks(tab, locale, keys, recipe);
     record.ready = true;
@@ -692,6 +734,26 @@ async function readVersions(): Promise<VersionRow[]> {
         sha: response.headers.get("x-drts-candidate-sha"),
       };
     }),
+  );
+}
+
+export function batchPassed(totals: ReturnType<typeof totalsOf>) {
+  const { cases, stateApplicable, state, contrastSamples } = totals;
+  return (
+    cases === probeCases.length &&
+    state === stateApplicable &&
+    contrastSamples.measured >= cases &&
+    contrastSamples.failed === 0 &&
+    contrastSamples.unmeasured === 0 &&
+    [
+      totals.ready,
+      totals.page,
+      totals.keyboard,
+      totals.contrast,
+      totals.console,
+      totals.stale,
+      totals.blockedWrites,
+    ].every((value) => value === cases)
   );
 }
 
@@ -762,11 +824,7 @@ async function main(expectedSha = "", resultFile = "") {
       );
       console.log(`${app}${route}`, JSON.stringify(totalsOf(rows)));
     }
-    const { cases, stateApplicable, state, ...rest } = batch.totals;
-    return state === stateApplicable &&
-      Object.values(rest).every((value) => value === cases)
-      ? 0
-      : 1;
+    return batchPassed(batch.totals) ? 0 : 1;
   } finally {
     await browser.close();
   }

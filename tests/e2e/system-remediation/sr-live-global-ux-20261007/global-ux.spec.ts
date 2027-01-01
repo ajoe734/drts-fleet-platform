@@ -341,6 +341,14 @@ for (const c of cases(inventory)) {
       const focus = await measureKeyboard(page);
       stage = "contrast";
       const contrast = await measureContrast(page);
+      writeJson(`${output}/measurements/${id}.json`, {
+        metrics,
+        focus,
+        contrast,
+        tool: "Playwright Chromium DOM/computed-style probes; not full WCAG",
+        manual: "pending",
+      });
+      if (contrast.status === "failed") throw new Error(stage);
       stage = "locale-format-probes";
       for (const probe of recipe.formats[c.locale])
         await expect(page.locator(probe.selector)).toHaveText(
@@ -373,13 +381,13 @@ for (const c of cases(inventory)) {
       writeFileSync(destination, bytes);
       row.screenshot = screenshot;
       row.screenshotHash = hash(bytes);
-      writeJson(`${output}/measurements/${id}.json`, {
-        metrics,
-        focus,
-        contrast,
-        tool: "Playwright Chromium DOM/computed-style probes; not full WCAG",
-        manual: "pending",
-      });
+      if (contrast.status === "unmeasured") {
+        // Keep the masked screenshot, but zero samples cannot establish a pass.
+        stage = "contrast-unmeasured-pixel-or-manual-evidence-missing";
+        throw new Error(stage);
+      }
+      // A partial measurement completes only contrast-solid-text. gate() still
+      // requires this case's manual contrast evidence for the remaining text.
       row.checks = [...automatedChecks];
       row.status = "passed";
     } catch {
