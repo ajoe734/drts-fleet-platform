@@ -1389,7 +1389,8 @@ jobs:
             fi
           fi
           oauth_redirect_allowlist=""
-          for origin in https://ride.smarttransport.tw "$passenger_app_cloud_run_origin"; do
+          passenger_public_origin="https://ride.smarttransport.tw"
+          for origin in "$passenger_public_origin" "$passenger_app_cloud_run_origin"; do
             [[ -n "$origin" ]] || continue
             if [[ ! "$origin" =~ ^https://[a-z0-9.-]+$ ]]; then
               echo "::error::Passenger callback origin must be a bare HTTPS origin."
@@ -1522,6 +1523,9 @@ jobs:
             if [[ "$payment_provider" == ecpay ]]; then
               callback_base="${passenger_app_cloud_run_origin}/api/passenger-app/payment-methods/ecpay"
               env_vars="${env_vars}@PSP_RETURN_URL=${callback_base}/callback@PSP_ORDER_RESULT_URL=${callback_base}/order-result"
+              # Browser sessions are host-only. Return 3DS to the initiating
+              # passenger site. Native clients keep the service URL above.
+              env_vars="${env_vars}@PSP_ORDER_RESULT_ORIGINS=${passenger_public_origin},${passenger_app_cloud_run_origin}"
             fi
           elif [[ "${{ steps.passenger_secrets.outputs.payment_mounts_complete }}" == "true" && ",${{ steps.passenger_secrets.outputs.api }}," == *",PSP_HASH_KEY="* && ",${{ steps.passenger_secrets.outputs.api }}," == *",PSP_HASH_IV="* ]]; then
             env_vars="${env_vars}@PSP_PROVIDER=ecpay@PAX_PAYMENT_CAPTURE_ENABLED=true@PAX_PAYMENT_CAPTURE_POLICY={\"retryDelaysMs\":[60000],\"retryDefinitiveDeclines\":false,\"unknownReadbackDelaysMs\":[1000,3000]}"

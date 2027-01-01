@@ -16,6 +16,8 @@ import { PaymentTokenCipher } from "./payment-token-cipher";
 export interface PaymentRuntime {
   provider: PaymentProviderPort;
   cipher: PaymentTokenCipher | null;
+  /** Exact dev browser origins mapped to deployment-owned 3DS endpoints. */
+  orderResultUrls?: ReadonlyMap<string, string>;
   /** Dev rollback never consumes attempts for Stage orders. */
   deferEcpay?: boolean;
   /** Only present on the dev review site with ECPay Stage active. */
@@ -26,6 +28,33 @@ export interface PaymentRuntime {
       cipher: PaymentTokenCipher;
     };
   };
+}
+
+function devOrderResultUrls(env: NodeJS.ProcessEnv) {
+  if (
+    env.DRTS_ENV !== "development" ||
+    env.PSP_ORDER_RESULT_ORIGINS === undefined
+  )
+    return undefined;
+  const [publicSite, service, extra] = env.PSP_ORDER_RESULT_ORIGINS.split(",");
+  const base = "/api/passenger-app/payment-methods/ecpay/";
+  if (
+    publicSite !== "https://ride.smarttransport.tw" ||
+    !service ||
+    !/^https:\/\/drts-dev-passenger-app-web-[a-z0-9-]+(\.a)?\.run\.app$/.test(
+      service,
+    ) ||
+    extra !== undefined ||
+    env.PSP_RETURN_URL !== service + base + "callback" ||
+    env.PSP_ORDER_RESULT_URL !== service + base + "order-result"
+  )
+    throw new Error("Invalid dev payment order result origins.");
+  return new Map(
+    [publicSite, service].map((origin) => [
+      origin,
+      origin + base + "order-result",
+    ]),
+  );
 }
 
 export const ECPAY_PAYMENT_REQUIRED_SECRETS = [
@@ -72,6 +101,7 @@ export function paymentRuntimeFromEnv(
   if (selection === "ecpay") {
     if (env.DRTS_ENV === "development" && env.PSP_SANDBOX !== "true")
       throw new Error("Development ECPay requires Stage.");
+    const orderResultUrls = devOrderResultUrls(env);
     const cipher = new PaymentTokenCipher(env.PSP_TOKEN_ENCRYPTION_KEY_NAME!);
     const rawBindingAuthAmount = env.PSP_BINDING_AUTH_AMOUNT_TWD?.trim();
     const bindingAuthAmountTwd =
@@ -100,6 +130,7 @@ export function paymentRuntimeFromEnv(
       return {
         provider,
         cipher,
+        orderResultUrls,
         stageReview: {
           priorCapture: {
             provider: new FakePaymentProvider(env),
@@ -112,7 +143,7 @@ export function paymentRuntimeFromEnv(
         },
       };
     }
-    return { provider, cipher };
+    return { provider, cipher, orderResultUrls };
   }
 
   if (selection !== "fake")

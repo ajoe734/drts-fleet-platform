@@ -34,7 +34,10 @@ export class PaymentMethodController {
     return account.drtsPassengerId;
   }
 
-  private async ownerBindingSession(identity: RequestIdentity | null) {
+  private async ownerBindingSession(
+    identity: RequestIdentity | null,
+    origin?: string,
+  ) {
     const { account } = await this.accounts.getMe(identity);
     const extended = account as {
       email?: string | null;
@@ -50,19 +53,26 @@ export class PaymentMethodController {
       extended.verifiedPhone?.trim() ||
       extended.contactPhone?.trim() ||
       "";
-    return this.methods.createBindingSession(account.drtsPassengerId, {
-      ...(email ? { email } : {}),
-      ...(phone ? { phone } : {}),
-    });
+    return this.methods.createBindingSession(
+      account.drtsPassengerId,
+      {
+        ...(email ? { email } : {}),
+        ...(phone ? { phone } : {}),
+      },
+      origin,
+    );
   }
 
   @Get()
   async list(
     @CurrentIdentity() identity: RequestIdentity | null,
     @Query("binding_session") bindingSession?: string,
+    @Headers("origin") origin?: string,
   ) {
     if (bindingSession === "1" || bindingSession === "true") {
-      return toApiSuccessEnvelope(await this.ownerBindingSession(identity));
+      return toApiSuccessEnvelope(
+        await this.ownerBindingSession(identity, origin),
+      );
     }
     return toApiSuccessEnvelope(
       await this.methods.list(await this.owner(identity)),
@@ -71,8 +81,11 @@ export class PaymentMethodController {
   @Post("binding-session")
   async createBindingSession(
     @CurrentIdentity() identity: RequestIdentity | null,
+    @Headers("origin") origin?: string,
   ) {
-    return toApiSuccessEnvelope(await this.ownerBindingSession(identity));
+    return toApiSuccessEnvelope(
+      await this.ownerBindingSession(identity, origin ?? ""),
+    );
   }
   @Post("ecpay/callback")
   @OpenRoute()
@@ -108,6 +121,7 @@ export class PaymentMethodController {
     @CurrentIdentity() identity: RequestIdentity | null,
     @Body() body: unknown,
     @Query("review_capture") reviewCapture?: string,
+    @Headers("origin") origin?: string,
   ) {
     const { account } = await this.accounts.getMe(identity);
     return toApiSuccessEnvelope(
@@ -120,6 +134,7 @@ export class PaymentMethodController {
               scenario: reviewCapture,
               verifiedPhone: account.verifiedPhone ?? "",
             },
+        origin,
       ),
     );
   }
