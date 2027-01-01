@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFile, readdir, mkdtemp, rm, symlink } from "node:fs/promises";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { main } from "../run.mjs";
 import {
   LIVE,
@@ -156,6 +156,11 @@ async function setup(conclusion = "success", options) {
       receiptBytes: evidence.receiptBytes,
     }),
     pin: () => f.pin,
+    defer(key, previous, waiting) {
+      assert.deepEqual(key, state.key);
+      assert.deepEqual(previous, state.active.waiting);
+      state.active.waiting = waiting;
+    },
     commitOnce(key, verified) {
       if (!state.active || state.closed) return false;
       log.push("commit");
@@ -418,12 +423,6 @@ for (const [label, change, expected = hold] of [
     },
   ],
   [
-    "missing original job",
-    (s) => {
-      s.d2.get = denied;
-    },
-  ],
-  [
     "missing second connection",
     (s) => {
       s.f.bill.cases[0].connections.pop();
@@ -449,18 +448,6 @@ for (const [label, change, expected = hold] of [
     },
   ],
   [
-    "unconfirmed billing stop",
-    (s) => {
-      s.d2.stopBilling = denied;
-    },
-  ],
-  [
-    "unconfirmed cleanup",
-    (s) => {
-      s.d2.cleanup = denied;
-    },
-  ],
-  [
     "cross-run cleanup",
     (s) => {
       s.d2.cleanup = (key) => ({
@@ -468,12 +455,6 @@ for (const [label, change, expected = hold] of [
         runId: 0,
         cleanupConclusion: "success",
       });
-    },
-  ],
-  [
-    "commit failure",
-    (s) => {
-      s.d2.commitOnce = denied;
     },
   ],
   [
@@ -499,6 +480,28 @@ for (const [label, change, expected = hold] of [
     assert.notEqual(await s.execute(), 0);
     assert.equal(s.tickets.length, 1);
   });
+}
+
+for (const method of ["get", "stopBilling", "cleanup", "commitOnce"]) {
+  test(
+    "recovery without " + method + " keeps a retryable full hold",
+    async () => {
+      const s = await setup("failure");
+      assert.equal(await s.execute(), 1);
+      const original = s.d2[method];
+      s.d2[method] = denied;
+      assert.equal(await s.finalize(), 1);
+      assert.equal(s.active.outcome.conclusion, "failure");
+      assert.equal(s.row.reservedUsdMicros, hold);
+      assert.deepEqual(s.holds, []);
+      assert.deepEqual(s.commits, []);
+      assert.equal(await s.execute(), 2);
+      s.d2[method] = original;
+      assert.equal(await s.finalize(), 1);
+      assert.equal(s.commits.length, 1);
+      assert.equal(s.tickets.length, 1);
+    },
+  );
 }
 
 test("a missing original outcome prevents settlement on recovery", async () => {
@@ -917,14 +920,20 @@ async function privateSources(conclusion) {
         Date.now=()=>Date.parse("${hosted.provider.now}");
         let seq=0;
         const pending=new Map();
-        process.on("message",({id,bytes,generation})=>pending.get(id)(new Response(bytes,{status:bytes?200:404,headers:{
+        process.on("message",({id,bytes,generation,status})=>{
+          const {resolve,reject}=pending.get(id);
+          pending.delete(id);
+          if(status==="disconnect")return reject(new Error("connection closed"));
+          if(status==="timeout")return reject(new DOMException("timeout","TimeoutError"));
+          resolve(new Response(bytes,status?{status}:{status:bytes?200:404,headers:{
           "cache-control":"private, no-store","x-goog-generation":String(generation),date:new Date(Date.now()).toUTCString()
-        }})));
+        }}));
+        });
         globalThis.fetch=(url,{method,body,headers,redirect,signal,cache})=>{
           if(!url.startsWith("https://") || redirect!=="error" || !signal || cache!=="no-store")throw Error("transport");
           const id=++seq;
           process.send({id,url,method,body,headers,pid:process.pid});
-          return new Promise(resolve=>pending.set(id,resolve));
+          return new Promise((resolve,reject)=>pending.set(id,{resolve,reject}));
         };
       `;
       const childEnv = { ...env, RUNNER_TEMP: dir };
@@ -976,8 +985,17 @@ async function privateSources(conclusion) {
       });
       child.on("message", (request) => {
         try {
+          const status = s.httpFault?.(request, phase);
+          if (status) {
+            child.send({ id: request.id, status });
+            return;
+          }
           const value = respond(request, phase, child);
           if (value === undefined) return;
+          if (s.loseResponse?.(request, phase)) {
+            child.send({ id: request.id, status: "disconnect" });
+            return;
+          }
           const bytes =
             value === null || value instanceof Uint8Array
               ? value
@@ -1450,4 +1468,180 @@ test("recovery still stops and cleans the original job if the private snapshot c
   assert.notEqual(await s.finalize(), 0);
   assert.deepEqual(s.log.slice(-3), ["terminal", "stop", "cleanup"]);
   assert.equal(s.commits.length, 0);
+});
+
+// Inject faults only at the HTTPS boundary. Every CLI reopens the real
+// journal adapter in a new process, including after a lost POST response.
+const journalPost = ({ url }) => url.includes("/upload/");
+const journalGet = ({ url }) => url.includes("/o/d2-journal.json");
+const actionIs =
+  (action) =>
+  ({ url, body }) =>
+    url.endsWith("/v1/d2") && JSON.parse(body).action === action;
+const approvals = ({ url }) => url.endsWith("/approvals");
+
+function settledOnce(s) {
+  assert.equal(s.journal().pending, null);
+  assert.equal(s.journal().settlements.length, 1);
+  assert.equal(s.journal().settlements[0].record.settledUsdMicros, 1000);
+  assert.equal(s.events.filter((a) => a === "case").length, 1);
+}
+
+function stillPending(s) {
+  const { pending, settlements } = s.journal();
+  assert.equal(pending.row.reservedUsdMicros, hold);
+  assert.equal(pending.anomaly, undefined);
+  assert.equal(settlements.length, 0);
+}
+
+describe("protected transport retries", { concurrency: 3 }, () => {
+  for (const [phase, name, match, status = 503] of [
+    ["execute", "approval", approvals],
+    ["execute", "grant", ({ url }) => url.includes("grant.json")],
+    ["execute", "reservation readback", journalGet],
+    ["execute", "stop", actionIs("stop")],
+    ["execute", "cleanup", actionIs("cleanup")],
+    ["execute", "outcome", journalPost],
+    ["finalize", "run", ({ url }) => url.endsWith("/actions/runs/31")],
+    ["finalize", "jobs", ({ url }) => url.includes("/jobs?"), 429],
+    ["finalize", "approval", approvals],
+    ["finalize", "stop", actionIs("stop")],
+    ["finalize", "cleanup", actionIs("cleanup")],
+    ["finalize", "commit", journalPost],
+    ["finalize", "commit", journalPost, 412],
+    ["finalize", "journal", journalGet, "timeout"],
+    [
+      "finalize",
+      "bill",
+      ({ url }) => url.includes("billing.json"),
+      "disconnect",
+    ],
+  ]) {
+    test(phase + " survives one " + name + " " + status, async () => {
+      const s = await privateSources("success");
+      let hits = 0;
+      let needsRead = false;
+      s.httpFault = (request, current) => {
+        if (current !== phase || !s.journal().pending) return;
+        if (journalGet(request)) needsRead = false;
+        if (!match(request)) return;
+        assert.equal(needsRead, false);
+        if (++hits === 1) {
+          needsRead = journalPost(request);
+          return status;
+        }
+      };
+      assert.equal(await s.cli("execute"), 0);
+      assert.equal(await s.cli("finalize"), 0);
+      assert.ok(hits >= 2);
+      settledOnce(s);
+    });
+  }
+
+  for (const phase of ["execute", "finalize"]) {
+    test(
+      phase + " reads back an applied journal POST instead of repeating it",
+      async () => {
+        const s = await privateSources("success");
+        let posts = 0;
+        s.loseResponse = (request, current) => {
+          if (current !== phase || !journalPost(request)) return false;
+          posts++;
+          return phase === "finalize" || !!s.journal().pending.outcome;
+        };
+        assert.equal(await s.cli("execute"), 0);
+        assert.equal(await s.cli("finalize"), 0);
+        assert.equal(posts, phase === "execute" ? 2 : 1);
+        settledOnce(s);
+      },
+    );
+  }
+
+  for (const [name, match] of [
+    ["jobs", ({ url }) => url.includes("/jobs?")],
+    ["stop", actionIs("stop")],
+    ["cleanup", actionIs("cleanup")],
+    ["commit", journalPost],
+  ]) {
+    test(
+      "exhausted " +
+        name +
+        " 503s block new spending until the same run settles",
+      async () => {
+        const s = await privateSources("success");
+        assert.equal(await s.cli("execute"), 0);
+        let hits = 0;
+        s.httpFault = (request) => {
+          if (match(request)) {
+            hits++;
+            return 503;
+          }
+        };
+        assert.equal(await s.cli("finalize"), 1);
+        assert.equal(hits, 3);
+        stillPending(s);
+        if (name === "jobs")
+          assert.equal(s.journal().pending.waiting.originalConclusion, null);
+        s.httpFault = undefined;
+        assert.equal(await s.cli("execute"), 2);
+        s.env.GITHUB_RUN_ATTEMPT = "2";
+        assert.equal(await s.cli("finalize"), 0);
+        settledOnce(s);
+      },
+    );
+  }
+
+  test("a waiting hold survives unavailable approvals and expired readers without losing pins", async () => {
+    const s = await privateSources("success");
+    assert.equal(await s.cli("execute"), 0);
+    const token = s.env.D2_PUBLICATION_TOKEN;
+    delete s.env.D2_PUBLICATION_TOKEN;
+    assert.equal(await s.cli("finalize"), 1);
+    const first = s.journal().pending.waiting;
+    assert.equal(first.originalConclusion, "success");
+    s.env.D2_PUBLICATION_TOKEN = token;
+    s.env.GITHUB_RUN_ATTEMPT = "2";
+    const hits = new Map();
+    s.httpFault = (request) => {
+      const role = approvals(request)
+        ? "approvals"
+        : request.url.match(
+            /\/b\/private-(publication|archive|billing|pins|records|receipts)\//u,
+          )?.[1];
+      if (!role) return;
+      hits.set(role, (hits.get(role) ?? 0) + 1);
+      return role === "approvals" ? 503 : role === "pins" ? 401 : 403;
+    };
+    assert.equal(await s.cli("finalize"), 1);
+    stillPending(s);
+    assert.deepEqual([...hits.values()], Array(7).fill(3));
+    assert.deepEqual(s.journal().pending.waiting, first);
+    s.httpFault = undefined;
+    s.env.GITHUB_RUN_ATTEMPT = "3";
+    assert.equal(await s.cli("finalize"), 0);
+    settledOnce(s);
+  });
+
+  test("an overrun outranks a simultaneous GitHub outage even after a clean recheck", async () => {
+    const s = await privateSources("success");
+    assert.equal(await s.cli("execute"), 0);
+    const path = "billing/runs/31/1/310/billing.json";
+    const original = s.objects[path];
+    s.f.bill.billedUsdMicros = hold + 200;
+    sealBill(s.f);
+    s.objects[path] = s.f.control.costReceipt;
+    s.objects["billing/sha256/" + s.f.control.costReceipt.sha256] =
+      s.f.evidence.costBytes;
+    s.httpFault = (request) => (approvals(request) ? 503 : undefined);
+    assert.equal(await s.cli("finalize"), 1);
+    const { anomaly } = s.journal().pending;
+    assert.equal(anomaly.reason, "budget_exceeded");
+    assert.equal(anomaly.accountedUsdMicros, hold + 200);
+    s.objects[path] = original;
+    s.httpFault = undefined;
+    s.env.GITHUB_RUN_ATTEMPT = "2";
+    assert.equal(await s.cli("finalize"), 1);
+    assert.deepEqual(s.journal().pending.anomaly, anomaly);
+    assert.equal(s.journal().settlements.length, 0);
+  });
 });
