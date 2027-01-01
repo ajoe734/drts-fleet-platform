@@ -541,7 +541,7 @@ function getDriverIdentityIssueMessage(error: unknown): string {
       return "偵測到裝置憑證異常重複使用，系統已自動撤銷憑證並安全登出，請重新註冊。";
     case "DRIVER_DEVICE_REFRESH_INVALID":
     case "DRIVER_DEVICE_SESSION_INVALID":
-      return "此裝置的司機綁定已失效或被撤銷，請重新輸入註冊碼綁定。";
+      return "這支手機的司機綁定已失效或被撤銷。請向車隊索取新的啟用通知，重新綁定這支手機。";
     case "DRIVER_AUTH_SUSPENDED":
       return "此司機帳號已被停權，暫時無法登入系統。";
     case "DRIVER_AUTH_REVOKED":
