@@ -34,6 +34,7 @@ import {
   type Recipe,
 } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/model";
 import {
+  buildCaseSummary,
   readJson,
   writeJson,
 } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/runner";
@@ -652,7 +653,7 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
       }));
       const accept = () =>
         gate(inventory, rows, manual, binding, () => artifact);
-      return { accept, manual };
+      return { accept, manual, summary: buildCaseSummary(inventory, rows) };
     }
 
     const id = hash(first.id);
@@ -724,7 +725,7 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
     });
 
     it("finishes the browser step for partial coverage but requires this case's manual contrast evidence", async () => {
-      const { row, measurement, accept, manual } = await exercise(
+      const { row, measurement, accept, manual, summary } = await exercise(
         gradient + good,
       );
       expect(measurement).toMatchObject({
@@ -738,14 +739,18 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
         },
         manual: "pending",
       });
+      expect(row.status).toBe("passed");
       expect(row.checks).toContain("contrast-solid-text");
+      expect(summary.liveAcceptance).toBe("pending-gate");
       expect(accept().status).toBe("passed");
       const required = manual[0]!.checks.find((c) => c.check === "contrast")!;
       required.sha256 = hash("another artifact");
       expect(accept).toThrow("manual artifact missing/corrupt");
       required.sha256 = hash(artifact);
-      required.status = "failed";
-      expect(accept).toThrow("unverified manual/design evidence");
+      for (const status of ["failed", "blocked", "not_applicable"] as const) {
+        required.status = status;
+        expect(accept).toThrow("unverified manual/design evidence");
+      }
       manual[0]!.checks = manual[0]!.checks.filter((c) => c !== required);
       expect(accept).toThrow("manual gate omitted");
     });
