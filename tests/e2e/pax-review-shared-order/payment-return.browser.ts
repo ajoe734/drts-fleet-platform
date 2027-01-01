@@ -4,7 +4,8 @@
 // cookie BFF and the Stage adapter without any cloud, PSP or Maps connection.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer } from "node:http";
+import type { Server } from "node:net";
 import { createServer as httpsServer } from "node:https";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -137,6 +138,7 @@ const sdk = `window.ECPay = {
 }`;
 const maps = `class ElementStub {
   setMap(){} setPosition(){} setVisible(){} addListener(){} setCenter(){} setZoom(){} panTo(){}
+  getProjection(){return null}
 }
 window.google={ maps:{
   Map:class extends ElementStub {constructor(el){super();el.dataset.googleMap="ready"}},
@@ -237,6 +239,7 @@ async function walk(
     await page.locator(`a[href="/rides/${trip.order.orderId}"]`).click();
     await expect(page.getByRole("region", { name: "行程地圖" })).toBeVisible();
     await expect(rendered).toHaveCount(1);
+    await expect(strip).toBeVisible();
     expect(scripts).toBe(2);
     expect(blocked).toEqual([]);
     console.log({
@@ -289,6 +292,12 @@ async function main() {
     );
     Object.assign(process.env, {
       NODE_ENV: "production",
+      // Use the build's config as the Next standalone server does.
+      __NEXT_PRIVATE_STANDALONE_CONFIG: JSON.stringify(
+        JSON.parse(
+          readFileSync(join(dir, ".next/required-server-files.json"), "utf8"),
+        ).config,
+      ),
       NEXT_TELEMETRY_DISABLED: "1",
       GOOGLE_MAPS_BROWSER_KEY: "local-only",
       MAP_PROVIDER_MODE: "external",
