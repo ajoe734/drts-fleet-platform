@@ -219,6 +219,26 @@ export const dev5PinnedZeroSpendRun42 = Object.freeze({
   conclusion: "failure",
   micros: 0,
 });
+// DEV-5 Run #60 (53073741510, bc01d0cb28) finished all 3 live calls
+// (B02 passed, B03 passed, C01-B04 failed at branch_limit after natural
+// Mandarin list_bookings({ hint }) returned needs_input prior to #5049) with
+// calls_complete: true, unauthorized_mutation_observed: false, and verified
+// receipt run_micros = 487,546 (prior 2,980,813 -> cumulative 3,468,359).
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run60-live-20270101/README.md
+export const dev5PinnedRun60 = Object.freeze({
+  number: 60,
+  id: 53073741510,
+  sha: "bc01d0cb28661f1c406fbbc57c5aac9aadf2bdb7",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 2_980_813,
+  micros: 487_546,
+  cumulative_micros: 3_468_359,
+  receipt: "e635d6c9399f41bddb959647a0fbb77d625165e4dde3a3267fdafe1738dc18aa",
+  passed: false,
+  calls_complete: true,
+  expected_calls: 3,
+});
 export const dev5PinnedRuns = Object.freeze([
   dev5PinnedRun36,
   dev5PinnedRun37,
@@ -226,15 +246,17 @@ export const dev5PinnedRuns = Object.freeze([
   dev5PinnedRun39,
   dev5PinnedRun40,
   dev5PinnedRun41,
+  dev5PinnedRun60,
 ]);
 export const dev5PinnedZeroSpendRuns = Object.freeze([dev5PinnedZeroSpendRun42]);
-// Run #41 is pinned above (cumulative 2,980,813 micros). Per Supervisor
-// 2027-01-01 ruling, authorize single paid run #60 on this branch under the
-// US$5.00 acceptance cap with per-call reservation (spent + 750,000 <= 4,500,000).
+// Run #60 is pinned above (487,546 micros, cumulative 3,468,359 micros).
+// Keep paid execution locked (number: null) until Supervisor authorizes
+// the next run (#61) under the US$5.00 cap with per-call reservation
+// (3,468,359 + 750,000 = 4,218,359 <= 4,500,000 micros).
 export const dev5Authorized = Object.freeze({
-  number: 60,
+  number: null,
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-  micros: 2_980_813,
+  micros: 3_468_359,
 });
 const pinnedRuns = Object.freeze([
   {

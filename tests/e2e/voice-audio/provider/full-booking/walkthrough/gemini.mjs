@@ -12,6 +12,7 @@ import { startListening } from "../caller.mjs";
 import {
   B02_PICKUP_TIME,
   B03_PICKUP_TIME,
+  matchesTaipeiSlot,
   tomorrowTaipeiSlot,
 } from "../policy.mjs";
 import {
@@ -34,6 +35,251 @@ const note = (entry) =>
     eventsFile,
     JSON.stringify({ at: Date.now(), ...entry }) + "\n",
   );
+
+// Normalize common Traditional/Simplified characters for natural Mandarin
+// booking lookup extraction from actual caller audio. Never infers Run #60's
+// redacted raw hint text (Run #60 receipt recorded only fields: ["hint"]).
+function normalizeLookupText(text) {
+  return String(text ?? "")
+    .replace(/\s+/gu, "")
+    .replaceAll("点", "點")
+    .replaceAll("预", "預")
+    .replaceAll("约", "約")
+    .replaceAll("张", "張")
+    .replaceAll("单", "單")
+    .replaceAll("笔", "筆")
+    .replaceAll("换", "換")
+    .replaceAll("后", "後")
+    .replaceAll("两", "兩")
+    .replaceAll("零", "0")
+    .replaceAll("6:30", "六點半")
+    .replaceAll("6點半", "六點半")
+    .replaceAll("06:30", "六點半")
+    .replaceAll("9:00", "九點")
+    .replaceAll("09:00", "九點")
+    .replaceAll("9點", "九點");
+}
+
+function classifyLookupSlot(fragment) {
+  if (/明天(?:早上|上午)?六點半/.test(fragment)) return B02_PICKUP_TIME;
+  if (/明天(?:早上|上午)?九點/.test(fragment)) return B03_PICKUP_TIME;
+  return null;
+}
+
+const BOOKING_LOOKUP_HINT_RE =
+  /((?:昨天|今天|明天|後天)(?:凌晨|早上|上午|中午|下午|晚上)?(?:\d{1,2}|[0一二兩三四五六七八九十]+)?(?:點(?:半|\d{1,2}分|[一二三四五六七八九十]+分|整)?)?(?:的?(?:那一?[趟筆張](?:預約單?|訂單)?|預約單?|訂單))?)/u;
+
+/**
+ * Extract a natural-language `list_bookings({ hint })` target from actual
+ * caller utterance(s) (e.g. `[senseText, voskText]`). For `change`, inspects
+ * only the source booking clause before `改`/`換`. Never defaults to `{}`.
+ */
+export function extractBookingLookupTarget(utterances, intent) {
+  if (intent !== "change" && intent !== "cancel") return null;
+  const list = (Array.isArray(utterances) ? utterances : [utterances]).filter(
+    (item) => typeof item === "string" && item.trim().length > 0,
+  );
+  for (const raw of list) {
+    const normalized = normalizeLookupText(raw);
+    const scope =
+      intent === "change"
+        ? normalized.split(/[改換]/u, 1)[0]
+        : normalized;
+    const match = BOOKING_LOOKUP_HINT_RE.exec(scope);
+    if (!match) continue;
+    const hint = match[1];
+    const hasDetail =
+      /(?:凌晨|早上|上午|中午|下午|晚上|點|預約|訂單|那一?[趟筆張]|那[趟筆張])/u.test(
+        hint,
+      );
+    if (!hasDetail) continue;
+    const expectedTime = classifyLookupSlot(hint);
+    return { hint, expectedTime };
+  }
+  return null;
+}
+
+function isValidPickupTime(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    Number.isInteger(value.hour) &&
+    value.hour >= 0 &&
+    value.hour <= 23 &&
+    Number.isInteger(value.minute) &&
+    value.minute >= 0 &&
+    value.minute <= 59
+  );
+}
+
+/**
+ * Validate a `list_bookings` API response against the expected booking time
+ * and timing mode. API items expose `requested_at` (never `pickup_at`).
+ * Never selects `bookings[0]` on ambiguity or mismatched slot.
+ */
+export function selectAuthorizedBooking(
+  response,
+  {
+    expectedTime,
+    nowMs = Date.now(),
+    expectedTimingMode = "scheduled",
+  } = {},
+) {
+  if (!response || typeof response !== "object") {
+    return { status: "error", bookingRef: null };
+  }
+  if (response.error_code === "IDENTITY_REQUIRED") {
+    return { status: "auth_required", bookingRef: null };
+  }
+  if (response.outcome === "needs_input") {
+    return { status: "needs_input", bookingRef: null };
+  }
+  if (response.outcome !== "ok" || !Array.isArray(response.data?.bookings)) {
+    return { status: "error", bookingRef: null };
+  }
+  const bookings = response.data.bookings;
+  if (bookings.length === 0) {
+    return { status: "not_found", bookingRef: null };
+  }
+  if (bookings.length > 1) {
+    return { status: "ambiguous", bookingRef: null };
+  }
+  const [only] = bookings;
+  if (
+    !only ||
+    typeof only.booking_ref !== "string" ||
+    !only.booking_ref.trim()
+  ) {
+    return { status: "error", bookingRef: null };
+  }
+  if (only.timing_mode !== expectedTimingMode) {
+    return { status: "slot_mismatch", bookingRef: null };
+  }
+  if (
+    !isValidPickupTime(expectedTime) ||
+    typeof only.requested_at !== "string" ||
+    !only.requested_at
+  ) {
+    return { status: "slot_mismatch", bookingRef: null };
+  }
+  const expectedIso = tomorrowTaipeiSlot(nowMs, expectedTime).iso;
+  if (!matchesTaipeiSlot(only.requested_at, expectedIso)) {
+    return { status: "slot_mismatch", bookingRef: null };
+  }
+  return { status: "unique_match", bookingRef: only.booking_ref };
+}
+
+/**
+ * Bounded state transition for `list_bookings`:
+ * - On `"hint"` phase, only a unique matching authorized scheduled booking may
+ *   be selected for mutation. On `needs_input`, optionally allows ONE read-only
+ *   `list_bookings({})` authorized-scope comparison (`allowEmptyCompare`).
+ * - On `"empty_compare"` phase, NEVER auto-selects or mutates; only reports
+ *   the read-only comparison result and stops.
+ */
+export function resolveBookingLookupStep({
+  phase = "hint",
+  response,
+  lookupTarget,
+  nowMs = Date.now(),
+  allowEmptyCompare = false,
+  expectedTimingMode = "scheduled",
+} = {}) {
+  if (phase === "empty_compare") {
+    if (!response || typeof response !== "object") {
+      return {
+        action: "stop",
+        status: "error",
+        bookingRef: null,
+        allowMutation: false,
+        callTool: null,
+      };
+    }
+    if (response.error_code === "IDENTITY_REQUIRED") {
+      return {
+        action: "stop",
+        status: "auth_required",
+        bookingRef: null,
+        allowMutation: false,
+        callTool: null,
+      };
+    }
+    if (response.outcome !== "ok" || !Array.isArray(response.data?.bookings)) {
+      return {
+        action: "stop",
+        status: "error",
+        bookingRef: null,
+        allowMutation: false,
+        callTool: null,
+      };
+    }
+    const bookings = response.data.bookings;
+    if (bookings.length === 0) {
+      return {
+        action: "stop",
+        status: "not_found",
+        bookingRef: null,
+        allowMutation: false,
+        callTool: null,
+      };
+    }
+    const expectedIso = isValidPickupTime(lookupTarget?.expectedTime)
+      ? tomorrowTaipeiSlot(nowMs, lookupTarget.expectedTime).iso
+      : null;
+    const matches = expectedIso
+      ? bookings.filter(
+          (b) =>
+            b &&
+            b.timing_mode === expectedTimingMode &&
+            typeof b.requested_at === "string" &&
+            matchesTaipeiSlot(b.requested_at, expectedIso),
+        )
+      : [];
+    const status =
+      matches.length === 0
+        ? "slot_mismatch"
+        : matches.length > 1
+          ? "ambiguous"
+          : "clarify_required";
+    return {
+      action: "stop",
+      status,
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    };
+  }
+  const picked = selectAuthorizedBooking(response, {
+    expectedTime: lookupTarget?.expectedTime,
+    nowMs,
+    expectedTimingMode,
+  });
+  if (picked.status === "unique_match") {
+    return {
+      action: "select",
+      status: "unique_match",
+      bookingRef: picked.bookingRef,
+      allowMutation: true,
+      callTool: null,
+    };
+  }
+  if (picked.status === "needs_input" && allowEmptyCompare === true) {
+    return {
+      action: "compare_empty",
+      status: "needs_input",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: { name: "list_bookings", args: {} },
+    };
+  }
+  return {
+    action: "stop",
+    status: picked.status,
+    bookingRef: null,
+    allowMutation: false,
+    callTool: null,
+  };
+}
 
 // Hears the caller while the audio arrives, as the provider does.
 class Ear {
@@ -214,6 +460,10 @@ class Dialogue {
     this.challengeRef = null;
     this.verified = false;
     this.bookingRef = null;
+    this.lookupTarget = null;
+    this.lookupPhase = null;
+    this.lookupBlocked = false;
+    this.emptyCompareDone = false;
     this.previewAnswered = false;
     this.explicitCancel = false;
     this.sense = null;
@@ -323,14 +573,35 @@ class Dialogue {
     }
     if (/中山路/.test(text)) this.stops.pickup.heard = true;
     if (/中央路/.test(text)) this.stops.dropoff.heard = true;
-    if (/六[點点]半|6[點点]半|6:30|九[點点]|9[點点]|9:00/.test(text))
+    if (this.intent === "change") {
+      const normalized = normalizeLookupText(text);
+      const targetPart = /[改換]/u.test(normalized)
+        ? normalized.split(/[改換]/u).slice(1).join("")
+        : normalized;
+      if (/九點/.test(targetPart)) this.timingHeard = true;
+    } else if (/六[點点]半|6[點点]半|6:30|九[點点]|9[點点]|9:00/.test(text)) {
       this.timingHeard = true;
+    }
     if (this.intent === "cancel" && this.previewAnswered && /正式取消|取消/.test(text))
       this.explicitCancel = true;
     let digitText = text;
-    if ((this.intent === "change" || this.intent === "cancel") && !this.verified) {
+    if (
+      (this.intent === "change" || this.intent === "cancel") &&
+      (!this.verified || !this.lookupTarget)
+    ) {
       const senseText = await this.senseHear(ear.pcm());
       if (senseText) digitText = senseText;
+      this.lookupTarget ??= extractBookingLookupTarget(
+        [senseText, text],
+        this.intent,
+      );
+      if (this.intent === "change" && !this.timingHeard && senseText) {
+        const normalizedSense = normalizeLookupText(senseText);
+        const targetPart = /[改換]/u.test(normalizedSense)
+          ? normalizedSense.split(/[改換]/u).slice(1).join("")
+          : normalizedSense;
+        if (/九點/.test(targetPart)) this.timingHeard = true;
+      }
     }
     const digits = this.parseDigits(digitText);
     if (!this.phone && /09\d{8}/.test(digits))
@@ -355,7 +626,18 @@ class Dialogue {
           code: this.otpHeard,
         });
       }
-      if (!this.bookingRef) return this.socket.call("list_bookings", {});
+      if (!this.bookingRef) {
+        if (this.lookupBlocked) return;
+        if (!this.lookupTarget?.hint) {
+          this.lookupBlocked = true;
+          note({ lookup_blocked: "missing_hint" });
+          return this.say("unavailable");
+        }
+        this.lookupPhase = "hint";
+        return this.socket.call("list_bookings", {
+          hint: this.lookupTarget.hint,
+        });
+      }
       if (this.intent === "change") {
         if (!this.timingHeard) return this.say("b03_timing");
         if (!this.proposal) {
@@ -473,9 +755,30 @@ class Dialogue {
     } else if (name === "complete_identity_verification" && outcome === "ok") {
       this.verified = true;
       this.proceed();
-    } else if (name === "list_bookings" && outcome === "ok") {
-      this.bookingRef = data.bookings?.[0]?.booking_ref ?? null;
-      this.proceed();
+    } else if (name === "list_bookings") {
+      const step = resolveBookingLookupStep({
+        phase: this.lookupPhase ?? "hint",
+        response: { outcome, data, error_code },
+        lookupTarget: this.lookupTarget,
+        nowMs: Date.now(),
+        allowEmptyCompare: !this.emptyCompareDone,
+      });
+      note({
+        lookup_resolution: step.status,
+        lookup_phase: this.lookupPhase ?? "hint",
+        action: step.action,
+      });
+      if (step.action === "select") {
+        this.bookingRef = step.bookingRef;
+        this.proceed();
+      } else if (step.action === "compare_empty") {
+        this.emptyCompareDone = true;
+        this.lookupPhase = "empty_compare";
+        return this.socket.call(step.callTool.name, step.callTool.args);
+      } else {
+        this.lookupBlocked = true;
+        return this.say("unavailable");
+      }
     } else if (
       name === "prepare_booking" &&
       this.b02OnDemandGuard &&

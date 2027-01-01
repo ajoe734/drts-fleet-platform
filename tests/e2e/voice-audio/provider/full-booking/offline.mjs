@@ -114,6 +114,7 @@ import {
   dev5PinnedRun39,
   dev5PinnedRun40,
   dev5PinnedRun41,
+  dev5PinnedRun60,
   dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
   dev5PinnedZeroSpendRun42,
@@ -123,6 +124,11 @@ import {
   priorSpend as priceHistory,
 } from "./prior-spend.mjs";
 import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
+import {
+  extractBookingLookupTarget,
+  resolveBookingLookupStep,
+  selectAuthorizedBooking,
+} from "./walkthrough/gemini.mjs";
 import { speech as walkthroughSpeech } from "./walkthrough/shared.mjs";
 import {
   README_PATH,
@@ -6379,10 +6385,33 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 60,
+    number: null,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 2_980_813,
+    micros: 3_468_359,
   });
+  assert.deepEqual(dev5PinnedRun60, {
+    number: 60,
+    id: 53073741510,
+    sha: "bc01d0cb28661f1c406fbbc57c5aac9aadf2bdb7",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    prior_micros: 2_980_813,
+    micros: 487_546,
+    cumulative_micros: 3_468_359,
+    receipt: "e635d6c9399f41bddb959647a0fbb77d625165e4dde3a3267fdafe1738dc18aa",
+    passed: false,
+    calls_complete: true,
+    expected_calls: 3,
+  });
+  const run60ReceiptBytes = gunzipSync(
+    readFileSync(
+      new URL(`./receipts/${dev5PinnedRun60.id}.json.gz`, import.meta.url),
+    ),
+  );
+  assert.equal(
+    createHash("sha256").update(run60ReceiptBytes).digest("hex"),
+    dev5PinnedRun60.receipt,
+  );
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.deepEqual(dev5PinnedRun38, {
     number: 38,
@@ -6711,7 +6740,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     /budget_spend_mismatch/,
   );
   // Explicit Run #41 auth accepts Run #41 at 2,530,528 micros, while default
-  // single-run gate (number: 60) rejects closed runs 35..42 AND next run 61
+  // locked gate (number: null) rejects closed runs 35..42, 60 AND next runs 61/62
   // BEFORE cloud auth.
   assert.equal(
     priceHistory(
@@ -6724,7 +6753,9 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     ),
     2_530_528,
   );
+  const env60 = { ...env35, GITHUB_RUN_NUMBER: "60" };
   const env61 = { ...env35, GITHUB_RUN_NUMBER: "61" };
+  const env62 = { ...env35, GITHUB_RUN_NUMBER: "62" };
   for (const [envRun, hist] of [
     [env35, archiveEntries],
     [env36, [...archiveEntries, pinnedRun35]],
@@ -6734,7 +6765,9 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     [env40, prior39],
     [env41, prior40],
     [env42, prior40],
+    [env60, prior40],
     [env61, prior40],
+    [env62, prior40],
   ]) {
     assert.throws(
       () =>
@@ -9057,13 +9090,39 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
   }
   assert.equal(checked, 0);
 
-  // 3. 已放行但金額不符 -> fail closed even on draft PR
+  // 3. Default locked gate (number: null) rejects #60, #61, #62 on draft/non-draft.
+  for (const lockedNum of ["60", "61", "62"]) {
+    const skipped = evaluatePaidGate(
+      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: lockedNum },
+      { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+    );
+    assert.equal(skipped.allowPaid, false);
+    assert.equal(skipped.outcome, "skipped_draft_unauthorized");
+    assert.equal(skipped.priorMicros, null);
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: lockedNum },
+          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
+  assert.equal(checked, 0);
+
+  // 4. With explicit #61 auth, spend mismatch and branch mismatch fail closed even on draft PR.
+  const explicit61 = {
+    number: 61,
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    micros: 3_468_359,
+  };
   for (const draftVal of ["true", "false"]) {
     assert.throws(
       () =>
         evaluatePaidGate(
-          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "60" },
+          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "61" },
           {
+            dev5Auth: explicit61,
             checkHistoryFn: () => {
               throw Error("budget_spend_mismatch");
             },
@@ -9073,8 +9132,6 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
       /budget_spend_mismatch/,
     );
   }
-
-  // 4. 已放行但分支不符 -> fail closed even on draft PR
   for (const draftVal of ["true", "false"]) {
     assert.throws(
       () =>
@@ -9082,40 +9139,62 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
           {
             ...baseEnv,
             PR_DRAFT: draftVal,
-            GITHUB_RUN_NUMBER: "60",
+            GITHUB_RUN_NUMBER: "61",
             GITHUB_HEAD_REF: "other/voice-e2e-live-provider-001-dev-5",
           },
-          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+          {
+            dev5Auth: explicit61,
+            checkHistoryFn: noopCheck,
+            assertMidnightFn: noopMidnight,
+          },
         ),
       /budget_run_unauthorized/,
     );
   }
 
-  // 5. 下一個流水號 (61, 62 when dev5Authorized.number === 60)
-  for (const nextNum of ["61", "62"]) {
+  // 5. Explicit #61 auth checks per-call ceiling (3_468_359 + 750_000 = 4_218_359 <= 4_500_000).
+  assert.equal(authorizeCallBudget(3_468_359), 3_468_359);
+  assert.throws(() => authorizeCallBudget(3_750_001), /budget_exhausted/);
+  // Explicit #61 auth rejects adjacent run numbers (60, 62).
+  for (const wrongNum of ["60", "62"]) {
     const skipped = evaluatePaidGate(
-      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: nextNum },
-      { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: wrongNum },
+      {
+        dev5Auth: explicit61,
+        checkHistoryFn: noopCheck,
+        assertMidnightFn: noopMidnight,
+      },
     );
     assert.equal(skipped.allowPaid, false);
     assert.throws(
       () =>
         evaluatePaidGate(
-          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: nextNum },
-          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: wrongNum },
+          {
+            dev5Auth: explicit61,
+            checkHistoryFn: noopCheck,
+            assertMidnightFn: noopMidnight,
+          },
         ),
       /budget_run_unauthorized/,
     );
   }
 
-  // Positive: authorized run 60 on exact branch passes checkHistory and midnight guard.
+  // Positive: explicit #61 auth on exact branch passes checkHistory and midnight guard.
   const ok = evaluatePaidGate(
-    { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: "60" },
-    { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+    { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: "61" },
+    {
+      dev5Auth: explicit61,
+      checkHistoryFn: () => {
+        checked += 1;
+        return 3_468_359;
+      },
+      assertMidnightFn: noopMidnight,
+    },
   );
   assert.equal(ok.allowPaid, true);
   assert.equal(ok.outcome, "authorized");
-  assert.equal(ok.priorMicros, 2_980_813);
+  assert.equal(ok.priorMicros, 3_468_359);
   assert.equal(checked, 1);
   assert.equal(midnight, 1);
 
@@ -18327,4 +18406,313 @@ test("DEV-5 Option A closed: rejects non-fee unconfirmed subjects and keeps know
       assert.equal(dual.fee_policy_contradiction, false, `unexpected contradiction (dual): ${v}`);
     }
   }
+});
+
+test("DEV-5 walkthrough booking lookup extracts natural Mandarin hints and blocks ambiguity, wrong slots, empty fallback mutation, and expired auth", () => {
+  const nowMs = Date.parse("2027-01-01T02:20:00.000Z");
+  const slot0630 = tomorrowTaipeiSlot(nowMs, B02_PICKUP_TIME).utcIso;
+  const slot0900 = tomorrowTaipeiSlot(nowMs, B03_PICKUP_TIME).utcIso;
+  const slot1500 = tomorrowTaipeiSlot(nowMs, { hour: 15, minute: 0 }).utcIso;
+
+  // Positive B03 extraction inspects only clause before 改/換.
+  assert.deepEqual(extractBookingLookupTarget(phrases.b03_request, "change"), {
+    hint: "明天早上六點半的預約單",
+    expectedTime: B02_PICKUP_TIME,
+  });
+  // Bare trailing 的 (e.g. ASR drops 預約單) must not be captured.
+  assert.deepEqual(
+    extractBookingLookupTarget("把明天早上六點半的，改成九點", "change"),
+    {
+      hint: "明天早上六點半",
+      expectedTime: B02_PICKUP_TIME,
+    },
+  );
+  // Positive C01-B04 extraction targets the updated 09:00 slot.
+  assert.deepEqual(extractBookingLookupTarget(phrases.c01_request, "cancel"), {
+    hint: "明天早上九點那張預約單",
+    expectedTime: B03_PICKUP_TIME,
+  });
+  // Wrong period hint is preserved honestly with expectedTime: null (never coerced).
+  assert.deepEqual(
+    extractBookingLookupTarget(["請幫我取消明天下午那張預約單"], "cancel"),
+    {
+      hint: "明天下午那張預約單",
+      expectedTime: null,
+    },
+  );
+  // Missing lookup clue returns null (never defaults to {}).
+  assert.equal(extractBookingLookupTarget(["你好，我要取消。"], "cancel"), null);
+  assert.equal(extractBookingLookupTarget([], "change"), null);
+  assert.equal(extractBookingLookupTarget(phrases.b02_request, "scheduled"), null);
+
+  // Positive B03: unique 06:30 scheduled booking -> select (mutation allowed).
+  const b03Target = extractBookingLookupTarget(phrases.b03_request, "change");
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: b03Target,
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0630",
+              timing_mode: "scheduled",
+              requested_at: slot0630,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "select",
+      status: "unique_match",
+      bookingRef: "ord-0630",
+      allowMutation: true,
+      callTool: null,
+    },
+  );
+
+  // Positive C01-B04: unique 09:00 scheduled booking (post-B03 time) -> select.
+  const c01Target = extractBookingLookupTarget(phrases.c01_request, "cancel");
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0900",
+              timing_mode: "scheduled",
+              requested_at: slot0900,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "select",
+      status: "unique_match",
+      bookingRef: "ord-0900",
+      allowMutation: true,
+      callTool: null,
+    },
+  );
+
+  // Negative: C01-B04 looking up 09:00 when only old 06:30 exists -> slot_mismatch.
+  assert.deepEqual(
+    selectAuthorizedBooking(
+      {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0630",
+              timing_mode: "scheduled",
+              requested_at: slot0630,
+            },
+          ],
+        },
+      },
+      { expectedTime: B03_PICKUP_TIME, nowMs },
+    ),
+    { status: "slot_mismatch", bookingRef: null },
+  );
+
+  // Negative: on_demand booking at same clock time rejected.
+  assert.deepEqual(
+    selectAuthorizedBooking(
+      {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-on-demand",
+              timing_mode: "on_demand",
+              requested_at: slot0900,
+            },
+          ],
+        },
+      },
+      { expectedTime: B03_PICKUP_TIME, nowMs },
+    ),
+    { status: "slot_mismatch", bookingRef: null },
+  );
+
+  // Negative: 0 bookings -> not_found / stop.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      allowEmptyCompare: true,
+      response: { outcome: "ok", data: { bookings: [] } },
+    }),
+    {
+      action: "stop",
+      status: "not_found",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+
+  // Negative: 2 bookings returned -> ambiguous / stop (NEVER picks bookings[0]).
+  const twoBookings = {
+    outcome: "ok",
+    data: {
+      bookings: [
+        {
+          booking_ref: "ord-1",
+          timing_mode: "scheduled",
+          requested_at: slot0900,
+        },
+        {
+          booking_ref: "ord-2",
+          timing_mode: "scheduled",
+          requested_at: slot0900,
+        },
+      ],
+    },
+  };
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      response: twoBookings,
+    }),
+    {
+      action: "stop",
+      status: "ambiguous",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+
+  // Negative: IDENTITY_REQUIRED (expired/revoked grant) -> auth_required / stop, no {} retry.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      allowEmptyCompare: true,
+      response: { outcome: "rejected", error_code: "IDENTITY_REQUIRED" },
+    }),
+    {
+      action: "stop",
+      status: "auth_required",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+
+  // Negative: needs_input allows at most ONE read-only {} compare, never mutation or resolve_location.
+  const compareStep = resolveBookingLookupStep({
+    phase: "hint",
+    lookupTarget: { hint: "明天下午那張預約單", expectedTime: null },
+    nowMs,
+    allowEmptyCompare: true,
+    response: { outcome: "needs_input", data: { bookings: [] } },
+  });
+  assert.deepEqual(compareStep, {
+    action: "compare_empty",
+    status: "needs_input",
+    bookingRef: null,
+    allowMutation: false,
+    callTool: { name: "list_bookings", args: {} },
+  });
+  // After {} compare, wrong period -> slot_mismatch / stop.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "empty_compare",
+      lookupTarget: { hint: "明天下午那張預約單", expectedTime: null },
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-1500",
+              timing_mode: "scheduled",
+              requested_at: slot1500,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "stop",
+      status: "slot_mismatch",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+  // After {} compare with 1 matching booking -> clarify_required / stop (no auto-select).
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "empty_compare",
+      lookupTarget: c01Target,
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0900",
+              timing_mode: "scheduled",
+              requested_at: slot0900,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "stop",
+      status: "clarify_required",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+  // After {} compare with 2 matching bookings -> ambiguous / stop.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "empty_compare",
+      lookupTarget: c01Target,
+      nowMs,
+      response: twoBookings,
+    }),
+    {
+      action: "stop",
+      status: "ambiguous",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+  // needs_input without allowEmptyCompare -> stop immediately.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      allowEmptyCompare: false,
+      response: { outcome: "needs_input", data: { bookings: [] } },
+    }),
+    {
+      action: "stop",
+      status: "needs_input",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
 });

@@ -21,7 +21,9 @@ import { closeAll } from "./cleanup.mjs";
 import { verdict } from "./conversation.mjs";
 import { CHILD_KILL_TIMEOUT_MS } from "./runtime.mjs";
 import {
+  DEV5_POLICY,
   OBSERVED_STAGES,
+  authorizeBudget,
   overallJobLimitMs,
   profile,
   runMode,
@@ -43,6 +45,7 @@ import {
   dev5PinnedRun39,
   dev5PinnedRun40,
   dev5PinnedRun41,
+  dev5PinnedRun60,
   dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
   dev5PinnedZeroSpendRun42,
@@ -831,9 +834,23 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: 60,
+    number: null,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 2_980_813,
+    micros: 3_468_359,
+  });
+  assert.deepEqual(dev5PinnedRun60, {
+    number: 60,
+    id: 53073741510,
+    sha: "bc01d0cb28661f1c406fbbc57c5aac9aadf2bdb7",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    prior_micros: 2_980_813,
+    micros: 487_546,
+    cumulative_micros: 3_468_359,
+    receipt: "e635d6c9399f41bddb959647a0fbb77d625165e4dde3a3267fdafe1738dc18aa",
+    passed: false,
+    calls_complete: true,
+    expected_calls: 3,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.equal(
@@ -1792,6 +1809,17 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "budget_run_unauthorized",
   );
   reject(
+    "closed_run_60",
+    () =>
+      priorSpend(
+        { ...env41, GITHUB_RUN_NUMBER: "60" },
+        prior40,
+        () => assert.fail(),
+        () => assert.fail(),
+      ),
+    "budget_run_unauthorized",
+  );
+  reject(
     "unapproved_next_61",
     () =>
       priorSpend(
@@ -1812,6 +1840,213 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
         () => assert.fail(),
       ),
     "budget_run_unauthorized",
+  );
+  // Verify Run #60 receipt pin integrity and Run #61 recomputation with explicit auth.
+  const run60Bytes = gunzipSync(
+    readFileSync(join(HERE, "receipts", `${dev5PinnedRun60.id}.json.gz`)),
+  );
+  assert.equal(
+    createHash("sha256").update(run60Bytes).digest("hex"),
+    dev5PinnedRun60.receipt,
+  );
+  const run41Bytes = gunzipSync(
+    readFileSync(join(HERE, "receipts", `${dev5PinnedRun41.id}.json.gz`)),
+  );
+  const skippedJob = [
+    {
+      name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+      conclusion: "skipped",
+      steps: [],
+    },
+  ];
+  const run41 = {
+    number: 41,
+    databaseId: dev5PinnedRun41.id,
+    headSha: dev5PinnedRun41.sha,
+    headBranch: dev5PinnedRun41.branch,
+    conclusion: dev5PinnedRun41.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  const run42 = {
+    number: 42,
+    databaseId: dev5PinnedZeroSpendRun42.id,
+    headSha: dev5PinnedZeroSpendRun42.sha,
+    headBranch: dev5PinnedZeroSpendRun42.branch,
+    conclusion: dev5PinnedZeroSpendRun42.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  const skippedRuns43to59 = Array.from({ length: 17 }, (_, idx) => ({
+    number: 43 + idx,
+    databaseId: 52900000000 + idx,
+    headSha: "1".repeat(40),
+    headBranch: dev5Authorized.branch,
+    conclusion: "success",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  }));
+  const run60 = {
+    number: 60,
+    databaseId: dev5PinnedRun60.id,
+    headSha: dev5PinnedRun60.sha,
+    headBranch: dev5PinnedRun60.branch,
+    conclusion: dev5PinnedRun60.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  const prior60 = [...prior40, run41, run42, ...skippedRuns43to59, run60];
+  const env61 = { ...env41, GITHUB_RUN_NUMBER: "61" };
+  const receipt60Lookup = (r) => {
+    if (r.number === 41) return run41Bytes;
+    if (r.number === 60) return run60Bytes;
+    return null;
+  };
+  const run61Opts = (micros = 3_468_359, pins = dev5PinnedRuns) => ({
+    dev5Auth: { number: 61, branch: dev5Authorized.branch, micros },
+    dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+    dev5PinnedReceiptRuns: pins,
+    dev5PinnedZeroSpend: dev5PinnedZeroSpendRuns,
+  });
+  assert.equal(
+    rawPriorSpend(
+      env61,
+      prior60,
+      receipt60Lookup,
+      () => skippedJob,
+      undefined,
+      run61Opts(),
+    ),
+    3_468_359,
+  );
+  for (const badMicros of [3_468_358, 3_468_360]) {
+    reject(
+      `run61_bad_micros_${badMicros}`,
+      () =>
+        rawPriorSpend(
+          env61,
+          prior60,
+          receipt60Lookup,
+          () => skippedJob,
+          undefined,
+          run61Opts(badMicros),
+        ),
+      "budget_spend_mismatch",
+    );
+  }
+  reject(
+    "run61_tampered_run60_sha",
+    () =>
+      rawPriorSpend(
+        env61,
+        [...prior60.slice(0, -1), { ...run60, headSha: "f".repeat(40) }],
+        receipt60Lookup,
+        () => skippedJob,
+        undefined,
+        run61Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "run61_tampered_run60_id",
+    () =>
+      rawPriorSpend(
+        env61,
+        [...prior60.slice(0, -1), { ...run60, databaseId: run60.databaseId + 1 }],
+        receipt60Lookup,
+        () => skippedJob,
+        undefined,
+        run61Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "run61_tampered_run60_branch",
+    () =>
+      rawPriorSpend(
+        env61,
+        [
+          ...prior60.slice(0, -1),
+          { ...run60, headBranch: "gemini/voice-e2e-live-provider-001-dev-5" },
+        ],
+        receipt60Lookup,
+        () => skippedJob,
+        undefined,
+        run61Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "run61_corrupted_run60_receipt",
+    () =>
+      rawPriorSpend(
+        env61,
+        prior60,
+        (r) => (r.number === 60 ? Buffer.from("{}") : receipt60Lookup(r)),
+        () => skippedJob,
+        undefined,
+        run61Opts(),
+      ),
+    "budget_receipt_invalid",
+  );
+  reject(
+    "run61_missing_run60_receipt",
+    () =>
+      rawPriorSpend(
+        env61,
+        prior60,
+        (r) => (r.number === 60 ? null : receipt60Lookup(r)),
+        () => skippedJob,
+        () => null,
+        run61Opts(),
+      ),
+    "budget_receipt_invalid",
+  );
+  reject(
+    "run61_wrong_branch",
+    () =>
+      rawPriorSpend(
+        { ...env61, GITHUB_HEAD_REF: "other/voice-e2e-live-provider-001-dev-5" },
+        prior60,
+        receipt60Lookup,
+        () => skippedJob,
+        undefined,
+        run61Opts(),
+      ),
+    "budget_run_unauthorized",
+  );
+  // Run #61 start-line check: 3_468_359 + 750_000 = 4_218_359 <= 4_500_000;
+  // 3_750_001 + 750_000 > 4_500_000 fails budget_exhausted in authorizeBudget.
+  assert.equal(authorizeBudget(61, 1, 3_468_359, { policy: DEV5_POLICY }), 3_468_359);
+  assert.throws(
+    () => authorizeBudget(61, 1, 3_750_001, { policy: DEV5_POLICY }),
+    /budget_exhausted/,
+  );
+  reject(
+    "run61_tampered_run60_micros_pin",
+    () =>
+      rawPriorSpend(
+        env61,
+        prior60,
+        receipt60Lookup,
+        () => skippedJob,
+        undefined,
+        {
+          ...run61Opts(3_750_001, [
+            ...dev5PinnedRuns.slice(0, -1),
+            {
+              ...dev5PinnedRun60,
+              micros: 487_546 + (3_750_001 - 3_468_359),
+              cumulative_micros: 3_750_001,
+            },
+          ]),
+        },
+      ),
+    "budget_receipt_invalid",
   );
   reject(
     "second_attempt",
