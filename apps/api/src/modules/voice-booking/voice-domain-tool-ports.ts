@@ -15,6 +15,7 @@ import {
   DEFAULT_PRODUCT_TIMEZONE,
   IMPLEMENTED_VERIFICATION_METHODS,
   OWNED_ORDER_STATUSES,
+  VOICE_BOOKING_LOOKUP_GUIDANCE,
   bookingTimingSchema,
   convertCalendarRangeToInstantRange,
   voiceAbsoluteTimeSchema,
@@ -101,6 +102,10 @@ import {
   sourceVersionsOf,
   type PassengerKnowledgeAuditSink,
 } from "../voice-passenger-knowledge/passenger-knowledge-tool";
+import {
+  normalizeTranscriptText,
+  parseChineseNumber,
+} from "../callcenter-assist/assist-rule-extractor";
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
   scopeOwnerOf,
@@ -409,24 +414,25 @@ const spokenOrder = (orderId: string) =>
 const sayNeeds = (needs: readonly string[], brief: boolean) =>
   needs.map((need) => (brief && NEED_LABELS[need]) || need).join("、");
 
+// Readback and trip lookup share the Taipei clock.
+const taipeiClock = (ms: number) => new Date(ms + 8 * 60 * 60 * 1000);
+
+function pickupPeriod(hour: number) {
+  if (hour < 6) return "凌晨";
+  if (hour < 12) return "上午";
+  if (hour === 12) return "中午";
+  return hour < 18 ? "下午" : "晚上";
+}
+
 /** Taipei time as a person says it. Pickups are at most 30 days ahead, so the
  * year is left out. Asia/Taipei is a fixed UTC+8. */
 function spokenTime(iso: string) {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
-  const at = new Date(ms + 8 * 60 * 60 * 1000);
+  const at = taipeiClock(ms);
   const hour = at.getUTCHours();
   const minute = at.getUTCMinutes();
-  const part =
-    hour < 6
-      ? "凌晨"
-      : hour < 12
-        ? "上午"
-        : hour === 12
-          ? "中午"
-          : hour < 18
-            ? "下午"
-            : "晚上";
+  const part = pickupPeriod(hour);
   return `${at.getUTCMonth() + 1}月${at.getUTCDate()}日${part}${hour > 12 ? hour - 12 : hour}點${minute ? `${minute}分` : ""}`;
 }
 
@@ -913,13 +919,65 @@ const relativeDays = new Map([
   ["後天", 2],
 ]);
 
-function relativeBookingDay(hint: string): string | undefined {
-  // Only a complete day reference may select a day. Never discard additional
-  // clues (e.g. 明天下午) and accidentally select a different trip.
-  const offset = relativeDays.get(hint.replace(/的?那一?[趟筆]$/, ""));
-  return offset === undefined
-    ? undefined
-    : taipeiDay.format(Date.now() + offset * 86_400_000);
+// Validate the whole number before conversion. In particular a run such as
+// 二九 must not turn into 九, and unsupported place/time clues must survive.
+const clockNumber = String.raw`(?:\d{1,2}|[零〇兩]|[零〇]?[一二三四五六七八九]|[一二三四五]?十[一二三四五六七八九]?)`;
+const bookingTimePattern = new RegExp(
+  String.raw`^\s*(?<period>凌晨|早上|上午|中午|下午|晚上)?\s*` +
+    String.raw`(?:(?<hour>${clockNumber})\s*點\s*(?:(?<half>半)|(?<minute>${clockNumber})\s*分|整)?|(?<hh>\d{1,2})[:：](?<mm>\d{2}))?` +
+    String.raw`\s*(?:的?\s*(?:那一?[趟筆張](?:預約單?|訂單)?|預約單?|訂單))?$`,
+  "u",
+);
+
+// Readback needs one label, but callers can describe 18:00 as either 下午
+// or 晚上. Keep overlapping hours until all filters determine uniqueness.
+function matchesBookingPeriod(period: string, hour: number) {
+  switch (period) {
+    case "凌晨":
+      return hour <= 5;
+    case "早上":
+    case "上午":
+      return hour >= 4 && hour <= 11;
+    case "中午":
+      return hour >= 11 && hour <= 13;
+    case "下午":
+      return hour >= 13 && hour <= 18;
+    case "晚上":
+      return hour >= 17;
+    default:
+      return false;
+  }
+}
+
+function bookingTimeHint(hint: string) {
+  const text = normalizeTranscriptText(hint);
+  const offset = relativeDays.get(text.slice(0, 2));
+  if (offset === undefined) return;
+  const parts = bookingTimePattern.exec(text.slice(2))?.groups;
+  if (!parts) return;
+
+  const day = taipeiDay.format(Date.now() + offset * 86_400_000);
+  const period = parts.period;
+  const hour = parseChineseNumber(parts.hour ?? parts.hh ?? "");
+  const minute = parts.half
+    ? 30
+    : parseChineseNumber(parts.minute ?? parts.mm ?? "0");
+  const scheduled = text.includes("預約");
+  return (time: BookingInstant | null, mode: string | null) => {
+    if (scheduled && mode !== "scheduled") return false;
+    if (!time || taipeiDay.format(time.secondStartMs) !== day) return false;
+    const at = taipeiClock(time.secondStartMs);
+    const actual = at.getUTCHours();
+    if (period && !matchesBookingPeriod(period, actual)) return false;
+    if (hour === null) return true;
+    if (at.getUTCMinutes() !== minute) return false;
+    // A spoken 九點 can be 09:00 or 21:00. Keep both until all filters
+    // intersect. An unqualified HH:mm is an explicit 24-hour clock.
+    return (
+      actual === hour ||
+      (!!(parts.hour || period) && (actual % 12 || 12) === hour)
+    );
+  };
 }
 
 const bookingStatuses = new Set<string>([
@@ -2924,7 +2982,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return clarify("Please clarify the booking status.");
     }
     const hint = args.hint;
-    const day = hint && relativeBookingDay(hint);
+    const matchesTime = hint && bookingTimeHint(hint);
     const items = [];
     for (const orderId of context.authorizedOrderIds) {
       let order: OwnedOrderRecord | undefined;
@@ -2957,8 +3015,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (from && (!time || compareBookingInstants(time, from) < 0)) continue;
       if (to && (!time || compareBookingInstants(time, to) >= 0)) continue;
       if (hint) {
-        const matches = day
-          ? time && taipeiDay.format(time.secondStartMs) === day
+        const matches = matchesTime
+          ? matchesTime(time, pickup.timing_mode)
           : orderId === hint ||
             order?.pickup?.address?.includes(hint) ||
             order?.dropoff?.address?.includes(hint);
@@ -2986,7 +3044,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       });
     }
     if (hint && items.length !== 1) {
-      return clarify("Please clarify which trip by pickup time or location.");
+      return clarify(VOICE_BOOKING_LOOKUP_GUIDANCE);
     }
     items.sort((a, b) => {
       if (a.time && b.time) {

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   BookingQualification,
   OwnedOrderRecord,
@@ -6,13 +6,14 @@ import type {
   VoiceCapabilityTokenClaims,
   VoiceOperationReceiptView,
 } from "@drts/contracts";
+import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
-import type {
+import {
   VoiceBookingRepository,
-  VoiceCommandReceiptRecord,
-  VoiceIntentRecord,
-  VoiceSessionRecord,
+  type VoiceCommandReceiptRecord,
+  type VoiceIntentRecord,
+  type VoiceSessionRecord,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceDispatchProjectionService } from "../../../apps/api/src/modules/voice-booking/voice-dispatch-projection.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -476,6 +477,355 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
           run("list_bookings", args, "exec-airport"),
       };
     }
+
+    describe("Taipei pickup hints for authorized reservations", () => {
+      beforeEach(() => {
+        const clock = vi
+          .spyOn(Date, "now")
+          .mockReturnValue(Date.parse("2027-01-01T02:20:00Z"));
+        return () => clock.mockRestore();
+      });
+
+      function reservation(orderId: string, requestedAt: string) {
+        return makeOrder({
+          orderId,
+          dispatchSemantics: "reservation",
+          timingMode: "scheduled",
+          serviceProductCode: "taxi_reservation",
+          reservationWindowStart: requestedAt,
+        });
+      }
+
+      function reservations(...trips: OwnedOrderRecord[]) {
+        const orders = new Map(trips.map((trip) => [trip.orderId, trip]));
+        const { run } = makePorts(
+          makeRepoStub({
+            boundOrders: [],
+            grantedOrderRefs: [...orders.keys()],
+          }),
+          orders,
+        );
+        return {
+          orders,
+          list: (args: Record<string, unknown>) =>
+            run("list_bookings", args, "exec-reservations"),
+        };
+      }
+
+      const nine = reservation("morning", "2027-01-02T01:00:00.000Z");
+      const clarify = {
+        outcome: "needs_input",
+        data: { bookings: [] },
+        suggested_next_actions: ["list_bookings"],
+      };
+      const unique = (booking_ref: string) => ({
+        outcome: "ok",
+        data: { bookings: [{ booking_ref }] },
+      });
+
+      function tomorrowAt(time: string) {
+        return reservation(`trip-${time}`, `2027-01-02T${time}+08:00`);
+      }
+
+      it.each([
+        ["明天早上那張預約單", "05:30", "09:00"],
+        ["明天中午", "11:30", "12:30"],
+        ["明天中午", "12:00", "13:00"],
+        ["明天下午", "15:00", "18:00"],
+        ["明天晚上", "17:30", "20:00"],
+      ])(
+        "clarifies %s without revealing either %s or %s",
+        async (hint, first, second) => {
+          const { list } = reservations(tomorrowAt(first), tomorrowAt(second));
+          const result = await list({ hint });
+          expect(result).toMatchObject(clarify);
+          expect(result).toEqual(await list({ hint: "不存在" }));
+        },
+      );
+
+      it.each([
+        ["明天早上五點半", "05:30"],
+        ["明天早上5:30", "05:30"],
+        ["明天下午六點", "18:00"],
+        ["明天下午六點半", "18:30"],
+        ["明天晚上五點半", "17:30"],
+        ["明天中午十一點半", "11:30"],
+        ["明天中午一點", "13:00"],
+      ])("matches %s at the overlapping hour %s", async (hint, time) => {
+        const trip = tomorrowAt(time);
+        const { list } = reservations(trip);
+        expect(await list({ hint })).toMatchObject(unique(trip.orderId));
+      });
+
+      it.each([
+        ["明天早上十點", "09:00"],
+        ["明天9:00", "21:00"],
+      ])("rejects %s when the only pickup is %s", async (hint, time) => {
+        const { list } = reservations(tomorrowAt(time));
+        expect(await list({ hint })).toMatchObject(clarify);
+      });
+
+      it.each([
+        "明天早上九點那張預約單",
+        "明天早上9點",
+        "明天預約單",
+        "明天早上九點",
+        "明天那張預約單",
+        "明天九點",
+        "明天早上",
+      ])("finds the single 09:00 reservation for %s", async (hint) => {
+        const { list } = reservations(nine);
+        expect(await list({ hint })).toMatchObject({
+          outcome: "ok",
+          data: {
+            bookings: [
+              {
+                booking_ref: nine.orderId,
+                timing_mode: "scheduled",
+                requested_at: nine.reservationWindowStart,
+              },
+            ],
+          },
+        });
+      });
+
+      it.each([
+        ["明天上午九點那一筆預約單", "morning"],
+        ["明天早上９：００", "morning"],
+        ["明天上午九點零五分的預約單", "five"],
+        ["明天 09:05", "five"],
+        ["明天九點半的那一趟", "half"],
+        ["明天9點30分", "half"],
+        ["明天中午十二點", "noon"],
+        ["明天下午那一趟", "afternoon"],
+        ["明天下午兩點十五分", "afternoon"],
+        ["明天下午2:15那張", "afternoon"],
+        ["明天十四點十五分", "afternoon"],
+        ["明天晚上九點", "evening"],
+        ["明天21:00", "evening"],
+      ])("intersects the full clock and period in %s", async (hint, ref) => {
+        const { list } = reservations(
+          nine,
+          reservation("five", "2027-01-02T09:05+08:00"),
+          reservation("half", "2027-01-01T20:30-05:00"),
+          reservation("noon", "2027-01-02T04:00Z"),
+          reservation("afternoon", "2027-01-02T06:15Z"),
+          reservation("evening", "2027-01-02T13:00Z"),
+        );
+        expect(await list({ hint })).toMatchObject(unique(ref));
+      });
+
+      it.each([
+        "明天下午那一趟",
+        "明天下午9點",
+        "明天早上九點半",
+        "明天上午九點一分",
+        "明天09:01",
+        "明天早上二九點",
+        "明天九點六十分",
+        "明天24:00",
+        "明天9:0",
+        "明天早上九點或十點",
+        "明天早上九點那兩張預約單",
+        "明天早上九點到松山機場的預約單",
+        "明天早上九點那張預約單從台北車站",
+        "後天早上九點",
+      ])(
+        "does not discard a conflicting or unknown clue in %s",
+        async (hint) => {
+          const { list } = reservations(nine);
+          const result = await list({ hint });
+          expect(result).toMatchObject(clarify);
+          expect(result.data).toEqual({ bookings: [] });
+          expect(result.error_message).toMatch(
+            /from.*to.*list_bookings\(\{\}\).*confirm/i,
+          );
+          expect(JSON.stringify(result)).not.toContain(nine.orderId);
+        },
+      );
+
+      it("keeps both possible hours and only returns the intersection, without changing orders", async () => {
+        const { orders, list } = reservations(
+          nine,
+          {
+            ...reservation("evening", "2027-01-02T21:00+08:00"),
+            status: "cancelled",
+          },
+          reservation("later", "2027-01-02T09:01+08:00"),
+        );
+        const before = structuredClone(orders);
+        const hint = "明天九點那筆預約單";
+        const ambiguous = await list({ hint });
+        expect(ambiguous).toMatchObject(clarify);
+        expect(ambiguous).toEqual(await list({ hint: "明天早上" }));
+        expect(ambiguous).toEqual(await list({ hint: "不存在" }));
+        expect(await list({ hint, status: "已取消" })).toMatchObject(
+          unique("evening"),
+        );
+        const range = {
+          from: "2027-01-02T09:00+08:00",
+          to: "2027-01-02T01:01Z",
+        };
+        expect(await list({ hint, ...range })).toMatchObject(unique("morning"));
+        expect(
+          await list({ hint, ...range, status: "cancelled" }),
+        ).toMatchObject(clarify);
+        expect(await list({ hint, to: range.from })).toMatchObject(clarify);
+        expect(await list({ hint: "信義區", ...range })).toMatchObject(
+          unique("morning"),
+        );
+        expect(await list({ hint: "evening", ...range })).toMatchObject(
+          clarify,
+        );
+        expect((await list({})).data.bookings).toHaveLength(3);
+        expect(orders).toEqual(before);
+      });
+
+      it("treats equivalent offsets as a tie and never infers uniqueness from a partial read", async () => {
+        const { orders, list } = reservations(
+          nine,
+          reservation("same", "2027-01-02T09:00+0800"),
+        );
+        const args = { hint: "明天早上九點那張預約單" };
+        expect(await list(args)).toMatchObject(clarify);
+        const get = orders.get.bind(orders);
+        vi.spyOn(orders, "get").mockImplementation((id) => {
+          if (id === "same") throw new Error("read timed out");
+          return get(id);
+        });
+        const result = await list(args);
+        expect(result).toMatchObject({
+          outcome: "unavailable",
+          retryable: true,
+          data: { bookings: [] },
+        });
+        expect(JSON.stringify(result)).not.toContain(nine.orderId);
+      });
+
+      it("rolls over the Taipei day and year at midnight, independent of UTC", async () => {
+        const { list } = reservations(
+          reservation("last", "2026-12-31T15:59:59.999Z"),
+          reservation("first", "2026-12-31T16:00Z"),
+          reservation("next", "2027-01-01T16:00Z"),
+        );
+        vi.mocked(Date.now).mockReturnValue(Date.parse("2026-12-31T15:59:59Z"));
+        expect(await list({ hint: "今天晚上十一點五十九分" })).toMatchObject(
+          unique("last"),
+        );
+        expect(await list({ hint: "明天凌晨零點" })).toMatchObject(
+          unique("first"),
+        );
+        expect(await list({ hint: "後天00:00" })).toMatchObject(unique("next"));
+        vi.mocked(Date.now).mockReturnValue(Date.parse("2026-12-31T16:00Z"));
+        expect(await list({ hint: "昨天23:59" })).toMatchObject(unique("last"));
+        expect(await list({ hint: "今天凌晨0點" })).toMatchObject(
+          unique("first"),
+        );
+        expect(await list({ hint: "明天凌晨零點" })).toMatchObject(
+          unique("next"),
+        );
+      });
+
+      it("does not treat an immediate pickup as a reservation", async () => {
+        const { list } = reservations(
+          makeOrder({ orderId: "now", createdAt: "2027-01-01T01:00Z" }),
+        );
+        expect(await list({ hint: "今天早上九點那一趟" })).toMatchObject(
+          unique("now"),
+        );
+        expect(await list({ hint: "今天早上九點那張預約單" })).toMatchObject(
+          clarify,
+        );
+      });
+
+      it("stops reading at grant expiry even if the repository still returns the grant", async () => {
+        const orders = new Map([[nine.orderId, nine]]);
+        const read = vi.spyOn(orders, "get");
+        const repo = makeRepoStub({
+          boundOrders: [],
+          grantedOrderRefs: [nine.orderId],
+        });
+        const grants = await repo.listActiveIdentityGrants(
+          SID,
+          "booking_access",
+        );
+        const expiry = Date.now() + 1_000;
+        vi.spyOn(repo, "listActiveIdentityGrants").mockResolvedValue(
+          grants.map((grant) => ({
+            ...grant,
+            purpose: "booking_access",
+            expiresAt: new Date(expiry).toISOString(),
+          })),
+        );
+        const { run } = makePorts(repo, orders);
+        const args = { hint: "明天早上九點" };
+        expect(await run("list_bookings", args, "active")).toMatchObject(
+          unique("morning"),
+        );
+        read.mockClear();
+        vi.mocked(Date.now).mockReturnValue(expiry);
+        expect(await run("list_bookings", args, "expired")).toMatchObject({
+          outcome: "needs_identity",
+          error_code: "IDENTITY_REQUIRED",
+          data: { bookings: [] },
+        });
+        expect(read).not.toHaveBeenCalled();
+      });
+
+      it("checks grant ownership before matching identical pickup times across scopes", async () => {
+        const trips = [nine, reservation("foreign", "2027-01-02T01:00Z")];
+        const orders = new Map(trips.map((trip) => [trip.orderId, trip]));
+        const read = vi.spyOn(orders, "get");
+        // Supply DB rows for the real grant, session scope and ownership checks.
+        const query = vi
+          .fn()
+          .mockResolvedValueOnce({
+            rows: [
+              {
+                grant_id: "grant",
+                voice_session_id: SID,
+                purpose: "booking_access",
+                allowed_resource_refs: [...orders.keys()],
+                created_at: new Date(Date.now() - 1000),
+                expires_at: new Date(Date.now() + 60_000),
+              },
+            ],
+          })
+          .mockResolvedValueOnce({
+            rows: [
+              { scope_id: SCOPE_ID, brand_id: "brand-1", status: "active" },
+            ],
+          })
+          .mockResolvedValueOnce({
+            rows: trips.map((trip) => ({
+              order_id: trip.orderId,
+              record: {
+                ...trip,
+                brandId: "brand-1",
+                operatingUnitId: null,
+                resourceScopeId: trip === nine ? SCOPE_ID : "other-scope",
+              },
+            })),
+          });
+        const grants = new VoiceBookingRepository({
+          isEnabled: () => true,
+          query,
+        } as unknown as DatabaseService);
+        const repo = makeRepoStub({ boundOrders: [] });
+        repo.listActiveIdentityGrants =
+          grants.listActiveIdentityGrants.bind(grants);
+        const { run } = makePorts(repo, orders);
+        expect(
+          await run(
+            "list_bookings",
+            { hint: "明天早上九點那張預約單" },
+            "scoped",
+          ),
+        ).toMatchObject(unique("morning"));
+        expect(read).not.toHaveBeenCalledWith("foreign");
+        expect(query).toHaveBeenCalledTimes(3);
+      });
+    });
 
     it.each(["明天那一趟", "松山機場"])(
       "does not infer a unique %s trip from a transient read failure",
