@@ -32,6 +32,7 @@ import { PassengerBookingRepository } from "../../../apps/api/src/modules/passen
 import { PassengerBookingService } from "../../../apps/api/src/modules/passenger-app/booking/passenger-booking.service";
 import { PassengerFareRepository } from "../../../apps/api/src/modules/passenger-app/fare/passenger-fare.repository";
 import { PassengerFareService } from "../../../apps/api/src/modules/passenger-app/fare/passenger-fare.service";
+import profile from "../../../apps/api/src/modules/passenger-app/review-demo/simulation-profile.json";
 import { paymentCapturePolicyFromEnv } from "../../../apps/api/src/modules/passenger-app/payment/payment-capture.config";
 import { PaymentChargeRepository } from "../../../apps/api/src/modules/passenger-app/payment/payment-charge.repository";
 import { PaymentChargeService } from "../../../apps/api/src/modules/passenger-app/payment/payment-charge.service";
@@ -176,7 +177,7 @@ function makeSyntheticEcpayRuntime(
     })),
     readRefund: vi.fn(async () => ({ status: "unknown" as const })),
   };
-  return { provider, cipher: stageRuntime.cipher };
+  return { ...stageRuntime, provider };
 }
 
 describe.runIf(runPg)(
@@ -1104,6 +1105,44 @@ describe.runIf(runPg)(
           validEcpay.paymentMethodId,
         ),
       ).toBe(`VISA ••••${validEcpay.last4}`);
+      expect(externalRequests).toBe(0);
+    }, 30000);
+
+    it("finishes a pre-switch rehearsal trip and its scheduled retry with the original fake profile only", async () => {
+      const { sim, stage } = makeEnvBases(keyRingJson());
+      Object.assign(sim, profile.payment, {
+        PSP_TOKEN_ENCRYPTION_KEY_NAME: JSON.stringify(profile.payment.PSP_TOKEN_ENCRYPTION_KEY_NAME),
+      });
+      stage.PAX_REVIEW_DEMO_ENABLED = "true";
+      const original = await buildStack(sim, paymentRuntimeFromEnv(sim));
+      const account = await createAccount();
+      const fake = await bindCard(original.methodService, account.owner, fakeCredential("review_retry_switch"));
+      const orderId = (await original.bookingService.createRide(
+        account.owner,
+        await createQuoteCommand(account.identity, fake.paymentMethodId),
+        randomUUID(),
+      )).ride.order.orderId;
+      const runtime = makeSyntheticEcpayRuntime(paymentRuntimeFromEnv(stage, {fetchFn: denyOutbound}));
+      const current = await buildStack(stage, runtime, peerDatabase);
+      const read = () => charges.withOrder(orderId, (session) => session.load());
+      await current.chargeService.onTripCompleted(await completeRide(orderId, 8500));
+      const first = await read();
+      expect(first).toMatchObject({ status: "failed", nextOperation: "capture", attemptCount: 1, amountMinor: 8500, lastError: "unavailable" });
+      const card = await bindCard(current.methodService, account.owner, ecpayCredential("switch"));
+      await expect(current.bookingService.createRide(
+        account.owner, await createQuoteCommand(account.identity, card.paymentMethodId), randomUUID(),
+      )).rejects.toMatchObject({ code: "pending_payment_block" });
+      const retryAt = new Date(first!.retryAt!);
+      await current.chargeService.processOrder(orderId, retryAt);
+      expect(await read()).toMatchObject({ status: "captured", provider: "fake", paymentId: first!.paymentId, amountMinor: 8500, attemptCount: 2, providerCaptureRef: expect.stringMatching(/^synthetic_capture_/) });
+      expect(runtime.provider.capture).not.toHaveBeenCalled();
+      expect(runtime.provider.readCapture).not.toHaveBeenCalled();
+      await expect(current.bookingService.createRide(
+        account.owner, await createQuoteCommand(account.identity, fake.paymentMethodId), randomUUID(),
+      )).rejects.toMatchObject({ code: "not_found" });
+      await expect(current.bookingService.createRide(
+        account.owner, await createQuoteCommand(account.identity, card.paymentMethodId), randomUUID(),
+      )).resolves.toHaveProperty("ride.order.orderId");
       expect(externalRequests).toBe(0);
     }, 30000);
 

@@ -73,6 +73,7 @@ function transport(
   options: {
     old?: boolean;
     review?: boolean;
+    provider?: string;
     group?: "absent" | "partial" | "complete";
     liveSecrets?: string[];
   } = {},
@@ -200,6 +201,7 @@ if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe') {
     SECRET_PREFIX: "synthetic-dev",
     PROJECT_ID: "synthetic-project",
     DEV_PAX_REVIEW_DEMO_ENABLED: String(options.review ?? true),
+    DEV_PAX_PAYMENT_PROVIDER: options.provider ?? "",
     DEV_WORKLOAD_IDENTITY_ISSUER: "synthetic-issuer",
     DEV_WORKLOAD_IDENTITY_AUDIENCE: "synthetic-audience",
     ARTIFACT_PROVIDER_ENV_SUFFIX: "@ARTIFACT_PROVIDER=synthetic",
@@ -443,3 +445,37 @@ describe("actual Deploy Dev Bash → argv → original payment readers", () => {
     );
   });
 });
+
+// Frozen from af1a571ec899ae951907826d961d188e0be809ed using this same
+// synthetic gcloud harness. Cover every byte of both final API flags, including
+// ordering, duplicate slots, inline JSON and non-payment settings.
+it.each([true, false].flatMap((review) =>
+  (["absent", "partial", "complete"] as const).map((group) => ({ review, group })),
+))("unset payment selection preserves review=$review group=$group", ({review,group}) => {
+  const result = transport({review,group});
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify([result.transported, flag(result.args, "--set-secrets")]))
+    .digest("hex");
+  const baseline: Record<string,string> = {
+    "true-absent": "e413f278f904e2fe0f6ca2dcb380cf62c9843b70ee1f7f21a70f4b21580f7e45",
+    "true-partial": "e413f278f904e2fe0f6ca2dcb380cf62c9843b70ee1f7f21a70f4b21580f7e45",
+    "true-complete": "5ffd6d351de5e9ea93e00284dbdc57fcbd1ba8e6b7c80445e25ba597c3b0fb54",
+    "false-absent": "2d16a8c84a4c51b4897a83ed1e026509df5468e07dc1d3cb191ee25b1a5c4002",
+    "false-partial": "2d16a8c84a4c51b4897a83ed1e026509df5468e07dc1d3cb191ee25b1a5c4002",
+    "false-complete": "6c83a3373bd45d53b193554b715c379fa8b5e4f061a02950abed07aea05becdc",
+  };
+  expect(fingerprint).toBe(baseline[`${review}-${group}`]);
+});
+
+it("selects Stage independently and preserves the rehearsal settings", () => {
+  const old = transport({group: "complete"});
+  const selected = transport({group: "complete", provider: "ecpay"});
+  expect(selected.env.PSP_PROVIDER).toBe("ecpay");
+  const otherSettings = (env: NodeJS.ProcessEnv) => Object.fromEntries(
+    Object.entries(env).filter(([name]) => !name.startsWith("PSP_")),
+  );
+  expect(otherSettings(selected.env)).toEqual(otherSettings(old.env));
+  expect(selected.env.PSP_TOKEN_ENCRYPTION_KEY_NAME).toBeUndefined();
+  expect(selected.env.PSP_API_KEY).toBeUndefined();
+  expect(selected.mounts).toContain("PSP_HASH_KEY=");
+}, 30000);
