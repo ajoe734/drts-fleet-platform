@@ -114,6 +114,25 @@ function variantFields(tag: string, branches: readonly z.ZodObject[]) {
       const name = isArgumentObject(input) && input[tag];
       return (typeof name === "string" && rules.get(name)) || description;
     },
+    // A flat provider schema shows fields from all branches side by side.
+    // Describe their scope from the same branches that enforce it.
+    fieldGuidance(key: string) {
+      const required: string[] = [];
+      const optional: string[] = [];
+      const omitted: string[] = [];
+      for (const [name, fields] of variants) {
+        if (fields.required.includes(key)) required.push(name);
+        else if (fields.optional.includes(key)) optional.push(name);
+        else omitted.push(name);
+      }
+      return [
+        required.length && `${key} is required for ${required.join(" and ")}.`,
+        optional.length && `${key} is optional for ${optional.join(" and ")}.`,
+        omitted.length && `Omit ${key} for ${omitted.join(" and ")}.`,
+      ]
+        .filter(Boolean)
+        .join(" ");
+    },
     normalize(input: unknown) {
       if (!isArgumentObject(input)) return input;
       const name = input[tag];
@@ -663,8 +682,14 @@ const CHANGE_RULE = "Supply at least one listed change.";
 const CASE_RULE = "At least one of case_ref or hint is required.";
 const LOCATION_REF_RULE =
   "Must be the location_ref returned by a successful resolve_location select call. A candidate_ref, location_task_ref, or address text is never valid here.";
-const RESOLVE_LOCATION_SELECT_GUIDANCE =
-  "search and refine only return candidates in data.candidates; they never set data.location_ref. To obtain location_ref, call mode=select with the same location_task_ref, expected_resolution_version equal to the response's resolution_version, and a candidate_ref taken from data.candidates. Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Call select directly, without a separate disambiguation question, only when data.candidates has exactly one entry that already matches what the caller described.";
+const SEARCH_TASK_RULE = locationFields.fieldGuidance("task_ref");
+const LOCATION_TASK_RULE = locationFields.fieldGuidance("location_task_ref");
+const LOCATION_REFERENCE_RULES = `${SEARCH_TASK_RULE} ${LOCATION_TASK_RULE}`;
+const LOCATION_VERSION_RULE =
+  "Use the latest resolution_version for the same field as expected_resolution_version.";
+const RESOLVE_LOCATION_SELECT_GUIDANCE = `${LOCATION_REFERENCE_RULES} search and refine return data.candidates and never set data.location_ref. To obtain location_ref, call mode=select with the same field, its location_task_ref and a candidate_ref from data.candidates. ${LOCATION_VERSION_RULE} Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Select directly only when exactly one entry is returned and it matches what the caller described.`;
+const BOOKING_TASK_RULE =
+  "For a new booking, omit task_ref unless both selected stops share a server-issued task_ref. For a correction, reuse the draft's prepare_booking task_ref. For a vehicle replacement, use the task_ref returned by prepare_booking_change with requires_rebooking=true. Never use a location_task_ref here.";
 const APPEND_RULE = "append requires case_ref. It is optional for create.";
 const TIMING_MODE_GUIDANCE =
   "Use mode=scheduled with pickup_at and time_zone whenever the caller mentions a future date, a future clock time, or a reservation (預約); use mode=on_demand only when the caller asks to depart now or immediately (現在/馬上); if timing is unclear, ask the caller first instead of defaulting to on_demand.";
@@ -719,8 +744,14 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
           description: `${locationFields.parameter.description} ${REFINE_RULE}`,
         },
         field: { type: "string", enum: voiceLocationFieldSchema.options },
-        task_ref: REF,
-        location_task_ref: REF,
+        task_ref: {
+          ...REF,
+          description: `${REF.description} ${SEARCH_TASK_RULE} Omit for a new task. Reuse the returned task_ref to search for the other stop of the same trip.`,
+        },
+        location_task_ref: {
+          ...REF,
+          description: `${REF.description} ${LOCATION_TASK_RULE} Use the returned location_task_ref for this field.`,
+        },
         expected_resolution_version: POSITIVE_INTEGER,
         description: TEXT,
         clues: {
@@ -903,7 +934,10 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: REF,
+        task_ref: {
+          ...REF,
+          description: `${REF.description} ${BOOKING_TASK_RULE}`,
+        },
         ...BOOKING_FIELDS,
         product_preference: SHORT,
         booker_contact_ref: REF,
@@ -1274,13 +1308,17 @@ function argumentGuidance(
     case "resolve_location":
       return [
         locationFields.guidance(args),
+        LOCATION_REFERENCE_RULES,
         "field must be pickup or dropoff. Never invent coordinates.",
+        args.mode === "select" || args.mode === "refine"
+          ? LOCATION_VERSION_RULE
+          : "",
         args.mode === "refine"
           ? `${REFINE_RULE} ${updateFields.parameter.description} ${UPDATE_VALUE}`
           : "",
       ]
-        .join(" ")
-        .trim();
+        .filter(Boolean)
+        .join(" ");
     case "prepare_booking":
     case "prepare_booking_change": {
       const change = name === "prepare_booking_change";

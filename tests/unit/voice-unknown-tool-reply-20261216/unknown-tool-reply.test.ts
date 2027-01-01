@@ -148,7 +148,9 @@ it("B02 gives both native sessions the same safe correction for all six rejected
       response: { id: responseId, status: "in_progress" },
     });
     const send = (id: string, args: object) => {
-      gemini.wire.message({ toolCall: { functionCalls: [{ id, name, args }] } });
+      gemini.wire.message({
+        toolCall: { functionCalls: [{ id, name, args }] },
+      });
       openai.emitServer(openai.wire, {
         type: "response.function_call_arguments.done",
         response_id: responseId,
