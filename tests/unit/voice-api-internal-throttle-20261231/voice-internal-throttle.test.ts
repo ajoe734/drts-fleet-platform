@@ -271,12 +271,13 @@ describe("voice internal throttling through real guards, storage, and structured
     const repository = new IdentityRepository();
     await repository.onModuleInit();
     const base = await repository.ensureDefaultPlatformAccount();
-    const [baseBinding] = await repository.findRoleBindingsByMembershipId(
+    const [foundBaseBinding] = await repository.findRoleBindingsByMembershipId(
       base.membership.membershipId,
     );
-    if (!baseBinding) {
+    if (!foundBaseBinding) {
       throw new Error("Canonical base role binding is missing");
     }
+    const baseBinding = foundBaseBinding;
 
     const jwt = new JwtAuthService(repository);
 
@@ -425,11 +426,11 @@ describe("voice internal throttling through real guards, storage, and structured
       handler: (...args: never[]) => unknown;
       method: "GET" | "POST";
       originalUrl: string;
-      routePath?: string;
-      token?: string | null;
-      headers?: Record<string, string>;
-      ip?: string;
-      execute?: () => Promise<unknown> | unknown;
+      routePath?: string | undefined;
+      token?: string | null | undefined;
+      headers?: Record<string, string> | undefined;
+      ip?: string | undefined;
+      execute?: (() => Promise<unknown> | unknown) | undefined;
     }) => {
       const request: {
         method: string;
@@ -444,7 +445,9 @@ describe("voice internal throttling through real guards, storage, and structured
         ...(options.routePath ? { route: { path: options.routePath } } : {}),
         ip: options.ip ?? "198.51.100.77",
         headers: {
-          ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+          ...(options.token
+            ? { authorization: `Bearer ${options.token}` }
+            : {}),
           ...options.headers,
         },
       };
@@ -566,6 +569,7 @@ describe("voice internal throttling through real guards, storage, and structured
             roles: ["system"],
             roleFamilies: [],
             scopes: ["voice:capability:issue"],
+            requestId: null,
           },
           {
             voiceSessionId: opts?.sessionId ?? SESSION_A_ID,
@@ -690,9 +694,9 @@ describe("voice internal throttling through real guards, storage, and structured
       });
       twoCallLimits.push(b.headers["X-RateLimit-Limit"]);
     }
-    expect(twoCallLimits.every((l) => l === EXPECTED_VOICE_INTERNAL.limit)).toBe(
-      true,
-    );
+    expect(
+      twoCallLimits.every((l) => l === EXPECTED_VOICE_INTERNAL.limit),
+    ).toBe(true);
     expect(h.voiceSessionService.getSession).toHaveBeenCalledTimes(130);
 
     // Advance past 1-minute window and sustain 10 concurrent handoff calls (650 req/min).
@@ -710,7 +714,9 @@ describe("voice internal throttling through real guards, storage, and structured
 
   it("allows genuinely signed capability-bearer voice routes up to 1200/min with 1s block and logs voice_capability tracker without leaks", async () => {
     const h = await createHarness();
-    const warnSpy = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const warnSpy = vi
+      .spyOn(Logger.prototype, "warn")
+      .mockImplementation(() => {});
     const clientIp = "198.51.100.210";
     const capabilityToken = h.issueCapabilityToken({ ttlSeconds: 300 });
 
@@ -832,7 +838,9 @@ describe("voice internal throttling through real guards, storage, and structured
 
   it("clamps unauthenticated, forged, expired, wrong-signature, and junk-internal-key @VoiceCapabilityRoute() requests to GLOBAL_RATE_LIMIT (60/min, 300s block) and isolates them from real signed capabilities on the same IP", async () => {
     const h = await createHarness();
-    const warnSpy = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const warnSpy = vi
+      .spyOn(Logger.prototype, "warn")
+      .mockImplementation(() => {});
 
     // 1. No credential at all -> 60/min + 300s block
     const noCredIp = "198.51.100.200";
@@ -1073,7 +1081,9 @@ describe("voice internal throttling through real guards, storage, and structured
 
   it("emits structured, PII/secret-free JSON logs when voice routes hit rate limits", async () => {
     const h = await createHarness();
-    const warnSpy = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const warnSpy = vi
+      .spyOn(Logger.prototype, "warn")
+      .mockImplementation(() => {});
 
     const secretBearer = h.voiceWorker.token;
     const secretInternalKey = "super-secret-internal-key-value";
