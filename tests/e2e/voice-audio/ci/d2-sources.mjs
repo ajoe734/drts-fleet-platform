@@ -1,6 +1,8 @@
 // Only the measured main checkout supplies this adapter. Storage locations
 // are independent protected-environment bindings, never URLs from a request.
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { verifyArtifactBytes } from "../evidence/store.mjs";
 import { isDeepStrictEqual } from "node:util";
 import {
   artifactRef,
@@ -64,6 +66,8 @@ function bindings(env, missing, selected = roles) {
   return stores;
 }
 
+class SourceUnavailable extends Error {}
+
 // Keep the approval gate, body reads, both preflights and the grant
 // recheck on a single deadline. A new HTTP Date cannot renew an earlier read.
 function transport() {
@@ -99,6 +103,12 @@ function transport() {
     });
     const { headers, body } = response;
     try {
+      if (
+        !response.redirected &&
+        ([404, 408, 412, 429].includes(response.status) ||
+          response.status >= 500)
+      )
+        throw new SourceUnavailable();
       requireRead(response.status === 200 && !response.redirected && body);
       requireRead(
         !headers.has("content-range") && !headers.has("content-encoding"),
@@ -522,6 +532,7 @@ function reservationStore(store) {
         control: snapshotMaps(pending.control, false),
         outcome: pending.outcome,
         retained: !!pending.anomaly,
+        waiting: pending.waiting,
       };
     },
     async saveOutcome(key, outcome) {
@@ -531,14 +542,32 @@ function reservationStore(store) {
       pending.outcome = outcome;
       await replace(entry);
     },
+    async defer(key, previous, waiting) {
+      const entry = await locked(key);
+      const { pending } = entry.state;
+      requireRead(
+        !pending.anomaly && isDeepStrictEqual(pending.waiting, previous),
+      );
+      pending.waiting = waiting;
+      await replace(entry);
+    },
     async commitOnce(
       key,
-      { control, outcome, originalConclusion, record, receiptBytes, pin },
+      {
+        control,
+        outcome,
+        originalConclusion,
+        record,
+        receiptBytes,
+        pin,
+        waiting,
+      },
     ) {
       const entry = await locked(key);
       const { pending } = entry.state;
       requireRead(
         !pending.anomaly &&
+          isDeepStrictEqual(pending.waiting, waiting) &&
           isDeepStrictEqual(pending.control, snapshotMaps(control, true)) &&
           isDeepStrictEqual(pending.outcome, outcome),
       );
@@ -593,50 +622,112 @@ const finalRoles = [
   "pins",
   "receipts",
 ];
-function settlementReaders(stores, workflow) {
-  const { object } = storageReaders(
-    stores,
-    workflow.GITHUB_RUN_ID,
-    transport(),
-    () => {},
-  );
+function settlementReaders(stores) {
+  // The archive consists of many objects. Bound each GET separately and
+  // limit the entire readback, including backoff, to three minutes.
+  const io = transport();
+  const deadline = AbortSignal.timeout(180_000);
+  const status = { missing: false, invalid: false, observed: {} };
+  async function object(role, path, limit) {
+    const store = stores[role];
+    if (!store) throw new SourceUnavailable();
+    for (const wait of [0, 1000, 3000]) {
+      deadline.throwIfAborted();
+      if (wait) await delay(wait, undefined, { signal: deadline });
+      try {
+        const signal = AbortSignal.any([deadline, AbortSignal.timeout(15_000)]);
+        return (
+          await io.read(
+            objectUrl(store, path),
+            store.token,
+            limit,
+            signal,
+            true,
+          )
+        ).bytes;
+      } catch (error) {
+        if (
+          !(error instanceof SourceUnavailable) &&
+          error.name !== "TimeoutError" &&
+          !(error instanceof TypeError)
+        )
+          throw error;
+      }
+    }
+    throw new SourceUnavailable();
+  }
+  function unavailable(error) {
+    if (error instanceof SourceUnavailable || deadline.aborted)
+      status.missing = true;
+    else status.invalid = true;
+    return null;
+  }
   async function original(role, key, limit = maxStagedBytes) {
     const path = "runs/" + key.runId + "/1/" + key.jobId + "/" + role + ".json";
-    const bytes = await object(role, path, limit);
-    const value = parse(bytes);
-    requireRead(bytes.equals(manifestBytes(value)));
+    const data = await object(role, path, limit);
+    const value = parse(data);
+    requireRead(
+      value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        data.equals(manifestBytes(value)),
+    );
+    status.observed[role] = manifestSha256(value);
     return value;
   }
   async function bytes(role, reference, limit) {
     controlledArtifact(reference, role);
-    return object(role, "sha256/" + reference.sha256, limit);
+    const data = await object(role, "sha256/" + reference.sha256, limit);
+    verifyArtifactBytes(reference, data);
+    return data;
   }
   return {
-    publication: (key) => original("publication", key),
-    pin: (key) => original("pins", key),
+    readStatus: () => structuredClone(status),
+    publication: (key) => original("publication", key).catch(unavailable),
+    pin: (key) => original("pins", key).catch(unavailable),
     async bill(key) {
-      const costReceipt = await original("billing", key);
-      return {
+      const costReceipt = await original("billing", key).catch(unavailable);
+      if (!costReceipt) return null;
+      const costBytes = await bytes(
+        "billing",
         costReceipt,
-        costBytes: await bytes("billing", costReceipt, maxStagedBytes),
-      };
+        maxStagedBytes,
+      ).catch(unavailable);
+      if (costBytes) {
+        // A pre-publication bill may be reissued with the missing run digest.
+        // Pass even malformed bytes to the verifier for overrun detection.
+        try {
+          const bill = parse(costBytes);
+          const { runSha256, ...charges } = bill;
+          requireRead(costBytes.equals(manifestBytes(bill)));
+          status.observed.charges = manifestSha256(charges);
+          if (runSha256 === null) {
+            delete status.observed.billing;
+            status.missing = true;
+          }
+        } catch {
+          status.invalid = true;
+        }
+      }
+      return { costReceipt, costBytes };
     },
     async ledger(key) {
-      const record = await original("records", key);
+      const record = await original("records", key).catch(unavailable);
+      if (!record) return null;
       // An absent receipt must not obscure an overrun in the row itself.
       const receiptBytes = await bytes(
         "receipts",
         record.settlementReceipt,
         maxReceiptBytes,
-      ).catch(() => null);
+      ).catch(unavailable);
       return { record, receiptBytes };
     },
     async material(key) {
-      const { source, upload, references } = await original(
-        "archive",
-        key,
-        4 * 1024 * 1024,
+      const archive = await original("archive", key, 4 * 1024 * 1024).catch(
+        unavailable,
       );
+      if (!archive) return null;
+      const { source, upload, references } = archive;
       const artifacts = new Map();
       let remaining = 64 * 1024 * 1024;
       try {
@@ -647,7 +738,8 @@ function settlementReaders(stores, workflow) {
           remaining -= data.length;
           artifacts.set(ref.uri, data);
         }
-      } catch {
+      } catch (error) {
+        unavailable(error);
         // Still account for any known usage in the source.
         return { source };
       }
@@ -728,7 +820,8 @@ export function protectedD2Sources(env, finalize, writeSummary) {
       ...common,
       commitOnce: journal.commitOnce,
       retain: journal.retain,
-      ...settlementReaders(stores, workflow),
+      defer: journal.defer,
+      ...settlementReaders(stores),
       async get(url, options) {
         if (!url.includes("/jobs?")) await authorize();
         return get(url, options);

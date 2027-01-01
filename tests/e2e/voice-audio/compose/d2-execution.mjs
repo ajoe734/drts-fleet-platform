@@ -23,11 +23,11 @@ const need = (ok) => {
 
 // Each independent read can fail. Still read the other sources, particularly
 // the bill: an absent upload or pin must never mask an identifiable overrun.
-async function read(operation) {
+async function read(operation, timeoutMs = 15_000) {
   let timer;
   try {
     const timeout = new Promise((resolve) => {
-      timer = setTimeout(resolve, 15_000, null);
+      timer = setTimeout(resolve, timeoutMs, null);
     });
     return structuredClone(await Promise.race([operation(), timeout]));
   } catch {
@@ -425,17 +425,19 @@ export async function finalizeD2(sources) {
     await teardown(sources, fallback);
     return "failed";
   }
-  const { control, outcome, retained } = pending;
+  const { control, outcome, retained, waiting } = pending;
   const key = Object.freeze({ ...dispatch, jobId: control.jobId });
   const released = await teardown(sources, key);
+  // Each private reader has a shared 180 s budget including retries.
+  const evidenceRead = (operation) => read(operation, 190_000);
   const [terminal, publication, material, bill, ledger, pin] =
     await Promise.all([
       read(() => github(sources, key)),
-      read(() => sources.publication(key)),
-      read(() => sources.material(key)),
-      read(() => sources.bill(key)),
-      read(() => sources.ledger(key)),
-      read(() => sources.pin(key)),
+      evidenceRead(() => sources.publication(key)),
+      evidenceRead(() => sources.material(key)),
+      evidenceRead(() => sources.bill(key)),
+      evidenceRead(() => sources.ledger(key)),
+      evidenceRead(() => sources.pin(key)),
     ]);
   const { run, job } = terminal ?? {};
   const originalConclusion =
@@ -464,23 +466,54 @@ export async function finalizeD2(sources) {
     evidence,
     pin,
   );
-  const complete =
+  // Only unavailable objects can be retried. Bind every manifest already
+  // observed so a conflicting record or pin cannot be swapped while another
+  // role is late. A retained anomaly always wins, including across reruns.
+  const { missing, invalid, observed = {} } = sources.readStatus?.() ?? {};
+  const previous = waiting?.observed ?? {};
+  const consistent =
+    !waiting ||
+    (waiting.originalConclusion === originalConclusion &&
+      Object.entries(previous).every(
+        ([name, hash]) =>
+          (missing && !Object.hasOwn(observed, name)) ||
+          observed[name] === hash,
+      ));
+  const acknowledged =
     !retained &&
-    verified.settlementVerified &&
+    !invalid &&
+    consistent &&
     released &&
     outcome?.planSha256 === manifestSha256(ticket(control)) &&
     (outcome.firstFailurePhase === null ||
       outcome.firstFailurePhase === "call") &&
     outcome.confirmed === true &&
+    outcome.disposed === true &&
+    outcome.released === true &&
+    matchesConclusion(outcome.conclusion, originalConclusion);
+  if (
+    acknowledged &&
+    missing &&
+    !verified.budgetExceeded &&
+    verified.accountedUsdMicros === control.holdUsdMicros
+  ) {
+    await sources.defer(key, waiting, {
+      originalConclusion,
+      accountedUsdMicros: control.holdUsdMicros,
+      observed: { ...previous, ...observed },
+    });
+    return "failed";
+  }
+  const complete =
+    acknowledged &&
+    !missing &&
+    verified.settlementVerified &&
     isDeepStrictEqual(
       outcome.executedCases,
       material.source.bundle.cases
         .filter((row) => row.execution)
         .map((row) => row.caseId),
-    ) &&
-    outcome.disposed === true &&
-    outcome.released === true &&
-    matchesConclusion(outcome.conclusion, originalConclusion);
+    );
   if (complete) {
     // Compare-and-swap the outstanding hold and publish precisely the bytes
     // and independent pin that passed, without a second read of mutable data.
@@ -491,6 +524,7 @@ export async function finalizeD2(sources) {
           control,
           outcome,
           originalConclusion,
+          waiting,
           record,
           receiptBytes,
           pin,
