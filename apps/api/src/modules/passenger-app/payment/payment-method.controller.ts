@@ -107,9 +107,20 @@ export class PaymentMethodController {
   async bind(
     @CurrentIdentity() identity: RequestIdentity | null,
     @Body() body: unknown,
+    @Query("review_capture") reviewCapture?: string,
   ) {
+    const { account } = await this.accounts.getMe(identity);
     return toApiSuccessEnvelope(
-      await this.methods.bind(await this.owner(identity), body),
+      await this.methods.bind(
+        account.drtsPassengerId,
+        body,
+        reviewCapture === undefined
+          ? undefined
+          : {
+              scenario: reviewCapture,
+              verifiedPhone: account.verifiedPhone ?? "",
+            },
+      ),
     );
   }
   @Put(":id/default")

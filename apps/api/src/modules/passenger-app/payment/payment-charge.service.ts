@@ -67,6 +67,19 @@ export class PaymentChargeService {
     });
   }
 
+  reviewPaymentProvider(): "fake" | "ecpay" | "unavailable" {
+    if (!this.runtime.provider.available || !this.runtime.cipher)
+      return "unavailable";
+    if (this.runtime.provider.name === "fake") return "fake";
+    if (
+      this.runtime.stageReview &&
+      this.runtime.provider.name === "ecpay" &&
+      this.runtime.provider.sandbox === true
+    )
+      return "ecpay";
+    return "unavailable";
+  }
+
   isCaptureConfigured(): boolean {
     return (
       this.policy !== null &&
@@ -147,8 +160,8 @@ export class PaymentChargeService {
       charge.provider === "fake" &&
       this.runtime.provider.name === "ecpay" &&
       this.runtime.provider.sandbox === true &&
-      this.runtime.priorReviewCapture
-        ? this.runtime.priorReviewCapture
+      this.runtime.stageReview?.priorCapture
+        ? this.runtime.stageReview.priorCapture
         : this.runtime;
     if (
       !policy ||
@@ -217,6 +230,23 @@ export class PaymentChargeService {
               status: "failed",
               error: priorError,
               retryable: false,
+            };
+          } else if (
+            runtime.stageReview &&
+            runtime.provider.sandbox === true &&
+            claim.attemptCount === 1 &&
+            (await session.isReviewRetryMethod(
+              claim.passengerId,
+              claim.methodId,
+            ))
+          ) {
+            // Explicit shared rehearsal B: a pre-send outage, never a declined
+            // or unknown PSP acknowledgement. Only Stage can confirm payment
+            // when the unchanged retry policy next permits a capture.
+            result = {
+              status: "failed",
+              error: "unavailable",
+              retryable: true,
             };
           } else {
             const token = runtime.cipher.decrypt(

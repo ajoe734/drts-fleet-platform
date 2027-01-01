@@ -16,10 +16,13 @@ import { PaymentTokenCipher } from "./payment-token-cipher";
 export interface PaymentRuntime {
   provider: PaymentProviderPort;
   cipher: PaymentTokenCipher | null;
-  /** Only for already-booked rehearsal orders. Never used to bind or select a card. */
-  priorReviewCapture?: {
-    provider: FakePaymentProvider;
-    cipher: PaymentTokenCipher;
+  /** Only present on the dev review site with ECPay Stage active. */
+  stageReview?: {
+    /** Only for already-booked fake orders. Never used to bind or select a card. */
+    priorCapture: {
+      provider: FakePaymentProvider;
+      cipher: PaymentTokenCipher;
+    };
   };
 }
 
@@ -95,11 +98,15 @@ export function paymentRuntimeFromEnv(
       return {
         provider,
         cipher,
-        priorReviewCapture: {
-          provider: new FakePaymentProvider(env),
-          cipher: new PaymentTokenCipher(
-            JSON.stringify(reviewProfile.payment.PSP_TOKEN_ENCRYPTION_KEY_NAME),
-          ),
+        stageReview: {
+          priorCapture: {
+            provider: new FakePaymentProvider(env),
+            cipher: new PaymentTokenCipher(
+              JSON.stringify(
+                reviewProfile.payment.PSP_TOKEN_ENCRYPTION_KEY_NAME,
+              ),
+            ),
+          },
         },
       };
     }
