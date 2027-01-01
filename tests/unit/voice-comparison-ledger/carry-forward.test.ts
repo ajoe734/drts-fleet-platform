@@ -99,7 +99,7 @@ function trial(file: string) {
   recordOpenAiTrialVerification(file, { verifiedBy: "historical-only" });
 }
 
-function gemini(file: string, invalid = false) {
+function geminiMeter(file: string) {
   const handle = createPersistentLedgerHandle(file);
   const google = handle.createGoogleSharedLedger();
   const meter = handle.createProviderCostMeter({
@@ -107,6 +107,11 @@ function gemini(file: string, invalid = false) {
     modelId: "gemini-live-2.5-flash-native-audio",
     googleLedger: google,
   });
+  return { google, meter };
+}
+
+function gemini(file: string, invalid = false) {
+  const { google, meter } = geminiMeter(file);
   expect(meter.beginCall("G").ok).toBe(true);
   expect(
     meter.recordUsageEvent("G", {
@@ -140,6 +145,105 @@ function reject(sources: Source[], message: RegExp) {
   expect(existsSync(output)).toBe(false);
   expect(sources.map((s) => pin(s.path))).toEqual(before);
 }
+
+describe("persistent meter stop reasons", () => {
+  function expectStop(reason: string, provider = "openai_realtime") {
+    const source = pin(first);
+    const ledger = loadLedgerFile(first);
+    const pool = provider === "openai_realtime" ? "openai" : "google";
+    expect(ledger.entries.at(-1).stop_reason).toBe(reason);
+    expect(resolveGlobalHardStop(ledger)).toEqual({
+      stopped: true,
+      source_provider: provider,
+      reason,
+    });
+    const report = audit(source);
+    expect(report.global_hard_stop).toEqual(resolveGlobalHardStop(ledger));
+    expect(report.rounds[0][pool].stop_reason).toBe(reason);
+    expect(report.blocked_reasons).toContain(reason);
+    expect(report.paid_execution_blocked).toBe(true);
+    expect(pin(first)).toEqual(source);
+  }
+
+  it.each([
+    ["openai_realtime", "response_cancel_not_active"],
+    ["openai_realtime", "Session.Expired-2:retry"],
+    ["gemini_live", "1011"],
+  ] as const)("preserves %s provider error %s", (provider, code) => {
+    const meter =
+      provider === "openai_realtime" ? openAi(first) : geminiMeter(first).meter;
+    expect(meter.beginCall("C").ok).toBe(true);
+    meter.recordProviderObservation("C", {
+      kind: "provider_error",
+      provider,
+      error_code: code,
+      response_failed: true,
+    });
+    meter.endCall("C", { interrupted: true });
+    expectStop(`provider_error:${code}`, provider);
+  });
+
+  it("preserves an unpriced transcription model on reservation", () => {
+    const meter = openAi(first);
+    meter.beginCall("C");
+    meter.reserveTranscription("C", { transcriptionModel: "new-model" });
+    meter.endCall("C");
+    expectStop("pricing_unavailable_for_transcription_model:new-model");
+  });
+
+  it("preserves the missing pricing unit on transcription usage", () => {
+    const meter = openAi(first);
+    meter.beginCall("C");
+    const options = { transcriptionModel: "whisper-1" };
+    expect(meter.reserveTranscription("C", options).ok).toBe(true);
+    meter.recordTranscriptionUsageEvent(
+      "C",
+      { type: "tokens", input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+      options,
+    );
+    meter.endCall("C");
+    expectStop("pricing_unavailable_for_transcription_model:whisper-1:tokens");
+  });
+
+  it.each([
+    [
+      { kind: "provider_transcription_failed", error_code: "Audio.Error-2" },
+      "provider_transcription_failed:Audio.Error-2",
+    ],
+    [
+      {
+        kind: "provider_transcription_blocked",
+        reason: "provider_egress_blocked:provider_error:server_error",
+      },
+      "provider_egress_blocked:provider_error:server_error",
+    ],
+  ] as const)(
+    "preserves transcription observations %j",
+    (observation, reason) => {
+      const meter = openAi(first);
+      meter.beginCall("C");
+      meter.recordProviderObservation("C", observation);
+      meter.endCall("C");
+      expectStop(reason);
+    },
+  );
+
+  it.each([
+    ["provider_error:", /invalid_stop_reason/],
+    ["provider_error:raw message", /invalid_stop_reason/],
+    ["unknown_prefix:code", /invalid_stop_reason/],
+    ["provider_error:0912345678", /comparison_privacy_gate_failed/],
+  ] as const)("refuses to publish %s", (reason, error) => {
+    const source = alter(first, (state) => {
+      state.global_hard_stop = {
+        stopped: true,
+        reason,
+        source_provider: "openai_realtime",
+      };
+    });
+    reject([source], error);
+  });
+});
 
 describe("offline carry-forward audit", () => {
   it("counts each charge once across linked ledgers and never conveys approval", () => {

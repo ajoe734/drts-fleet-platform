@@ -73,8 +73,18 @@ function stopReason(section, reason) {
     check(reason === null, "inconsistent_stop_state");
     return null;
   }
+  check(typeof reason === "string", "invalid_stop_reason");
+  // The preload can wrap a meter stop when blocking a transcription.
+  // Validate the underlying code but retain the entire original reason.
+  const code = reason.replace(/^provider_egress_blocked:/, "");
   check(
-    typeof reason === "string" && /^[a-z][a-z0-9_]{0,99}$/.test(reason),
+    /^[a-z][a-z0-9_]{0,99}$/.test(code) ||
+      /^(?:provider_error|provider_transcription_failed):[A-Za-z0-9._:-]{1,96}$/.test(
+        code,
+      ) ||
+      /^pricing_unavailable_for_transcription_model:[A-Za-z0-9._-]{1,96}(?::(?:duration|tokens))?$/.test(
+        code,
+      ),
     "invalid_stop_reason",
   );
   // These codes are the only free-form strings projected from the ledger.
