@@ -388,14 +388,14 @@ node --import tsx tests/e2e/system-remediation/sr-live-finance-001/load-evidence
 
 ### F03 測試站付款切換與 §0.7 證據（PAX-PAYMENT-CORE-20261009-DEV-8，2027-01-01）
 
-**進度與界線**　F03 涉及付款正確性。原卡與 SR-LIVE-FINANCE-001 的兩個驗收鍵、正式金流及外部證據維持 HOLD。這一輪為 Codex 初次實作，Claude2 尚未獨審。以下均為 VM 隔離檢查，尚未合併、部署或切換共享站。既有綠界隔離 run 51801478398 只作前例。
+**進度與界線**　F03 涉及付款正確性。原卡與 SR-LIVE-FINANCE-001 的兩個驗收鍵、正式金流及外部證據維持 HOLD。Codex 接續原分支，Claude2 尚未獨審。新檢查在 VM 隔離執行，§10.18 另列共享站舊版成品。尚未合併、部署或切換共享站。既有綠界隔離 run 51801478398 只作前例。
 
 | 觸發情境                                                        | 正式路徑與修正                                                                                                                                                                                                                 | 證據及未完成項                                                                                                                                                                                                                                                                                                                                                                         |
 | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 開啟展示後指定 ecpay 仍得到 fake                                | `deploy-dev.yml` 的 prepare 先驗證選擇、dev 專案、密鑰前綴與公開乘客入口。以 metadata 確認五個最新版本有效，僅將 sandbox 旗標在管線內和精確的 true 比對。固定掛載所驗的數字版本。API 的兩個回呼使用同一乘客服務的 status.url。 | 基準 af1a571ec8，重現 6d1eb30871。修正 04b7063e32、33038a6cfe。VM 執行 `pnpm exec vitest run tests/unit/dev-pax-review-env-transport-20261016` 共 34 項通過。實跑 workflow Bash 與部署封裝，僅替換 gcloud。未設定時，展示開關 × 密鑰群組缺少、部分、齊全的六組 env 與 secrets 最終參數均符合舊版逐位元組摘要。                                                                         |
 | fake 訂單遇到新金鑰，完程變為 invalid_method 與 manual_recovery | `payment-runtime.config.ts` 的 dev Stage 展示設定分開保留公開模擬設定。只有已核對歸屬的既有 fake 扣款使用原供應商與原金鑰。新約車維持 #4841 的供應商限制。反向切換時先保留綠界原操作，worker 在 LIMIT 前排除暫停的綠界單。     | 6d1eb30871 已重現。7eda5eb92f、b905076776、997a807fb8 修正並驗證切換前後才完程兩種時序、原重試過程拒約、舊卡拒約、新卡一次扣款、切回後的收據與預設卡、暫停後續扣及既有欠款拒約。沒有清除欠款、改寫歷史或讓 fake 代扣綠界單。                                                                                                                                                           |
 | B 的首次失敗與原單排程重試                                      | 5c6c4c8038、1a1604f067 將中斷情境保存於原綁定請求。只接受 dev 展示、Stage、已驗證的保留合成門號及明示 retry_once。先查既有拒付，首次在送出給綠界前中斷。到期後沿用原付款鍵及原金額，須由綠界回覆才可記成功。                   | 997a807fb8 在隔離 PostGIS 16、正式 migration 至 V0153、Nest HTTP 與正式 repository 執行 `pnpm exec vitest run tests/unit/pax-booking-active-payment-provider-20261226 tests/unit/pax-payment-core-20261009/charge-worker.test.ts tests/unit/pax-payment-core-20261009/charge-workflow.test.ts --maxWorkers=1`，76 項通過。綠界連線為測試替身，外連為零。此情境不能抵充綠界拒付後補繳。 |
-| 乘客用錯綁卡入口或看到錯誤提示                                  | ccf88f0214、992ae0a7b9 沿用 PM-02 與現有 SDK、帳戶重查、3DS 導向。f9d0ce294c、997a807fb8 將共用綁卡操作收斂到 `tests/e2e/pax-review-shared-order/payment-binding.ts`，先比對設定，再依原帳戶清單核對唯一新增方法。             | 8 項 jsdom 測試通過。997a807fb8 用 Chromium 147、迴路 HTTP、SDK 與回呼替身驗證 fake 原頁、Stage 元件、試乘、B、3DS POST 回 303 後讀回及設定不符拒絕。**尚缺接線**。即使設定替身回傳 ecpay，現有正式頁仍顯示模擬 PSP。共用 API 也尚未輸出 payment_provider。完整雙模式旅程尚未通過。                                                                                                    |
+| 乘客用錯綁卡入口或看到錯誤提示                                  | ccf88f0214、992ae0a7b9 沿用 PM-02 與現有 SDK、帳戶重查、3DS 導向。f9d0ce294c、997a807fb8 將共用綁卡操作收斂到 `tests/e2e/pax-review-shared-order/payment-binding.ts`，先比對設定，再依原帳戶清單核對唯一新增方法。             | 8 項 jsdom 測試通過。997a807fb8 用 Chromium 147、迴路 HTTP、SDK 與回呼替身驗證 fake 原頁、Stage 元件、試乘、B、3DS POST 回 303 後讀回及設定不符拒絕。當時實際頁仍顯示模擬 PSP，API 缺 payment_provider，見下方接線與重驗。                                                                                                    |
 
 #### 分批回歸與剩餘限制
 
@@ -403,11 +403,25 @@ node --import tsx tests/e2e/system-remediation/sr-live-finance-001/load-evidence
 - 以 dcc20f740a 開始的分批檢查中，部署、切換與 Stage 元件 4 檔 59 項通過。其他 72 檔 964 項通過，51 項未執行，包含託管 PG 與供車案例 44 項及另需建置與瀏覽器開關的原生返回案例 7 項。未修改任何略過條件。
 - 另 6 檔 56 項通過、1 項失敗。原本針對舊頁籤的模擬憑證檢查也攔下非展示的第六張卡，讓既有 409 card_limit_exceeded 變成 400 validation_error。d3855ae6c7 將防護限於 dev 展示的 Stage。重跑原綠界供應商套件、綁卡及正式 PG 切換 4 檔 81 項全過，API 型別及本次修改的 ESLint 通過。各輪範圍有重疊，未累加為同版結果。
 
-尚需同卡補足寫入範圍。API 的 `review-demo.controller.ts` 須將實際供應商交給 config，修正 record 對付款的固定描述。乘客端 `review-context.tsx`、`app/account/payment-methods/page.tsx` 須讀取供應商，待配置確認才掛載對應元件。`trial-entry.tsx` 缺卡時須引導至 Stage 綁定。review-demo 與 trial 各自的 translations.ts 須同步修正中英文的模擬付款與自動綁卡說明。現有本機離線 demo 繼續使用示意資料。
+#### 付款頁、試乘及演練紀錄接線
+
+原先待補的六個檔案已納入本卡。VM 於合併 `origin/dev` 的 `30a43ae2e9` 先用 Chromium 重現設定回傳 ecpay，PM-02 仍顯示一個模擬選單且無 Stage 選單。`e0a4a717df` 及 `d6ab3f6ad2` 由實際扣款服務確認可用供應商，展示開啟時透過 `review-demo/config` 的 `data.payment_provider` 傳給展示與試乘。等待設定時不先掛載表單，未知或不可用時停用展示付款。Stage 無卡會前往原 PM-02，已綁卡不自動重綁。fake 維持原模擬綁定。雙語提示與演練紀錄不再固定宣稱付款均為模擬。離線 demo 保留示意資料。
+
+用已建置的乘客網站重現從演練頁經站內連結進入 PM-02 時，瀏覽器沿用前頁 CSP 而擋下 Stage SDK。`d51befe5f0` 在該路徑先載入付款文件，保留原 CSP。VM 本機 HTTPS、Chromium 147、正式 Next 網站與 BFF，後端 HTTP、綠界 SDK 及 3DS 外站用本機替身。10 條流程皆通過，包括演練連結、fake 一般與首次中斷、Stage 一般與首次中斷含 3DS 回 303、兩模式各自試乘有卡與無卡、供應商不符時拒絕。試乘每次走兩次簡訊請求，無卡一次綁定，有卡零次綁定。未送出實際簡訊或接觸綠界。
+
+#### §10.18 共享站舊版逾時對帳與單次操作
+
+[deploy-dev 53103444823 第 1 次](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53103444823/attempts/1) 在 `publish/v2027.01.01.0`、`d7f2704cd12a66277a5bbae52491de5567b720f0` 失敗。本輪唯讀核對兩份原成品的 SHA-256、大小、report、進度與 job 時間。下列時間皆為 2027-01-01 UTC。未重跑部署或操作舊單。
+
+- **報價逾時後的取消**　job `164446720306`，成品 `18388149491` 共 392009 bytes，SHA-256 `24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`。新舊報價確認步驟已通過。取消按鈕唯一且符合 `a1806d86…`。同單 POST 於 1798788554617 ms 發出，剩餘等待 14995 ms，至 1798788569805 ms 才見 201，耗時 15188 ms。舊清場另送一次得到 409，其後同單權威讀回才確認 `already-cancelled`，兩頁皆成功關閉。原等待失敗保留，未完成 Ops 終態驗證。瀏覽器端的經過時間無法分解為網路與服務各自耗時。
+- **三單共用預算**　job `164446720173`，成品 `18389310526` 共 7830024 bytes，SHA-256 `a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`。07:17:15.765 起算 960000 ms。A、B 扣款、收據與管理端原單讀回均通過。C 於 07:32:18.693 建單，初次派遣查候選 200 且缺車。司機啟用並開啟工作頁於 07:33:10.897 完成，距總期限只餘約 4868 ms。重派 `febc6e69…` 得 201，Ops 讀同單 200。此後未見任務清單與候選回應，亦無指派或取消完成的證據。C 步驟用時 57130 ms，未達 150000 ms 步驟上限，整體 960001 ms 逾時。無法據此認定指派 API 失敗或重派後沒有候選。
+- **關頁後清場**　司機頁已關閉，三張建單均有回應。清場附件中 A、B、C 全為 `unresolved`。前面讀到的 A、B 與另外通過的中斷旅程、輪椅案例均不能補作清場結論。需依原合成帳戶逐單核實，保留 R14 清場限制。
+- **VM 重現與修正**　`4d7c8bf39c` 用原等待函式、旅程回呼、模擬時鐘與上述時序先重現七項失敗。`917fc2138e` 保留 15 秒、960 秒及各步驟原門檻。報價旅程進入取消後只讀原單，首次未確認時隔 250 ms 再讀一次，絕不重送或以遲到的 201 判定原步驟成功。若在進入取消前中斷，清場首度取消後仍須讀回同單。C 分段等待同單重派 201、原單與可用候選，再一併等待單次指派與回應，核對原單司機及同單取消終態。清場只處理本旅程新單，已送取消或頁面關閉時不再發起取消。讀取失敗、錯單及無法確認者保留未解。這些檢查不保證共享站在原期限內完成。
+- **回歸**　於 VM 的 `917fc2138e` 執行 `pnpm exec vitest run --maxWorkers=1 tests/unit/pax-review-shared-order-demo-20261015/{driver-activation-order,late-cancel,driver-failure-evidence}.test.ts tests/unit/pax-real-quote-linked-orders-20261023 tests/unit/pax-bureau-journey-coverage-20261018/interrupted-on-trip-completion.test.ts tests/unit/passenger-interrupted-rehearsal-recovery-20261017`，8 檔 159 項通過。原共享站兩項均待授權後另以同版驗收。
 
 #### 綁卡驗收盤點
 
-以下逐項保留既有驗收，尚待完成上述接線、同版獨審及 CI。未取得共享站結果前不得勾選成功。五個 deploy-dev 呼叫皆指定預期供應商，九身分依服務端回傳判別。缺欄位、設定不符、非 Stage 或 3DS 未完成均失敗。fake 仍須選情境、綁卡取得 completed。Stage 要求沙盒 session、綠界公開測試卡、回傳或直接完成及本人新卡末四碼。不得把綠界回傳失敗轉成成功。
+比對模擬選單、合成憑證、paymentFieldsForRuntime、bindReviewCard 及各工作流呼叫端。以下逐項保留既有驗收，尚待同版獨審及 CI。未取得共享站結果前不得勾選成功。五個 deploy-dev 呼叫皆指定預期供應商，九身分依服務端回傳判別。缺欄位、設定不符、非 Stage 或 3DS 未完成均失敗。fake 仍須選情境、綁卡取得 completed。Stage 要求沙盒 session、綠界公開測試卡、回傳或直接完成及本人新卡末四碼。不得把綠界回傳失敗轉成成功。
 
 | 入口                                                       | 原程式切換後的影響                                                                       | 兩種模式要驗的事                                                                                                                                                                                                                                 |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -422,7 +436,7 @@ node --import tsx tests/e2e/system-remediation/sr-live-finance-001/load-evidence
 
 #### 切換及還原
 
-1. 同一 SHA 經 Claude2 獨審及必要 CI 通過、合併 dev 後先不切。等供車續約 A、B、同版收證及清場全部結束。由 Supervisor 核對當時 GitHub DEV*GCP*\*、區域與公開乘客服務。2027-01-01 查到的專案為 drts-dev-devcc-20260825，區域為 us-central1。只核對密鑰版本與狀態，不讀出或留存密鑰內容。
+1. 同一 SHA 經 Claude2 獨審及必要 CI 通過、合併 dev 後先不切。等 R14 供車續約 A、B、同版收證及清場全部結束，並確認原 HOLD 已解除。由 Supervisor 核對當時 GitHub `DEV_GCP_*`、區域與公開乘客服務。2027-01-01 查到的專案為 drts-dev-devcc-20260825，區域為 us-central1。只核對密鑰版本與狀態，不讀出或留存密鑰內容。
 2. 確認舊單可完成、沒有尚待查明的回應或未處理的欠款。保留 DEV_PAX_REVIEW_DEMO_ENABLED=true，由 Supervisor 設 DEV_PAX_PAYMENT_PROVIDER=ecpay，隨下一次正常授權的不可變版本部署生效。核對 API 與乘客網站同版、PSP_PROVIDER、五個已釘版本及 PSP_RETURN_URL、PSP_ORDER_RESULT_URL。兩網址必須分別等於該乘客服務 HTTPS 原點加上 `/api/passenger-app/payment-methods/ecpay/callback` 與 `/api/passenger-app/payment-methods/ecpay/order-result`。逐項回驗模擬簡訊、試乘、車司、派車前置、語音結果簡訊及上表旅程。
 3. 還原前停止新增綠界測試單，等綠界訂單完程、回呼及扣款核對結束。保留展示設定，移除 DEV_PAX_PAYMENT_PROVIDER 或明設 fake，走同一正常部署。確認原公開設定、付款密鑰卸載、原可用卡及歷史收據。若有跨版本綠界單留在待處理，須由原 Stage 設定恢復處理並核對。不可在 fake 改帳或解除拒約。
 
