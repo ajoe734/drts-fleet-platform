@@ -170,14 +170,152 @@ export type MonthlyOperationsSummaryQuery = {
   serviceProductCode?: string;
 };
 
+/**
+ * The fields the daily and monthly dispatch reports calculate with. A stored
+ * order carries several KB more (spatial audit, compliance, requirements) that
+ * no report reads, so PostgreSQL sends only these. The record types below are
+ * narrowed to the same lists: a calculation cannot use a field that is not
+ * read here.
+ */
+const REPORT_ORDER_FIELDS = [
+  "orderId",
+  "orderNo",
+  "orderSource",
+  "tenantId",
+  "partnerId",
+  "businessDispatchSubtype",
+  "serviceBucket",
+  "dispatchSemantics",
+  "reservationWindowStart",
+  "createdAt",
+  "status",
+  "cancelReason",
+  "pickup",
+  "dropoff",
+  "referralPassengerLifecycle",
+] as const satisfies readonly (keyof OwnedOrderRecord)[];
+const REPORT_DISPATCH_JOB_FIELDS = [
+  "dispatchJobId",
+  "orderId",
+  "latestEtaMinutes",
+  "createdAt",
+  "updatedAt",
+] as const satisfies readonly (keyof DispatchJobRecord)[];
+const REPORT_DISPATCH_ASSIGNMENT_FIELDS = [
+  "assignmentId",
+  "dispatchJobId",
+  "orderId",
+  "driverId",
+  "vehicleId",
+  "createdAt",
+  "updatedAt",
+] as const satisfies readonly (keyof DispatchAssignmentRecord)[];
+const REPORT_DRIVER_TASK_FIELDS = [
+  "taskId",
+  "orderId",
+  "assignmentId",
+  "status",
+  "acceptedAt",
+  "arrivedPickupAt",
+  "startedAt",
+  "completedAt",
+] as const satisfies readonly (keyof DriverTaskRecord)[];
+const REPORT_TRACE_LOG_FIELDS = [
+  "orderId",
+  "eventType",
+  "details",
+  "createdAt",
+] as const satisfies readonly (keyof DispatchTraceLogRecord)[];
+
+/**
+ * Every trace event the reports calculate with: the three trip times and the
+ * redispatch count. Other events are never read from PostgreSQL.
+ */
+export const REPORT_TRACE_EVENTS = {
+  arrivedPickup: "driver.arrived_pickup",
+  startedTrip: "driver.started_trip",
+  completedTrip: "driver.completed_trip",
+  redispatchRequired: "dispatch.redispatch_required",
+} as const;
+
+export type ReportOrderRecord = Pick<
+  OwnedOrderRecord,
+  (typeof REPORT_ORDER_FIELDS)[number]
+>;
+export type ReportDispatchJobRecord = Pick<
+  DispatchJobRecord,
+  (typeof REPORT_DISPATCH_JOB_FIELDS)[number]
+>;
+export type ReportDispatchAssignmentRecord = Pick<
+  DispatchAssignmentRecord,
+  (typeof REPORT_DISPATCH_ASSIGNMENT_FIELDS)[number]
+>;
+export type ReportDriverTaskRecord = Pick<
+  DriverTaskRecord,
+  (typeof REPORT_DRIVER_TASK_FIELDS)[number]
+>;
+export type ReportTraceLogRecord = Pick<
+  DispatchTraceLogRecord,
+  (typeof REPORT_TRACE_LOG_FIELDS)[number]
+>;
+
 export type DispatchDailyRecordSource = {
-  orders: OwnedOrderRecord[];
-  dispatchJobs: DispatchJobRecord[];
-  dispatchAssignments: DispatchAssignmentRecord[];
-  driverTasks: DriverTaskRecord[];
-  dispatchTraceLogs: DispatchTraceLogRecord[];
+  orders: ReportOrderRecord[];
+  dispatchJobs: ReportDispatchJobRecord[];
+  dispatchAssignments: ReportDispatchAssignmentRecord[];
+  driverTasks: ReportDriverTaskRecord[];
+  dispatchTraceLogs: ReportTraceLogRecord[];
   complaintCases: ComplaintCaseRecord[];
 };
+
+type ReferralMonthlyRatingSource = {
+  orders: OwnedOrderRecord[];
+  driverTasks: DriverTaskRecord[];
+  dispatchAssignments: DispatchAssignmentRecord[];
+};
+
+/** `nextAfterOrderId` is null on the last page. */
+export type DispatchDailyRecordSourcePage = {
+  source: DispatchDailyRecordSource;
+  nextAfterOrderId: string | null;
+};
+
+/** Orders whose reporting source is held in memory at the same time. */
+export const DAILY_DISPATCH_SOURCE_PAGE_SIZE = 200;
+
+/**
+ * Order times whose first ten characters are within one day of their Taipei
+ * date: an ISO date that exists in every year, optionally with a time and an
+ * offset below 15 hours. PostgreSQL skips an order by date only when its time
+ * has this form. Everything else (missing, unparseable, 29 February, 24:00 and
+ * other forms JavaScript reads in its own way) is always read and left to the
+ * report's own date rule.
+ */
+const PLAIN_ORDER_TIME =
+  /^\d{4}-((0[1-9]|1[0-2])-(0[1-9]|1\d|2[0-8])|(0[13-9]|1[0-2])-(29|30)|(0[13578]|1[02])-31)(T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-](0\d|1[0-4]):[0-5]\d)?)?$/;
+
+/**
+ * The calendar date a query bound stands for, moved by `days`; null when the
+ * bound is no calendar date. Such a bound does not narrow the SQL read, and
+ * the report still compares it as before.
+ */
+function shiftedCalendarDate(
+  value: string | undefined,
+  days: number,
+): string | null {
+  const date = value?.slice(0, 10) ?? "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  const parsed = new Date(`${date}T00:00:00.000Z`);
+  if (
+    !Number.isFinite(parsed.getTime()) ||
+    parsed.toISOString().slice(0, 10) !== date
+  ) {
+    return null;
+  }
+  parsed.setUTCDate(parsed.getUTCDate() + days);
+  const shifted = parsed.toISOString().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(shifted) ? shifted : null;
+}
 
 @Injectable()
 export class ReportingRepository {
@@ -582,12 +720,7 @@ export class ReportingRepository {
     query: ReferralMonthlyRatingQuery,
     fromInclusive: string,
     toExclusive: string,
-  ): Promise<
-    Pick<
-      DispatchDailyRecordSource,
-      "orders" | "driverTasks" | "dispatchAssignments"
-    >
-  > {
+  ): Promise<ReferralMonthlyRatingSource> {
     if (!this.isEnabled()) {
       throw new Error(
         "Canonical Referral monthly rating storage is unavailable.",
@@ -622,12 +755,10 @@ export class ReportingRepository {
         query.entrySlug ?? null,
       ],
     );
-    const record = this.parseRecord<
-      Pick<
-        DispatchDailyRecordSource,
-        "orders" | "driverTasks" | "dispatchAssignments"
-      >
-    >(result.rows[0]?.record, "referral_monthly_rating_source");
+    const record = this.parseRecord<ReferralMonthlyRatingSource>(
+      result.rows[0]?.record,
+      "referral_monthly_rating_source",
+    );
     if (
       !Array.isArray(record.orders) ||
       !Array.isArray(record.driverTasks) ||
@@ -683,8 +814,16 @@ export class ReportingRepository {
     }
   }
 
-  async loadDailyDispatchRecordSource(): Promise<DispatchDailyRecordSource> {
-    if (!this.isEnabled()) {
+  /**
+   * Orders with their dispatch, trip and complaint records. Without `orderIds`
+   * it is the monthly reports' source: every order, because a complaint filed
+   * in the window may belong to a trip outside it. Only the calculated fields
+   * and trace events are read.
+   */
+  async loadDailyDispatchRecordSource(
+    orderIds?: readonly string[],
+  ): Promise<DispatchDailyRecordSource> {
+    if (!this.isEnabled() || orderIds?.length === 0) {
       return {
         orders: [],
         dispatchJobs: [],
@@ -695,96 +834,173 @@ export class ReportingRepository {
       };
     }
 
+    const ids = orderIds ? [orderIds] : [];
+    const ofOrders = orderIds
+      ? "WHERE source.order_id = ANY($1::varchar[])"
+      : "";
+    const newestFirst =
+      "ORDER BY source.updated_at DESC, source.created_at DESC";
     const [
-      ordersResult,
-      dispatchJobsResult,
-      dispatchAssignmentsResult,
-      driverTasksResult,
-      dispatchTraceLogsResult,
-      complaintCasesResult,
+      orders,
+      dispatchJobs,
+      dispatchAssignments,
+      driverTasks,
+      dispatchTraceLogs,
+      complaintCases,
     ] = await Promise.all([
-      this.databaseService!.query<JsonRecordRow>(
-        `
-          SELECT record
-          FROM ops.phase1_owned_orders
-          ORDER BY updated_at DESC, created_at DESC
-        `,
+      this.readReportRecords<ReportOrderRecord>(
+        "ops.phase1_owned_orders",
+        REPORT_ORDER_FIELDS,
+        `${ofOrders} ${newestFirst}`,
+        ids,
       ),
-      this.databaseService!.query<JsonRecordRow>(
-        `
-          SELECT record
-          FROM ops.phase1_dispatch_jobs
-          ORDER BY updated_at DESC, created_at DESC
-        `,
+      this.readReportRecords<ReportDispatchJobRecord>(
+        "ops.phase1_dispatch_jobs",
+        REPORT_DISPATCH_JOB_FIELDS,
+        `${ofOrders} ${newestFirst}`,
+        ids,
       ),
-      this.databaseService!.query<JsonRecordRow>(
-        `
-          SELECT record
-          FROM ops.phase1_dispatch_assignments
-          ORDER BY updated_at DESC, created_at DESC
-        `,
+      this.readReportRecords<ReportDispatchAssignmentRecord>(
+        "ops.phase1_dispatch_assignments",
+        REPORT_DISPATCH_ASSIGNMENT_FIELDS,
+        `${ofOrders} ${newestFirst}`,
+        ids,
       ),
-      this.databaseService!.query<JsonRecordRow>(
-        `
-          SELECT record
-          FROM ops.phase1_driver_tasks
-          ORDER BY updated_at DESC, created_at DESC
-        `,
+      this.readReportRecords<ReportDriverTaskRecord>(
+        "ops.phase1_driver_tasks",
+        REPORT_DRIVER_TASK_FIELDS,
+        `${ofOrders} ${newestFirst}`,
+        ids,
       ),
-      this.databaseService!.query<JsonRecordRow>(
-        `
-          SELECT record
-          FROM ops.phase1_dispatch_trace_logs
-          ORDER BY created_at DESC
-        `,
+      this.readReportRecords<ReportTraceLogRecord>(
+        "ops.phase1_dispatch_trace_logs",
+        REPORT_TRACE_LOG_FIELDS,
+        `WHERE source.event_type = ANY($1::varchar[])
+         ${orderIds ? "AND source.order_id = ANY($2::varchar[])" : ""}
+         ORDER BY source.created_at DESC`,
+        [Object.values(REPORT_TRACE_EVENTS), ...ids],
       ),
-      this.databaseService!.query<JsonRecordRow>(
-        `
-          SELECT record
-          FROM crm.phase1_complaint_cases
-          ORDER BY updated_at DESC, created_at DESC
-        `,
+      this.readReportRecords<ComplaintCaseRecord>(
+        "crm.phase1_complaint_cases",
+        null,
+        `${orderIds ? "WHERE source.record ->> 'relatedOrderId' = ANY($1::text[])" : ""}
+         ${newestFirst}`,
+        ids,
       ),
     ]);
-
     return {
-      orders: ordersResult.rows.map((row) =>
-        this.parseRecord<OwnedOrderRecord>(
-          row.record,
-          "ops.phase1_owned_orders",
-        ),
-      ),
-      dispatchJobs: dispatchJobsResult.rows.map((row) =>
-        this.parseRecord<DispatchJobRecord>(
-          row.record,
-          "ops.phase1_dispatch_jobs",
-        ),
-      ),
-      dispatchAssignments: dispatchAssignmentsResult.rows.map((row) =>
-        this.parseRecord<DispatchAssignmentRecord>(
-          row.record,
-          "ops.phase1_dispatch_assignments",
-        ),
-      ),
-      driverTasks: driverTasksResult.rows.map((row) =>
-        this.parseRecord<DriverTaskRecord>(
-          row.record,
-          "ops.phase1_driver_tasks",
-        ),
-      ),
-      dispatchTraceLogs: dispatchTraceLogsResult.rows.map((row) =>
-        this.parseRecord<DispatchTraceLogRecord>(
-          row.record,
-          "ops.phase1_dispatch_trace_logs",
-        ),
-      ),
-      complaintCases: complaintCasesResult.rows.map((row) =>
-        this.parseRecord<ComplaintCaseRecord>(
-          row.record,
-          "crm.phase1_complaint_cases",
-        ),
-      ),
+      orders,
+      dispatchJobs,
+      dispatchAssignments,
+      driverTasks,
+      dispatchTraceLogs,
+      complaintCases,
     };
+  }
+
+  /**
+   * One page of the daily report's source: the orders the query can match, in
+   * order-id sequence after `afterOrderId`, with the records of exactly those
+   * orders. The caller finishes a page before asking for the next, so an
+   * unfiltered report never holds every order at once.
+   */
+  async loadDailyDispatchRecordSourcePage(
+    query: DailyDispatchRecordQuery,
+    afterOrderId: string | null,
+  ): Promise<DispatchDailyRecordSourcePage> {
+    const orderIds = await this.selectDailyReportOrderIds(query, afterOrderId);
+    return {
+      source: await this.loadDailyDispatchRecordSource(orderIds),
+      nextAfterOrderId:
+        orderIds.length === DAILY_DISPATCH_SOURCE_PAGE_SIZE
+          ? orderIds.at(-1)!
+          : null,
+    };
+  }
+
+  /** Only the date and order conditions: order source and product are compared
+   * after the report's own conversion, together with the exact date rule. */
+  private async selectDailyReportOrderIds(
+    query: DailyDispatchRecordQuery,
+    afterOrderId: string | null,
+  ): Promise<string[]> {
+    const values: unknown[] = [];
+    const bind = (value: unknown) => {
+      values.push(value);
+      return `$${values.length}`;
+    };
+    const where: string[] = [];
+    if (afterOrderId !== null) {
+      where.push(`source.order_id > ${bind(afterOrderId)}`);
+    }
+    if (query.orderId) {
+      where.push(`source.order_id = ${bind(query.orderId)}`);
+    }
+    // One day wider on both sides: the report's own rule compares the Taipei
+    // date and also rewrites rows stored under the former UTC date.
+    const dateBounds = [
+      [">=", shiftedCalendarDate(query.serviceDate, -1)],
+      ["<=", shiftedCalendarDate(query.serviceDate, 1)],
+      [">=", shiftedCalendarDate(query.serviceDateFrom, -1)],
+      ["<=", shiftedCalendarDate(query.serviceDateTo, 1)],
+    ].filter(([, date]) => date !== null);
+    // OFFSET 0 keeps the order time a computed column, so each record is
+    // decompressed for it once and not once per condition.
+    let orderTime = "";
+    if (dateBounds.length > 0) {
+      orderTime = `
+        CROSS JOIN LATERAL (
+          SELECT COALESCE(
+            source.record ->> 'reservationWindowStart',
+            source.record ->> 'createdAt'
+          ) AS starts_at
+          OFFSET 0
+        ) AS service`;
+      const inRange = dateBounds.map(
+        ([operator, date]) =>
+          `left(service.starts_at, 10) COLLATE "C" ${operator} ${bind(date)}`,
+      );
+      where.push(
+        `((service.starts_at ~ ${bind(PLAIN_ORDER_TIME.source)}) IS NOT TRUE
+          OR (${inRange.join(" AND ")}))`,
+      );
+    }
+    const result = await this.databaseService!.query<{ order_id: string }>(
+      `
+        SELECT source.order_id
+        FROM ops.phase1_owned_orders AS source ${orderTime}
+        ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+        ORDER BY source.order_id
+        LIMIT ${DAILY_DISPATCH_SOURCE_PAGE_SIZE}
+      `,
+      values,
+    );
+    return result.rows.map((row) => row.order_id);
+  }
+
+  /**
+   * Stored records of one table, reduced by PostgreSQL to `fields` (null: the
+   * whole record). A field the record does not have stays absent.
+   */
+  private async readReportRecords<T>(
+    table: string,
+    fields: readonly string[] | null,
+    clauses: string,
+    values: readonly unknown[] = [],
+  ): Promise<T[]> {
+    const from = fields
+      ? `SELECT report.record FROM ${table} AS source
+         CROSS JOIN LATERAL (
+           SELECT jsonb_object_agg(field.key, field.value) AS record
+           FROM jsonb_each(source.record) AS field
+           WHERE field.key = ANY($${values.length + 1}::text[])
+         ) AS report`
+      : `SELECT source.record FROM ${table} AS source`;
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `${from} ${clauses}`,
+      fields ? [...values, fields] : values,
+    );
+    return result.rows.map((row) => this.parseRecord<T>(row.record, table));
   }
 
   /**
@@ -872,6 +1088,28 @@ export class ReportingRepository {
       whereClauses.push(
         `service_product_code = ${bind(query.serviceProductCode)}`,
       );
+    }
+
+    // Every row of an order with a row in range, whichever day it is stored
+    // under: the reconciliation below compares all rows of one order.
+    const stored = (operator: string, bound: string) =>
+      `(ranged.service_date ${operator} ${bound} OR (
+          COALESCE(ranged.reservation_time, ranged.requested_at)
+          AT TIME ZONE 'Asia/Taipei'
+        )::date ${operator} ${bound})`;
+    const dateClauses = [
+      ["=", shiftedCalendarDate(query.serviceDate, 0)],
+      [">=", shiftedCalendarDate(query.serviceDateFrom, 0)],
+      ["<=", shiftedCalendarDate(query.serviceDateTo, 0)],
+    ].flatMap(([operator, date]) =>
+      date ? [stored(operator!, `${bind(date)}::date`)] : [],
+    );
+    if (dateClauses.length > 0) {
+      whereClauses.push(`order_id IN (
+          SELECT ranged.order_id
+          FROM reporting.dispatch_daily_records AS ranged
+          WHERE ${dateClauses.join(" AND ")}
+        )`);
     }
 
     const where =

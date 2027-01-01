@@ -11,6 +11,7 @@ import type {
   DispatchTraceLogRecord,
   DriverRatingSummary,
   DriverTaskRecord,
+  IdempotencyExecutionResult,
   ConsumerNotificationOutboxRecord,
   OwnedOrderRecord,
   ReferralPassengerFareQuoteRecord,
@@ -24,6 +25,12 @@ import type {
 
 import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
+import {
+  executeWithIdempotency,
+  type ExecuteIdempotentOptions,
+  IdempotencyRepository,
+} from "../../common/idempotency";
+import { IDEMPOTENCY_IN_PROGRESS } from "@drts/contracts";
 import { MultiTaxiRepository } from "../multi-taxi/multi-taxi.repository";
 
 /** Internal list owner, derived from the same verified identity as single GET. */
@@ -62,6 +69,9 @@ type DriverRatingSummaryRow = QueryResultRow & {
   aggregate_version: number;
   calculated_at: Date | string;
 };
+
+/** Orders one read of the complete order list fetches at a time. */
+const ORDER_LIST_BATCH_SIZE = 20;
 
 export const DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS = 90;
 export const MAX_HISTORICAL_ORDER_LOOKBACK_DAYS = 365;
@@ -334,6 +344,57 @@ export class OwnedMobilityRepository {
 
   findBookedPassengerQuote(order: OwnedOrderRecord) {
     return this.multiTaxiRepository.findBookedPassengerQuote(order);
+  }
+
+  /** The receipt and order must share this DatabaseService's transaction.
+   * A nested order workflow then uses a savepoint on the same connection. */
+  async createPassengerOrderWithReceipt(
+    request: ExecuteIdempotentOptions<OwnedOrderRecord>,
+  ) {
+    const db = this.databaseService!;
+    const receipts = new IdempotencyRepository(db);
+    const key = request.idempotencyKey?.trim();
+    let prepared: IdempotencyExecutionResult<OwnedOrderRecord> | undefined;
+    try {
+      return await db.withTransaction(async (tx) => {
+        if (key) {
+          // A processing row is not visible until commit. Preserve the immediate
+          // in-progress response while still letting completed replays through.
+          const { rows } = await tx.query<{ acquired: boolean }>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired",
+            [`${request.scope}:${key}`],
+          );
+          if (
+            !rows[0]?.acquired &&
+            !(await receipts.findByKey(request.scope, key))
+          ) {
+            throw new ApiRequestError(
+              409,
+              IDEMPOTENCY_IN_PROGRESS,
+              "A concurrent request with the same Idempotency-Key is currently being processed.",
+              { scope: request.scope, idempotencyKey: key },
+              true,
+            );
+          }
+        }
+        prepared = await executeWithIdempotency(receipts, request);
+        return prepared;
+      });
+    } catch (error) {
+      // If COMMIT succeeded but its acknowledgement was lost, only flush
+      // effects for this transaction's exact order, never a different writer.
+      if (key && prepared && !prepared.isReplay) {
+        const stored = await receipts.findByKey(request.scope, key);
+        if (
+          stored?.status === "completed" &&
+          (stored.responseBody as OwnedOrderRecord | null)?.orderId ===
+            prepared.data.orderId
+        ) {
+          return prepared;
+        }
+      }
+      throw error;
+    }
   }
 
   async findOrderById(orderId: string): Promise<OwnedOrderRecord | null> {
@@ -654,6 +715,58 @@ export class OwnedMobilityRepository {
     window?: OpenOrRecentWindow,
   ): Promise<OwnedOrderRecord[]> {
     if (!this.isEnabled() || orderIds?.length === 0) return [];
+    const { text, values } = this.orderListQuery(orderIds, window);
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      text,
+      values,
+    );
+    return result.rows.map((row) => this.parseOrderRow(row));
+  }
+
+  /**
+   * The orders of `listOrdersForRead` in the same sequence, one at a time. The
+   * cursor keeps a single database snapshot, so together they are exactly one
+   * committed list.
+   *
+   * The complete list is about 20 MB of JSON, more than the API container can
+   * hold as rows, records and a reply at once. Small batches, and letting go
+   * of each row as it is handed over, matter as much as the cursor: records
+   * that live for a whole batch reach V8's old generation and left 60-100 MB
+   * of garbage per reply when 200 were fetched at a time.
+   */
+  async *streamOrdersForRead(
+    window?: OpenOrRecentWindow,
+  ): AsyncGenerator<OwnedOrderRecord, void, undefined> {
+    if (!this.isEnabled()) return;
+    const { text, values } = this.orderListQuery(undefined, window);
+    const client = await this.databaseService!.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `DECLARE owned_order_list NO SCROLL CURSOR FOR ${text}`,
+        values,
+      );
+      let rowCount: number;
+      do {
+        const { rows } = await client.query<JsonRecordRow>(
+          `FETCH ${ORDER_LIST_BATCH_SIZE} FROM owned_order_list`,
+        );
+        rowCount = rows.length;
+        for (let row = rows.shift(); row; row = rows.shift())
+          yield this.parseOrderRow(row);
+      } while (rowCount === ORDER_LIST_BATCH_SIZE);
+    } finally {
+      // Read only: ending the transaction closes the cursor, also when the
+      // reader stops early or a read failed.
+      await client.query("ROLLBACK").catch(() => undefined);
+      client.release();
+    }
+  }
+
+  private orderListQuery(
+    orderIds?: readonly string[],
+    window?: OpenOrRecentWindow,
+  ) {
     const predicates: string[] = [];
     const values: unknown[] = [];
     if (orderIds) {
@@ -666,14 +779,18 @@ export class OwnedMobilityRepository {
     }
     const where =
       predicates.length > 0 ? `WHERE ${predicates.join(" AND ")}` : "";
-    const result = await this.databaseService!.query<JsonRecordRow>(
-      `SELECT record FROM ops.phase1_owned_orders
+    return {
+      text: `SELECT record FROM ops.phase1_owned_orders
        ${where}
        ORDER BY created_at DESC, order_id`,
       values,
-    );
-    return result.rows.map((row) =>
-      this.parseRecord<OwnedOrderRecord>(row.record, "ops.phase1_owned_orders"),
+    };
+  }
+
+  private parseOrderRow(row: JsonRecordRow): OwnedOrderRecord {
+    return this.parseRecord<OwnedOrderRecord>(
+      row.record,
+      "ops.phase1_owned_orders",
     );
   }
 
@@ -719,6 +836,54 @@ export class OwnedMobilityRepository {
           "ops.phase1_dispatch_assignments",
         )
       : null;
+  }
+
+  /** Pending dispatch work as of one database snapshot. Another instance
+   * may have created the job or the offer since this service started. */
+  async listDispatchSweepCandidates() {
+    const dispatchJobs: DispatchJobRecord[] = [];
+    const dispatchAssignments: DispatchAssignmentRecord[] = [];
+    const orders: OwnedOrderRecord[] = [];
+    if (this.isEnabled()) {
+      const { rows } = await this.databaseService!.query<
+        JsonRecordRow & { kind: "job" | "assignment" | "hold" }
+      >(
+        `SELECT 'job' AS kind, record FROM ops.phase1_dispatch_jobs
+           WHERE status = 'matching'
+         UNION ALL
+         SELECT 'assignment', record FROM ops.phase1_dispatch_assignments
+           WHERE status = 'assigned'
+         UNION ALL
+         SELECT 'hold', record FROM ops.phase1_owned_orders
+           WHERE status = 'redispatch_required'
+             AND record->>'dispatchSemantics' = 'reservation'`,
+      );
+      for (const { kind, record } of rows) {
+        if (kind === "job") {
+          dispatchJobs.push(
+            this.parseRecord<DispatchJobRecord>(
+              record,
+              "ops.phase1_dispatch_jobs",
+            ),
+          );
+        } else if (kind === "assignment") {
+          dispatchAssignments.push(
+            this.parseRecord<DispatchAssignmentRecord>(
+              record,
+              "ops.phase1_dispatch_assignments",
+            ),
+          );
+        } else {
+          orders.push(
+            this.parseRecord<OwnedOrderRecord>(
+              record,
+              "ops.phase1_owned_orders",
+            ),
+          );
+        }
+      }
+    }
+    return { dispatchJobs, dispatchAssignments, orders };
   }
 
   async listDispatchJobsForRead(
@@ -1111,7 +1276,9 @@ export class OwnedMobilityRepository {
     const resourceScopeId = params.resourceScopeId?.trim() || null;
     const createdSince =
       params.createdSince ??
-      new Date(Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000);
+      new Date(
+        Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000,
+      );
     const limit = Math.max(
       1,
       Math.min(
@@ -1811,6 +1978,7 @@ export class OwnedMobilityRepository {
   async loadOrderCancellationForUpdate(
     executor: OwnedMobilityQueryExecutor,
     orderId: string,
+    options?: { includeAttemptSequences: boolean },
   ) {
     const assignments = await executor.query<JsonRecordRow>(
       `SELECT record FROM ops.phase1_dispatch_assignments
@@ -1867,8 +2035,17 @@ export class OwnedMobilityRepository {
         current.aggregateVersion,
       );
     }
-    const latestJobs = await executor.query<{ dispatch_job_id: string }>(
-      `SELECT dispatch_job_id FROM ops.phase1_dispatch_jobs
+    // Only a timeout or autonomous offer needs the last sequence. Read it
+    // in the recheck, after any writer we waited for has committed.
+    const historyColumn = options?.includeAttemptSequences
+      ? `, (SELECT MAX(a.sequence) FROM ops.phase1_dispatch_attempts a
+             WHERE a.dispatch_job_id = phase1_dispatch_jobs.dispatch_job_id) AS last_sequence`
+      : "";
+    const latestJobs = await executor.query<{
+      dispatch_job_id: string;
+      last_sequence?: number | null;
+    }>(
+      `SELECT dispatch_job_id${historyColumn} FROM ops.phase1_dispatch_jobs
        WHERE order_id = $1 AND status <> 'closed' ORDER BY dispatch_job_id`,
       [orderId],
     );
@@ -1919,6 +2096,14 @@ export class OwnedMobilityRepository {
         referralRoute?.rows[0]?.passenger_subject_ref ?? null,
       assignment,
       task,
+      ...(options?.includeAttemptSequences && {
+        lastAttemptSequences: new Map(
+          latestJobs.rows.map((row) => [
+            row.dispatch_job_id,
+            row.last_sequence,
+          ]),
+        ),
+      }),
       dispatchJobs: jobs.rows.map((row) =>
         this.parseRecord<DispatchJobRecord>(
           row.record,
@@ -1926,6 +2111,61 @@ export class OwnedMobilityRepository {
         ),
       ),
     };
+  }
+
+  /**
+   * Copies an order's confirmed booking conditions onto its active assignment
+   * and driver task. Run it in the transaction that changed the order, with
+   * both rows locked by `loadOrderCancellationForUpdate`. Only the booking
+   * fields are written: status, deadlines, driver and vehicle stay as stored.
+   * A closed or replaced offer keeps its history, so a missing active row is
+   * a conflict that must roll the order change back too.
+   */
+  async updateActiveDispatchBooking(
+    executor: OwnedMobilityQueryExecutor,
+    assignment: Pick<
+      DispatchAssignmentRecord,
+      "assignmentId" | "taskId" | "orderId"
+    >,
+    order: Pick<
+      OwnedOrderRecord,
+      "bookingQualification" | "bookingRequirements" | "serviceProductCode"
+    >,
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    const booking = {
+      bookingQualification: order.bookingQualification,
+      bookingRequirements: order.bookingRequirements,
+      serviceProductCode: order.serviceProductCode,
+    };
+    const { assignmentId, taskId, orderId } = assignment;
+    const assignments = await executor.query(
+      `UPDATE ops.phase1_dispatch_assignments
+       SET updated_at = $4::timestamptz, record = record || $5::jsonb
+       WHERE assignment_id = $1 AND task_id = $2 AND order_id = $3
+         AND status IN ('assigned', 'accepted')`,
+      [
+        assignmentId,
+        taskId,
+        orderId,
+        now,
+        JSON.stringify({ ...booking, updatedAt: now }),
+      ],
+    );
+    const tasks = await executor.query(
+      `UPDATE ops.phase1_driver_tasks
+       SET updated_at = $4::timestamptz, record = record || $5::jsonb
+       WHERE assignment_id = $1 AND task_id = $2 AND order_id = $3
+         AND status IN ('pending_acceptance', 'accepted')`,
+      [assignmentId, taskId, orderId, now, JSON.stringify(booking)],
+    );
+    if (assignments.rowCount !== 1 || tasks.rowCount !== 1)
+      throw new ApiRequestError(
+        409,
+        "DISPATCH_ASSIGNMENT_CHANGED",
+        "The active assignment changed before the booking update.",
+        { orderId, assignmentId },
+      );
   }
 
   /**

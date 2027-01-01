@@ -76,9 +76,12 @@ import {
   type DocumentArtifactStore,
 } from "../../common/document-artifacts";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import { recordDriverTaskNotification } from "../driver-settings/driver-settings.service";
 import {
   BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
   BillingSettlementRepository,
+  driverStatementHistoryConflict,
+  driverStatementTargetKey,
   isBankSettlementStatementDispute,
   type LiveSettlementTripRecord,
   type MultiTaxiPaymentAuditRecord,
@@ -153,6 +156,36 @@ type ReimbursementBatchCommandContext = {
   ) => Promise<RemittanceProofPaymentReceipt>;
 };
 
+// Date.parse accepts non-ISO text and normalizes dates such as February 30.
+function isCompletionTime(value: string) {
+  if (
+    typeof value !== "string" ||
+    value.startsWith("0000-") ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.]\d+)?(?:Z|[+-](?:0\d|1[0-5]):?[0-5]\d)$/.test(
+      value,
+    ) ||
+    !Number.isFinite(Date.parse(value))
+  )
+    return false;
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().slice(0, 10) === day;
+}
+
+function completionMonth(at: string) {
+  return new Date(at).toISOString().slice(0, 7);
+}
+
+function compareCompletedTrips(
+  left: BillingSettlementTripRecord,
+  right: BillingSettlementTripRecord,
+) {
+  return (
+    Date.parse(right.completedAt) - Date.parse(left.completedAt) ||
+    left.orderId.localeCompare(right.orderId) ||
+    left.settlementId.localeCompare(right.settlementId)
+  );
+}
+
 const DEMO_TENANT_ID = "tenant-demo-001";
 const DEFAULT_CURRENCY = PLATFORM_CURRENCY;
 const LIVE_SETTLEMENT_PRICING_VERSION = "tenant-pricing-live";
@@ -161,6 +194,12 @@ const DEFAULT_TENANT_SERVICE_PROGRAM_ID = "tenant-program-enterprise-dispatch";
 const PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED =
   "payment_recovery_provider_not_provisioned";
 const PAYMENT_RECOVERY_PENDING = "payment_recovery_pending";
+const PAYMENT_RECOVERY_STATUS_NOT_ELIGIBLE =
+  "payment_recovery_status_not_eligible";
+const PAYMENT_RECOVERY_OUTCOME_CHECK_PENDING =
+  "payment_recovery_outcome_check_pending";
+const PAYMENT_RECOVERY_AUTOMATIC_CAPTURE_PENDING =
+  "payment_recovery_automatic_capture_pending";
 const PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED =
   "payment_recovery_write_authority_required";
 const PAYMENT_RECOVERY_ACTION_SET = new Set<string>(PAYMENT_RECOVERY_ACTIONS);
@@ -191,6 +230,7 @@ export type MultiTaxiPaymentExceptionView = {
 };
 
 export type BillingSettlementTripRecord = {
+  referralAttributed?: boolean;
   settlementId: string;
   tenantId: string;
   driverId: string;
@@ -225,6 +265,11 @@ export type BillingSettlementTripRecord = {
 type StoredTenantInvoice = TenantInvoiceRecord & {
   artifactDownloadMetadata: ControlledDownloadMetadata;
 };
+
+type TenantInvoicePeriod = Pick<
+  StoredTenantInvoice,
+  "tenantId" | "periodStart" | "periodEnd"
+>;
 
 type ReimbursementBatchFilters = {
   status?: ReimbursementBatchRecord["status"];
@@ -723,6 +768,19 @@ function advanceReimbursementWorkflowState(
     : current;
 }
 
+export function normalizeReimbursementApprovalReason(value: unknown) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "Approval reason must be a non-empty string when provided.",
+      { field: "approvalReason" },
+    );
+  }
+  return value.trim();
+}
+
 export function normalizeReportSettlementStatementDisputeInput(
   periodMonth: unknown,
   command: unknown,
@@ -1106,27 +1164,21 @@ export class BillingSettlementService implements OnModuleInit {
       );
     }
 
-    const descriptor = this.buildPaymentRecoveryDescriptors(
+    const disabledReasonCode = this.paymentRecoveryDisabledReason(
+      action,
       payment,
       identity,
-    ).find((candidate) => candidate.action === action);
-    if (!descriptor?.enabled) {
+    );
+    if (disabledReasonCode) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
-        descriptor?.disabledReasonCode ?? "PAYMENT_RECOVERY_NOT_AVAILABLE",
+        disabledReasonCode,
         "Payment recovery is not available for this payment.",
         {
           orderId: normalizedOrderId,
           action,
           status: payment.status,
         },
-      );
-    }
-    if (descriptor.requiresReason && !reason) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "PAYMENT_RECOVERY_REASON_REQUIRED",
-        "A reason is required for this payment recovery action.",
       );
     }
 
@@ -1314,13 +1366,22 @@ export class BillingSettlementService implements OnModuleInit {
       !event.orderId ||
       event.serviceBucket !== "business_dispatch" ||
       !event.businessDispatchSubtype ||
-      Number.isNaN(new Date(event.completedAt).getTime())
+      !isCompletionTime(event.completedAt)
     ) {
       return;
     }
 
+    const referralAttributed = Boolean(
+      event.businessDispatchSubtype === "enterprise_dispatch" &&
+      (event.orderSource === "portal" || event.orderSource === "api") &&
+      event.partnerId &&
+      event.partnerEntrySlug &&
+      this.billingSettlementRepository?.isEnabled() &&
+      (await this.billingSettlementRepository.hasReferralBooking(event)),
+    );
     this.liveSettlementTrips.set(event.orderId, {
       ...event,
+      referralAttributed,
       grossEarning: { ...event.grossEarning },
     });
     if (event.sandboxFulfillmentSegments?.length) {
@@ -1492,18 +1553,71 @@ export class BillingSettlementService implements OnModuleInit {
     this.assertTenantScope(tenantId, command.tenantId);
     this.assertClosedPeriod(command.periodStart, command.periodEnd);
 
-    const existingInvoice = this.tenantInvoices.find(
-      (invoice) =>
-        invoice.tenantId === command.tenantId &&
-        invoice.periodStart === command.periodStart &&
-        invoice.periodEnd === command.periodEnd,
-    );
-    if (existingInvoice) {
-      return this.cloneInvoice(
-        this.ensureTenantInvoiceArtifact(existingInvoice),
-      );
+    let invoice: StoredTenantInvoice;
+    // Other requests may invoice these trips at any point. Then this one looks
+    // again: it answers with the invoice of its own period, or bills the rest.
+    for (;;) {
+      const existingInvoice = await this.findTenantInvoiceForPeriod(command);
+      if (existingInvoice) {
+        return this.cloneInvoice(
+          this.ensureTenantInvoiceArtifact(existingInvoice),
+        );
+      }
+      const trips = await this.listTripsToInvoice(command);
+      if (trips.length > 0) {
+        invoice = await this.buildTenantInvoice(command, trips);
+        if (await this.saveTenantInvoiceOnce(invoice)) break;
+      } else if (!(await this.findTenantInvoiceForPeriod(command))) {
+        throw this.tenantInvoiceRefusal(
+          command,
+          "Every eligible trip in the requested billing period is already on an invoice.",
+        );
+      }
     }
+    this.auditNotificationService.recordNotification({
+      tenantId: command.tenantId,
+      channel: "ops_notice",
+      title: "Tenant invoice generated",
+      message: `Invoice ${invoice.invoiceId} was generated for ${command.periodStart} to ${command.periodEnd}.`,
+      status: "unread",
+    });
+    this.recordAudit(
+      {
+        actorId: null,
+        actorType: "system",
+        tenantId: command.tenantId,
+        moduleName: "billing-settlement",
+        actionName: "generate_tenant_invoice",
+        resourceType: "tenant_invoice",
+        resourceId: invoice.invoiceId,
+        newValuesSummary: {
+          status: invoice.status,
+          lineCount: invoice.lines.length,
+          artifactUrl: invoice.artifactUrl,
+          artifactDownloadExpiresAt: invoice.artifactDownloadMetadata.expiresAt,
+          artifactDownloadKeyId: invoice.artifactDownloadMetadata.keyId,
+        },
+      },
+      requestId,
+    );
 
+    return this.cloneInvoice(invoice);
+  }
+
+  private tenantInvoiceRefusal(
+    { tenantId, periodStart, periodEnd }: GenerateTenantInvoiceCommand,
+    message: string,
+  ) {
+    return new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      message,
+      { tenantId, periodStart, periodEnd },
+    );
+  }
+
+  /** The period's finished trips that are not on an invoice; may be none. */
+  private async listTripsToInvoice(command: GenerateTenantInvoiceCommand) {
     const eligibleTrips = (
       await this.listTenantInvoiceTripsInPeriod(
         command.tenantId,
@@ -1512,20 +1626,23 @@ export class BillingSettlementService implements OnModuleInit {
         { requireAuthoritativeRead: true },
       )
     ).filter((trip) => trip.eligibleForTenantInvoice);
-
     if (eligibleTrips.length === 0) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
+      throw this.tenantInvoiceRefusal(
+        command,
         "No eligible trips found for the requested billing period.",
-        {
-          tenantId: command.tenantId,
-          periodStart: command.periodStart,
-          periodEnd: command.periodEnd,
-        },
       );
     }
+    const invoiced = await this.findInvoicedOrderIds(
+      command.tenantId,
+      eligibleTrips.map((trip) => trip.orderId),
+    );
+    return eligibleTrips.filter((trip) => !invoiced.has(trip.orderId));
+  }
 
+  private async buildTenantInvoice(
+    command: GenerateTenantInvoiceCommand,
+    eligibleTrips: readonly BillingSettlementTripRecord[],
+  ): Promise<StoredTenantInvoice> {
     const lines: InvoiceLineRecord[] = eligibleTrips.map((trip) => ({
       lineId: `invoice-line-${randomUUID()}`,
       orderId: trip.orderId,
@@ -1578,7 +1695,7 @@ export class BillingSettlementService implements OnModuleInit {
       ttlMinutes: this.downloadExpiryMinutes,
       signatureVersion: this.downloadSignatureVersion,
     });
-    const invoice: StoredTenantInvoice = {
+    return {
       invoiceId,
       tenantId: command.tenantId,
       periodStart: command.periodStart,
@@ -1592,42 +1709,91 @@ export class BillingSettlementService implements OnModuleInit {
       updatedAt: now,
       artifactDownloadMetadata,
     };
+  }
 
+  /** What this instance knows; only complete when there is no database. */
+  private findHeldTenantInvoice(period: TenantInvoicePeriod) {
+    return this.tenantInvoices.find(
+      (invoice) =>
+        invoice.tenantId === period.tenantId &&
+        invoice.periodStart === period.periodStart &&
+        invoice.periodEnd === period.periodEnd,
+    );
+  }
+
+  /** Asks the database: another instance may have issued this period. */
+  private async findTenantInvoiceForPeriod(period: TenantInvoicePeriod) {
+    const repository = this.billingSettlementRepository;
+    return repository?.isEnabled() &&
+      typeof repository.findInvoiceForPeriod === "function"
+      ? repository.findInvoiceForPeriod(period)
+      : this.findHeldTenantInvoice(period);
+  }
+
+  private findHeldInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+  ) {
+    const invoiced = new Set(
+      this.tenantInvoices
+        .filter((invoice) => invoice.tenantId === tenantId)
+        .flatMap((invoice) => invoice.lines.map((line) => line.orderId)),
+    );
+    return orderIds.filter((orderId) => invoiced.has(orderId));
+  }
+
+  /** A trip is billed once, whatever period the invoice that has it covers. */
+  private async findInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+  ): Promise<Set<string>> {
+    const repository = this.billingSettlementRepository;
+    return new Set(
+      repository?.isEnabled() &&
+        typeof repository.listInvoicedOrderIds === "function"
+        ? await repository.listInvoicedOrderIds(tenantId, orderIds)
+        : this.findHeldInvoicedOrderIds(tenantId, orderIds),
+    );
+  }
+
+  /**
+   * Saves the invoice, or returns false when one of its trips got onto another
+   * invoice meanwhile. This instance lists it only after it is saved: a failed
+   * save must not answer the next request as if an invoice existed.
+   */
+  private async saveTenantInvoiceOnce(
+    invoice: StoredTenantInvoice,
+  ): Promise<boolean> {
+    const repository = this.billingSettlementRepository;
+    if (
+      repository?.isEnabled() &&
+      typeof repository.createInvoiceIfAbsent === "function"
+    ) {
+      try {
+        if (
+          !(await repository.createInvoiceIfAbsent(this.cloneInvoice(invoice)))
+        )
+          return false;
+      } catch (error) {
+        repository.reportPersistenceFailure(error, "generate_tenant_invoice");
+        throw error;
+      }
+    } else {
+      await this.persistChanges(
+        { tenantInvoices: [this.cloneInvoice(invoice)] },
+        "generate_tenant_invoice",
+      );
+      // No await between this look and the listing below.
+      if (
+        this.findHeldInvoicedOrderIds(
+          invoice.tenantId,
+          invoice.lines.map((line) => line.orderId),
+        ).length > 0
+      )
+        return false;
+    }
     this.tenantInvoices = [this.cloneInvoice(invoice), ...this.tenantInvoices];
-    await this.persistChanges(
-      {
-        tenantInvoices: [this.cloneInvoice(invoice)],
-      },
-      "generate_tenant_invoice",
-    );
-    this.auditNotificationService.recordNotification({
-      tenantId: command.tenantId,
-      channel: "ops_notice",
-      title: "Tenant invoice generated",
-      message: `Invoice ${invoiceId} was generated for ${command.periodStart} to ${command.periodEnd}.`,
-      status: "unread",
-    });
-    this.recordAudit(
-      {
-        actorId: null,
-        actorType: "system",
-        tenantId: command.tenantId,
-        moduleName: "billing-settlement",
-        actionName: "generate_tenant_invoice",
-        resourceType: "tenant_invoice",
-        resourceId: invoiceId,
-        newValuesSummary: {
-          status: invoice.status,
-          lineCount: invoice.lines.length,
-          artifactUrl: invoice.artifactUrl,
-          artifactDownloadExpiresAt: artifactDownloadMetadata.expiresAt,
-          artifactDownloadKeyId: artifactDownloadMetadata.keyId,
-        },
-      },
-      requestId,
-    );
-
-    return this.cloneInvoice(invoice);
+    return true;
   }
 
   private buildInvoiceLineDescription(trip: BillingSettlementTripRecord) {
@@ -2365,11 +2531,7 @@ export class BillingSettlementService implements OnModuleInit {
         driverId: targetDriverId,
         feePlanVersion: activeFeePlan.version,
       };
-      const key = JSON.stringify([
-        identity.periodMonth,
-        identity.driverId,
-        identity.feePlanVersion,
-      ]);
+      const key = driverStatementTargetKey(identity);
       const prior = this.driverTargetCommands.get(key) ?? Promise.resolve();
       const run = prior
         .catch(() => undefined)
@@ -2382,43 +2544,58 @@ export class BillingSettlementService implements OnModuleInit {
               target,
               requestId,
             );
-          if (this.billingSettlementRepository?.isEnabled()) {
-            return this.billingSettlementRepository.withDriverStatementTarget(
-              identity,
-              execute,
+          const result = this.billingSettlementRepository?.isEnabled()
+            ? await this.billingSettlementRepository.withDriverStatementTarget(
+                identity,
+                execute,
+              )
+            : await execute({
+                load: async () => ({
+                  statements: this.driverStatements
+                    .filter(
+                      (statement) =>
+                        statement.periodMonth === identity.periodMonth &&
+                        statement.driverId === identity.driverId,
+                    )
+                    .map((statement) => this.cloneStatement(statement)),
+                  reimbursements: this.reimbursementBatches
+                    .filter(
+                      (batch) =>
+                        batch.periodMonth === identity.periodMonth &&
+                        batch.driverId === identity.driverId,
+                    )
+                    .map((batch) => this.cloneReimbursementBatch(batch)),
+                }),
+                reserve: async (create) => {
+                  const proposal = this.driverTargetProposals.get(key) ?? create();
+                  this.driverTargetProposals.set(key, structuredClone(proposal));
+                  return structuredClone(proposal);
+                },
+                persist: (changes) =>
+                  this.persistChanges(changes, "generate_driver_statements"),
+                claimSuccessEffects: async () => {
+                  if (this.driverTargetFanouts.has(key)) return false;
+                  this.driverTargetFanouts.add(key);
+                  return true;
+                },
+              });
+          if (result.statementNotice) {
+            await recordDriverTaskNotification(
+              this.auditNotificationService,
+              result.statementNotice.driverId,
+              {
+                tenantId: null,
+                channel: "driver_task",
+                title: "Driver statement generated",
+                message: `Statement ${result.statementNotice.receiptNo} is ready for driver ${result.statementNotice.driverId}.`,
+                status: "unread",
+              },
             );
           }
-          return execute({
-            load: async () => ({
-              statements: this.driverStatements
-                .filter(
-                  (statement) =>
-                    statement.periodMonth === identity.periodMonth &&
-                    statement.driverId === identity.driverId &&
-                    statement.feePlanVersion === identity.feePlanVersion,
-                )
-                .map((statement) => this.cloneStatement(statement)),
-              reimbursements: this.reimbursementBatches
-                .filter(
-                  (batch) =>
-                    batch.periodMonth === identity.periodMonth &&
-                    batch.driverId === identity.driverId,
-                )
-                .map((batch) => this.cloneReimbursementBatch(batch)),
-            }),
-            reserve: async (create) => {
-              const proposal = this.driverTargetProposals.get(key) ?? create();
-              this.driverTargetProposals.set(key, structuredClone(proposal));
-              return structuredClone(proposal);
-            },
-            persist: (changes) =>
-              this.persistChanges(changes, "generate_driver_statements"),
-            claimSuccessEffects: async () => {
-              if (this.driverTargetFanouts.has(key)) return false;
-              this.driverTargetFanouts.add(key);
-              return true;
-            },
-          });
+          return {
+            statement: result.statement,
+            reimbursementBatchIds: result.reimbursementBatchIds,
+          };
         });
       this.driverTargetCommands.set(key, run);
       try {
@@ -2544,8 +2721,7 @@ export class BillingSettlementService implements OnModuleInit {
           (statement) =>
             !(
               statement.periodMonth === identity.periodMonth &&
-              statement.driverId === identity.driverId &&
-              statement.feePlanVersion === identity.feePlanVersion
+              statement.driverId === identity.driverId
             ),
         ),
       ];
@@ -2562,10 +2738,45 @@ export class BillingSettlementService implements OnModuleInit {
         ),
       ];
     };
+    // A partial commit can leave either financial row missing. It cannot
+    // legitimately give a second statement or batch ownership of this target.
+    const checkHistory = (
+      state: DriverStatementTargetState,
+      proposal?: DriverStatementTargetProposal,
+    ) => {
+      const [statement] = state.statements;
+      const [batch] = state.reimbursements;
+      const reserved = proposal?.statement;
+      const reimbursement = proposal?.reimbursement;
+      const statementId =
+        statement?.statementId ?? reserved?.statementId ?? batch?.statementId;
+      if (
+        state.statements.length > 1 ||
+        state.reimbursements.length > 1 ||
+        [statement, batch, reserved, reimbursement].some(
+          (row) =>
+            row &&
+            (row.driverId !== identity.driverId ||
+              row.periodMonth !== identity.periodMonth ||
+              row.statementId !== statementId),
+        ) ||
+        (statement &&
+          reserved &&
+          statement.feePlanVersion !== reserved.feePlanVersion) ||
+        (batch && reimbursement && batch.batchId !== reimbursement.batchId)
+      ) {
+        throw driverStatementHistoryConflict(identity);
+      }
+    };
     try {
       const canonical = await target.load();
+      checkHistory(canonical);
       const proposal = await target.reserve(() => {
         const existing = canonical.statements[0];
+        // A committed batch without a statement needs its original proposal.
+        // Never manufacture a new statement ID for an orphaned payable.
+        if (!existing && canonical.reimbursements.length)
+          throw driverStatementHistoryConflict(identity);
         const now = new Date().toISOString();
         const lines =
           existing?.lines ??
@@ -2591,21 +2802,35 @@ export class BillingSettlementService implements OnModuleInit {
               createdAt: now,
               updatedAt: now,
             };
-        const oldBatch = canonical.reimbursements.find(
-          (batch) => batch.statementId === statement.statementId,
-        );
+        const [oldBatch] = canonical.reimbursements;
         // A legacy independently committed statement owns its original lines.
         // Repair only its missing relation, never include newly arrived orders.
-        const orderIds = new Set(statement.lines.map((line) => line.orderId));
+        const orderIds = new Set(
+          statement.lines
+            .filter((line) => line.reimbursementRequired)
+            .map((line) => line.orderId),
+        );
         const source = trips.filter((trip) => orderIds.has(trip.orderId));
+        let mode = feePlan.reimbursementMode;
+        if (existing && !oldBatch && orderIds.size) {
+          // Legacy statements contain only the version, not the plan name.
+          // Never guess a missing reimbursement policy from today's plan.
+          const modes = new Set(
+            this.driverFeePlans
+              .filter((plan) => plan.version === existing.feePlanVersion)
+              .map((plan) => plan.reimbursementMode),
+          );
+          if (modes.size !== 1) throw driverStatementHistoryConflict(identity);
+          mode = [...modes][0]!;
+          if (mode === "platform_funded" && existing.payoutStatus === "paid")
+            throw driverStatementHistoryConflict(identity);
+        }
         if (
           existing &&
           !oldBatch &&
-          feePlan.reimbursementMode === "platform_funded" &&
-          statement.lines.some(
-            (line) =>
-              line.reimbursementRequired &&
-              !source.some((trip) => trip.orderId === line.orderId),
+          mode === "platform_funded" &&
+          [...orderIds].some(
+            (id) => !source.some((trip) => trip.orderId === id),
           )
         ) {
           throw new ApiRequestError(
@@ -2616,10 +2841,9 @@ export class BillingSettlementService implements OnModuleInit {
             true,
           );
         }
-        const reimbursementItems = this.createReimbursementItems(
-          source,
-          feePlan.reimbursementMode,
-        );
+        const reimbursementItems = oldBatch
+          ? []
+          : this.createReimbursementItems(source, mode);
         const reimbursement: ReimbursementBatchRecord | null = oldBatch
           ? this.cloneReimbursementBatch(oldBatch)
           : reimbursementItems.length
@@ -2656,21 +2880,24 @@ export class BillingSettlementService implements OnModuleInit {
           reimbursementAlreadyExisted: Boolean(oldBatch),
         };
       });
+      checkHistory(canonical, proposal);
       const statement =
-        canonical.statements.find(
-          (row) => row.statementId === proposal.statement.statementId,
-        ) ?? this.cloneStatement(proposal.statement);
-      const existingBatch = canonical.reimbursements.find(
-        (batch) => batch.statementId === statement.statementId,
-      );
+        canonical.statements[0] ?? this.cloneStatement(proposal.statement);
+      const [existingBatch] = canonical.reimbursements;
       const reimbursement =
         existingBatch ??
         (proposal.reimbursement
           ? this.cloneReimbursementBatch(proposal.reimbursement)
           : null);
-      const statementMissing = !canonical.statements.some(
-        (row) => row.statementId === statement.statementId,
-      );
+      const statementMissing = !canonical.statements.length;
+      // A paid row with a missing counterpart is not a normal interrupted
+      // generation. Never reintroduce the pending status from a reservation.
+      if (
+        (statementMissing && existingBatch?.status === "paid") ||
+        (!existingBatch && reimbursement && statement.payoutStatus === "paid")
+      ) {
+        throw driverStatementHistoryConflict(identity);
+      }
       if (statementMissing && !statement.artifactDownloadMetadata) {
         const bytes = await renderBillingDocumentPdf(
           buildDriverStatementPdfRows(statement),
@@ -2728,6 +2955,7 @@ export class BillingSettlementService implements OnModuleInit {
               ...(!existingBatch && reimbursement ? [reimbursement] : []),
             ],
           };
+      checkHistory(finalState, proposal);
       const committedStatement = finalState.statements.find(
         (row) => row.statementId === statement.statementId,
       );
@@ -2748,19 +2976,19 @@ export class BillingSettlementService implements OnModuleInit {
         );
       }
       syncCanonical(finalState);
+      let statementNotice:
+        | { driverId: string; receiptNo: string }
+        | undefined;
       if (
         (!proposal.statementAlreadyExisted ||
           (reimbursement && !proposal.reimbursementAlreadyExisted)) &&
         (await target.claimSuccessEffects())
       ) {
         if (!proposal.statementAlreadyExisted) {
-          this.auditNotificationService.recordNotification({
-            tenantId: null,
-            channel: "driver_task",
-            title: "Driver statement generated",
-            message: `Statement ${statement.receiptNo} is ready for driver ${identity.driverId}.`,
-            status: "unread",
-          });
+          statementNotice = {
+            driverId: identity.driverId,
+            receiptNo: statement.receiptNo,
+          };
           this.recordAudit(
             {
               actorId: null,
@@ -2809,6 +3037,7 @@ export class BillingSettlementService implements OnModuleInit {
       return {
         statement: this.cloneStatement(committedStatement),
         reimbursementBatchIds: committedBatch ? [committedBatch.batchId] : [],
+        statementNotice,
       };
     } catch (error) {
       if (this.billingSettlementRepository?.isEnabled()) {
@@ -3499,6 +3728,10 @@ export class BillingSettlementService implements OnModuleInit {
       return this.cloneReimbursementBatch(batch);
     }
 
+    const approvalReason = normalizeReimbursementApprovalReason(
+      command.approvalReason,
+    );
+    if (approvalReason) batch.approvalReason = approvalReason;
     batch.approvedAt = new Date().toISOString();
     batch.workflowState = advanceReimbursementWorkflowState(
       batch.workflowState,
@@ -3530,6 +3763,7 @@ export class BillingSettlementService implements OnModuleInit {
           driverId: batch.driverId,
           statementId: batch.statementId,
           approvedAt: batch.approvedAt,
+          ...(approvalReason ? { approvalReason } : {}),
         },
       },
       requestId,
@@ -4260,7 +4494,7 @@ export class BillingSettlementService implements OnModuleInit {
         trip.tenantId === tenantId &&
         this.isCardBenefitSettlementTrip(trip)
       ) {
-        months.add(this.toPeriodMonth(trip.completedAt));
+        months.add(completionMonth(trip.completedAt));
       }
     }
     for (const trip of this.liveSettlementTrips.values()) {
@@ -4268,7 +4502,7 @@ export class BillingSettlementService implements OnModuleInit {
         trip.tenantId === tenantId &&
         this.isCardBenefitSettlementTrip(trip)
       ) {
-        months.add(this.toPeriodMonth(trip.completedAt));
+        months.add(completionMonth(trip.completedAt));
       }
     }
     // Live repository periods can exist without any matching seed trip; union
@@ -4852,12 +5086,7 @@ export class BillingSettlementService implements OnModuleInit {
       )
     )
       .filter((trip) => this.isCardBenefitSettlementTrip(trip))
-      .sort(
-        (left, right) =>
-          right.completedAt.localeCompare(left.completedAt) ||
-          left.orderId.localeCompare(right.orderId) ||
-          left.settlementId.localeCompare(right.settlementId),
-      );
+      .sort(compareCompletedTrips);
     const disputesByOrderId = await this.listTenantSettlementDisputesByOrderId(
       tenantId,
       { requireAuthoritativeRead: true },
@@ -5088,7 +5317,7 @@ export class BillingSettlementService implements OnModuleInit {
     const context = await this.loadReferralRateContext(partnerEntrySlug);
     const months = new Set(
       (await this.listReferralTrips(partnerEntrySlug, context)).map((trip) =>
-        this.toPeriodMonth(trip.completedAt),
+        completionMonth(trip.completedAt),
       ),
     );
     if (context.entry && this.billingSettlementRepository?.isEnabled()) {
@@ -5165,6 +5394,7 @@ export class BillingSettlementService implements OnModuleInit {
       );
     });
 
+    trips.sort(compareCompletedTrips);
     const lines = trips.map((trip) =>
       this.createReferralStatementLine(trip, rules),
     );
@@ -5320,12 +5550,7 @@ export class BillingSettlementService implements OnModuleInit {
       tripMap.set(trip.orderId, trip);
     }
 
-    return [...tripMap.values()].sort(
-      (left, right) =>
-        right.completedAt.localeCompare(left.completedAt) ||
-        left.orderId.localeCompare(right.orderId) ||
-        left.settlementId.localeCompare(right.settlementId),
-    );
+    return [...tripMap.values()].sort(compareCompletedTrips);
   }
 
   private async listDriverStatementTripsInPeriod(
@@ -5335,7 +5560,7 @@ export class BillingSettlementService implements OnModuleInit {
     const { periodStart, periodEnd } = this.getPeriodMonthRange(periodMonth);
     const seededTrips = this.settlementTrips.filter(
       (trip) =>
-        this.toPeriodMonth(trip.completedAt) === periodMonth &&
+        completionMonth(trip.completedAt) === periodMonth &&
         (!driverId || trip.driverId === driverId),
     );
     const liveTrips = await this.listLiveDriverStatementTripsInPeriod(
@@ -5352,8 +5577,10 @@ export class BillingSettlementService implements OnModuleInit {
       tripMap.set(trip.orderId, trip);
     }
 
-    return [...tripMap.values()].sort((left, right) =>
-      right.completedAt.localeCompare(left.completedAt),
+    // Equal instants keep the existing order of the driver's reimbursement lines.
+    return [...tripMap.values()].sort(
+      (left, right) =>
+        Date.parse(right.completedAt) - Date.parse(left.completedAt),
     );
   }
 
@@ -5504,13 +5731,13 @@ export class BillingSettlementService implements OnModuleInit {
 
     const seededMonths = this.settlementTrips
       .filter((trip) => trip.tenantId === tenantId)
-      .map((trip) => this.toPeriodMonth(trip.completedAt));
+      .map((trip) => completionMonth(trip.completedAt));
     const invoiceMonths = this.tenantInvoices
       .filter((invoice) => invoice.tenantId === tenantId)
       .map((invoice) => this.toPeriodMonth(invoice.periodStart));
     const liveMonths = [...this.liveSettlementTrips.values()]
       .filter((trip) => trip.tenantId === tenantId)
-      .map((trip) => this.toPeriodMonth(trip.completedAt));
+      .map((trip) => completionMonth(trip.completedAt));
 
     const latestPeriodMonth = [...seededMonths, ...invoiceMonths, ...liveMonths]
       .sort()
@@ -5613,6 +5840,7 @@ export class BillingSettlementService implements OnModuleInit {
 
     return {
       settlementId: `settlement-live-${trip.orderId}`,
+      referralAttributed: trip.referralAttributed === true,
       tenantId: trip.tenantId,
       driverId: trip.driverId,
       orderId: trip.orderId,
@@ -6043,7 +6271,10 @@ export class BillingSettlementService implements OnModuleInit {
   private getSettlementChannelKey(
     trip: Pick<
       BillingSettlementTripRecord,
-      "businessDispatchSubtype" | "orderSource" | "partnerId"
+      | "businessDispatchSubtype"
+      | "orderSource"
+      | "partnerId"
+      | "referralAttributed"
     >,
   ) {
     return settlementChannelKeyForTrip(trip);
@@ -6699,68 +6930,61 @@ export class BillingSettlementService implements OnModuleInit {
     payment: MultiTaxiPaymentExceptionRecord,
     identity: BootstrapRequestIdentity | null,
   ): ResourceActionDescriptor[] {
-    const hasWriteAuthority =
-      identity?.realm === "platform" &&
-      identity.scopes.includes("billing:write");
-    const recoveryPending =
-      payment.recoveryState === "processing" ||
-      payment.recoveryState === "accepted";
-
-    return payment.availableActions.flatMap((descriptor) => {
-      const normalizedAction = descriptor.action
-        .trim()
-        .toLowerCase()
-        .replace(/[-\s]+/g, "_");
-      if (!PAYMENT_RECOVERY_ACTION_SET.has(normalizedAction)) {
-        return [];
-      }
-      const action = normalizedAction as PaymentRecoveryAction;
-      const normalizedDescriptor = {
-        ...descriptor,
+    return PAYMENT_RECOVERY_ACTIONS.map((action) => {
+      const disabledReasonCode = this.paymentRecoveryDisabledReason(
         action,
+        payment,
+        identity,
+      );
+      return {
+        action,
+        enabled: disabledReasonCode === null,
+        ...(disabledReasonCode ? { disabledReasonCode } : {}),
+        riskLevel: "medium",
       };
-
-      if (!descriptor.enabled) {
-        return [normalizedDescriptor];
-      }
-      if (payment.status !== "failed") {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: "payment_recovery_status_not_eligible",
-          },
-        ];
-      }
-      if (recoveryPending) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_PENDING,
-          },
-        ];
-      }
-      if (!hasWriteAuthority) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED,
-          },
-        ];
-      }
-      if (!this.paymentRecoveryPort.isAvailable(action)) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED,
-          },
-        ];
-      }
-      return [normalizedDescriptor];
     });
+  }
+
+  /** The one decision behind both the listed actions and their execution. */
+  private paymentRecoveryDisabledReason(
+    action: PaymentRecoveryAction,
+    payment: MultiTaxiPaymentExceptionRecord,
+    identity: BootstrapRequestIdentity | null,
+  ): string | null {
+    const policyHold = this.paymentRecoveryPort.policyHoldReasonCode(action);
+    if (policyHold) {
+      return policyHold;
+    }
+    if (payment.status !== "failed") {
+      return PAYMENT_RECOVERY_STATUS_NOT_ELIGIBLE;
+    }
+    if (
+      payment.recoveryState === "processing" ||
+      payment.recoveryState === "accepted"
+    ) {
+      return PAYMENT_RECOVERY_PENDING;
+    }
+    // Taking over now would drop the pending operation, and with it a capture
+    // the PSP may already have completed. When captures are off, nobody will
+    // run it and waiting would leave the payment stuck.
+    if (
+      payment.pendingOperation &&
+      this.paymentRecoveryPort.runsPendingOperations()
+    ) {
+      return payment.pendingOperation === "readback"
+        ? PAYMENT_RECOVERY_OUTCOME_CHECK_PENDING
+        : PAYMENT_RECOVERY_AUTOMATIC_CAPTURE_PENDING;
+    }
+    if (
+      identity?.realm !== "platform" ||
+      !identity.scopes.includes("billing:write")
+    ) {
+      return PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED;
+    }
+    if (!this.paymentRecoveryPort.isAvailable(action)) {
+      return PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED;
+    }
+    return null;
   }
 
   private async persistChanges(

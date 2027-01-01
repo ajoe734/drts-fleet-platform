@@ -454,6 +454,8 @@ function createRequirementHarness(accessible: boolean) {
           presences: [],
           availablePlatforms: [],
         });
+      if (method === "GET" && url.pathname === "/api/shift-attendance/shifts")
+        return response({ items: [] });
       if (
         method === "GET" &&
         url.pathname === `/api/driver/tasks/${record.taskId}/order`

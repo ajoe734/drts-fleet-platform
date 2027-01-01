@@ -1127,4 +1127,334 @@ describe("Native application composition through production components/SDK and o
     );
     expect(requests[0]?.aborted).toBe(0);
   });
+  it("shows login retry prompt when local session clear fails after leaving the account screen during deletion and retries without resending DELETE", async () => {
+    const deleteStarted = deferred();
+    const deleteGate = deferred();
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/me") && options?.method === "DELETE") {
+        deleteStarted.resolve();
+        await deleteGate.promise;
+        return success({ success: true });
+      }
+      return undefined;
+    });
+    f.store.clear.mockRejectedValueOnce(new Error("storage-unavailable"));
+    const { r, runtime } = await mount(f);
+    await openAccount(r);
+    await press(r, "account-open-delete");
+    let deletePress!: Promise<void>;
+    await act(async () => {
+      deletePress = r.root
+        .findByProps({ testID: "account-confirm-delete" })
+        .props.onPress();
+      await deleteStarted.promise;
+    });
+    await press(r, "app-nav-history");
+    await act(async () => {
+      deleteGate.resolve();
+      await deletePress;
+      await flush();
+    });
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(r, "app-login")).toBe(true);
+    expect(present(r, "app-local-cleanup-pending")).toBe(true);
+    expect(text(r, "app-local-cleanup-message")).toContain("帳號已刪除");
+    expect(text(r, "app-local-cleanup-message")).toContain("尚未清除");
+    expect(present(r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+    await press(r, "app-retry-local-cleanup");
+    expect(
+      f.calls.filter((call) => call.options?.method === "DELETE"),
+    ).toHaveLength(1);
+    expect(f.store.clear).toHaveBeenCalledTimes(2);
+    expect(f.stored()).toBeNull();
+    expect(present(r, "app-retry-local-cleanup")).toBe(false);
+    expect(text(r, "app-session-message")).toContain(
+      "帳號已刪除，本機登入資料已清除",
+    );
+  });
+  it("preserves Account B session, push registration and screen state when Account A's delayed deletion completes after Account B signs in", async () => {
+    const deleteStarted = deferred();
+    const deleteGate = deferred();
+    let ridesUnauthorized = false;
+    let refreshInvalidGrant = false;
+    const push = notificationPorts();
+    const pairB = {
+      accessToken: "fixture-access-B",
+      refreshToken: "fixture-refresh-B",
+    };
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/push-devices") && options?.method === "POST")
+        return success({
+          deviceId:
+            options.headers?.Authorization === `Bearer ${pairB.accessToken}`
+              ? "fixture-device-B"
+              : "fixture-device-A",
+        });
+      if (url.includes("/push-devices/") && options?.method === "DELETE")
+        return success({ success: false });
+      if (url.endsWith("/me") && options?.method === "DELETE") {
+        deleteStarted.resolve();
+        await deleteGate.promise;
+        return success({ success: true });
+      }
+      if (url.includes("/rides?") && ridesUnauthorized)
+        return fault(401, "unauthorized");
+      if (url.endsWith("/auth/refresh") && refreshInvalidGrant)
+        return fault(401, "invalid_grant");
+      return undefined;
+    });
+    const { r, runtime } = await mount(f, { notifications: push.ports });
+    await openAccount(r);
+    await press(r, "app-enable-notifications");
+    expect(push.registration()).toMatchObject({
+      deviceId: "fixture-device-A",
+      accountId: "fixture-A",
+    });
+
+    ridesUnauthorized = true;
+    refreshInvalidGrant = true;
+    await press(r, "account-open-delete");
+    let deletePress!: Promise<void>;
+    await act(async () => {
+      deletePress = r.root
+        .findByProps({ testID: "account-confirm-delete" })
+        .props.onPress();
+      await deleteStarted.promise;
+    });
+
+    // Leave account screen -> 401 signs out Account A.
+    await press(r, "app-nav-history");
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+
+    // Sign in as Account B before Account A's DELETE response arrives.
+    ridesUnauthorized = false;
+    refreshInvalidGrant = false;
+    f.state.account = {
+      ...f.state.account,
+      drtsPassengerId: "fixture-B",
+      displayName: "示意乙",
+    };
+    f.state.loginPair = pairB;
+    await login(r);
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-B");
+    expect(f.stored()).toEqual(pairB);
+    // Simulate Account B's own push registration being persisted.
+    await push.ports.store.write({
+      deviceId: "fixture-device-B",
+      accountId: "fixture-B",
+      appId: push.ports.appId,
+    });
+
+    // Release Account A's delayed DELETE /me response.
+    await act(async () => {
+      deleteGate.resolve();
+      await deletePress;
+      await flush();
+    });
+
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-B");
+    expect(present(r, "app-login")).toBe(false);
+    expect(f.stored()).toEqual(pairB);
+    expect(push.registration()).toEqual({
+      deviceId: "fixture-device-B",
+      accountId: "fixture-B",
+      appId: push.ports.appId,
+    });
+  });
+  it.each([
+    ["HTTP 409", () => fault(409, "pending_payment_block")],
+    ["unconfirmed success:false", () => success({ success: false })],
+  ] as const)(
+    "preserves account, tokens, push and active state when deletion returns %s",
+    async (_label, deleteResponse) => {
+      const push = notificationPorts();
+      const f = fixture(async (url, options) => {
+        if (url.endsWith("/push-devices") && options?.method === "POST")
+          return success({ deviceId: "fixture-device-A" });
+        if (url.includes("/push-devices/") && options?.method === "DELETE")
+          return success({ success: false });
+        if (url.endsWith("/me") && options?.method === "DELETE")
+          return deleteResponse();
+        return undefined;
+      });
+      const { r, runtime } = await mount(f, { notifications: push.ports });
+      await openAccount(r);
+      await press(r, "app-enable-notifications");
+      await press(r, "account-open-delete");
+      await press(r, "account-confirm-delete");
+      expect(present(r, "account-error")).toBe(true);
+      expect(runtime.getSnapshot().phase).toBe("active");
+      expect(f.stored()).toEqual(PAIR);
+      expect(f.store.clear).not.toHaveBeenCalled();
+      expect(push.registration()).toMatchObject({
+        deviceId: "fixture-device-A",
+        accountId: "fixture-A",
+      });
+    },
+  );
+  it("refreshes the same-session token on 401 during DELETE /me and clears the rotated pair", async () => {
+    let deleteAttempts = 0;
+    const rotated = {
+      accessToken: "fixture-rotated-access",
+      refreshToken: "fixture-rotated-refresh",
+    };
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/auth/refresh")) {
+        return success(rotated);
+      }
+      if (url.endsWith("/me") && options?.method === "DELETE") {
+        deleteAttempts += 1;
+        if (deleteAttempts === 1) return fault(401, "unauthorized");
+        expect(options.headers?.Authorization).toBe(
+          `Bearer ${rotated.accessToken}`,
+        );
+        return success({ success: true });
+      }
+      return undefined;
+    });
+    const { r, runtime } = await mount(f);
+    await openAccount(r);
+    await press(r, "account-open-delete");
+    await press(r, "account-confirm-delete");
+    expect(deleteAttempts).toBe(2);
+    expect(f.stored()).toBeNull();
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(text(r, "app-session-message")).toContain("帳號已刪除");
+  });
+  it("shows login retry prompt on sessionUnavailable clear failure and clears pending state on retry or new login", async () => {
+    const f = fixture();
+    f.store.clear.mockRejectedValueOnce(new Error("storage-unavailable"));
+    const { r, runtime } = await mount(f);
+    await act(async () => {
+      await runtime.sessionUnavailable();
+      await flush();
+    });
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(r, "app-local-cleanup-pending")).toBe(true);
+    expect(present(r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+    await press(r, "app-retry-local-cleanup");
+    expect(present(r, "app-retry-local-cleanup")).toBe(false);
+    expect(f.stored()).toBeNull();
+    expect(text(r, "app-session-message")).toContain("登入已失效");
+
+    // Signing in as Account B while localCleanupPending is true clears pending state cleanly.
+    const f2 = fixture();
+    f2.store.clear.mockRejectedValueOnce(new Error("storage-unavailable"));
+    const second = await mount(f2);
+    await act(async () => {
+      await second.runtime.sessionUnavailable();
+      await flush();
+    });
+    expect(present(second.r, "app-retry-local-cleanup")).toBe(true);
+    f2.state.account = {
+      ...f2.state.account,
+      drtsPassengerId: "fixture-B",
+      displayName: "示意乙",
+    };
+    f2.state.loginPair = {
+      accessToken: "fixture-access-B",
+      refreshToken: "fixture-refresh-B",
+    };
+    await login(second.r);
+    expect(second.runtime.getSnapshot().phase).toBe("active");
+    expect(second.runtime.getSnapshot().localCleanupPending).toBe(false);
+    expect(second.runtime.getSnapshot().account?.drtsPassengerId).toBe(
+      "fixture-B",
+    );
+    expect(f2.stored()).toEqual(f2.state.loginPair);
+  });
+  it("clears the stored session on restart after deletion cleanup failed and backend rejects the deleted session", async () => {
+    let deleted = false;
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/me") && options?.method === "DELETE") {
+        deleted = true;
+        return success({ success: true });
+      }
+      if (deleted && url.endsWith("/me")) return fault(401, "unauthorized");
+      if (deleted && url.endsWith("/auth/refresh"))
+        return fault(401, "invalid_grant");
+      return undefined;
+    });
+    f.store.clear.mockRejectedValueOnce(new Error("storage-unavailable"));
+    const first = await mount(f);
+    await openAccount(first.r);
+    await press(first.r, "account-open-delete");
+    await press(first.r, "account-confirm-delete");
+    expect(first.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(first.r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+
+    await act(async () => {
+      first.r.unmount();
+      const index = rendered.indexOf(first.r);
+      if (index >= 0) rendered.splice(index, 1);
+    });
+
+    const second = await mount(f);
+    expect(second.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(second.r, "app-login")).toBe(true);
+    expect(present(second.r, "native-passenger-application")).toBe(false);
+    expect(f.stored()).toBeNull();
+  });
+  it("shows login retry prompt on restart when deletion cleanup failed and store.clear() still fails once", async () => {
+    let deleted = false;
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/me") && options?.method === "DELETE") {
+        deleted = true;
+        return success({ success: true });
+      }
+      if (deleted && url.endsWith("/me")) return fault(401, "unauthorized");
+      if (deleted && url.endsWith("/auth/refresh"))
+        return fault(401, "invalid_grant");
+      return undefined;
+    });
+    f.store.clear
+      .mockRejectedValueOnce(new Error("storage-unavailable-1"))
+      .mockRejectedValueOnce(new Error("storage-unavailable-2"))
+      .mockRejectedValueOnce(new Error("storage-unavailable-3"));
+    const first = await mount(f);
+    await openAccount(first.r);
+    await press(first.r, "account-open-delete");
+    await press(first.r, "account-confirm-delete");
+    expect(first.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(first.r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+
+    await act(async () => {
+      first.r.unmount();
+      const index = rendered.indexOf(first.r);
+      if (index >= 0) rendered.splice(index, 1);
+    });
+
+    const second = await mount(f);
+    expect(second.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(second.runtime.getSnapshot().localCleanupPending).toBe(true);
+    expect(present(second.r, "app-login")).toBe(true);
+    expect(present(second.r, "app-start-error")).toBe(false);
+    expect(present(second.r, "app-local-cleanup-pending")).toBe(true);
+    expect(present(second.r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+
+    await press(second.r, "app-retry-local-cleanup");
+    expect(second.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(second.runtime.getSnapshot().localCleanupPending).toBe(false);
+    expect(present(second.r, "app-retry-local-cleanup")).toBe(false);
+    expect(f.stored()).toBeNull();
+    expect(
+      f.calls.filter((call) => call.options?.method === "DELETE"),
+    ).toHaveLength(1);
+  });
+  it("refuses to enter active state on restart when GET /me returns a deleted account status", async () => {
+    const f = fixture();
+    f.state.account = { ...f.state.account, status: "deleted" };
+    const { r, runtime } = await mount(f);
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(r, "app-login")).toBe(true);
+    expect(present(r, "native-passenger-application")).toBe(false);
+    expect(f.stored()).toBeNull();
+  });
 });

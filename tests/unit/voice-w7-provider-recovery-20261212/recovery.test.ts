@@ -30,7 +30,11 @@ import {
 } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
 import { VoiceDialogueState } from "../../../apps/voice-media-worker/src/dialogue/dialogue-state";
 import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
-import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import * as pbxGateway from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import * as handoffWorker from "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker";
+import { main } from "../../../apps/voice-media-worker/src/server";
+import { MediaWorkerServer } from "../../../apps/voice-media-worker/src/server/media-worker-server";
+import * as apiFactory from "../../../apps/voice-media-worker/src/server/voice-api-client-factory";
 import type {
   NativeVoiceTransportLike,
   NativeAudioDuplexSession,
@@ -117,6 +121,14 @@ class Wire extends EventEmitter implements NativeVoiceTransportLike {
     );
   }
 }
+
+// One pickup in the two spellings a provider may send. A reservation is made
+// at most 30 days ahead, so the date follows the clock.
+const pickupDay = new Date(Date.now() + 5 * 86_400_000)
+  .toISOString()
+  .slice(0, 10);
+const PICKUP_AT = `${pickupDay}T08:30:00+08:00`;
+const PICKUP_AT_UTC = `${pickupDay}T00:30:00Z`;
 
 const bridges: { close(): void }[] = [];
 afterEach(() => {
@@ -480,7 +492,7 @@ it.each([
   media.close.mockImplementation(() => {});
   const teardown = deferred();
   if (!order.includes("during teardown")) teardown.release();
-  const gateway = new PbxGateway(
+  const gateway = new pbxGateway.PbxGateway(
     {
       stasisAppName: carrier.application,
       carrierEndpointName: "carrier",
@@ -1216,31 +1228,20 @@ async function withMain(
   f: ReturnType<typeof fixture>,
   run: () => Promise<void>,
 ) {
-  vi.resetModules();
-  const start = vi.fn(async () => 0);
-  vi.doMock(
-    "../../../apps/voice-media-worker/src/server/media-worker-server",
-    () => ({
-      MediaWorkerServer: class {
-        start = start;
-      },
-    }),
-  );
-  vi.doMock("../../../apps/voice-media-worker/src/pbx/pbx-gateway", () => ({
-    createPbxGatewayFromEnv: () => f.pbx,
-  }));
-  vi.doMock(
-    "../../../apps/voice-media-worker/src/server/voice-api-client-factory",
-    () => ({
-      createVoiceApiClient: () => f.api,
-    }),
-  );
-  vi.doMock(
-    "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker",
-    () => ({
-      attachPbxHandoffWorker: () => () => undefined,
-    }),
-  );
+  // A late dynamic import after a timeout could start main with the next
+  // call's mocks. Keep the module loaded and bind only this call's I/O.
+  const start = vi
+    .spyOn(MediaWorkerServer.prototype, "start")
+    .mockResolvedValue(0);
+  const gateway = vi
+    .spyOn(pbxGateway, "createPbxGatewayFromEnv")
+    .mockReturnValue(f.pbx as unknown as pbxGateway.PbxGateway);
+  const client = vi
+    .spyOn(apiFactory, "createVoiceApiClient")
+    .mockReturnValue(f.api);
+  const handoff = vi
+    .spyOn(handoffWorker, "attachPbxHandoffWorker")
+    .mockReturnValue(() => undefined);
   vi.stubEnv("VOICE_NATIVE_ROUTE_ENABLED", "true");
   vi.stubEnv("VOICE_NATIVE_PROVIDER", "openai_realtime");
   vi.stubEnv("VOICE_NATIVE_REALTIME_API_KEY", "offline");
@@ -1251,10 +1252,9 @@ async function withMain(
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   try {
-    const { main } =
-      await import("../../../apps/voice-media-worker/src/server");
     await main({ nativeVoiceTransportFactory: f.transportFactory });
     expect(start).toHaveBeenCalledOnce();
+    expect(f.pbx.start).toHaveBeenCalledOnce();
     await run();
   } finally {
     f.pbx.emit("media.closed", { sessionId: "voice" });
@@ -1266,16 +1266,10 @@ async function withMain(
     log.mockRestore();
     warn.mockRestore();
     vi.unstubAllEnvs();
-    vi.doUnmock(
-      "../../../apps/voice-media-worker/src/server/media-worker-server",
-    );
-    vi.doUnmock("../../../apps/voice-media-worker/src/pbx/pbx-gateway");
-    vi.doUnmock(
-      "../../../apps/voice-media-worker/src/server/voice-api-client-factory",
-    );
-    vi.doUnmock(
-      "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker",
-    );
+    handoff.mockRestore();
+    client.mockRestore();
+    gateway.mockRestore();
+    start.mockRestore();
   }
 }
 
@@ -1338,6 +1332,440 @@ function admitted() {
   f.snapshot.input_epoch = 0;
   return f;
 }
+
+// VoicePbxAdmissionService inserts the call identity. The remaining session
+// fields come from the V0086, V0106 and V0147 admission defaults.
+function beforeFirstSnapshot(openingEvents = 0) {
+  const f = admitted();
+  Object.assign(f.session, {
+    provider_account_id: "provider",
+    provider_call_id: "provider-call",
+    session_version: 1 + openingEvents,
+    last_applied_control_sequence: openingEvents,
+    media_state: openingEvents ? "active" : "connecting",
+    commit_status: "none",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    last_resolved_input_epoch: 0,
+    dialogue_snapshot_fence_version: 0,
+    dialogue_snapshot_history_unavailable_floor: 0,
+    outcome: null,
+    reply_language_preference: null,
+  });
+  f.store.snapshot = null;
+  return f;
+}
+
+it.each([0, 1, 2, 3])(
+  "pre-snapshot Gemini reconnect asks again after generation two is ready (%i opening events)",
+  async (events) => {
+    const f = await setup("gemini_live", beforeFirstSnapshot(events));
+    const first = f.wires[0]!;
+    first.ready("gemini_live");
+    expect(f.route.isConnected()).toBe(true);
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    expect(f.store.reads).toBe(0);
+    next.ready("gemini_live");
+    expect(f.adapter.getConnectionGeneration?.()).toBe(2);
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.store.snapshot).toBeNull();
+    expect({
+      connected: f.route.isConnected(),
+      terminated: f.adapter.isTerminated(),
+      tools: f.calls.map((c) => c.toolCall.name),
+    }).toEqual({ connected: true, terminated: false, tools: [] });
+    expect(f.scopes).toEqual([["session_execute"]]);
+    expect(f.store.writes).toEqual([]);
+    expect(f.session.session_version).toBe(1 + events);
+    const messages = next.sent.slice(1).map((s) => JSON.parse(s).clientContent);
+    expect(messages).toHaveLength(2);
+    const restored = messages[0].turns[0].parts[0].text as string;
+    expect(restored).toMatch(/^\[APPLICATION_EVENT:dialogue_restored\] /);
+    expect(JSON.parse(restored.slice(restored.indexOf(" ") + 1))).toEqual({
+      tasks: [],
+      confirmation_armed: false,
+      connection_generation: 2,
+    });
+    expect(messages[0].turnComplete).toBe(false);
+    expect(messages[1].turnComplete).toBe(true);
+    expect(messages[1].turns[0].parts[0].text).toMatch(
+      /^\[CONNECTION_RESTORED\].*不代表同意.*重說.*不要呼叫 respond_to_confirmation/,
+    );
+  },
+);
+
+it.each([
+  { session_version: 4 }, // room for a prior resolveInput and a lost snapshot
+  { last_applied_control_sequence: 1 },
+  { last_applied_control_sequence: 3, session_version: 5 },
+  {
+    last_applied_control_sequence: 3,
+    session_version: 4,
+    media_state: "connecting",
+  },
+  { last_applied_control_sequence: 4, session_version: 5 },
+  { input_epoch: 1, last_resolved_input_epoch: 1 },
+  { pending_input: true },
+  { pending_input: undefined },
+  { commit_status: "pending" },
+  { commit_status: "succeeded" },
+  { confirmation_state: "accepted" },
+  { active_confirmation_id: "old" },
+  { dialogue_snapshot_fence_version: 1 },
+  { dialogue_snapshot_history_unavailable_floor: 1 },
+  { provider_call_id: undefined },
+  { conversation_mode: undefined },
+  { dialog_state: "collecting" },
+  { lease_epoch: 1 },
+])(
+  "pre-snapshot recovery refuses an uncertain admission %# %j",
+  async (patch) => {
+    const start = beforeFirstSnapshot(2);
+    Object.assign(start.session, patch);
+    const f = await setup("openai_realtime", start);
+    const next = await drop(f);
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toEqual([]);
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+it.each(["empty", "missing"])(
+  "pre-snapshot admission still rejects a stored snapshot with %s tasks",
+  async (kind) => {
+    const start = beforeFirstSnapshot(2);
+    start.store.snapshot = {
+      ...start.snapshot,
+      session_version: start.session.session_version,
+      content: {
+        ...start.snapshot.content,
+        active_task_ref: null,
+        confirmation_id: null,
+        tasks: kind === "empty" ? [] : undefined,
+      },
+    };
+    const f = await setup("openai_realtime", start);
+    const next = await drop(f);
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toEqual([]);
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+it.each([
+  ["preflight", { confirmation_state: "awaiting_answer" }],
+  ["snapshot", { provider_call_id: "other" }],
+  ["snapshot", { call_id: "other" }],
+  ["snapshot", { resource_scope_id: "other" }],
+  ["snapshot", { conversation_mode: "handoff_wait" }],
+  ["snapshot", { session_version: 3, last_applied_control_sequence: 2 }],
+  ["final", { pending_input: true }],
+  ["final", { commit_status: "pending" }],
+  ["final", { active_confirmation_id: "late" }],
+  ["final", { last_applied_control_sequence: 2 }],
+  ["final", { control_owner: "human" }],
+] as const)(
+  "pre-snapshot recovery stops on %s drift %j",
+  async (stage, patch) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot(1));
+    const original = { ...f.session };
+    if (stage === "preflight") Object.assign(f.session, patch);
+    const next = await drop(f);
+    Object.assign(f.session, original);
+    if (stage === "snapshot") Object.assign(f.session, patch);
+    if (stage === "final") {
+      const read = f.api.getDialogueSnapshotRestoration.bind(f.api);
+      vi.spyOn(f.api, "getDialogueSnapshotRestoration").mockImplementationOnce(
+        async (...args) => {
+          const result = await read(...args);
+          Object.assign(f.session, patch);
+          return result;
+        },
+      );
+    }
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toEqual([]);
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+const firstSearch = {
+  mode: "search",
+  field: "pickup",
+  description: "Station",
+};
+
+it.each([
+  ["prepare_booking", booking("next"), 1],
+  [
+    "prepare_booking_change",
+    {
+      task_ref: "next",
+      booking_ref: "order",
+      changes: { passenger_count: 2 },
+    },
+    1,
+  ],
+  [
+    "prepare_booking_cancellation",
+    { task_ref: "next", booking_ref: "order" },
+    1,
+  ],
+  ["resolve_location", firstSearch, 1],
+  ["resolve_location", firstSearch, 2],
+] as const)(
+  "pre-snapshot recovery never replays %s %j after losing the reply on generation %i",
+  async (name, args, generation) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot());
+    const d = domain(f);
+    f.store.execute = d.throughGateway;
+    const gate = holdToolReply(f, "pending");
+    f.wires[0]!.ready();
+    const wire = generation === 1 ? f.wires[0]! : await replaceWire(f);
+    const response = generation === 1 ? "initial" : "resumed";
+    if (generation === 1) wire.start(response);
+    wire.propose(response, "pending", name, args);
+    wire.propose(response, "queued", "resolve_location", firstSearch);
+    await tick();
+    const search = name === "resolve_location";
+    expect(d.locations.size).toBe(Number(search));
+    expect(d.proposals.size).toBe(Number(!search));
+    expect(wire.outputs()).toEqual([]);
+    expect(f.store.snapshot).toBeNull();
+    const reads = f.store.reads;
+    wire.close();
+    await tick(generation === 1 ? 250 : 500);
+    const next = f.wires[generation]!;
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(reads + 1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    gate.release();
+    await tick();
+    expect(next.sent).toHaveLength(1);
+    expect(wire.outputs()).toEqual([]);
+    expect(f.calls.map((c) => c.toolCall.name)).toEqual([name]);
+    expect(f.calls[0]!.trustedContext.providerConnectionGeneration).toBe(
+      generation,
+    );
+    expect(d.locations.size).toBe(Number(search));
+    expect(d.rows.size).toBe(Number(!search));
+    expect(d.confirmations.size).toBe(0);
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+it.each([
+  ["present_confirmation", { proposal_ref: "old-proposal" }],
+  [
+    "respond_to_confirmation",
+    { proposal_ref: "old-proposal", decision: "confirm" },
+  ],
+  [
+    "request_handoff",
+    {
+      initiated_by: "customer_request",
+      reason_summary: "agent",
+      customer_goal: "change ride",
+    },
+  ],
+] as const)(
+  "pre-snapshot recovery refuses an outstanding %s without a preparation lookup",
+  async (name, args) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot(2));
+    const gate = deferred();
+    onTestFinished(gate.release);
+    const execute = f.api.executeToolCall.bind(f.api);
+    vi.spyOn(f.api, "executeToolCall").mockImplementationOnce(
+      async (...input) => {
+        const result = await execute(...input);
+        await gate.ready;
+        return result;
+      },
+    );
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", name, args);
+    await tick();
+    expect(f.calls.map((c) => c.toolCall.name)).toEqual([name]);
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    gate.release();
+    await tick();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(f.store.reads).toBe(1);
+    expect(f.calls).toHaveLength(1);
+    expect(first.outputs()).toEqual([]);
+    expect(next.sent).toHaveLength(1);
+    expect(f.playReadback).not.toHaveBeenCalled();
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+it.each(["saved task", "receipt only"] as const)(
+  "pre-snapshot recovery rejects a missing snapshot after a %s",
+  async (history) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot(2));
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    if (history === "saved task")
+      first.propose("initial", "one", "prepare_booking", booking("next"));
+    else
+      first.propose("initial", "one", "get_operation_status", {
+        operation_ref: "op1",
+      });
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    const writes = Number(history === "saved task");
+    expect(f.store.writes).toHaveLength(writes);
+    expect(f.store.snapshot !== null).toBe(Boolean(writes));
+    f.store.snapshot = null;
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(writes + 1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toHaveLength(1);
+    expect(f.store.writes).toHaveLength(writes);
+  },
+);
+
+it("pre-snapshot recovery rejects a tool result returned before dispatch", async () => {
+  const f = await setup("openai_realtime", beforeFirstSnapshot(3));
+  const first = f.wires[0]!;
+  first.ready();
+  const issue = vi
+    .spyOn(f.api, "issueCapability")
+    .mockRejectedValueOnce(new Error("capability unavailable"));
+  first.start("initial");
+  first.propose("initial", "denied");
+  await tick();
+  expect(issue).toHaveBeenCalledOnce();
+  expect(first.outputs()).toEqual([["denied", "unavailable"]]);
+  expect(f.calls).toEqual([]);
+  first.close();
+  await tick(250);
+  const next = f.wires[1]!;
+  next.ready();
+  await tick();
+  expect(f.store.reads).toBe(1);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent).toHaveLength(1);
+  expect(f.calls).toEqual([]);
+  expect(f.store.writes).toEqual([]);
+});
+
+it("pre-snapshot recovery fences both retired wires and saves only the new search", async () => {
+  const f = await setup("openai_realtime", beforeFirstSnapshot());
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  const first = f.wires[0]!;
+  first.ready();
+  inbound(f, 0x1e);
+  first.close();
+  first.close();
+  await tick(250);
+  const second = f.wires[1]!;
+  second.ready();
+  await tick();
+  expect(restoredProjection(second)).toEqual({
+    connection_generation: 2,
+    confirmation_armed: false,
+    tasks: [],
+  });
+  second.close();
+  await tick(500);
+  const third = f.wires[2]!;
+  third.ready();
+  await tick();
+  expect(restoredProjection(third)).toEqual({
+    connection_generation: 3,
+    confirmation_armed: false,
+    tasks: [],
+  });
+  for (const stale of [first, second]) {
+    stale.ready();
+    stale.start("retired");
+    stale.audio("retired");
+    stale.propose("retired", "search", "resolve_location", firstSearch);
+    stale.propose("retired", "create", "prepare_booking", booking("next"));
+    stale.propose("retired", "change", "prepare_booking_change", changes);
+    stale.propose("retired", "cancel", "prepare_booking_cancellation", {
+      booking_ref: "order",
+    });
+    stale.propose("retired", "confirm", "respond_to_confirmation", {
+      proposal_ref: "old-proposal",
+      decision: "confirm",
+    });
+    stale.close();
+  }
+  await tick();
+  expect(f.pbx.sendAudio).not.toHaveBeenCalled();
+  third.start("current");
+  third.audio("current");
+  third.propose("current", "present", "present_confirmation", {
+    proposal_ref: "old-proposal",
+  });
+  third.propose("current", "confirm", "respond_to_confirmation", {
+    proposal_ref: "old-proposal",
+    decision: "confirm",
+  });
+  await tick();
+  expect(f.pbx.sendAudio).toHaveBeenCalledOnce();
+  expect(third.outputs()).toEqual([
+    ["present", "rejected"],
+    ["confirm", "rejected"],
+  ]);
+  expect(f.playReadback).not.toHaveBeenCalled();
+  expect(f.calls).toEqual([]);
+  expect(f.store.writes).toEqual([]);
+  third.propose("current", "search", "resolve_location", firstSearch);
+  await tick();
+  expect(third.outputs().at(-1)).toEqual(["search", "needs_input"]);
+  expect(f.calls).toMatchObject([
+    {
+      toolCall: { name: "resolve_location" },
+      trustedContext: {
+        providerConnectionGeneration: 3,
+        sourceUtteranceRefs: [],
+      },
+    },
+  ]);
+  expect(d.locations.size).toBe(1);
+  expect(d.rows.size).toBe(0);
+  expect(d.proposals.size).toBe(0);
+  expect(f.store.writes).toHaveLength(1);
+  expect(f.store.writes[0]!.content.tasks).toMatchObject([
+    { status: "collecting" },
+  ]);
+  third.close();
+  await tick(1000);
+  expect(f.wires).toHaveLength(3);
+  expect(f.adapter.isTerminated()).toBe(true);
+});
 
 it("VA-R06 A recovers a PBX-attached leg still reporting the admission defaults", async () => {
   const f = await setup("openai_realtime", admitted());
@@ -1656,6 +2084,22 @@ function domain(
           .map((p) => ({ proposal_ref: p.proposalRef })),
       };
     }
+    if (sql.includes("FROM voice.line_binding")) {
+      return {
+        rows: [
+          {
+            line_binding_id: String(args[0] ?? "line"),
+            dnis: "0255501001",
+            brand_id: "brand",
+          },
+        ],
+      };
+    }
+    if (sql.includes("FROM admin.feature_flags")) {
+      return sql.includes("ANY($1")
+        ? { rows: [] }
+        : { rows: [{ enabled: false }] };
+    }
     return { rows: [] };
   });
   const stored = new VoiceBookingRepository({
@@ -1710,6 +2154,7 @@ function domain(
     findSessionById: async () => ({
       ...claims,
       callId: "call",
+      lineBindingId: "line",
       controlOwner: "ai",
       conversationMode: "active",
       sessionVersion: f.session.session_version,
@@ -2967,7 +3412,7 @@ it.each([1, 2])(
           ? { mode: "on_demand" }
           : {
               mode: "scheduled",
-              pickup_at: "2030-12-20T08:30:00+08:00",
+              pickup_at: PICKUP_AT,
               time_zone: "Asia/Taipei",
             },
       luggage_count: n,
@@ -5262,7 +5707,7 @@ it.each([
     wire.start("first");
     const scheduled = {
       mode: "scheduled",
-      pickup_at: "2030-12-20T08:30:00+08:00",
+      pickup_at: PICKUP_AT,
       time_zone: "Asia/Taipei",
     };
     wire.propose("first", "first", "prepare_booking", {
@@ -5297,7 +5742,7 @@ it.each([
     if (scenario === "new destination") args.dropoff_location_ref = "another";
     if (scenario === "new time") args.timing = scheduled;
     if (scenario === "same instant")
-      args.timing = { ...scheduled, pickup_at: "2030-12-20T00:30:00Z" };
+      args.timing = { ...scheduled, pickup_at: PICKUP_AT_UTC };
     const count = f.calls.length;
     next.propose("resumed", "retry", call.name, args);
     await tick();
@@ -5542,7 +5987,7 @@ it.each([
             scenario === "different time"
               ? {
                   mode: "scheduled",
-                  pickup_at: "2030-12-20T08:30:00+08:00",
+                  pickup_at: PICKUP_AT,
                   time_zone: "Asia/Taipei",
                 }
               : { mode: "on_demand" },
@@ -5580,7 +6025,7 @@ async function editTrip(generation: number, field: string, hold = true) {
       ? {
           timing: {
             mode: "scheduled",
-            pickup_at: "2030-12-20T08:30:00+08:00",
+            pickup_at: PICKUP_AT,
             time_zone: "Asia/Taipei",
           },
         }

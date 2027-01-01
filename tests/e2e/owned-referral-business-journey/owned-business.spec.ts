@@ -66,6 +66,7 @@ import {
   type ObjectData,
   type Role,
   type CallOptions,
+  type CallResult,
   type OriginalCancellationBrowserFacts,
   futureTaipeiReservationIntents,
   verifyOwnedReservationCancellation,
@@ -145,14 +146,23 @@ import {
 } from "./exact-run-recovery";
 import type { SupplyDocumentType } from "@drts/contracts";
 import {
+  R14_ACTIVE_OPEN_DISPATCH_JOB_STATUSES,
   R14_PRIOR_TARGET_MANIFEST_PATH,
+  R14_SCANNER_COLD_START_BUDGET_MS,
+  assertR14DriverFleetAffiliationUniqueActive,
+  assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
+  clickUploadUntilScannerReady,
   installR14FleetPageRoute,
+  observeR14DocumentUpload,
   parseR14PriorTargetManifest,
   runR14StageBRenewalLifecycle,
+  R14StageBSteps,
+  type R14DispatchStateObservation,
   type R14ExpectedContext,
   type R14PriorTargetManifest,
+  type R14ReadinessObservation,
   type R14StageAApprovalFact,
   type R14StageADocumentFact,
   type R14StageAProjection,
@@ -247,6 +257,164 @@ async function cookieHeader(
   return (await context.cookies(target))
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
+}
+
+type BoundReferralSessionIdentity = Readonly<{
+  sessionId: string;
+  principalId: string;
+  actorId: string;
+  actorType: "referral_passenger";
+  realm: "partner";
+  tenantId: string | null;
+  partnerId: string | null;
+  expiresAt: string;
+}>;
+
+async function revokeOwnReferralSession(ports: {
+  bound: BoundReferralSessionIdentity | undefined;
+  sessionId: string;
+  adminSessionId: string | undefined;
+  csrfToken: string;
+  txCall: (
+    role: Role,
+    path: string,
+    options?: CallOptions,
+  ) => Promise<CallResult>;
+  evidence: Evidence;
+  now?: () => number;
+}): Promise<"self-revoked" | "expired-identity-revoked"> {
+  requireFact(
+    ports.bound !== undefined && ports.bound.sessionId === ports.sessionId,
+    "own-referral-session-bound-identity-required",
+  );
+  const bound = ports.bound!;
+  const selfRevoke = await ports.txCall(
+    "referralApi",
+    "/api/auth/sessions/revoke",
+    {
+      method: "POST",
+      body: { sessionId: ports.sessionId },
+      expected: [200, 201, 401],
+    },
+  );
+  if (selfRevoke.status === 200 || selfRevoke.status === 201) {
+    const receipt = object(selfRevoke.data);
+    requireFact(
+      receipt.revoked === true &&
+        receipt.sessionId === ports.sessionId &&
+        receipt.status === "revoked",
+      "own-referral-self-revoke-receipt-required",
+    );
+    const inactive = await ports.txCall("referralApi", "/api/auth/session", {
+      expected: [200, 401],
+    });
+    requireFact(
+      inactive.status === 401 || object(inactive.data).active === false,
+      "own Referral session inactive after self-revocation",
+    );
+    return "self-revoked";
+  }
+
+  // Never treat 401 as cleanup success. Confirm exact bound identity and
+  // server-side expiry through canonical identity inventory, then formally
+  // revoke the session and verify the bearer token is inactive.
+  const errObj =
+    selfRevoke.data && typeof selfRevoke.data === "object"
+      ? object(selfRevoke.data).error
+      : null;
+  const errCode =
+    errObj && typeof errObj === "object" ? object(errObj).code : undefined;
+  requireFact(
+    errCode === "JWT_INVALID" || errCode === "SESSION_EXPIRED",
+    "own-referral-401-requires-expired-jwt-code",
+  );
+  requireFact(
+    Boolean(ports.adminSessionId),
+    "own-referral-401-requires-active-admin-authority",
+  );
+  const inventory = await ports.txCall(
+    "api",
+    `/api/identity/sessions?principalId=${encodeURIComponent(bound.principalId)}&realm=partner&includeRevoked=true`,
+    { expected: [200] },
+  );
+  const matches = records(inventory.data).filter(
+    (item) => item.sessionId === ports.sessionId,
+  );
+  requireFact(
+    matches.length === 1,
+    "own-referral-session-inventory-exact-match-required",
+  );
+  const record = matches[0]!;
+  requireFact(
+    record.sessionId === bound.sessionId &&
+      record.principalId === bound.principalId &&
+      record.actorId === bound.actorId &&
+      record.actorType === "referral_passenger" &&
+      record.realm === "partner" &&
+      (bound.tenantId === null || record.tenantId === bound.tenantId) &&
+      (bound.partnerId === null || record.partnerId === bound.partnerId),
+    "own-referral-session-inventory-identity-binding",
+  );
+  // GET /api/identity/sessions hydrates pg timestamptz columns as Date, which
+  // SnakeCaseInterceptor.deepToSnakeCase serializes as {}. Confirm expiry
+  // using the authoritative ISO expiresAt recorded from GET /api/auth/session
+  // at bind time compared against the API Date header, while inventory still
+  // verifies the unique row, exact identity binding, and active/expired status.
+  const boundExpiresAtMs = Date.parse(
+    text(bound.expiresAt, "own-referral-session-bound-expiry-required"),
+  );
+  requireFact(
+    Number.isFinite(boundExpiresAtMs),
+    "own-referral-session-valid-expiry-timestamp",
+  );
+  const serverDateHeader = inventory.headers.get("date");
+  const serverDateMs = serverDateHeader ? Date.parse(serverDateHeader) : NaN;
+  const authoritativeNowMs = Number.isFinite(serverDateMs)
+    ? serverDateMs + 1_000
+    : (ports.now ?? Date.now)();
+  requireFact(
+    record.status === "expired" ||
+      (record.status === "active" && boundExpiresAtMs <= authoritativeNowMs),
+    "own-referral-401-unconfirmed-not-expired",
+  );
+  const revokedRes = await ports.txCall(
+    "api",
+    `/api/identity/sessions/${encodeURIComponent(ports.sessionId)}/revoke`,
+    {
+      method: "POST",
+      headers: { "x-csrf-token": ports.csrfToken },
+      body: { reason: "owned_journey_referral_session_expired_cleanup" },
+      expected: [200, 201],
+    },
+  );
+  const revokedBody = object(revokedRes.data);
+  const revokedSession = object(revokedBody.session);
+  requireFact(
+    revokedBody.revoked === true &&
+      revokedBody.sessionId === ports.sessionId &&
+      revokedSession.sessionId === bound.sessionId &&
+      revokedSession.principalId === bound.principalId &&
+      revokedSession.actorId === bound.actorId &&
+      revokedSession.actorType === "referral_passenger" &&
+      revokedSession.realm === "partner" &&
+      (bound.tenantId === null || revokedSession.tenantId === bound.tenantId) &&
+      (bound.partnerId === null ||
+        revokedSession.partnerId === bound.partnerId) &&
+      revokedSession.status === "revoked",
+    "own-referral-expired-session-revocation-receipt",
+  );
+  const inactive = await ports.txCall("referralApi", "/api/auth/session", {
+    expected: [200, 401],
+  });
+  requireFact(
+    inactive.status === 401 || object(inactive.data).active === false,
+    "own Referral session inactive after expired-session revocation",
+  );
+  ports.evidence.record({
+    stage: "own-Referral-session-expiry-confirmed-and-revoked",
+    result: "observed",
+  });
+  return "expired-identity-revoked";
 }
 
 function readCancellationWindowSnapshot(value: unknown): ObjectData | null {
@@ -499,6 +667,7 @@ test(journeyName, async ({ browser, request }) => {
   let orderId: string | undefined;
   let passengerId: string | undefined;
   let referralSessionId: string | undefined;
+  let referralSessionIdentity: BoundReferralSessionIdentity | undefined;
   let completed = false;
   let mainCleanupTerminal = false;
   let recoveryResolved = false;
@@ -643,15 +812,38 @@ test(journeyName, async ({ browser, request }) => {
     referralSessionId = ownReferral.sessionId;
     const canonicalReferral = await call("referralApi", "/api/auth/session");
     const canonicalReferralIdentity = object(canonicalReferral.identity);
+    const expiresAt = text(
+      canonicalReferralIdentity.expiresAt,
+      "canonical own Referral session expiresAt required",
+    );
     requireFact(
       canonicalReferral.active === true &&
         canonicalReferralIdentity.realm === "partner" &&
         canonicalReferralIdentity.actorType === "referral_passenger" &&
         canonicalReferralIdentity.authMode === "jwt_bearer" &&
         canonicalReferralIdentity.actorId === ownReferral.passengerId &&
-        canonicalReferralIdentity.sessionId === ownReferral.sessionId,
+        canonicalReferralIdentity.principalId === ownReferral.passengerId &&
+        canonicalReferralIdentity.partnerEntrySlug === ENTRY &&
+        canonicalReferralIdentity.sessionId === ownReferral.sessionId &&
+        Number.isFinite(Date.parse(expiresAt)),
       "canonical own Referral subject and session readback",
     );
+    referralSessionIdentity = Object.freeze({
+      sessionId: ownReferral.sessionId,
+      principalId: ownReferral.passengerId,
+      actorId: ownReferral.passengerId,
+      actorType: "referral_passenger",
+      realm: "partner",
+      tenantId:
+        typeof canonicalReferralIdentity.tenantId === "string"
+          ? canonicalReferralIdentity.tenantId
+          : null,
+      partnerId:
+        typeof canonicalReferralIdentity.partnerId === "string"
+          ? canonicalReferralIdentity.partnerId
+          : null,
+      expiresAt,
+    });
     passengerId = ownReferral.passengerId;
     return ownReferral.passengerId;
   };
@@ -1002,6 +1194,11 @@ test(journeyName, async ({ browser, request }) => {
         });
       }
     } else {
+      if (publicSession.identityActive === true) {
+        // Bind returning session immediately so a failure during page.goto
+        // still revokes the issued Referral session during cleanup.
+        await bindReferralSession();
+      }
       await page.goto(
         `${origins.referral}/embed/${ENTRY}?state=handoff&screen=book&entryHost=${encodeURIComponent(host)}`,
       );
@@ -1019,7 +1216,9 @@ test(journeyName, async ({ browser, request }) => {
           result: "observed",
         });
       await expect(page.locator('input[name="pickupAddress"]')).toBeVisible();
-      await bindReferralSession();
+      if (publicSession.identityActive !== true) {
+        await bindReferralSession();
+      }
       const active = (await referral("/api/referral/active")).data;
       assertNoForeignActive(active);
 
@@ -1253,6 +1452,14 @@ test(journeyName, async ({ browser, request }) => {
           ),
           revisionNo: integer(approvedDriver.revisionNo),
         };
+        const driverAffiliations = await adminControl(
+          `/admin/fleet-partners/${encodeURIComponent(FLEET)}/drivers`,
+        );
+        assertR14DriverFleetAffiliationUniqueActive(driverAffiliations, {
+          driverId,
+          fleetPartnerId: FLEET,
+          asOf: now(),
+        });
         const ownPlateNo =
           (supply.plateNo = `SIM-${randomUUID().slice(0, 8).toUpperCase()}`);
         const vehicleDraft = await call(
@@ -1347,7 +1554,25 @@ test(journeyName, async ({ browser, request }) => {
           initialJobStatus: string;
           preCandidates: ObjectData[];
         },
-      ): Promise<ObjectData[]> => {
+      ): Promise<{ dispatchJobId: string; candidates: ObjectData[] }> => {
+        const recordR14Readiness = (observation: R14ReadinessObservation) =>
+          evidence.record({
+            stage: `r14-${observation.phase}-${observation.subjectType}-readiness`,
+            ...(observation.subjectType === "driver"
+              ? { driverId: observation.subjectId }
+              : { vehicleId: observation.subjectId }),
+            code: observation.code,
+            result: "observed",
+          });
+        const recordR14DispatchState = (
+          observation: R14DispatchStateObservation,
+        ) =>
+          evidence.record({
+            stage: `r14-${observation.phase}-dispatch-state`,
+            orderId: observation.orderId,
+            code: observation.code,
+            result: observation.action === "rejected" ? "failed" : "observed",
+          });
         if (phase === "provision") {
           const currentUtcDate = todayUtc();
           const expected: R14ExpectedContext = {
@@ -1380,10 +1605,32 @@ test(journeyName, async ({ browser, request }) => {
               todayUtc() === currentUtcDate,
               "r14-stage-a:utc-day-changed-before-approval",
             );
-            const [contracts, policies] = await Promise.all([
+            const [
+              contracts,
+              policies,
+              driverReadinessStageA,
+              vehicleReadinessStageA,
+            ] = await Promise.all([
               adminControl("/regulatory-registry/contracts"),
               adminControl("/regulatory-registry/policies"),
+              call(
+                "fleet",
+                `/control-plane-proxy/fleet-partner/readiness/drivers/${encodeURIComponent(text(firstSupply.driverId))}`,
+              ),
+              call(
+                "fleet",
+                `/control-plane-proxy/fleet-partner/readiness/vehicles/${encodeURIComponent(text(firstSupply.vehicleId))}`,
+              ),
             ]);
+            assertR14StageAReadinessReady(
+              driverReadinessStageA,
+              vehicleReadinessStageA,
+              {
+                driverId: text(firstSupply.driverId),
+                vehicleId: text(firstSupply.vehicleId),
+              },
+              { onReadinessObserved: recordR14Readiness },
+            );
             const ownContract = records(contracts.items).find(
               (c) => c.contractId === firstSupply.canonicalContractId,
             );
@@ -1453,7 +1700,7 @@ test(journeyName, async ({ browser, request }) => {
               submissionId: draftStageA.vehicleSubmissionId,
               result: "retained",
             });
-            return [];
+            return { dispatchJobId: "", candidates: [] };
           }
           const target = r14Manifest.target;
           firstSupply.driverId = target.driverId;
@@ -1474,7 +1721,7 @@ test(journeyName, async ({ browser, request }) => {
             vehicleId: target.vehicleId,
             result: "observed",
           });
-          return [];
+          return { dispatchJobId: "", candidates: [] };
         }
 
         requireFact(
@@ -1482,7 +1729,10 @@ test(journeyName, async ({ browser, request }) => {
           "r14-dispatch-context-required",
         );
         if (r14Manifest.decision === "stageA") {
-          return dispatchContext.preCandidates;
+          return {
+            dispatchJobId: dispatchContext.dispatchJobId,
+            candidates: dispatchContext.preCandidates,
+          };
         }
 
         await finalizer.checkpoint("r14-stage-b-expiry-denial-and-ui-renewal");
@@ -1508,6 +1758,92 @@ test(journeyName, async ({ browser, request }) => {
               assertOpen();
               await forward();
             });
+
+        // Recorded as they happen: a failed run keeps `r14StageB` empty but its
+        // evidence still names the last verified step and any retained draft.
+        const r14Steps = new R14StageBSteps((event) => evidence.record(event));
+
+        const readDispatchJobState = async (
+          targetOrderId: string,
+          targetJobId: string,
+        ) => {
+          const currentOrder = await getOrder();
+          requireFact(
+            currentOrder.orderId === targetOrderId,
+            "r14-stage-b:dispatch-state-scope-mismatch",
+          );
+          const jobs = records(
+            (
+              await opsControl(
+                `/dispatch/tasks?orderId=${encodeURIComponent(targetOrderId)}`,
+              )
+            ).items,
+          );
+          requireFact(
+            jobs.every((j) => j.orderId === targetOrderId),
+            "r14-stage-b:dispatch-state-scope-mismatch",
+          );
+          const job = jobs.find((j) => j.dispatchJobId === targetJobId);
+          requireFact(
+            job && job.orderId === targetOrderId,
+            "r14-stage-b:dispatch-job-missing-or-scope-mismatch",
+          );
+          const otherOpenJobIds = jobs
+            .filter(
+              (j) =>
+                j.dispatchJobId !== targetJobId &&
+                R14_ACTIVE_OPEN_DISPATCH_JOB_STATUSES.has(String(j.status)),
+            )
+            .map((j) => text(j.dispatchJobId));
+          const rawExceptionHold =
+            currentOrder.exceptionHold &&
+            typeof currentOrder.exceptionHold === "object" &&
+            !Array.isArray(currentOrder.exceptionHold)
+              ? object(currentOrder.exceptionHold)
+              : null;
+          const exceptionHold = rawExceptionHold
+            ? {
+                reasonCode:
+                  rawExceptionHold.reasonCode === null ||
+                  rawExceptionHold.reasonCode === undefined
+                    ? null
+                    : String(rawExceptionHold.reasonCode),
+                dispatchJobId:
+                  rawExceptionHold.dispatchJobId === null ||
+                  rawExceptionHold.dispatchJobId === undefined
+                    ? null
+                    : String(rawExceptionHold.dispatchJobId),
+                hasResolution:
+                  rawExceptionHold.resolution !== null &&
+                  rawExceptionHold.resolution !== undefined,
+                hasOverrideRequest:
+                  rawExceptionHold.overrideRequest !== null &&
+                  rawExceptionHold.overrideRequest !== undefined,
+              }
+            : null;
+          return {
+            orderId: text(currentOrder.orderId),
+            dispatchJobId: text(job.dispatchJobId),
+            jobOrderId: text(job.orderId),
+            orderStatus: text(currentOrder.status),
+            jobStatus: text(job.status),
+            lastDispatchFailureReason:
+              currentOrder.lastDispatchFailureReason === null ||
+              currentOrder.lastDispatchFailureReason === undefined
+                ? null
+                : String(currentOrder.lastDispatchFailureReason),
+            reservationHoldStatus:
+              currentOrder.reservationHoldStatus === null ||
+              currentOrder.reservationHoldStatus === undefined
+                ? null
+                : String(currentOrder.reservationHoldStatus),
+            exceptionHold,
+            ...(typeof currentOrder.dispatchAttemptCount === "number"
+              ? { dispatchAttemptCount: currentOrder.dispatchAttemptCount }
+              : {}),
+            otherOpenJobIds,
+          };
+        };
 
         const fleetPage = await context.newPage();
         const adminPage = await context.newPage();
@@ -1654,6 +1990,20 @@ test(journeyName, async ({ browser, request }) => {
                 "fleet",
                 `/control-plane-proxy/fleet-partner/supply-submissions/${encodeURIComponent(submissionId)}`,
               ),
+            readFleetRenewalSubmissions: async (submissionType, subjectId) => {
+              const query = new URLSearchParams({
+                submissionType,
+                [submissionType === "profile_correction"
+                  ? "subjectDriverId"
+                  : "subjectVehicleId"]: subjectId,
+              });
+              return (
+                await call(
+                  "fleet",
+                  `/control-plane-proxy/fleet-partner/supply-submissions?${query}`,
+                )
+              ).items;
+            },
             readPreRenewalCandidates: async () => dispatchContext.preCandidates,
             openFleetRenewalNew: async (
               submissionType,
@@ -1671,41 +2021,51 @@ test(journeyName, async ({ browser, request }) => {
                       vehicleId: subjectId,
                       plateNo: targetPlateNo,
                     });
-              const nav = await fleetPage.goto(
-                `${origins.fleet}/supply/renewals/new?${params}`,
-                { timeout: 15_000 },
+              const scope = { submissionType };
+              await r14Steps.run(
+                "renewal-page-navigation",
+                scope,
+                async (note) => {
+                  const nav = await fleetPage.goto(
+                    `${origins.fleet}/supply/renewals/new?${params}`,
+                    { timeout: 15_000 },
+                  );
+                  if (nav) note({ status: nav.status() });
+                  requireFact(
+                    nav?.status() === 200 &&
+                      nav.headers()["x-drts-candidate-sha"] === runtime,
+                    "R14 actual Fleet renewal new page runtime",
+                  );
+                },
               );
-              requireFact(
-                nav?.status() === 200 &&
-                  nav.headers()["x-drts-candidate-sha"] === runtime,
-                "R14 actual Fleet renewal new page runtime",
-              );
-              await expect(
-                fleetPage.getByText(
-                  /Showing fallback renewal targets|目前顯示 fallback 續期標的資料/,
-                ),
-              ).toHaveCount(0);
-              await fleetPage
-                .locator("#form-new-renewal-submissionType")
-                .selectOption(submissionType);
-              if (submissionType === "profile_correction") {
-                await fleetPage
-                  .locator("#form-new-renewal-subjectDriverId")
-                  .selectOption(subjectId);
-                await fleetPage
-                  .locator("#form-new-renewal-driver-licenseExpiry")
-                  .fill(renewedUntil);
-                await fleetPage
-                  .locator("#form-new-renewal-driver-registrationExpiry")
-                  .fill(renewedUntil);
-              } else {
-                await fleetPage
-                  .locator("#form-new-renewal-subjectVehicleId")
-                  .selectOption(subjectId);
+              await r14Steps.run("renewal-form-input", scope, async () => {
                 await expect(
-                  fleetPage.locator("#form-new-renewal-vehicle-plateNo"),
-                ).toHaveValue(targetPlateNo);
-              }
+                  fleetPage.getByText(
+                    /Showing fallback renewal targets|目前顯示 fallback 續期標的資料/,
+                  ),
+                ).toHaveCount(0);
+                await fleetPage
+                  .locator("#form-new-renewal-submissionType")
+                  .selectOption(submissionType);
+                if (submissionType === "profile_correction") {
+                  await fleetPage
+                    .locator("#form-new-renewal-subjectDriverId")
+                    .selectOption(subjectId);
+                  await fleetPage
+                    .locator("#form-new-renewal-driver-licenseExpiry")
+                    .fill(renewedUntil);
+                  await fleetPage
+                    .locator("#form-new-renewal-driver-registrationExpiry")
+                    .fill(renewedUntil);
+                } else {
+                  await fleetPage
+                    .locator("#form-new-renewal-subjectVehicleId")
+                    .selectOption(subjectId);
+                  await expect(
+                    fleetPage.locator("#form-new-renewal-vehicle-plateNo"),
+                  ).toHaveValue(targetPlateNo);
+                }
+              });
             },
             createFleetRenewalDraft: (submissionType, subjectId) =>
               captureR14UiPost(
@@ -1722,59 +2082,99 @@ test(journeyName, async ({ browser, request }) => {
                   `renewal.create.${submissionType}`,
                   subjectId,
                 ),
+                {
+                  steps: r14Steps,
+                  scope: { submissionType },
+                  request: "draft-request",
+                  response: "draft-response",
+                },
               ),
             uploadFleetRenewalDocument: async (spec) => {
+              const scope = {
+                submissionType: spec.submissionType,
+                documentType: spec.documentType,
+              };
               const detailUrl = `${origins.fleet}/supply/submissions/${encodeURIComponent(spec.submissionId)}`;
-              if (!fleetPage.url().startsWith(detailUrl)) {
+              await r14Steps.run("detail-navigation", scope, async (note) => {
+                if (fleetPage.url().startsWith(detailUrl)) return;
                 const nav = await fleetPage.goto(detailUrl, {
                   timeout: 15_000,
                 });
+                if (nav) note({ status: nav.status() });
                 requireFact(
                   nav?.status() === 200 &&
                     nav.headers()["x-drts-candidate-sha"] === runtime,
                   "R14 actual Fleet submission detail page runtime",
                 );
-              }
-              await expect(
-                fleetPage.getByText(
-                  /Showing fallback submission detail|目前顯示 fallback submission detail/,
-                ),
-              ).toHaveCount(0);
-              const fixture = getOperationalDocumentFixture(
-                "application/pdf",
-                `r14-demo-${spec.submissionType}-${spec.documentType}.pdf`,
-              );
-              await fleetPage
-                .locator("#upload-doc-type")
-                .selectOption(spec.documentType);
-              await fleetPage.locator("#upload-file").setInputFiles({
-                name: fixture.originalFileName,
-                mimeType: fixture.contentType,
-                buffer: fixture.bytes,
               });
-              await fleetPage
-                .locator("#upload-effective-from")
-                .fill(spec.effectiveFrom);
-              await fleetPage
-                .locator("#upload-effective-until")
-                .fill(spec.effectiveUntil);
-              return captureR14UiPost(
+              await r14Steps.run("detail-form-ready", scope, async () => {
+                await expect(
+                  fleetPage.getByText(
+                    /Showing fallback submission detail|目前顯示 fallback submission detail/,
+                  ),
+                ).toHaveCount(0);
+                await fleetPage
+                  .locator("#upload-doc-type")
+                  .selectOption(spec.documentType);
+              });
+              await r14Steps.run("file-date-input", scope, async () => {
+                const fixture = getOperationalDocumentFixture(
+                  "application/pdf",
+                  `r14-demo-${spec.submissionType}-${spec.documentType}.pdf`,
+                );
+                await fleetPage.locator("#upload-file").setInputFiles({
+                  name: fixture.originalFileName,
+                  mimeType: fixture.contentType,
+                  buffer: fixture.bytes,
+                });
+                await fleetPage
+                  .locator("#upload-effective-from")
+                  .fill(spec.effectiveFrom);
+                await fleetPage
+                  .locator("#upload-effective-until")
+                  .fill(spec.effectiveUntil);
+              });
+              const stopObserving = observeR14DocumentUpload(
                 fleetPage,
                 origins.fleet,
-                `/fleet-partner/supply-submissions/${encodeURIComponent(spec.submissionId)}/documents/confirm`,
-                runtime,
-                () =>
-                  fleetPage
-                    .getByRole("button", {
-                      name: /^(建立 upload intent 並確認|Create upload intent and confirm)$/,
-                    })
-                    .click(),
-                custodyBeforeForward(
-                  "fleet",
-                  `renewal.upload.${spec.documentType}`,
-                  spec.submissionId,
-                ),
+                spec.submissionId,
+                r14Steps,
+                scope,
               );
+              try {
+                return await captureR14UiPost(
+                  fleetPage,
+                  origins.fleet,
+                  `/fleet-partner/supply-submissions/${encodeURIComponent(spec.submissionId)}/documents/confirm`,
+                  runtime,
+                  () =>
+                    clickUploadUntilScannerReady(
+                      fleetPage,
+                      origins.fleet,
+                      spec.submissionId,
+                      () =>
+                        fleetPage
+                          .getByRole("button", {
+                            name: /^(建立 upload intent 並確認|Create upload intent and confirm)$/,
+                          })
+                          .click(),
+                    ),
+                  custodyBeforeForward(
+                    "fleet",
+                    `renewal.upload.${spec.documentType}`,
+                    spec.submissionId,
+                  ),
+                  {
+                    steps: r14Steps,
+                    scope,
+                    request: "document-confirm-request",
+                    response: "document-confirm-response",
+                  },
+                  R14_SCANNER_COLD_START_BUDGET_MS + 15_000,
+                );
+              } finally {
+                stopObserving();
+              }
             },
             readbackFleetDocument: async (submissionId, documentId) => {
               const downloaded = await tx.call(
@@ -1801,6 +2201,12 @@ test(journeyName, async ({ browser, request }) => {
                     .locator('[data-drt-operation="fleet-submit"]')
                     .click(),
                 custodyBeforeForward("fleet", "renewal.submit", submissionId),
+                {
+                  steps: r14Steps,
+                  scope: r14Steps.scope,
+                  request: "submit-request",
+                  response: "submit-response",
+                },
               ),
             openAdminSupplyReview: async (submissionId) => {
               const nav = await adminPage.goto(
@@ -1831,6 +2237,12 @@ test(journeyName, async ({ browser, request }) => {
                   "renewal.review.start",
                   submissionId,
                 ),
+                {
+                  steps: r14Steps,
+                  scope: r14Steps.scope,
+                  request: "review-start-request",
+                  response: "review-start-response",
+                },
               ),
             approveAdminSupplyReview: async (submissionId) => {
               await adminPage
@@ -1852,6 +2264,12 @@ test(journeyName, async ({ browser, request }) => {
                   "renewal.review.approve",
                   submissionId,
                 ),
+                {
+                  steps: r14Steps,
+                  scope: r14Steps.scope,
+                  request: "review-approve-request",
+                  response: "review-approve-response",
+                },
               );
             },
             readAudit: async (submissionId) =>
@@ -1859,33 +2277,98 @@ test(journeyName, async ({ browser, request }) => {
                 (await call("admin", "/control-plane-proxy/audit?auditId="))
                   .items,
               ).filter((a) => a.resourceId === submissionId),
-            readDispatchJobState: async (targetOrderId, targetJobId) => {
-              const currentOrder = await getOrder();
+            readInitialDispatchState: readDispatchJobState,
+            readDispatchJobState,
+            releaseOrderExceptionHold: async (command) => {
               requireFact(
-                currentOrder.orderId === targetOrderId,
-                "R14 same main order binding",
+                command.orderId === dispatchContext.orderId,
+                "r14-stage-b:release-exception-hold-order-mismatch",
               );
-              const jobs = records((await opsControl("/dispatch/tasks")).items);
-              const job = jobs.find((j) => j.dispatchJobId === targetJobId);
-              requireFact(
-                job && job.orderId === targetOrderId,
-                "R14 active dispatch job required",
+              const released = await opsControl(
+                `/orders/${encodeURIComponent(command.orderId)}/resolve-exception-hold`,
+                {
+                  method: "POST",
+                  body: {
+                    resolution: command.resolution,
+                    reason: command.reason,
+                    traceId: command.traceId,
+                  },
+                },
               );
               return {
-                orderStatus: text(currentOrder.status),
-                jobStatus: text(job.status),
+                orderId: text(released.orderId),
+                status: text(released.status),
+                reservationHoldStatus:
+                  released.reservationHoldStatus === null ||
+                  released.reservationHoldStatus === undefined
+                    ? null
+                    : String(released.reservationHoldStatus),
               };
             },
-            readPostRenewalCandidates: async () => {
+            reopenOrderDispatch: async (command) => {
+              requireFact(
+                command.orderId === dispatchContext.orderId,
+                "r14-stage-b:reopen-dispatch-order-mismatch",
+              );
+              const reopened = await opsControl(
+                `/orders/${encodeURIComponent(command.orderId)}/dispatch`,
+                {
+                  method: "POST",
+                  body: { mode: command.mode },
+                  headers: { "Idempotency-Key": command.idempotencyKey },
+                },
+              );
+              return {
+                dispatchJobId: text(reopened.dispatchJobId),
+                status: text(reopened.status),
+                ...(typeof reopened.orderId === "string"
+                  ? { orderId: reopened.orderId }
+                  : {}),
+              };
+            },
+            redispatchOrder: async (command) => {
+              requireFact(
+                command.orderId === dispatchContext.orderId,
+                "r14-stage-b:redispatch-order-mismatch",
+              );
+              const result = await opsControl(
+                `/orders/${encodeURIComponent(command.orderId)}/redispatch`,
+                {
+                  method: "POST",
+                  body: {
+                    reasonCode: command.reasonCode,
+                    reasonNote: command.reasonNote,
+                    expectedAssignmentVersion:
+                      command.expectedAssignmentVersion,
+                    idempotencyKey: command.idempotencyKey,
+                  },
+                  headers: { "Idempotency-Key": command.idempotencyKey },
+                },
+              );
+              return {
+                dispatchJobId: text(result.dispatchJobId),
+                status: text(result.status),
+                ...(typeof result.orderId === "string"
+                  ? { orderId: result.orderId }
+                  : {}),
+              };
+            },
+            readPostRenewalCandidates: async (activeDispatchJobId) => {
               postRenewalCandidates = records(
                 (
                   await opsControl(
-                    `/dispatch/tasks/${encodeURIComponent(dispatchContext.dispatchJobId)}/candidates?includeIneligible=true`,
+                    `/dispatch/tasks/${encodeURIComponent(activeDispatchJobId)}/candidates?includeIneligible=true`,
                   )
                 ).items,
               );
               return postRenewalCandidates;
             },
+            onReadinessObserved: recordR14Readiness,
+            onDispatchStateObserved: recordR14DispatchState,
+            exceptionHoldReleaseTraceId: `${nonce}-r14-stage-b-release-hold`,
+            reopenDispatchIdempotencyKey: `${nonce}-r14-stage-b-dispatch-after-renewal`,
+            redispatchIdempotencyKey: `${nonce}-r14-stage-b-redispatch`,
+            steps: r14Steps,
           });
           evidence.record({
             stage: "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
@@ -1893,9 +2376,14 @@ test(journeyName, async ({ browser, request }) => {
             driverId: r14StageB.driverId,
             vehicleId: r14StageB.vehicleId,
             submissionId: r14StageB.renewals.insuranceUpdate.submissionId,
+            code: r14StageB.postRenewalVerification.dispatchRecoveryAction,
             result: "observed",
           });
-          return postRenewalCandidates;
+          return {
+            dispatchJobId:
+              r14StageB.postRenewalVerification.activeDispatchJobId,
+            candidates: postRenewalCandidates,
+          };
         } finally {
           await Promise.all([fleetPage.close(), adminPage.close()]);
         }
@@ -2269,16 +2757,21 @@ test(journeyName, async ({ browser, request }) => {
           headers: { "Idempotency-Key": `${nonce}-dispatch` },
         },
       );
-      const dispatchJobId = text(dispatched.dispatchJobId);
+      const initialDispatchJobId = text(dispatched.dispatchJobId);
       const candidates = await opsControl(
-        `/dispatch/tasks/${encodeURIComponent(dispatchJobId)}/candidates?includeIneligible=true`,
+        `/dispatch/tasks/${encodeURIComponent(initialDispatchJobId)}/candidates?includeIneligible=true`,
       );
-      const effectiveCandidates = await runExistingR14("dispatch", {
+      const effectiveDispatch = await runExistingR14("dispatch", {
         orderId,
-        dispatchJobId,
+        dispatchJobId: initialDispatchJobId,
         initialJobStatus: text(dispatched.status ?? "reserved"),
         preCandidates: records(candidates.items),
       });
+      const dispatchJobId = text(
+        effectiveDispatch.dispatchJobId,
+        "effective dispatch job required",
+      );
+      const effectiveCandidates = effectiveDispatch.candidates;
       const own = effectiveCandidates.find(
         (candidate) =>
           candidate.driverId === driverId && candidate.vehicleId === vehicleId,
@@ -5461,25 +5954,28 @@ test(journeyName, async ({ browser, request }) => {
     const ownReferralSessionForCleanup = referralSessionId;
     if (ownReferralSessionForCleanup)
       await cleanup("own-Referral-session-self-revoked", async () => {
-        await call("referralApi", "/api/auth/sessions/revoke", {
-          method: "POST",
-          body: { sessionId: ownReferralSessionForCleanup },
+        await revokeOwnReferralSession({
+          bound: referralSessionIdentity,
+          sessionId: ownReferralSessionForCleanup,
+          adminSessionId,
+          csrfToken: nonce,
+          txCall: (role, path, options) => tx.call(role, path, options),
+          evidence,
         });
-        const inactive = await tx.call("referralApi", "/api/auth/session", {
-          expected: [200, 401],
-        });
-        requireFact(
-          inactive.status === 401 || object(inactive.data).active === false,
-          "own Referral session inactive after self-revocation",
-        );
       });
     const ownOpsSessionForCleanup = opsSessionId;
     if (ownOpsSessionForCleanup)
       await cleanup("own-Ops-session-self-revoked", async () => {
-        await call("opsApi", "/api/auth/sessions/revoke", {
+        const opsRevoked = await call("opsApi", "/api/auth/sessions/revoke", {
           method: "POST",
           body: { sessionId: ownOpsSessionForCleanup },
         });
+        requireFact(
+          opsRevoked.revoked === true &&
+            opsRevoked.sessionId === ownOpsSessionForCleanup &&
+            opsRevoked.status === "revoked",
+          "own-ops-self-revoke-receipt-required",
+        );
         const inactive = await tx.call("opsApi", "/api/auth/session", {
           expected: [200, 401],
         });
@@ -5694,13 +6190,33 @@ test(journeyName, async ({ browser, request }) => {
               const fleetSessionCleaned = stepCleaned(
                 "own-Fleet-session-key-entry-cleanup",
               );
+              const referralSessionCleaned = stepCleaned(
+                "own-Referral-session-self-revoked",
+              );
+              const opsSessionCleaned = stepCleaned(
+                "own-Ops-session-self-revoked",
+              );
+              const adminSessionCleaned = stepCleaned(
+                "own-Admin-session-revoked",
+              );
+              const browserContextClosed = stepCleaned(
+                "browser-context-closed",
+              );
+              const allStepsCleaned =
+                summary.steps.length > 0 &&
+                summary.steps.every((step) => step.outcome === "cleaned");
               const secondSupplyProvisioned = Boolean(
                 extraSupply.driverId && extraSupply.vehicleId,
               );
               if (
+                !allStepsCleaned ||
                 !driverWorkStateOffline ||
                 !driverBindingRevoked ||
                 !fleetSessionCleaned ||
+                !referralSessionCleaned ||
+                !opsSessionCleaned ||
+                !adminSessionCleaned ||
+                !browserContextClosed ||
                 !completed ||
                 !secondSupplyProvisioned ||
                 cleanupErrors.length > 0

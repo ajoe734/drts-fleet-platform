@@ -28,10 +28,13 @@
 // 真機自檢 (real-device diagnostics self-check) is out of scope for this VM
 // (see SR-LIVE-DRIVER-001).
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
-import { DriverSettingsService } from "../../../../apps/api/src/modules/driver-settings/driver-settings.service";
+import {
+  DriverSettingsService,
+  recordDriverTaskNotification,
+} from "../../../../apps/api/src/modules/driver-settings/driver-settings.service";
 
 describe("SR-QA-DRIVER-001 C060: notification preference genuinely affects delivery (remediated behaviour)", () => {
   it("suppresses notifications for a driver with notificationsEnabled=false", async () => {
@@ -98,5 +101,101 @@ describe("SR-QA-DRIVER-001 C060: notification preference genuinely affects deliv
         .listNotifications()
         .some((n) => n.notificationId === recorded.notificationId),
     ).toBe(true);
+  });
+
+  it("uses today's stored choice for driver tasks and keeps sync audit delivery", async () => {
+    const audit = new AuditNotificationService();
+    const driverId = "driver-opt-in";
+    const settings = new DriverSettingsService(audit);
+    const input = {
+      tenantId: null,
+      channel: "driver_task" as const,
+      status: "unread" as const,
+      title: "Driver task assigned",
+      message: "Test",
+    };
+    const count = () => audit.listNotifications().length;
+    const initial = count();
+
+    // No-DB default is enabled and synchronous
+    expect(recordDriverTaskNotification(audit, driverId, input)).toBeUndefined();
+    expect(count()).toBe(initial + 1);
+
+    await settings.updateSettings(driverId, { notificationsEnabled: false });
+    expect(recordDriverTaskNotification(audit, driverId, input)).toBeUndefined();
+    expect(count()).toBe(initial + 1);
+
+    const operations = audit.recordNotification({
+      ...input,
+      channel: "ops_notice",
+    });
+    expect(operations.notificationId).toBeTruthy();
+    expect(count()).toBe(initial + 2);
+
+    await settings.updateSettings(driverId, { notificationsEnabled: true });
+    expect(recordDriverTaskNotification(audit, driverId, input)).toBeUndefined();
+    expect(count()).toBe(initial + 3);
+
+    // DB mode: warm peer whose cache still has old choice reads authoritative row
+    const peer = new AuditNotificationService();
+    let current = settings.getSettings(driverId);
+    const oldChoice = { ...current };
+    const reader = new DriverSettingsService(peer, {
+      isEnabled: () => true,
+      loadAll: async () => [oldChoice],
+      readForDispatch: async (ids: string[]) => {
+        expect(ids).toEqual([driverId]);
+        return [current];
+      },
+    } as never);
+    await reader.onModuleInit();
+    const before = peer.listNotifications().length;
+    current = { ...current, notificationsEnabled: false };
+    await recordDriverTaskNotification(peer, driverId, input);
+    expect(peer.listNotifications()).toHaveLength(before);
+    current = { ...current, notificationsEnabled: true };
+    await recordDriverTaskNotification(peer, driverId, input);
+    expect(peer.listNotifications()).toHaveLength(before + 1);
+  });
+
+  it("reports DB read failure and does not deliver using a stale opt-in cache", async () => {
+    const peer = new AuditNotificationService();
+    const driverId = "driver-read-fail";
+    const cachedOptIn = {
+      driverId,
+      language: "zh-TW",
+      notificationsEnabled: true,
+      autoAcceptEnabled: false,
+      maxAcceptRadius: null,
+      preferredAreas: [],
+      updatedAt: "2026-12-27T00:00:00.000Z",
+    };
+    const reportPersistenceFailure = vi.fn();
+    const reader = new DriverSettingsService(peer, {
+      isEnabled: () => true,
+      loadAll: async () => [cachedOptIn],
+      readForDispatch: async () => {
+        throw new Error("db read timeout");
+      },
+      reportPersistenceFailure,
+    } as never);
+    await reader.onModuleInit();
+    const before = peer.listNotifications().length;
+
+    await expect(
+      recordDriverTaskNotification(peer, driverId, {
+        tenantId: null,
+        channel: "driver_task",
+        status: "unread",
+        title: "Driver task assigned",
+        message: "Test",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(peer.listNotifications()).toHaveLength(before);
+    expect(reportPersistenceFailure).toHaveBeenCalledWith(
+      expect.any(Error),
+      "driver task notice",
+    );
   });
 });

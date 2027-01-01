@@ -475,16 +475,8 @@ function toneToStatusVariant(tone: StatusTone) {
   }
 }
 
-// The degraded screen's title already says the connection is unstable; only
-// an identity problem needs its own explanation.
-function resolveWorkspaceIssue(identityOk: boolean): string | null {
-  if (!identityOk) {
-    return localizeDriverText(
-      getDriverIdentityIssue() ?? driverMessage("m1834"),
-    );
-  }
-
-  return null;
+function resolveWorkspaceIssue(): string {
+  return localizeDriverText(getDriverIdentityIssue() ?? driverMessage("m1834"));
 }
 
 function isPlatformReauthRequired(record: PlatformPresenceRecord): boolean {
@@ -522,7 +514,6 @@ export default function OnboardingScreen() {
   const { driverActivationSteps, driverAuthStrings, driverStrings } =
     useDriverStringResources();
   const [ready, setReady] = useState(false);
-  const [flagsOk, setFlagsOk] = useState<boolean | null>(null);
   const [identityOk, setIdentityOk] = useState<boolean | null>(null);
   const [registrationCode, setRegistrationCode] = useState("");
   const [registrationContact, setRegistrationContact] = useState("");
@@ -633,7 +624,6 @@ export default function OnboardingScreen() {
       }
     };
 
-    setFlagsOk(null);
     setIdentityOk(null);
     setWorkspaceIssue(null);
     setTaskViews([]);
@@ -647,7 +637,6 @@ export default function OnboardingScreen() {
     setLoadingShiftData(false);
 
     void Promise.allSettled([
-      client.getFeatureFlags(),
       client.getIdentityContext(),
       loadTaskViews(),
       client.getPlatformPresence(),
@@ -655,7 +644,6 @@ export default function OnboardingScreen() {
     ])
       .then(
         async ([
-          flagsResult,
           identityResult,
           tasksResult,
           platformResult,
@@ -665,16 +653,12 @@ export default function OnboardingScreen() {
             return;
           }
 
-          const nextFlagsOk = flagsResult.status === "fulfilled";
           const nextIdentityOk = identityResult.status === "fulfilled";
 
-          setFlagsOk(nextFlagsOk);
           setIdentityOk(nextIdentityOk);
 
-          if (!nextFlagsOk || !nextIdentityOk) {
-            setWorkspaceIssue(() => () =>
-              resolveWorkspaceIssue(nextIdentityOk) ?? "",
-            );
+          if (!nextIdentityOk) {
+            setWorkspaceIssue(() => resolveWorkspaceIssue);
           }
 
           if (tasksResult.status === "fulfilled") {
@@ -740,9 +724,8 @@ export default function OnboardingScreen() {
           return;
         }
 
-        setFlagsOk(false);
         setIdentityOk(false);
-        setWorkspaceIssue(() => () => resolveWorkspaceIssue(false) ?? "");
+        setWorkspaceIssue(() => resolveWorkspaceIssue);
         setShiftFeatureEnabled(false);
         setLoadingShiftData(false);
         console.error(
@@ -1332,9 +1315,9 @@ export default function OnboardingScreen() {
       await registerDriverDevice(normalizedCode, normalizedContact, deviceLabel);
       setRegistrationCode("");
       setRegistrationContact("");
-      setFlagsOk(null);
       setIdentityOk(null);
       setWorkspaceIssue(null);
+      router.replace("/");
     } catch (error) {
       setProvisioningError(() => () =>
         localizeDriverText(formatDriverRegistrationError(error)),
@@ -1723,11 +1706,11 @@ export default function OnboardingScreen() {
     );
   }
 
-  if (flagsOk === null || identityOk === null) {
+  if (identityOk === null) {
     return <LoadingState label={driverMessage("m0425")} />;
   }
 
-  if (!flagsOk || !identityOk) {
+  if (!identityOk) {
     const resolvedWorkspaceIssue = localizeDriverText(workspaceIssue);
     return (
       <AppScreen contentContainerStyle={styles.degradeContent}>
@@ -1755,19 +1738,10 @@ export default function OnboardingScreen() {
             title={driverMessage("m1861")}
           />
           <ActionButton
-            icon={identityOk ? "list-outline" : "person-circle-outline"}
-            onPress={() => {
-              if (identityOk) {
-                router.push("/jobs");
-                return;
-              }
-
-              handleReinitializeIdentity();
-            }}
+            icon="person-circle-outline"
+            onPress={handleReinitializeIdentity}
             style={styles.degradeSecondaryAction}
-            title={
-              identityOk ? driverMessage("m1862") : driverMessage("m1863")
-            }
+            title={driverMessage("m1863")}
             variant="secondary"
           />
         </View>

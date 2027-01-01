@@ -672,7 +672,7 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       };
       const profileServiceStub = {
         createProfile: vi.fn().mockResolvedValue(storedProfile),
-        getProfile: vi.fn().mockReturnValue(storedProfile),
+        readProfile: vi.fn().mockResolvedValue(storedProfile),
       };
       const profileController = new DriverProfileController(
         profileServiceStub as unknown as DriverProfileService,
@@ -688,7 +688,10 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         actionName: "create_driver_profile",
         status: "completed",
       });
-      const readProfile = profileController.getProfile(driverA, "req-prof-get");
+      const readProfile = await profileController.getProfile(
+        driverA,
+        "req-prof-get",
+      );
       expect(readProfile.data.refresh).toMatchObject({
         staleAfterMs: 30_000,
         dataFreshness: "fresh",

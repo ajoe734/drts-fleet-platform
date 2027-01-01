@@ -1,5 +1,6 @@
 import { driverMessage } from "./locale-presentation";
 import type {
+  DriverProfileEmergencyContact,
   DriverProfileRecord,
   DriverSettings,
   UpdateDriverProfileCommand,
@@ -194,7 +195,9 @@ export function buildSettingsCommand(
     nextLanguage !== initial.language.trim();
   return {
     ...(includeLanguage ? { language: nextLanguage } : {}),
-    notificationsEnabled: values.notificationsEnabled,
+    ...(initial?.notificationsEnabled !== values.notificationsEnabled && {
+      notificationsEnabled: values.notificationsEnabled,
+    }),
     ...(initial?.ownedAutoAcceptAllowed &&
       initial.ownedAutoAccept !== values.ownedAutoAccept && {
         autoAcceptByPlatform: { owned: values.ownedAutoAccept },
@@ -219,18 +222,67 @@ export function buildProfileCommand(
   const trimmedEmergencyPhone = values.emergencyPhone.trim();
   const trimmedEmergencyRelationship = values.emergencyRelationship.trim();
 
+  const hasNextEmergency = hasEmergencyInput(values);
+  let emergencyPatch:
+    | { emergencyContact: DriverProfileEmergencyContact | null }
+    | undefined;
+  if (!initial) {
+    emergencyPatch = {
+      emergencyContact: hasNextEmergency
+        ? {
+            name: trimmedEmergencyName,
+            phone: trimmedEmergencyPhone,
+            relationship: trimmedEmergencyRelationship || null,
+          }
+        : null,
+    };
+  } else if (!hasNextEmergency) {
+    if (hasEmergencyInput(initial)) {
+      emergencyPatch = { emergencyContact: null };
+    }
+  } else if (!hasEmergencyInput(initial)) {
+    const partial: Partial<DriverProfileEmergencyContact> = {
+      name: trimmedEmergencyName,
+      phone: trimmedEmergencyPhone,
+      ...(trimmedEmergencyRelationship
+        ? { relationship: trimmedEmergencyRelationship }
+        : {}),
+    };
+    emergencyPatch = {
+      emergencyContact: partial as DriverProfileEmergencyContact,
+    };
+  } else {
+    const partial: Partial<DriverProfileEmergencyContact> = {};
+    if (trimmedEmergencyName !== initial.emergencyName.trim()) {
+      partial.name = trimmedEmergencyName;
+    }
+    if (trimmedEmergencyPhone !== initial.emergencyPhone.trim()) {
+      partial.phone = trimmedEmergencyPhone;
+    }
+    if (
+      trimmedEmergencyRelationship !== initial.emergencyRelationship.trim()
+    ) {
+      partial.relationship = trimmedEmergencyRelationship || null;
+    }
+    if (Object.keys(partial).length > 0) {
+      emergencyPatch = {
+        emergencyContact: partial as DriverProfileEmergencyContact,
+      };
+    }
+  }
   return {
-    name: trimmedName,
-    ...(trimmedSurname ? { driverSurname: trimmedSurname } : {}),
-    phone: trimmedPhone || null,
-    email: trimmedEmail || null,
-    emergencyContact: hasEmergencyInput(values)
-      ? {
-          name: trimmedEmergencyName,
-          phone: trimmedEmergencyPhone,
-          relationship: trimmedEmergencyRelationship || null,
-        }
-      : null,
+    ...(trimmedName !== initial?.profileName.trim() && { name: trimmedName }),
+    ...(trimmedSurname &&
+      trimmedSurname !== initial?.profileSurname?.trim() && {
+        driverSurname: trimmedSurname,
+      }),
+    ...(trimmedPhone !== initial?.profilePhone.trim() && {
+      phone: trimmedPhone || null,
+    }),
+    ...(trimmedEmail !== initial?.profileEmail.trim() && {
+      email: trimmedEmail || null,
+    }),
+    ...emergencyPatch,
   };
 }
 

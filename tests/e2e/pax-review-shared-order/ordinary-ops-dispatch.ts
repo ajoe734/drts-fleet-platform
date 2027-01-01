@@ -1,3 +1,5 @@
+import { dispatchResponseDiagnostic } from "./dispatch-diagnostic";
+import { readErrorCode, safeRequest } from "./safe-request";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import type { ClientRequest } from "node:http";
@@ -24,40 +26,6 @@ const camel = (value: any): any =>
 // without logging an order, session, URL or Playwright's request call log.
 let dispatchSequence = 0;
 const clientRequests = channel("http.client.request.start");
-
-function readErrorCode(error: unknown) {
-  const native = error as NodeJS.ErrnoException | null;
-  const code =
-    native?.code ?? (native?.cause as NodeJS.ErrnoException | undefined)?.code;
-  const message = error instanceof Error ? error.message : "";
-  const title = message.split("\n", 1)[0]?.trim();
-  for (const known of [
-    "ECONNRESET",
-    "ECONNREFUSED",
-    "ETIMEDOUT",
-    "ENOTFOUND",
-    "EPIPE",
-  ]) {
-    if (
-      code === known ||
-      title === `apiRequestContext.get: read ${known}` ||
-      title?.startsWith(`apiRequestContext.get: connect ${known} `)
-    )
-      return known;
-  }
-  if (
-    title === "apiRequestContext.get: Request context disposed." ||
-    title ===
-      "apiRequestContext.get: Target page, context or browser has been closed"
-  )
-    return "CONTEXT_CLOSED";
-  if (
-    native?.name === "TimeoutError" ||
-    title?.startsWith("apiRequestContext.get: Request timed out")
-  )
-    return "ETIMEDOUT";
-  return "TRANSPORT_ERROR";
-}
 
 /** Operate the ordinary workspace with the original Ops page/identity so the
  * existing cross-role response journal observes the real create command.
@@ -218,7 +186,7 @@ export async function assignInOrdinaryWorkspace(
   expect(navigation?.status()).toBe(200);
   await expect(ops.locator(`[data-ops-order-id="${orderId}"]`)).toBeVisible();
   const readTasks = async () => {
-    const response = await ops.request.get(
+    const response = await safeRequest(ops).get(
       `${origin}/control-plane-proxy/driver/tasks`,
     );
     expect(response.status()).toBe(200);
@@ -255,7 +223,10 @@ export async function assignInOrdinaryWorkspace(
     ),
     ops.locator(`[data-drt-operation="ops-dispatch-${operation}"]`).click(),
   ]);
-  expect(response.status(), await response.text()).toBe(201);
+  expect(
+    response.status(),
+    await dispatchResponseDiagnostic(response, reassign),
+  ).toBe(201);
   const body = response.request().postDataJSON();
   expect(body.driverId).toBe(driverId);
   expect(body.vehicleId).toBe(vehicleId);

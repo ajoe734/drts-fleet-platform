@@ -168,8 +168,8 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
 
     bin/release-lifecycle.py already implements this correctly -- it protects
     every pointed-to release, the manifest's rollback entries, the N most
-    recent, anything with a dirty or nested worktree, and anything inside a
-    grace period, and it appends an audit record either way. It defaults to a
+    recent, anything with a dirty or nested worktree, anything locked or still used
+    by a live process, and anything inside a grace period, and it appends an audit record either way. It defaults to a
     dry run, and no caller ever passed --apply, so 14 releases and 902 MB
     accumulated behind a working tool.
 
@@ -202,20 +202,26 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
             ],
             capture_output=True,
             text=True,
+            errors="backslashreplace",
             check=False,
             timeout=300,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
-        return {"enabled": True, "ok": False, "error": detail[:240]}
+    outcome: dict[str, Any] = {"enabled": True, "ok": result.returncode == 0, "removed": None}
+    detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
     try:
-        payload = json.loads(result.stdout or "{}")
+        payload = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return {"enabled": True, "ok": True, "removed": None}
-    removed = [entry["release"] for entry in payload.get("releases", []) if entry.get("eligible")]
-    return {"enabled": True, "ok": True, "removed": len(removed), "releases": removed[:10]}
+        # Without a report, what went is unknown rather than zero. A traceback
+        # names its cause at the end.
+        return outcome if outcome["ok"] else {**outcome, "error": detail[-240:]}
+    if not outcome["ok"]:
+        outcome["error"] = detail[:240]
+    # One failure no longer ends the pass, so a failed one also says what went.
+    removed = [entry["release"] for entry in payload.get("releases", []) if entry.get("removed")]
+    outcome.update(removed=len(removed), releases=removed[:10])
+    return outcome
 
 
 def _prune_empty_dirs(root: Path) -> None:

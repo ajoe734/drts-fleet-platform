@@ -4,6 +4,7 @@ import type { AuditNotificationEmailAdapter } from "../../../apps/api/src/module
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import { TenantPartnerRepository } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.repository";
+import { toTenantQuotaPeriodKey } from "../../../apps/api/src/modules/tenant-partner/tenant-quota-ledger";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { TenantPartnerController } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import {
@@ -23,6 +24,19 @@ const requestTable = "core.phase1_tenant_approval_requests";
 const decisionTable = "core.phase1_tenant_approval_decisions";
 const ledgerTable = "core.phase1_tenant_quota_ledger";
 const snapshotTable = "core.phase1_tenant_quota_monthly_snapshots";
+function samePeriodRescheduleStart(currentStartIso: string): string {
+  const currentMs = Date.parse(currentStartIso);
+  const currentPeriod = toTenantQuotaPeriodKey(currentStartIso);
+  const candidate = [currentMs + 2 * 3600_000, currentMs - 3600_000]
+    .map((at) => new Date(at).toISOString())
+    .find((iso) => toTenantQuotaPeriodKey(iso) === currentPeriod);
+  if (!candidate) {
+    throw new Error(
+      `Unable to pick same-period reschedule start for ${currentStartIso}`,
+    );
+  }
+  return candidate;
+}
 async function approvalHarness(
   durable = true,
   consumed = false,
@@ -349,7 +363,9 @@ describe("original mounted approval → request/decision/order/quota canonical c
     "same-period same-center reschedule retains one reservation (durable=%s)",
     async (durable) => {
       const h = await approvalHarness(durable);
-      const start = new Date(Date.now() + 5 * 3600_000).toISOString();
+      const start = samePeriodRescheduleStart(
+        h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+      );
       const before = h.tenant.createGovernanceMutationSnapshot();
       await h.service.updateTenantBooking(tenantId, h.booking.bookingId, {
         reservationWindowStart: start,
@@ -410,7 +426,9 @@ describe("original mounted approval → request/decision/order/quota canonical c
     const h = await approvalHarness(true, true);
     const before = h.tenant.createGovernanceMutationSnapshot();
     await h.service.updateTenantBooking(tenantId, h.booking.bookingId, {
-      reservationWindowStart: new Date(Date.now() + 5 * 3600_000).toISOString(),
+      reservationWindowStart: samePeriodRescheduleStart(
+        h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+      ),
     });
     const after = h.tenant.createGovernanceMutationSnapshot();
     expect(after.quotaLedger).toEqual(before.quotaLedger);
@@ -480,17 +498,17 @@ describe("original mounted approval → request/decision/order/quota canonical c
     const h = await approvalHarness();
     // See the +45d note above: this must land in a different quota period
     // than the booking's own window, not just a different UTC calendar month.
+    const originalStart = h.service.getOrder(
+      h.booking.orderId,
+    ).reservationWindowStart!;
     const later = new Date(
-      new Date(
-        h.service.getOrder(h.booking.orderId).reservationWindowStart!,
-      ).getTime() +
-        45 * 24 * 3600_000,
+      new Date(originalStart).getTime() + 45 * 24 * 3600_000,
     );
     await h.service.updateTenantBooking(tenantId, h.booking.bookingId, {
       reservationWindowStart: later.toISOString(),
     });
     await h.service.updateTenantBooking(tenantId, h.booking.bookingId, {
-      reservationWindowStart: new Date(Date.now() + 5 * 3600_000).toISOString(),
+      reservationWindowStart: samePeriodRescheduleStart(originalStart),
     });
     const current = h.tenant.listApprovalRequests(tenantId, {
       bookingId: h.booking.bookingId,

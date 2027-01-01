@@ -1,3 +1,5 @@
+import { bindReviewCard, reviewProvider } from "./payment-binding";
+import { safeRequest } from "./safe-request";
 import { expect, type Page, type TestInfo } from "@playwright/test";
 import { createJourneyProgress } from "./progress";
 import { bookingResponseDiagnostic } from "./booking-diagnostic";
@@ -24,7 +26,7 @@ export const camel = (value: any): any =>
 // Reuse the established actual UI sequence without importing or changing its
 // 48-stage test registration. These helpers never replace internal APIs/orders.
 export async function authority(page: Page, id: string) {
-  const response = await page.request.get(
+  const response = await safeRequest(page).get(
     `${PAX}/api/passenger-app/rides/${id}`,
   );
   expect(response.status()).toBe(200);
@@ -38,6 +40,7 @@ export async function registerDriver(
   step: JourneyStep,
   driverId = "pax-review-driver-a",
 ) {
+  safeRequest(ops);
   const activationToken = await step("Ops invite driver device", async () => {
     await ops.getByLabel("演練司機", { exact: true }).selectOption(driverId);
     const invitation = ops.waitForResponse(
@@ -84,7 +87,10 @@ async function freeOneCardSlot(page: Page) {
   await expect(
     remove.first().or(page.getByText("尚未設定付款卡片", { exact: true })),
   ).toBeVisible();
-  for (let count = await remove.count(); count >= 5; ) {
+  let count = await remove.count();
+  // Binding also rechecks this profile after the destructive operation.
+  if (count >= 5) await reviewProvider(page, PAX);
+  while (count >= 5) {
     let freed = false;
     for (let index = 1; index < count; index += 1) {
       await remove.nth(index).click();
@@ -118,19 +124,7 @@ async function freeOneCardSlot(page: Page) {
 
 export async function bind(page: Page, scenario: "success" | "retry_once") {
   await freeOneCardSlot(page);
-  await page.goto(`${PAX}/account/payment-methods`);
-  await page
-    .getByLabel("模擬 PSP 結果", { exact: true })
-    .selectOption(scenario);
-  await page.getByRole("button", { name: "新增信用卡", exact: true }).click();
-  const bound = page.waitForResponse(
-    (r) =>
-      r.url().endsWith("/payment-methods") && r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "綁定卡片", exact: true }).click();
-  const result = camel(await (await bound).json()).data;
-  expect(result.status).toBe("completed");
-  return result.method.paymentMethodId as string;
+  return bindReviewCard(page, PAX, scenario);
 }
 
 export async function prepareBooking(
@@ -281,7 +275,7 @@ export async function readCompletedByOps(ops: Page, orderId: string) {
   await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
     "completed",
   );
-  const response = await ops.request.get(
+  const response = await safeRequest(ops).get(
     `${OPS}/control-plane-proxy/orders/${orderId}`,
   );
   expect(response.status()).toBe(200);
@@ -458,7 +452,7 @@ export async function completeStartedTrip(
         await expect
           .poll(
             async () => {
-              const response = await ops.request.get(
+              const response = await safeRequest(ops).get(
                 `${OPS}/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
               );
               expect(response.status()).toBe(200);

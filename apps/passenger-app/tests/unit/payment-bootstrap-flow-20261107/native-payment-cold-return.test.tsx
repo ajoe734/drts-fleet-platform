@@ -15,7 +15,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const external = vi.hoisted(() => ({
   urls: new Set<(event: { url: string }) => unknown>(),
   appStates: new Set<(state: string) => void>(),
+  // How the App's screen was first opened, and the last link the App received.
+  // Android keeps the two apart; see "An App that Android ended" below.
   initialURL: null as string | null,
+  linkingURL: null as string | null,
   stored: new Map<string, string>(),
   writes: [] as Array<{ accessToken: string; refreshToken: string }>,
   events: [] as string[],
@@ -141,6 +144,7 @@ vi.mock("expo-web-browser", () => ({
 vi.mock("expo-linking", () => ({
   openURL: vi.fn(async () => {}),
   getInitialURL: async () => external.initialURL,
+  getLinkingURL: () => external.linkingURL,
 }));
 vi.mock("expo-modules-core", () => ({
   uuid: { v4: () => `cold-payment-req-${++external.sequence}` },
@@ -514,7 +518,7 @@ function createProcessSdk(): ProcessSdk {
       return { remove: () => external.urls.delete(listener) };
     },
     getInitialURL: async () => external.initialURL,
-    getLinkingURL: () => external.initialURL,
+    getLinkingURL: () => external.linkingURL,
     createURL: (route: string) => `drtspassenger://${route}`,
     openURL: async () => {},
   };
@@ -796,7 +800,17 @@ async function killProcess(tree: Renderer) {
   external.urls.clear();
   external.appStates.clear();
   external.initialURL = null;
+  external.linkingURL = null;
   external.sdkBrowser = null;
+}
+
+/** A link for an App that is running: Android tells it, and remembers it. */
+async function receiveLink(url: string) {
+  external.linkingURL = url;
+  await act(async () => {
+    for (const listener of [...external.urls]) listener({ url });
+    await flush();
+  });
 }
 
 /**
@@ -804,13 +818,18 @@ async function killProcess(tree: Renderer) {
  * `getLinkingConfig().getInitialURL()` -> `redirectSystemPath({ path, initial: true })`,
  * resolves navigation state via `getStateFromPath`, and mounts `<PassengerAppEntry />`
  * (which owns `<NativePassengerBootstrap />`) when the initial path resolves to the app root.
+ *
+ * `lastUrl` is a link that Android handed to the App right after opening its old
+ * screen. React Native drops it, so no `url` event follows.
  */
 async function coldStartWithInitialUrl(
   initialUrl: string | null,
   f: ReturnType<typeof httpBoundary>,
+  lastUrl = initialUrl,
 ) {
   vi.stubGlobal("fetch", f.fetch);
   external.initialURL = initialUrl;
+  external.linkingURL = lastUrl;
   const sdk = createProcessSdk();
   const resolvedUrl = await sdk.linking.getInitialURL();
   const navState =
@@ -851,6 +870,7 @@ beforeEach(() => {
   external.urls.clear();
   external.appStates.clear();
   external.initialURL = null;
+  external.linkingURL = null;
   external.stored.clear();
   external.writes.length = 0;
   external.events.length = 0;
@@ -1623,7 +1643,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         return fallback();
       };
       const proc3 = await coldStartWithInitialUrl(
-        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        `${PAYMENT_RETURN}?ecpay_3ds=unknown`,
         f,
       );
       expect(present(proc3.tree!, "payment-error")).toBe(true);
@@ -2456,7 +2476,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         return fallback();
       };
       const procA2 = await coldStartWithInitialUrl(
-        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        `${PAYMENT_RETURN}?ecpay_3ds=unknown`,
         f,
       );
       expect(present(procA2.tree!, "payment-refresh")).toBe(true);
@@ -2669,6 +2689,203 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(present(proc7.tree!, "payment-pending")).toBe(false);
       expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
       expect(external.stored.has(PENDING_BIND_AUTO_KEY)).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+});
+
+describe("An App that Android ended while its screen stayed among the recent apps", () => {
+  const LINK = `${PAYMENT_RETURN}?ecpay_3ds=completed`;
+  const LOGIN_LINK = `${CALLBACK}?code=old-code&state=old-state`;
+  const onPaymentScreen = (tree: Renderer) => present(tree, "payment-refresh");
+  const onHomeScreen = (tree: Renderer) =>
+    present(tree, "native-passenger-application") &&
+    present(tree, "app-nav-account") &&
+    !onPaymentScreen(tree);
+
+  /** Signed in, one binding waiting for 3DS, and the 3DS page open. */
+  async function appWaitingFor3ds() {
+    const f = httpBoundary();
+    external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+    f.state.methodsA = [method("pm_before", "1111")];
+    const { tree } = await coldStartWithInitialUrl(null, f);
+    const { verifyPending } = await collectAndStartVerify(
+      tree!,
+      "sim-cold-opaque-token-ended",
+    );
+    return { f, tree: tree!, verifyPending };
+  }
+
+  it.each([
+    ["from the home screen", null],
+    ["by an older sign-in link", LOGIN_LINK],
+  ])(
+    "opens the payment screen from the link when the App was first opened %s",
+    { timeout: 15_000 },
+    async (_how, firstOpenedBy) => {
+      const { f, tree } = await appWaitingFor3ds();
+      await killProcess(tree);
+      const reads = f.methodGets().length;
+
+      const back = await coldStartWithInitialUrl(firstOpenedBy, f, LINK);
+      expect(onPaymentScreen(back.tree!)).toBe(true);
+      expect(f.methodGets().slice(reads)).toEqual([
+        expect.objectContaining({
+          authorization: `Bearer ${PAIR_A.accessToken}`,
+        }),
+      ]);
+      // The link says "completed"; the server has no new card.
+      expect(present(back.tree!, "payment-method-pm_before")).toBe(true);
+      expect(present(back.tree!, "payment-pending")).toBe(true);
+      expect(present(back.tree!, "payment-success")).toBe(false);
+      f.state.methodsA.push({
+        ...method("pm_after", "2222"),
+        is_default: false,
+      });
+      await press(back.tree!, "payment-refresh");
+      expect(present(back.tree!, "payment-success")).toBe(true);
+
+      // Ended again and opened from the recent apps: as it was first opened.
+      await killProcess(back.tree!);
+      const again = await coldStartWithInitialUrl(firstOpenedBy, f);
+      expect(onHomeScreen(again.tree!)).toBe(true);
+      expect(f.binds()).toHaveLength(1);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "uses the link that first opened the App only once, until the App opens another 3DS page",
+    { timeout: 15_000 },
+    async () => {
+      const { f, tree } = await appWaitingFor3ds();
+      await killProcess(tree);
+      const byLink = await coldStartWithInitialUrl(LINK, f);
+      expect(onPaymentScreen(byLink.tree!)).toBe(true);
+
+      // Twice: the old link must not come back later either.
+      let current = byLink.tree!;
+      for (let time = 0; time < 2; time += 1) {
+        await killProcess(current);
+        const reopened = await coldStartWithInitialUrl(LINK, f);
+        current = reopened.tree!;
+        expect(onHomeScreen(current)).toBe(true);
+      }
+      // The binding is still unconfirmed, and the passenger can find it.
+      await press(current, "app-nav-account");
+      await press(current, "app-nav-payment");
+      expect(present(current, "payment-pending")).toBe(true);
+      expect(present(current, "payment-success")).toBe(false);
+
+      // The next 3DS page returns with the same link.
+      await press(current, "payment-dismiss-pending");
+      await collectAndStartVerify(current, "sim-cold-opaque-token-ended-2");
+      await killProcess(current);
+      const next = await coldStartWithInitialUrl(LINK, f, LINK);
+      expect(onPaymentScreen(next.tree!)).toBe(true);
+      expect(present(next.tree!, "payment-pending")).toBe(true);
+      expect(present(next.tree!, "payment-success")).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "does not use a link again that the running App already returned with",
+    { timeout: 15_000 },
+    async () => {
+      const { f, tree, verifyPending } = await appWaitingFor3ds();
+      await receiveLink(LINK);
+      await act(async () => {
+        await verifyPending;
+        await flush();
+      });
+      expect(external.browserResults).toEqual([{ type: "success", url: LINK }]);
+      expect(present(tree, "payment-pending")).toBe(true);
+
+      // Only the screen is made again; the process, and its last link, remain.
+      await act(async () => {
+        tree.unmount();
+        await flush();
+      });
+      mounted.splice(mounted.indexOf(tree), 1);
+      const remade = await coldStartWithInitialUrl(null, f, LINK);
+      expect(onHomeScreen(remade.tree!)).toBe(true);
+      // Android may also keep that link as the one that opened the App.
+      await killProcess(remade.tree!);
+      const reopened = await coldStartWithInitialUrl(LINK, f);
+      expect(onHomeScreen(reopened.tree!)).toBe(true);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "does not open the payment screen after a later sign-in when nobody was signed in",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      const signedOut = await coldStartWithInitialUrl(LINK, f);
+      expect(present(signedOut.tree!, "app-login")).toBe(true);
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      await killProcess(signedOut.tree!);
+      const reopened = await coldStartWithInitialUrl(LINK, f);
+      expect(onHomeScreen(reopened.tree!)).toBe(true);
+
+      // The same when the saved session turns out to be revoked.
+      await killProcess(reopened.tree!);
+      const other = `${PAYMENT_RETURN}?ecpay_3ds=failed`;
+      f.state.revokeA = true;
+      const revoked = await coldStartWithInitialUrl(other, f);
+      expect(present(revoked.tree!, "app-login")).toBe(true);
+      f.state.revokeA = false;
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      await killProcess(revoked.tree!);
+      const later = await coldStartWithInitialUrl(other, f);
+      expect(onHomeScreen(later.tree!)).toBe(true);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it("opens sign-in from a sign-in link, and never the payment screen", async () => {
+    const f = httpBoundary();
+    for (const firstOpenedBy of [null, LINK]) {
+      const back = await coldStartWithInitialUrl(firstOpenedBy, f, LOGIN_LINK);
+      expect(back.resolvedUrl).toBe(
+        firstOpenedBy === null ? "drtspassenger:///" : "/",
+      );
+      expect(present(back.tree!, "app-login")).toBe(true);
+      expect(onPaymentScreen(back.tree!)).toBe(false);
+      await killProcess(back.tree!);
+    }
+    expect(f.methodGets()).toHaveLength(0);
+    // Signed in, the last link still decides: this one is not a payment return.
+    external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+    const signedIn = await coldStartWithInitialUrl(LINK, f, LOGIN_LINK);
+    expect(onHomeScreen(signedIn.tree!)).toBe(true);
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it(
+    "still opens the payment screen when the phone cannot remember used links",
+    { timeout: 15_000 },
+    async () => {
+      const USED = "drts.passenger.payment.return.v1";
+      const { f, tree } = await appWaitingFor3ds();
+      await killProcess(tree);
+      const refuse = async (key: string) => {
+        if (key === USED) throw new Error("secure_store_unavailable");
+      };
+      external.onSecureStoreGet = async (key, fallback) => {
+        await refuse(key);
+        return fallback();
+      };
+      external.onSecureStoreSet = async (key, _value, apply) => {
+        await refuse(key);
+        apply();
+      };
+      const back = await coldStartWithInitialUrl(null, f, LINK);
+      expect(onPaymentScreen(back.tree!)).toBe(true);
+      expect(present(back.tree!, "payment-pending")).toBe(true);
+      expect(present(back.tree!, "payment-success")).toBe(false);
       expect(f.state.unexpected).toEqual([]);
     },
   );

@@ -1,8 +1,12 @@
+"use client";
+
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 import type { FareVersion } from "@drts/contracts";
 import { PASSENGER_APP_FEE_POLICY_ROWS } from "@drts/passenger-client";
 import { P5 } from "../auth/ui";
-import { BOOK_T as T, effectiveDay } from "../../lib/booking/translations";
+import { effectiveDay } from "../../lib/booking/translations";
 import { PLAN } from "./plan-screen";
+import { localizePassengerText } from "../../lib/locale-presentation";
 
 const PROMOTION = "優惠活動";
 const pill = (tone: "neutral" | "ok") => ({
@@ -20,6 +24,9 @@ const pill = (tone: "neutral" | "ok") => ({
 
 /** E-19a 費用與優惠說明: the supplement's final fee policy, verbatim. */
 export function FeeDisclosure({ fare }: { fare: FareVersion }) {
+  const { booking: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   return (
     <>
       <p style={{ ...PLAN.muted, margin: "0 16px 10px", fontSize: 13 }}>
@@ -45,13 +52,15 @@ export function FeeDisclosure({ fare }: { fare: FareVersion }) {
                 fontWeight: 800,
               }}
             >
-              {label}
+              {localizePassengerText(label, locale)}
             </strong>
             {/* 優惠活動 also carries the supplement's 目前無 status chip. */}
             {label === PROMOTION && (
               <span style={pill("neutral")}>{T.noPromotion}</span>
             )}
-            <span style={{ display: "block", marginTop: 3 }}>{content}</span>
+            <span style={{ display: "block", marginTop: 3 }}>
+              {localizePassengerText(content, locale)}
+            </span>
           </div>
         ))}
       </section>
@@ -62,6 +71,8 @@ export function FeeDisclosure({ fare }: { fare: FareVersion }) {
 
 /** E-05 計費說明: the active API tariff and the fare change rule. */
 export function FareTariff({ fare }: { fare: FareVersion }) {
+  const { booking: T } = usePassengerMessages();
+
   const effective = effectiveDay(fare.effectiveAt);
   const rows = T.tariffRows(fare);
   return (

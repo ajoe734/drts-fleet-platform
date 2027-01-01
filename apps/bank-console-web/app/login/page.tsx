@@ -6,7 +6,7 @@ import {
   resolveBankDemoTenant,
   resolveLocale,
 } from "@/lib/demo-tenants";
-import { t } from "@/lib/translations";
+import { type Locale, type TranslationKey, t } from "@/lib/translations";
 
 const ACCOUNT_PERSONAS = [
   {
@@ -23,17 +23,35 @@ const ACCOUNT_PERSONAS = [
   },
 ] as const;
 
+const LOGIN_ERROR_KEYS: Record<string, TranslationKey> = {
+  AUTH_STATE_MISMATCH: "login.error.stateMismatch",
+  AUTH_STATE_EXPIRED: "login.error.stateExpired",
+  AUTH_LOGIN_CANCELLED: "login.error.cancelled",
+  AUTH_CALLBACK_UNAVAILABLE: "login.error.unavailable",
+  AUTH_SESSION_EXCHANGE_DENIED: "login.error.exchangeDenied",
+};
+
+function loginErrorMessage(error: string, locale: Locale): string {
+  // `error` comes from the URL, so only the codes listed above may match.
+  const key = Object.hasOwn(LOGIN_ERROR_KEYS, error)
+    ? LOGIN_ERROR_KEYS[error]
+    : undefined;
+  return t(key ?? "login.error.default", locale);
+}
+
 export default async function LoginPage({
   searchParams,
 }: {
   searchParams?: Promise<{
     bank?: string | string[];
     locale?: string | string[];
+    error?: string | string[];
   }>;
 }) {
   const params = await searchParams;
   const locale = resolveLocale(params?.locale);
   const activeBank = resolveBankDemoTenant(params?.bank);
+  const error = Array.isArray(params?.error) ? params.error[0] : params?.error;
 
   return (
     <div className="page-shell login-page">
@@ -41,6 +59,11 @@ export default async function LoginPage({
         <span className="eyebrow">{t("login.eyebrow", locale)}</span>
         <h1>{t("login.title", locale)}</h1>
         <p>{t("login.lead", locale)}</p>
+        {error ? (
+          <div className="callout-panel is-warning" role="alert">
+            <strong>{loginErrorMessage(error, locale)}</strong>
+          </div>
+        ) : null}
         <div className="callout-panel">
           <strong>{t("login.signedOutNotice", locale)}</strong>
         </div>

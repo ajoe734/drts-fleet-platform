@@ -13,6 +13,7 @@
    - [cleanup-evidence.md](../03-runbooks/voice-customer-service-cleanup-evidence.md) 第 7 節 VA-A03 判讀為 `passed`（若合併時的實際 SHA 與 evidence 文件查核時的 SHA 不同，須先依該文件第 3 節方法對新 SHA 重跑全 repo reference 掃描，確認結論不變，再視為 F 的有效前提）。
 3. F 一旦記錄，下方 DBQA/INTEGRATION/JOURNEYQA/TELEPHONY/LANGGEOQA/RELEASE 的 `assigned_cases_passed_on_f` 等驗收只對這一個 SHA 有效；candidate 交審後保持不變，任何後續修正（包含本任務自己的退修）都必須產生新 SHA，不得回改已記錄的 F。
 4. 若凍結後發現產品缺陷（例如 [cleanup-evidence.md 第 6 節](../03-runbooks/voice-customer-service-cleanup-evidence.md#6-已知殘留產品缺口不阻擋本次凍結-f列入-f2-範圍提示) 列出的 F02／F04，或既有防回歸測試盲區修正後新發現的問題），由原 finding 對應的 owner 在其原 task 修正、產生新候選，Supervisor 依下方第 3 節格式重新記錄為 **F2**，並在第 4 節標明哪些已用 F 做的驗收因此失效、需要在 F2 重跑。
+5. 重新凍結新候選時，必須在同一次提交同步更新本文件第 3 節「候選歷史」（維持僅有一列標記為目前有效基線）與 [`tools/voice-d2-live-provider/current-candidate.json`](../../tools/voice-d2-live-provider/current-candidate.json) 的候選名稱與完整 SHA。
 
 ## 2. 候選 F 的 Manifest 欄位定義（待 Supervisor 填值）
 

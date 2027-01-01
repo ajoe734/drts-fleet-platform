@@ -1038,8 +1038,8 @@ export class IdentityRepository implements OnModuleInit {
   }
 
   /** One transaction owns invitation consumption, identity binding and activation.
-   * A failed check never burns the proof. The (issuer, subject) principal unique
-   * constraint also prevents two invitations from binding the same identity. */
+   * A failed check never burns the proof. V0153 still prevents a second
+   * tenant binding even if this Google account also has a Fleet invitation. */
   async acceptTenantOidcInvitation(
     tokenHash: string,
     proof: TenantOidcProof,
@@ -2283,17 +2283,18 @@ export class IdentityRepository implements OnModuleInit {
     }
   }
 
+  // Tenant and Fleet logins each have their own scoped lookup. Callers
+  // without a scope must never pick one of two Google principals by row order.
   async findPrincipalBySubject(
     issuer: string,
     subject: string,
   ): Promise<CanonicalIdentityPrincipalRecord | null> {
     if (!this.isEnabled()) {
-      for (const principal of this.fallbackPrincipals.values()) {
-        if (principal.issuer === issuer && principal.subject === subject) {
-          return { ...principal };
-        }
-      }
-      return null;
+      const matches = [...this.fallbackPrincipals.values()].filter(
+        (principal) =>
+          principal.issuer === issuer && principal.subject === subject,
+      );
+      return matches.length === 1 ? { ...matches[0]! } : null;
     }
 
     const client = await this.databaseService!.connect();
@@ -2302,11 +2303,11 @@ export class IdentityRepository implements OnModuleInit {
         `
           SELECT record FROM iam.identity_principals
           WHERE issuer = $1 AND subject = $2
-          LIMIT 1
+          LIMIT 2
         `,
         [issuer, subject],
       );
-      if (!result.rows[0]?.record) {
+      if (result.rows.length !== 1 || !result.rows[0]?.record) {
         return null;
       }
       return this.parseRecord<CanonicalIdentityPrincipalRecord>(
@@ -6462,8 +6463,9 @@ export class IdentityRepository implements OnModuleInit {
    * inactive fleet partner, an (entrySlug, sub) linked to another principal
    * or non-invitation consent scope, a different Google sub presented for a
    * principal that already holds an original Google link in this entry, or an
-   * (issuer, sub) already bound elsewhere -- rolls back the whole
-   * transaction without consuming the invitation or creating a link.
+   * (issuer, sub) conflict -- rolls back without consuming the invitation
+   * or creating a link. V0153 permits one separate verified Google tenant
+   * principal. No membership, role or link is inherited from that account.
    *
    * Unlike `acceptAgencyOidcInvitation`'s `hasActiveAccess`, a Fleet role
    * binding's `validTo` may be `null` ("does not expire", SA/SD §2); the
@@ -6675,7 +6677,7 @@ export class IdentityRepository implements OnModuleInit {
       };
     } catch (error) {
       await client.query("ROLLBACK");
-      // (issuer, sub) already bound to another principal: full rollback.
+      // A second Fleet binding or any other disallowed pairing rolls back.
       if ((error as { code?: string }).code === "23505") return null;
       throw error;
     } finally {

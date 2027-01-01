@@ -1987,6 +1987,43 @@ const en = {
     "Degraded projection: some jobs or supply are missing governed coordinates.",
   "dispatch.workflow.map.status.no_spatial_data":
     "No governed spatial data is available yet.",
+  "dispatch.workflow.map.basemap.loading":
+    "Loading basemap: the map background is not complete yet.",
+  "dispatch.workflow.map.basemap.partial":
+    "Basemap incomplete: some map images failed to load.",
+  "dispatch.workflow.map.basemap.failed":
+    "Basemap unavailable: the map background failed to load.",
+  "dispatch.workflow.map.basemap.unconfigured":
+    "No basemap configured: only governed coordinates are shown.",
+  "dispatch.workflow.map.basemapNotice.partial":
+    "Part of the basemap failed to load",
+  "dispatch.workflow.map.basemapNotice.failed": "The basemap failed to load",
+  "dispatch.workflow.map.basemapNotice.tiles":
+    "{failed} of {total} map images could not be loaded, so the background is incomplete.",
+  "dispatch.workflow.map.basemapNotice.provider":
+    "The map service is unavailable, so the background is blank.",
+  "dispatch.workflow.map.basemapNotice.providerWaiting":
+    "The map service has not responded yet, so the background is blank. This updates by itself once it responds.",
+  "dispatch.workflow.map.basemapNotice.stillUsable":
+    "Orders, routes and vehicles already on the map are unaffected, and dispatch actions still work.",
+  "dispatch.workflow.map.basemapNotice.retry": "Reload basemap",
+  "dispatch.workflow.map.basemapNotice.retrying": "Reloading…",
+  "dispatch.workflow.map.placement.column": "Map position",
+  "dispatch.workflow.map.placement.on_map": "On map",
+  "dispatch.workflow.map.placement.pickup_missing":
+    "Dropoff only: pickup has no coordinates",
+  "dispatch.workflow.map.placement.outside_view": "Outside the current view",
+  "dispatch.workflow.map.placement.excluded_by_filter":
+    "Not on map: hidden by the map filter",
+  "dispatch.workflow.map.placement.over_limit":
+    "Not drawn: the map shows {limit} orders at a time",
+  "dispatch.workflow.map.placement.missing_coordinates":
+    "Cannot locate: no pickup or dropoff coordinates",
+  "dispatch.workflow.map.locate": "Locate on map",
+  "dispatch.workflow.map.locateClearingFilters": "Clear map filters and locate",
+  "dispatch.workflow.map.focus.label": "Focused order",
+  "dispatch.workflow.map.focus.notInQueue":
+    "Requested order {id} is not in the current list.",
   "dispatch.workflow.map.overlay.serviceAreas": "Service areas",
   "dispatch.workflow.map.overlay.stopPolicies": "Stop policies",
   "dispatch.workflow.map.overlay.reasonCodes": "Reason codes",
@@ -6692,6 +6729,37 @@ const zh: Record<keyof typeof en, string> = {
   "dispatch.workflow.map.status.degraded_projection":
     "退化投影：部分任務或供給缺少治理座標。",
   "dispatch.workflow.map.status.no_spatial_data": "目前尚無可治理的空間資料。",
+  "dispatch.workflow.map.basemap.loading": "底圖載入中：地圖背景尚未完整。",
+  "dispatch.workflow.map.basemap.partial": "底圖不完整：部分圖磚載入失敗。",
+  "dispatch.workflow.map.basemap.failed": "底圖無法顯示：底圖載入失敗。",
+  "dispatch.workflow.map.basemap.unconfigured":
+    "未設定底圖：目前只依治理座標顯示點位。",
+  "dispatch.workflow.map.basemapNotice.partial": "部分底圖載入失敗",
+  "dispatch.workflow.map.basemapNotice.failed": "底圖載入失敗",
+  "dispatch.workflow.map.basemapNotice.tiles":
+    "{total} 張底圖圖磚有 {failed} 張無法載入，地圖背景不完整。",
+  "dispatch.workflow.map.basemapNotice.provider":
+    "地圖服務無法使用，地圖背景是空白的。",
+  "dispatch.workflow.map.basemapNotice.providerWaiting":
+    "地圖服務尚未回應，地圖背景是空白的；收到回應後會自動更新。",
+  "dispatch.workflow.map.basemapNotice.stillUsable":
+    "圖上已標示的訂單、路線與車輛位置不受影響，仍可派車。",
+  "dispatch.workflow.map.basemapNotice.retry": "重新載入底圖",
+  "dispatch.workflow.map.basemapNotice.retrying": "重新載入中…",
+  "dispatch.workflow.map.placement.column": "地圖位置",
+  "dispatch.workflow.map.placement.on_map": "已標示於地圖",
+  "dispatch.workflow.map.placement.pickup_missing": "僅標示下車點：缺上車座標",
+  "dispatch.workflow.map.placement.outside_view": "不在目前畫面內",
+  "dispatch.workflow.map.placement.excluded_by_filter":
+    "不在圖內：不符圖層篩選",
+  "dispatch.workflow.map.placement.over_limit":
+    "未畫出：地圖一次顯示 {limit} 筆",
+  "dispatch.workflow.map.placement.missing_coordinates":
+    "無法定位：缺上下車座標",
+  "dispatch.workflow.map.locate": "在地圖上定位",
+  "dispatch.workflow.map.locateClearingFilters": "清除圖層篩選並定位",
+  "dispatch.workflow.map.focus.label": "目前聚焦的訂單",
+  "dispatch.workflow.map.focus.notInQueue": "指定的訂單 {id} 不在目前清單。",
   "dispatch.workflow.map.overlay.serviceAreas": "服務範圍",
   "dispatch.workflow.map.overlay.stopPolicies": "上下車政策",
   "dispatch.workflow.map.overlay.reasonCodes": "原因代碼",

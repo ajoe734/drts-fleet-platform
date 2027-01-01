@@ -31,7 +31,7 @@ function createHarness() {
     serviceProductCode: "taxi_reservation",
     active: true,
     effectiveFrom: "2026-01-01T00:00:00.000Z",
-    effectiveUntil: "2027-01-01T00:00:00.000Z",
+    effectiveUntil: "2036-12-31T23:59:59.000Z",
   });
 
   const ownedState = {
@@ -233,13 +233,13 @@ describe("MTX-CORE-001 runtime authority integration", () => {
         serviceAreaCodes: ["TPE"],
         activeFareVersionId: "fare-001",
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: "2027-01-01T00:00:00.000Z",
+        effectiveUntil: "2036-12-31T23:59:59.000Z",
       }).authorizationId,
     );
     first.multiTaxiService.addAuthorizedVehicle(authorization.authorizationId, {
       vehicleId: "veh-demo-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     });
 
     const onDemand = await first.multiTaxiService.createRide(
@@ -330,13 +330,13 @@ describe("MTX-CORE-001 runtime authority integration", () => {
         serviceAreaCodes: ["TPE"],
         activeFareVersionId: "fare-001",
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: "2027-01-01T00:00:00.000Z",
+        effectiveUntil: "2036-12-31T23:59:59.000Z",
       }).authorizationId,
     );
     multiTaxiService.addAuthorizedVehicle(authorization.authorizationId, {
       vehicleId: "veh-demo-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     });
 
     await expect(

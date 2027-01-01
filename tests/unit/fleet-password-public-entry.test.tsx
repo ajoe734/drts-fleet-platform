@@ -560,3 +560,113 @@ describe("FLEET-INVITE-PUBLIC-RENDER-20261123: Fleet public account-entry paths 
     expect(hostHtml).not.toContain('data-testid="fleet-health-footer"');
   });
 });
+
+describe("Fleet /login explains a failed Google login (codes from fleet-partner-oidc-session-20261026.test.ts)", () => {
+  const TITLE = { zh: "登入沒有完成。", en: "Sign-in did not complete." };
+  const GENERAL = {
+    zh: "請再試一次。若仍無法登入，請聯絡車行管理者。",
+    en: "Please try again. If it still fails, contact your fleet administrator.",
+  };
+
+  const UNTRUSTED = "Untrusted text from the URL";
+  const pages = {
+    zh: createFleetHarness({ locale: "zh" }).FleetLoginPage,
+    en: createFleetHarness({ locale: "en" }).FleetLoginPage,
+  };
+
+  async function render(locale: "zh" | "en", error: unknown) {
+    const markup = renderToStaticMarkup(
+      await pages[locale]({
+        searchParams: Promise.resolve({
+          error,
+          error_description: UNTRUSTED,
+          message: UNTRUSTED,
+        } as { error?: string }),
+      }),
+    );
+    expect(markup).not.toContain(UNTRUSTED);
+    const alert = /<div role="alert"[^>]*>(.*?)<\/div>/.exec(markup)?.[1];
+    return { markup, alert: alert?.replace(/<[^>]+>/g, "") };
+  }
+
+  it.each([
+    {
+      code: "AUTH_LOGIN_CANCELLED",
+      zh: "您已取消 Google 登入。如要繼續，請重新登入。",
+      en: "Google sign-in was cancelled. Sign in again to continue.",
+    },
+    { code: "AUTH_LOGIN_FAILED", ...GENERAL },
+    {
+      code: "AUTH_STATE_EXPIRED",
+      zh: "登入已逾時或登入狀態已遺失，請重新登入。",
+      en: "The sign-in expired or its state was lost. Please sign in again.",
+    },
+    {
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+      zh: "登入服務暫時無法使用，請稍後再試。",
+      en: "The sign-in service is temporarily unavailable. Please try again later.",
+    },
+    {
+      // One text for every refusal, so it does not tell whether an account exists.
+      code: "AUTH_SESSION_EXCHANGE_DENIED",
+      zh: "請選擇已綁定車行的 Google 帳號。若是第一次登入，請先開啟邀請信中的連結，接受車行邀請。",
+      en: "Choose the Google account linked to your fleet. If this is your first sign-in, open the link in your invitation email to accept it first.",
+    },
+    {
+      code: "INVITATION_INVALID",
+      zh: "無法接受此邀請，邀請可能已使用、已過期或已撤回。請聯絡邀請您的管理者重新寄送。",
+      en: "This invitation cannot be accepted. It may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
+    },
+    {
+      code: "FLEET_SELECTOR_REQUIRED",
+      zh: "此登入入口尚未設定完成，請聯絡車行管理者。",
+      en: "This sign-in page is not fully set up. Contact your fleet administrator.",
+    },
+  ])("$code", async ({ code, zh, en }) => {
+    expect((await render("zh", code)).alert).toBe(`${TITLE.zh} ${zh}`);
+    expect((await render("en", code)).alert).toBe(`${TITLE.en} ${en}`);
+  });
+
+  it.each([
+    "AUTH_SOMETHING_NEW",
+    "constructor",
+    "__proto__",
+    "Account suspended, call 0900-000-000",
+    "<img src=x onerror=alert(1)>",
+    ["AUTH_STATE_EXPIRED", "Call 0900-000-000"],
+  ])("general message, never the URL text: %j", async (error) => {
+    for (const locale of ["zh", "en"] as const) {
+      const { markup, alert } = await render(locale, error);
+      expect(alert).toBe(`${TITLE[locale]} ${GENERAL[locale]}`);
+      for (const text of [error].flat()) expect(markup).not.toContain(text);
+    }
+  });
+
+  it("offers an explicit invitation retry without putting a secret on the page", async () => {
+    for (const locale of ["zh", "en"] as const) {
+      const { markup, alert } = await render(locale, "INVITATION_LOGIN_RETRY");
+      expect(alert).toContain("Google");
+      expect(alert).toContain(
+        locale === "zh"
+          ? "無法再用這份邀請綁定 Google"
+          : "cannot use it again to link Google",
+      );
+      expect(markup).toContain('name="retry_invitation" value="1"');
+      expect(markup).toContain('href="/login"');
+      expect(markup).not.toContain('name="token"');
+      for (const error of [
+        undefined,
+        "AUTH_SESSION_EXCHANGE_DENIED",
+        "INVITATION_RESTART_REQUIRED",
+      ]) {
+        expect((await render(locale, error)).markup).not.toContain(
+          "retry_invitation",
+        );
+      }
+    }
+  });
+
+  it("no alert when nothing failed", async () => {
+    expect((await render("zh", undefined)).alert).toBeUndefined();
+  });
+});

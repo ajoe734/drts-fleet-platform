@@ -280,12 +280,16 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         bufferingCompletedMarkers: [],
         // FIFO of pending playback-completion bookkeeping, mirroring
         // Asterisk 22.12.0 chan_websocket's single `frame_queue`: audio
-        // entries (`{ kind: "audio", durationMs }`, one per worker binary
+        // entries (`{ kind: "audio", durationMs, frame }`, one per worker binary
         // message) and control-ack entries (`{ kind: "ack", markerId,
         // text }`, one per STOP_MEDIA_BUFFERING) share one ordered list, so
         // a completion ack can never be delivered ahead of audio that was
         // enqueued before it. See `#advanceQueueOnce()` below.
         playbackQueue: [],
+        // The audio message this core's own timer dequeued last, and when.
+        // Its time may be over. See `getPlayback()`.
+        playing: null,
+        quietSinceMs: -Infinity, // No playback yet. Setup has its own wait.
         // `bulk_media_in_progress`: set by START_MEDIA_BUFFERING, cleared by
         // STOP_MEDIA_BUFFERING and FLUSH_MEDIA.
         mediaBuffering: false,
@@ -477,6 +481,8 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         // Discards queued audio AND any not-yet-delivered ack, matching
         // chan_websocket's full frame_queue wipe (see doc comment above).
         rec.playbackQueue = [];
+        rec.playing = null;
+        rec.quietSinceMs = performance.now();
         rec.mediaBuffering = false;
         this.#record("external_media_flush", {
           connection_id: connectionId,
@@ -557,6 +563,7 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     // read getMediaAudioSummary()/"outbound_audio" immediately after this
     // call); only the playback-completion marker's reply timing is gated.
     const bytes = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
+    rec.quietSinceMs = null;
     rec.outboundBytes += bytes.byteLength;
     rec.outboundFrames += 1;
     rec.outboundHash.update(bytes);
@@ -578,6 +585,7 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     rec.playbackQueue.push({
       kind: "audio",
       durationMs: bytes.byteLength / bytesPerMs,
+      frame: bytes,
     });
     this.#maybeStartDrain(rec, connectionId);
     return null;
@@ -619,7 +627,10 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * now-redundant timer from firing later on an already-drained queue.
    */
   #drainLeadingAcks(rec, connectionId) {
-    while (rec.playbackQueue.length > 0 && rec.playbackQueue[0].kind === "ack") {
+    while (
+      rec.playbackQueue.length > 0 &&
+      rec.playbackQueue[0].kind === "ack"
+    ) {
       if (rec.drainTimer) {
         clearTimeout(rec.drainTimer);
         rec.drainTimer = null;
@@ -661,6 +672,13 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     rec.drainTimer = null;
     if (rec.closed) return;
     const audioEntry = this.#advanceQueueOnce(rec, connectionId);
+    // This tick follows the last message's byte-derived duration. A burst
+    // remains busy across every queue entry, including silent audio.
+    if (!audioEntry && rec.playing) rec.quietSinceMs = performance.now();
+    rec.playing = audioEntry && {
+      frame: audioEntry.frame,
+      startedAtMs: Date.now(),
+    };
     if (!audioEntry) return;
     rec.drainTimer = setTimeout(
       () => this.#drainNextInternal(rec, connectionId),
@@ -860,6 +878,37 @@ export class AriLoopbackProtocolCore extends EventEmitter {
       rec.drainTimer = null;
     }
     rec.playbackQueue = [];
+    rec.playing = null;
+  }
+
+  /**
+   * What the worker's audio on this connection has come to: `playing` is the
+   * message that was dequeued last, with the time that happened, and `queued`
+   * are those nobody has heard yet. Each is dequeued by a timer that starts
+   * only once the one before it was, so its time cannot be told from when it
+   * arrived. Under `externalPlaybackPacing` only the harness knows what is
+   * played, so `playing` stays null.
+   */
+  getPlayback(connectionId) {
+    const rec = this.externalMediaByConnId.get(connectionId);
+    return {
+      playing: rec?.playing ?? null,
+      queued: (rec?.playbackQueue ?? [])
+        .filter(({ kind }) => kind === "audio")
+        .map(({ frame }) => frame),
+    };
+  }
+
+  /** Internal pacing only. A queued message has not finished playing. */
+  isPlaybackQuiet(connectionId, quietMs) {
+    const rec = this.externalMediaByConnId.get(connectionId);
+    return Boolean(
+      rec &&
+      !rec.closed &&
+      !this.externalPlaybackPacing &&
+      rec.quietSinceMs !== null &&
+      performance.now() - rec.quietSinceMs >= quietMs,
+    );
   }
 
   getMediaAudioSummary(connectionId) {

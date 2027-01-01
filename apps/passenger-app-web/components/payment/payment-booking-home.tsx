@@ -1,6 +1,9 @@
 "use client";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 import { passengerFetch } from "../../lib/runtime-fetch";
-import { useEffect, useRef, useState } from "react";
+import { isDemoMode, subscribeDemo } from "../../lib/demo/store";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useRouter } from "next/navigation";
 import type { PassengerPaymentMethod } from "@drts/contracts";
 import {
   PaymentAwareBookingClient,
@@ -11,15 +14,39 @@ import {
   BookingScreen,
   type BookingPaymentSelection,
 } from "../booking/booking-screen";
-import { AuthAlert, P5Btn } from "../auth/ui";
+import { AuthAlert, AuthScreen, P5Btn } from "../auth/ui";
+import { P5Title } from "../p5-ui";
 import {
   PaymentMethodChoice,
   UnpaidPaymentNotice,
   passengerCardLabel,
 } from "./payment-summary";
-import { PAY_T as T } from "../../lib/payment/translations";
+
+export function SignedOutBookingEntry() {
+  const router = useRouter();
+  const { auth } = usePassengerMessages();
+  // The server cannot see the offline demo. Wait for browser storage before
+  // redirecting, and unmount booking if the demo ends in another tab.
+  const localDemo = useSyncExternalStore<boolean | undefined>(
+    subscribeDemo,
+    isDemoMode,
+    () => undefined,
+  );
+  useEffect(() => {
+    if (localDemo === false) router.replace("/login");
+  }, [localDemo, router]);
+  if (localDemo) return <PaymentBookingHome />;
+  return (
+    <AuthScreen title={<P5Title>{auth.login}</P5Title>} entry>
+      <div role="status">{auth.load}</div>
+    </AuthScreen>
+  );
+}
 
 export function PaymentBookingHome() {
+  const { payment: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const [actorId, setActorId] = useState<string>();
   const actor = useRef<string | undefined>(undefined);
   const [methods, setMethods] = useState<PassengerPaymentMethod[]>();
@@ -157,12 +184,21 @@ export function PaymentBookingHome() {
       </P5Btn>
     </div>
   );
+  const selectedMethod = methods?.find(
+    (method) => method.paymentMethodId === selection?.paymentMethodId,
+  );
+  const displaySelection =
+    selection && selectedMethod
+      ? { ...selection, label: passengerCardLabel(selectedMethod, locale) }
+      : selection;
   // The fees link, the unpaid notice and the 支付方式 picker all render inside
   // the booking screen's plan frame rather than above its header.
   return (
     <BookingScreen
       client={bookingClient}
-      {...(!unpaid && selection ? { paymentSelection: selection } : {})}
+      {...(!unpaid && displaySelection
+        ? { paymentSelection: displaySelection }
+        : {})}
       paymentSlot={slot}
       {...(unpaid ? { notice: <UnpaidPaymentNotice /> } : {})}
     />
