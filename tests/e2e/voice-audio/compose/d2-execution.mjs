@@ -345,6 +345,7 @@ export async function executeD2(sources, cancellation) {
     "clock",
     "reserveOnce",
     "pending",
+    "confirm",
     "isolated",
     "stopBilling",
     "cleanup",
@@ -375,7 +376,11 @@ export async function executeD2(sources, cancellation) {
     const locked = await read(() => sources.pending(dispatch));
     const { budgetReservation, ...saved } = locked.control;
     verifyArtifactBytes(budgetReservation, manifestBytes(reservation(control)));
-    need(isDeepStrictEqual(saved, control) && !locked.outcome);
+    need(
+      isDeepStrictEqual(saved, control) && !locked.outcome && !locked.retained,
+    );
+    await sources.confirm();
+    need(!cancellation.cancelled);
     result = await launch(sources, control, cancellation);
   } catch {
     // A lost executor is a failure, never permission to launch a second one.
@@ -393,7 +398,9 @@ export async function executeD2(sources, cancellation) {
 // reservation creation on recovery, even if the executor never reported back.
 export async function finalizeD2(sources) {
   const dispatch = identity(sources.env);
-  const { control, outcome } = structuredClone(await sources.pending(dispatch));
+  const { control, outcome, retained } = structuredClone(
+    await sources.pending(dispatch),
+  );
   positive(control.jobId, "job");
   need(matches(dispatch, control));
   const key = Object.freeze({ ...dispatch, jobId: control.jobId });
@@ -435,6 +442,7 @@ export async function finalizeD2(sources) {
     pin,
   );
   const complete =
+    !retained &&
     verified.settlementVerified &&
     released &&
     outcome?.planSha256 === manifestSha256(ticket(control)) &&

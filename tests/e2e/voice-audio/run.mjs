@@ -18,7 +18,7 @@ import {
 } from "./compose/run-harness.mjs";
 import { EvidenceError } from "./evidence/format.mjs";
 
-// The protected CLI never imports the execution adapters or constructs stages.
+// Protected commands never load candidate wiring or local Docker adapters.
 const protectedMode = (argv) => argv.some((arg) => arg.startsWith("--d2-"));
 const self = fileURLToPath(import.meta.url);
 const invoked = process.argv[1] && realpathSync(process.argv[1]) === self;
@@ -74,6 +74,13 @@ function parseRequest(argv) {
   };
 }
 
+function writeSummary(json) {
+  writeFileSync(join(process.env.RUNNER_TEMP, "d2-preflight.json"), json, {
+    mode: 0o600,
+    flag: "wx",
+  });
+}
+
 // Only the protected controller checkout runs these commands. The CLI has
 // no option to supply the controller transport, credentials or receipt.
 async function protectedCommand(argv, d2, cancellation) {
@@ -85,11 +92,7 @@ async function protectedCommand(argv, d2, cancellation) {
         const result = await preflightProtectedD2(process.env);
         if (result.ok) {
           reason = "summary_unavailable";
-          writeFileSync(
-            join(process.env.RUNNER_TEMP, "d2-preflight.json"),
-            result.json,
-            { mode: 0o600, flag: "wx" },
-          );
+          writeSummary(result.json);
           return EXIT_CODES.passed;
         }
         reason = result.reason;
@@ -101,7 +104,18 @@ async function protectedCommand(argv, d2, cancellation) {
     return EXIT_CODES.blocked;
   }
   try {
-    if (argv.length === 1 && d2) {
+    if (
+      argv.length === 1 &&
+      ["--d2-execute", "--d2-finalize"].includes(argv[0])
+    ) {
+      if (!d2) {
+        const { protectedD2Sources } = await import("./ci/d2-sources.mjs");
+        d2 = protectedD2Sources(
+          process.env,
+          argv[0] === "--d2-finalize",
+          writeSummary,
+        );
+      }
       const { executeD2, finalizeD2 } =
         await import("./compose/d2-execution.mjs");
       if (argv[0] === "--d2-execute")

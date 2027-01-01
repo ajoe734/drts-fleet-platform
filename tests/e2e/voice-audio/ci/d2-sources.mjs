@@ -1,10 +1,13 @@
 // Only the measured main checkout supplies this adapter. Storage locations
 // are independent protected-environment bindings, never URLs from a request.
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   artifactRef,
   controlledArtifact,
   list,
   manifestBytes,
+  manifestSha256,
   nat,
   positive,
   shape,
@@ -36,12 +39,12 @@ function requireRead(ok) {
   if (!ok) throw new Error("unverified");
 }
 
-function bindings(env, missing) {
+function bindings(env, missing, selected = roles) {
   const stores = {};
   const buckets = new Set();
   const tokens = new Set([env.GH_TOKEN]);
   if (!env.GH_TOKEN) missing.push("GH_TOKEN");
-  for (const role of roles) {
+  for (const role of selected) {
     const key = "D2_" + role.toUpperCase();
     const bucket = env[key + "_BUCKET"];
     const token = env[key + "_TOKEN"];
@@ -74,13 +77,15 @@ function transport() {
     last = now;
     return new Date(now).toISOString();
   }
-  async function read(url, token, limit, signal, storage = false) {
+  async function read(url, token, limit, signal, storage = false, bodyBytes) {
     clock();
     const response = await fetch(url, {
-      method: "GET",
+      method: bodyBytes ? "POST" : "GET",
+      body: bodyBytes,
       redirect: "error",
       cache: "no-store",
       headers: {
+        ...(bodyBytes && { "Content-Type": "application/json" }),
         Accept: storage ? "*/*" : "application/vnd.github+json",
         "Accept-Encoding": "identity",
         "Cache-Control": "no-cache, no-store",
@@ -229,13 +234,8 @@ function githubReader(workflow, read) {
 function storageReaders(stores, runId, { read, clock }, unavailable) {
   const prefix = "runs/" + runId + "/1/";
   async function object(role, key, limit) {
-    const { bucket, token } = stores[role];
-    const url =
-      "https://storage.googleapis.com/storage/v1/b/" +
-      bucket +
-      "/o/" +
-      encodeURIComponent(key) +
-      "?alt=media";
+    const { token } = stores[role];
+    const url = objectUrl(stores[role], key);
     try {
       return (await read(url, token, limit, undefined, true)).bytes;
     } catch {
@@ -256,6 +256,7 @@ function storageReaders(stores, runId, { read, clock }, unavailable) {
   }
   let remainingReceipts = maxReceiptBytes;
   return {
+    object,
     readPlan: () => snapshot("plan"),
     readGrant: () => snapshot("grant"),
     readDeployment: () => snapshot("deployment"),
@@ -301,7 +302,7 @@ function refused(reason) {
   return { ok: false, reason, liveAuthorized: false, livePasses: 0 };
 }
 
-export async function preflightProtectedD2(env) {
+async function preflight(env, io, capture) {
   let reason = "invalid_dispatch";
   try {
     const missing = [];
@@ -310,7 +311,6 @@ export async function preflightProtectedD2(env) {
       return refused("source_configuration_missing " + missing.join(","));
     requireRead(env.D2_CONTROL === undefined);
     const workflow = selectD2Workflow(env);
-    const io = transport();
     const { authorize, get } = githubReader(workflow, io.read);
     reason = "github_approval_or_main_policy_unverified";
     await authorize();
@@ -323,15 +323,409 @@ export async function preflightProtectedD2(env) {
         failedSource = role;
       },
     );
-    const result = await preflightD2Control(workflow, {
-      ...storage,
-      clock: io.clock,
-      get,
-    });
+    let grant;
+    const result = await preflightD2Control(
+      workflow,
+      {
+        ...storage,
+        async readGrant() {
+          grant = await storage.readGrant();
+          return grant;
+        },
+        clock: io.clock,
+        get,
+      },
+      capture && ((snapshot) => capture(snapshot, grant)),
+    );
     return failedSource
       ? refused("source_unavailable " + failedSource)
       : result;
   } catch {
     return refused(reason);
   }
+}
+
+export function preflightProtectedD2(env) {
+  return preflight(env, transport());
+}
+
+function objectUrl({ bucket }, key) {
+  return (
+    "https://storage.googleapis.com/storage/v1/b/" +
+    bucket +
+    "/o/" +
+    encodeURIComponent(key) +
+    "?alt=media"
+  );
+}
+
+const base64 = (bytes) => Buffer.from(bytes).toString("base64");
+function bytesOf(encoded) {
+  const bytes = Buffer.from(encoded, "base64");
+  requireRead(base64(bytes) === encoded);
+  return new Uint8Array(bytes);
+}
+
+// Only these two fields in the private preflight are byte maps. No generic
+// type tags in arbitrary GitHub JSON may cause data to be reinterpreted.
+function snapshotMaps(control, encode) {
+  const copy = structuredClone(control);
+  const { hosted, spend } = copy.preflight;
+  function convert(entries) {
+    if (encode)
+      return Array.from(entries, ([uri, bytes]) => [uri, base64(bytes)]);
+    const map = new Map(entries.map(([uri, value]) => [uri, bytesOf(value)]));
+    requireRead(map.size === entries.length);
+    return map;
+  }
+  hosted.artifacts = convert(hosted.artifacts);
+  spend.receipts = convert(spend.receipts);
+  return copy;
+}
+
+// One private object shared by all attempts. The administrator provisions
+// { pending: null, settlements: [] }. A missing object never means zero spend.
+// Only the controller can replace it, with the generation it just inspected.
+function reservationStore(store) {
+  const name = "d2-journal.json";
+  const limit = 8 * 1024 * 1024;
+  async function current() {
+    const { bytes, headers } = await transport().read(
+      objectUrl(store, name),
+      store.token,
+      limit,
+      undefined,
+      true,
+    );
+    const generation = headers.get("x-goog-generation");
+    requireRead(/^[1-9][0-9]*$/u.test(generation));
+    const state = parse(bytes);
+    requireRead(
+      bytes.equals(manifestBytes(state)) && Array.isArray(state.settlements),
+    );
+    return { state, generation };
+  }
+
+  async function replace({ state, generation }) {
+    const data = manifestBytes(state);
+    requireRead(data.length <= limit);
+    const boundary = randomUUID();
+    const metadata = JSON.stringify({
+      name,
+      cacheControl: "private, no-store",
+      contentType: "application/json",
+    });
+    const part = "--" + boundary + "\r\nContent-Type: application/json\r\n\r\n";
+    const response = await fetch(
+      "https://storage.googleapis.com/upload/storage/v1/b/" +
+        store.bucket +
+        "/o?uploadType=multipart&ifGenerationMatch=" +
+        generation,
+      {
+        method: "POST",
+        redirect: "error",
+        cache: "no-store",
+        headers: {
+          Authorization: "Bearer " + store.token,
+          "Content-Type": "multipart/related; boundary=" + boundary,
+        },
+        body:
+          part +
+          metadata +
+          "\r\n" +
+          part +
+          data.toString("utf8") +
+          "\r\n--" +
+          boundary +
+          "--\r\n",
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    await response.body?.cancel();
+    requireRead(response.status === 200 && !response.redirected);
+    const saved = await current();
+    requireRead(
+      saved.generation !== generation && isDeepStrictEqual(saved.state, state),
+    );
+  }
+
+  async function locked(key) {
+    const entry = await current();
+    const { pending } = entry.state;
+    requireRead(
+      pending &&
+        Object.entries(key).every(([k, v]) => pending.control[k] === v),
+    );
+    requireRead(
+      manifestSha256(pending.row) === pending.control.budgetReservation.sha256,
+    );
+    return entry;
+  }
+
+  return {
+    async reserveOnce(key, control, row) {
+      const entry = await current();
+      const { pending, settlements } = entry.state;
+      // Even a later, apparently valid ledger must include every committed
+      // row. This closes the interval before independent history catches up.
+      requireRead(
+        pending === null &&
+          settlements.every(
+            ({ record }) =>
+              record.runId !== key.runId &&
+              control.preflight.spend.records.some((prior) =>
+                isDeepStrictEqual(prior, record),
+              ),
+          ),
+      );
+      entry.state.pending = {
+        row,
+        control: {
+          ...snapshotMaps(control, true),
+          budgetReservation: artifactRef(manifestSha256(row)),
+        },
+      };
+      await replace(entry);
+      return { created: true };
+    },
+    async pending(key) {
+      const {
+        state: { pending },
+      } = await locked(key);
+      return {
+        control: snapshotMaps(pending.control, false),
+        outcome: pending.outcome,
+        retained: !!pending.anomaly,
+      };
+    },
+    async saveOutcome(key, outcome) {
+      const entry = await locked(key);
+      const { pending } = entry.state;
+      requireRead(!pending.outcome && !pending.anomaly);
+      pending.outcome = outcome;
+      await replace(entry);
+    },
+    async commitOnce(key, { control, outcome, record, receiptBytes, pin }) {
+      const entry = await locked(key);
+      const { pending } = entry.state;
+      requireRead(
+        !pending.anomaly &&
+          isDeepStrictEqual(pending.control, snapshotMaps(control, true)) &&
+          isDeepStrictEqual(pending.outcome, outcome),
+      );
+      entry.state.settlements.push({
+        record,
+        receiptBytes: base64(receiptBytes),
+        pin,
+      });
+      entry.state.pending = null;
+      await replace(entry);
+      return true;
+    },
+    async retain(key, anomaly) {
+      const entry = await locked(key);
+      const { pending } = entry.state;
+      // Raw media remains in its independent private store. Keep the bill,
+      // usage, actual record and original byte references, never a new pin.
+      const { evidence, bill, ...diagnostic } = anomaly;
+      const { artifacts, receiptBytes, ...original } = evidence;
+      pending.anomaly = JSON.parse(
+        JSON.stringify({
+          ...diagnostic,
+          accountedUsdMicros: Math.max(
+            anomaly.accountedUsdMicros,
+            pending.row.reservedUsdMicros,
+            pending.anomaly?.accountedUsdMicros ?? 0,
+          ),
+          original,
+          artifactUris: artifacts ? [...artifacts.keys()] : [],
+          receiptBytes: receiptBytes && base64(receiptBytes),
+          costReceipt: bill?.costReceipt,
+          costBytes: bill?.costBytes && base64(bill.costBytes),
+        }),
+      );
+      await replace(entry);
+    },
+  };
+}
+
+// Settlement sources are independently provisioned, read-only roles. The
+// upload itself supplies neither the publication lock nor the cost or pin.
+const finalRoles = [
+  "publication",
+  "archive",
+  "billing",
+  "records",
+  "pins",
+  "receipts",
+];
+function settlementReaders(stores, workflow) {
+  const { object } = storageReaders(
+    stores,
+    workflow.GITHUB_RUN_ID,
+    transport(),
+    () => {},
+  );
+  async function original(role, key, limit = maxStagedBytes) {
+    const path = "runs/" + key.runId + "/1/" + key.jobId + "/" + role + ".json";
+    const bytes = await object(role, path, limit);
+    const value = parse(bytes);
+    requireRead(bytes.equals(manifestBytes(value)));
+    return value;
+  }
+  async function bytes(role, reference, limit) {
+    controlledArtifact(reference, role);
+    return object(role, "sha256/" + reference.sha256, limit);
+  }
+  return {
+    publication: (key) => original("publication", key),
+    pin: (key) => original("pins", key),
+    async bill(key) {
+      const costReceipt = await original("billing", key);
+      return {
+        costReceipt,
+        costBytes: await bytes("billing", costReceipt, maxStagedBytes),
+      };
+    },
+    async ledger(key) {
+      const record = await original("records", key);
+      // An absent receipt must not obscure an overrun in the row itself.
+      const receiptBytes = await bytes(
+        "receipts",
+        record.settlementReceipt,
+        maxReceiptBytes,
+      ).catch(() => null);
+      return { record, receiptBytes };
+    },
+    async material(key) {
+      const { source, upload, references } = await original(
+        "archive",
+        key,
+        4 * 1024 * 1024,
+      );
+      const artifacts = new Map();
+      let remaining = 64 * 1024 * 1024;
+      try {
+        list(controlledArtifact, 1)(references, "archive");
+        for (const ref of references) {
+          requireRead(!artifacts.has(ref.uri));
+          const data = await bytes("archive", ref, remaining);
+          remaining -= data.length;
+          artifacts.set(ref.uri, data);
+        }
+      } catch {
+        // Still account for any known usage in the source.
+        return { source };
+      }
+      return { source, upload, artifacts };
+    },
+  };
+}
+
+// A protected broker terminates authentication outside the candidate. Its
+// command body is a fixed projection. The stop-only identity can never start
+// a stage. No URL, token or command comes from the candidate checkout.
+export function protectedD2Sources(env, finalize, writeSummary) {
+  requireRead(env.D2_CONTROL === undefined && env.D2_EXECUTE === "true");
+  const workflow = selectD2Workflow(env);
+  const missing = [];
+  const stores = bindings(env, missing, [
+    "journal",
+    ...(finalize ? finalRoles : roles),
+  ]);
+  // Missing settlement readers must not prevent a billing stop. Reject the
+  // incomplete role and retain the hold while still reading the other costs.
+  if (finalize) {
+    for (const role of finalRoles) {
+      if (
+        missing.some((key) => key.startsWith("D2_" + role.toUpperCase() + "_"))
+      )
+        delete stores[role];
+    }
+  }
+  const host = env.D2_BROKER_HOST;
+  const stop = env.D2_STOP_TOKEN;
+  const launch = env.D2_LAUNCH_TOKEN;
+  requireRead(
+    typeof host === "string" &&
+      /^[a-z][a-z0-9-]{1,62}\.us-central1\.run\.app$/u.test(host),
+  );
+  const tokens = new Set([
+    workflow.GH_TOKEN,
+    ...Object.values(stores).map((s) => s.token),
+  ]);
+  for (const token of finalize ? [stop] : [stop, launch]) {
+    requireRead(
+      typeof token === "string" &&
+        /^[!-~]+$/u.test(token) &&
+        !tokens.has(token),
+    );
+    tokens.add(token);
+  }
+  requireRead(
+    finalize
+      ? missing.every((key) => !key.startsWith("D2_JOURNAL_"))
+      : missing.length === 0,
+  );
+  const io = transport();
+  const { get, authorize } = githubReader(workflow, io.read);
+  async function broker(token, message, signal) {
+    const { bytes } = await transport().read(
+      "https://" + host + "/v1/d2",
+      token,
+      maxStagedBytes,
+      signal,
+      true,
+      manifestBytes(message),
+    );
+    const result = parse(bytes);
+    requireRead(bytes.equals(manifestBytes(result)));
+    return result;
+  }
+  const common = {
+    env: workflow,
+    get,
+    ...reservationStore(stores.journal),
+    stopBilling: (key) => broker(stop, { action: "stop", key }),
+    cleanup: (key) => broker(stop, { action: "cleanup", key }),
+  };
+  if (finalize)
+    return {
+      ...common,
+      ...settlementReaders(stores, workflow),
+      async get(url, options) {
+        if (!url.includes("/attempts/")) await authorize();
+        return get(url, options);
+      },
+    };
+  let checkedGrant;
+  return {
+    ...common,
+    clock: io.clock,
+    async preflight() {
+      let snapshot;
+      const result = await preflight(env, io, (checked, grant) => {
+        snapshot = checked;
+        checkedGrant = grant;
+      });
+      requireRead(result.ok && snapshot);
+      writeSummary(result.json);
+      return snapshot;
+    },
+    async confirm() {
+      // A delayed reservation must not survive revocation in the meantime.
+      await authorize();
+      const { readGrant } = storageReaders(
+        stores,
+        workflow.GITHUB_RUN_ID,
+        io,
+        () => {},
+      );
+      const grant = await readGrant();
+      requireRead(
+        isDeepStrictEqual(grant, { ...checkedGrant, readAt: grant.readAt }),
+      );
+    },
+    isolated: (command, signal) => broker(launch, command, signal),
+  };
 }

@@ -94,6 +94,7 @@ async function setup(conclusion = "success", options) {
       return { created: true };
     },
     pending: () => state.active,
+    confirm: () => {},
     isolated(command) {
       const { plan, action, stage } = command;
       if (action === "acquire" && stage === "api_db") {
