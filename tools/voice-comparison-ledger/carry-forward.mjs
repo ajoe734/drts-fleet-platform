@@ -13,6 +13,7 @@ import {
 import {
   computeGoogleMapsCostUsd,
   computeGoogleTtsCostUsd,
+  UNMETERED_RESPONSE_UPPER_BOUND_USD,
 } from "../voice-provider-comparison/pricing-and-budget.mjs";
 
 function check(condition, code) {
@@ -76,7 +77,9 @@ function stopReason(section, reason) {
     typeof reason === "string" && /^[a-z][a-z0-9_]{0,99}$/.test(reason),
     "invalid_stop_reason",
   );
-  return reason;
+  // These codes are the only free-form strings projected from the ledger.
+  // File digests are validated separately (hex can contain phone-like runs).
+  return assertSafeComparisonReport(reason);
 }
 
 function checkGoogleUsage(g) {
@@ -194,8 +197,10 @@ function checkRunningTotal(pool, total, ancillary = 0) {
   pool.observed = observed;
 }
 
-function startPool(opening = 0) {
+function startPool(cap, opening = 0) {
   return {
+    cap,
+    peakAtReservation: 0,
     settled: opening,
     observed: opening,
     calls: 0,
@@ -204,15 +209,27 @@ function startPool(opening = 0) {
   };
 }
 
+// Check each reservation while it is outstanding. A later release must not
+// hide an overcommit. v1 does not journal every in-call adjustment, so do
+// not assume any unrecorded release to make a reservation fit.
+function reserve(pool, amount, ancillary = 0) {
+  const projected = pool.observed + ancillary + pool.reserved + amount;
+  check(
+    amount > 0 && projected <= pool.cap,
+    "invalid_reservation_or_cap_exceeded",
+  );
+  pool.peakAtReservation = Math.max(pool.peakAtReservation, projected);
+  pool.reserved = count(pool.reserved + amount);
+}
+
 // IDs restart with each process, including between trial and full. Pair
 // currently outstanding operations, never deduplicate by ID across stages.
-function beginCall(pool, e) {
+function beginCall(pool, e, ancillary = 0) {
   const key = id(e.call_id);
   check(!pool.active.has(key), "duplicate_active_call");
   const reserved = micros(e.reserved_usd);
-  check(reserved > 0, "missing_call_reservation");
+  reserve(pool, reserved, ancillary);
   pool.active.set(key, { reserved, upperBound: 0, ordinal: ++pool.calls });
-  pool.reserved += reserved;
 }
 
 function activeCall(pool, e) {
@@ -221,7 +238,7 @@ function activeCall(pool, e) {
   return call;
 }
 
-function settleCall(pool, e) {
+function settleCall(pool, e, stopped) {
   const call = activeCall(pool, e);
   const charge = micros(e.charged_usd);
   check(charge >= call.upperBound, "missing_upper_bound_charge");
@@ -231,7 +248,9 @@ function settleCall(pool, e) {
     check(
       ["missing", "partial_missing", "interrupted_unreconciled"].includes(
         e.usage_status,
-      ) && e.stopped,
+      ) &&
+        e.stopped &&
+        stopped,
       "unresolved_usage",
     );
   }
@@ -241,7 +260,7 @@ function settleCall(pool, e) {
   return call.ordinal;
 }
 
-function reserveService(pending, google, e, kind) {
+function reserveService(pending, google, e, kind, ancillary) {
   const key = id(e.reservation_id);
   check(!pending.has(key), "duplicate_active_reservation");
   const amount = micros(e.amount_usd);
@@ -251,10 +270,16 @@ function reserveService(pending, google, e, kind) {
       "tts_reservation_mismatch",
     );
   } else {
-    count(e.request_count);
+    const requests = count(e.request_count);
+    // v1 records the request count but not the individual SKUs until commit.
+    check(
+      amount >= micros(computeGoogleMapsCostUsd(requests, "geocode")) &&
+        amount <= micros(computeGoogleMapsCostUsd(requests, "default")),
+      "maps_reservation_mismatch",
+    );
   }
   pending.set(key, { kind, amount, requests: e.request_count });
-  google.reserved += amount;
+  reserve(google, amount, ancillary);
 }
 
 function finishService(pending, google, delta, e) {
@@ -273,7 +298,9 @@ function finishService(pending, google, delta, e) {
   }
   const cost = micros(e.cost_usd);
   check(
-    e.event === `google:commit_${res.kind}` && cost <= res.amount,
+    e.event === `google:commit_${res.kind}` &&
+      typeof e.stopped === "boolean" &&
+      cost <= res.amount,
     "bad_google_commit",
   );
   if (res.kind === "maps") {
@@ -286,13 +313,13 @@ function finishService(pending, google, delta, e) {
   checkRunningTotal(google, e.total_spent_usd, delta.maps + delta.tts);
 }
 
-// Inspect one round even if its predecessor is not available. This checks the
-// entries against the declared opening, not the provenance of that opening.
+// Inspect one round in USD micros. This checks entries against the declared
+// opening. Only writeCarryForwardAudit verifies the full chain of sources.
 export function inspectLedgerSource(source) {
   const { ledger, snapshot } = readSnapshot(source);
   const { opening, hard_stop: stop } = snapshot;
-  const openai = startPool(opening?.openai);
-  const google = startPool(opening?.google);
+  const openai = startPool(snapshot.openai.cap, opening?.openai);
+  const google = startPool(snapshot.google.cap, opening?.google);
   const pending = new Map();
   const delta = { tts: 0, maps: 0, tts_requests: 0, maps_requests: 0 };
   let trialEnd;
@@ -304,28 +331,35 @@ export function inspectLedgerSource(source) {
           check(index === 0, "duplicate_or_misplaced_carry");
           break;
         case "openai:begin_call":
+          beginCall(openai, e);
+          break;
         case "gemini:begin_call":
-          beginCall(e.event === "openai:begin_call" ? openai : google, e);
+          beginCall(google, e, delta.maps + delta.tts);
           break;
         case "openai:transcription_reserve": {
           const call = activeCall(openai, e);
           const amount = micros(e.reserved_usd);
           call.reserved += amount;
-          openai.reserved += amount;
+          reserve(openai, amount);
           break;
         }
         case "gemini:invalid_usage_report":
           // The diagnostic is already part of the end_call charge.
+          check(
+            e.charged_upper_bound_usd ===
+              UNMETERED_RESPONSE_UPPER_BOUND_USD.gemini_live,
+            "invalid_upper_bound_charge",
+          );
           activeCall(google, e).upperBound += micros(e.charged_upper_bound_usd);
           check(stop.stopped, "missing_usage_hard_stop");
           break;
         case "openai:end_call":
         case "gemini:end_call":
           if (e.event === "openai:end_call") {
-            if (settleCall(openai, e) === 1) trialEnd = e;
+            if (settleCall(openai, e, stop.stopped) === 1) trialEnd = e;
             checkRunningTotal(openai, e.spent_usd_total);
           } else {
-            settleCall(google, e);
+            settleCall(google, e, stop.stopped);
             checkRunningTotal(
               google,
               e.google_total_spent_usd,
@@ -351,6 +385,7 @@ export function inspectLedgerSource(source) {
             google,
             e,
             e.event === "google:reserve_tts" ? "tts" : "maps",
+            delta.maps + delta.tts,
           );
           break;
         case "google:commit_tts":
@@ -400,7 +435,9 @@ export function inspectLedgerSource(source) {
     [google, snapshot.google],
   ]) {
     check(pool.calls === saved.calls, "call_count_mismatch");
+    check(pool.observed === pool.settled, "unsettled_incremental_spend");
     check(pool.reserved === saved.reserved, "unsettled_reservation_mismatch");
+    saved.peak_at_reservation = pool.peakAtReservation;
   }
   delta.vertex = google.settled - (opening?.google ?? 0);
   return { ...snapshot, google_delta: delta };
@@ -440,6 +477,11 @@ function poolTotals(rounds, name, blockers) {
   let reserved = 0;
   let calls = 0;
   for (const round of rounds) {
+    const peak = round[name].peak_at_reservation;
+    check(
+      !peak || reserved + peak <= round[name].cap,
+      "prior_hold_exceeds_cap",
+    );
     calls += round[name].calls;
     reserved += round[name].reserved;
     if (round[name].stop_reason) blockers.add(round[name].stop_reason);
@@ -484,7 +526,7 @@ export function writeCarryForwardAudit({ sources, output }) {
   const openai = poolTotals(rounds, "openai", blockers);
   const google = poolTotals(rounds, "google", blockers);
   const { vertex, tts, maps } = rounds.at(-1).google;
-  const report = assertSafeComparisonReport({
+  const report = {
     schema_version: "voice-comparison-carry-forward-audit/v1",
     monetary_unit: "USD_micros",
     paid_execution_blocked: true,
@@ -495,7 +537,7 @@ export function writeCarryForwardAudit({ sources, output }) {
     ).hard_stop,
     pools: { openai, google: { ...google, vertex, tts, maps } },
     rounds,
-  });
+  };
   // Refuse a changed source during a multi-file audit. Never take a ledger
   // lock or overwrite any existing file, including symlinks to a receipt.
   for (const source of sources) {

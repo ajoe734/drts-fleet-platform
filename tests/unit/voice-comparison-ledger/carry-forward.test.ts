@@ -1,5 +1,14 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -211,6 +220,39 @@ describe("offline carry-forward audit", () => {
     expect([pin(first), pin(second)]).toEqual(sources);
   });
 
+  it("pairs reused IDs across trial and full and supports legacy end-only usage failures", () => {
+    trial(first);
+    // New processes restart the reservation sequence and can reuse call C.
+    for (let i = 0; i < 2; i++) {
+      const google =
+        createPersistentLedgerHandle(first).createGoogleSharedLedger();
+      google.commitMaps(google.reserveMaps({ sku: "geocode" }).reservationId);
+    }
+    const full = openAi(first);
+    expect(full.beginCall("C").ok).toBe(true);
+    full.recordUsageEvent("C", {
+      input_tokens: 1,
+      output_tokens: 0,
+      total_tokens: 1,
+    });
+    full.endCall("C");
+    nextRound();
+    gemini(second, true);
+    const b = alter(second, (state) => {
+      state.entries = state.entries.filter(
+        (e: { event: string }) => e.event !== "gemini:invalid_usage_report",
+      );
+    });
+    const report = audit(pin(first), b);
+    expect(report.pools.openai).toMatchObject({ calls: 2, spent: 3232 });
+    expect(report.pools.google).toMatchObject({
+      calls: 1,
+      maps: 15000,
+      spent: 75102,
+    });
+    expect(report.global_hard_stop.reason).toBe("invalid_usage_report");
+  });
+
   it("can inspect a single round but refuses a missing, mismatched or repeated predecessor", () => {
     trial(first);
     nextRound();
@@ -231,5 +273,371 @@ describe("offline carry-forward audit", () => {
     state.entries.push(state.entries[0]);
     saveLedgerFile(second, state);
     reject([a, pin(second)], /duplicate_or_misplaced_carry/);
+  });
+});
+
+// Mutate only synthetic evidence, then pin the changed bytes so these tests
+// reach the accounting checks even when the SHA-256 itself matches.
+function alter(
+  file: string,
+  mutate: (state: ReturnType<typeof loadLedgerFile>) => void,
+) {
+  const state = loadLedgerFile(file);
+  mutate(state);
+  writeFileSync(file, JSON.stringify(state));
+  return pin(file);
+}
+
+describe("source evidence, holds and ceilings", () => {
+  it("detects a predecessor replaced while the next source is loaded", () => {
+    trial(first);
+    nextRound();
+    const a = pin(first);
+    // Simulate an external writer between reads without mocking validation.
+    const b = {
+      sha256: pin(second).sha256,
+      get path() {
+        writeFileSync(first, readFileSync(first, "utf8") + "\n");
+        return second;
+      },
+    };
+    expect(() => audit(a, b)).toThrow(/source_changed/);
+    expect(existsSync(output)).toBe(false);
+  });
+
+  it("carries pending call, transcription and uncertain service holds, excluding released reservations", () => {
+    const meter = openAi(first);
+    expect(meter.beginCall("C").ok).toBe(true);
+    expect(
+      meter.reserveTranscription("C", { transcriptionModel: "gpt-transcribe" })
+        .ok,
+    ).toBe(true);
+    const google =
+      createPersistentLedgerHandle(first).createGoogleSharedLedger();
+    google.releaseReservation(
+      google.reserveMaps({ sku: "geocode", requestCount: 2 }).reservationId,
+    );
+    google.retainUncertainReservation(
+      google.reserveTts({ chars: 3 }).reservationId,
+    );
+    nextRound();
+    const sources = [pin(first), pin(second)];
+    const report = audit(...sources);
+    expect(report.pools).toMatchObject({
+      openai: {
+        spent: 0,
+        reserved: 491126,
+        committed: 491126,
+        remaining: 4508874,
+        calls: 1,
+      },
+      google: { spent: 0, reserved: 48, committed: 48, remaining: 1999952 },
+    });
+    expect(report.blocked_reasons).toEqual(
+      expect.arrayContaining([
+        "openai_unsettled_reservation",
+        "google_unsettled_reservation",
+        "google_upstream_outcome_unknown",
+      ]),
+    );
+    expect(report.paid_execution_blocked).toBe(true);
+    expect([pin(first), pin(second)]).toEqual(sources);
+  });
+
+  it("keeps a provider-only hard stop even when a later file omits it", () => {
+    gemini(first, true);
+    const a = alter(first, (state) => {
+      state.global_hard_stop = createEmptyLedgerState().global_hard_stop;
+    });
+    nextRound();
+    const report = audit(a, pin(second));
+    expect(report.global_hard_stop).toEqual({
+      stopped: true,
+      source_provider: "gemini_live",
+      reason: "invalid_usage_report",
+    });
+    expect(report.pools.google.spent).toBe(65102);
+    expect(report.paid_execution_blocked).toBe(true);
+  });
+
+  it("never borrows across pools or reopens a smaller cap", () => {
+    trial(first);
+    gemini(first);
+    nextRound();
+    const b = alter(second, (state) => {
+      state.openai_realtime.cap_usd = 0.0032;
+      state.google_shared.cap_usd = 0.005103;
+    });
+    const report = audit(pin(first), b);
+    expect(report.pools.openai.remaining).toBe(0);
+    expect(report.pools.google.remaining).toBe(1);
+    expect(report.blocked_reasons).toContain("openai_cap_reached");
+    expect(report.blocked_reasons).not.toContain("google_cap_reached");
+    expect(report.paid_execution_blocked).toBe(true);
+  });
+
+  it.each(["openai_realtime", "google_shared"])(
+    "rejects %s cap increases and caps exceeding the existing ceiling",
+    (pool) => {
+      const a = alter(first, (state) => {
+        state[pool].cap_usd = 1;
+      });
+      nextRound();
+      reject([a, pin(second)], /cap_increase/);
+      reject(
+        [
+          alter(first, (state) => {
+            state[pool].cap_usd = 5.000001;
+          }),
+        ],
+        /ledger_invalid_(openai|google)_section/,
+      );
+    },
+  );
+
+  it("blocks a Google cap reached entirely by a pending Maps request", () => {
+    alter(first, (state) => {
+      state.google_shared.cap_usd = 0.005;
+    });
+    const google =
+      createPersistentLedgerHandle(first).createGoogleSharedLedger();
+    expect(google.reserveMaps({ sku: "geocode" }).ok).toBe(true);
+    const report = audit(pin(first));
+    expect(report.pools.google).toMatchObject({
+      spent: 0,
+      reserved: 5000,
+      remaining: 0,
+    });
+    expect(report.blocked_reasons).toContain("google_cap_reached");
+    expect(report.paid_execution_blocked).toBe(true);
+  });
+
+  it("catches overlapping reservations above the cap even when both were later released", () => {
+    const google =
+      createPersistentLedgerHandle(first).createGoogleSharedLedger();
+    const maps = google.reserveMaps({ sku: "geocode" });
+    const tts = google.reserveTts({ chars: 3 });
+    google.releaseReservation(maps.reservationId);
+    google.releaseReservation(tts.reservationId);
+    const inconsistent = alter(first, (state) => {
+      state.google_shared.cap_usd = 0.005047;
+    });
+    reject([inconsistent], /cap_exceeded/);
+  });
+
+  it("includes a prior unpaid hold in the next round's peak commitment", () => {
+    const a = createPersistentLedgerHandle(first).createGoogleSharedLedger();
+    a.reserveMaps({ sku: "geocode" });
+    nextRound();
+    const b = createPersistentLedgerHandle(second).createGoogleSharedLedger();
+    b.releaseReservation(b.reserveTts({ chars: 3 }).reservationId);
+    const source = alter(second, (state) => {
+      state.google_shared.cap_usd = 0.005047;
+    });
+    reject([pin(first), source], /prior_hold_exceeds_cap/);
+  });
+
+  it("rejects missing pins, changed bytes, unsupported schemas and a sub-micro amount lost by JSON.parse", () => {
+    reject([], /missing_sources/);
+    const source = pin(first);
+    reject([{ ...source, sha256: "" }], /invalid_sha256/);
+    writeFileSync(first, readFileSync(first, "utf8") + " ");
+    reject([source], /source_sha256_mismatch/);
+    const original = readFileSync(first, "utf8");
+    writeFileSync(
+      first,
+      original.replace('"cap_usd": 5', '"cap_usd": 5.0000000000000001'),
+    );
+    reject([pin(first)], /invalid_usd_precision/);
+    writeFileSync(first, original.replace('"1.0.0"', '"2.0.0"'));
+    reject([pin(first)], /ledger_unsupported_schema/);
+  });
+
+  it("refuses internally balanced history with a one-micro opening discrepancy", () => {
+    trial(first);
+    nextRound();
+    const b = alter(second, (state) => {
+      state.entries[0].openai_spent_usd = 0.003199;
+      state.openai_realtime.spent_usd = 0.003199;
+    });
+    reject([pin(first), b], /prior_spend_mismatch/);
+  });
+
+  it("rejects a falsified Google service split even when both pool totals and carried hash agree", () => {
+    gemini(first);
+    nextRound();
+    const b = alter(second, (state) => {
+      state.google_shared.tts_chars_total = 4;
+      state.google_shared.tts_spent_usd = 0.000064;
+      state.google_shared.vertex_spent_usd = 0.000038;
+    });
+    reject([pin(first), b], /google_breakdown_mismatch/);
+  });
+
+  it("refuses an inherited trial record with no corresponding new call", () => {
+    trial(first);
+    nextRound();
+    const b = alter(second, (state) => {
+      state.openai_realtime.trial_call =
+        loadLedgerFile(first).openai_realtime.trial_call;
+    });
+    reject([pin(first), b], /trial_verification_mismatch/);
+  });
+
+  it("rejects edits to settled charges, running totals, calls, stop state, reservations and usage evidence", () => {
+    trial(first);
+    gemini(first, true);
+    const original = readFileSync(first);
+    function invalid(
+      mutate: (state: ReturnType<typeof loadLedgerFile>) => void,
+      error: RegExp,
+    ) {
+      writeFileSync(first, original);
+      reject([alter(first, mutate)], error);
+    }
+    invalid(
+      (s) => (s.entries[1].charged_usd = 0.003201),
+      /running_spend_mismatch/,
+    );
+    invalid(
+      (s) => (s.entries[1].charged_usd = 0.0032001),
+      /invalid_usd_precision/,
+    );
+    invalid(
+      (s) => (s.entries[1].spent_usd_total = 0.003199),
+      /running_spend_mismatch/,
+    );
+    invalid(
+      (s) => (s.entries.at(-1).google_total_spent_usd = 0.065101),
+      /running_spend_mismatch/,
+    );
+    invalid(
+      (s) => (s.entries.at(-2).charged_upper_bound_usd = 0.1),
+      /upper_bound/,
+    );
+    invalid((s) => s.entries.push(s.entries.at(-1)), /unmatched_call/);
+    invalid(
+      (s) => (s.entries[5].reservation_id = "unknown"),
+      /unmatched_google_reservation/,
+    );
+    invalid(
+      (s) => (s.entries[2].event = "unknown"),
+      /unsupported_ledger_event/,
+    );
+    invalid((s) => (s.openai_realtime.spent_usd = 0), /settled_spend_mismatch/);
+    invalid(
+      (s) => (s.openai_realtime.trial_call.spent_usd = 0),
+      /trial_settlement_mismatch/,
+    );
+    invalid((s) => (s.openai_realtime.calls_dialed = 0), /call_count_mismatch/);
+    invalid((s) => (s.google_shared.calls_dialed = 2), /call_count_mismatch/);
+    invalid(
+      (s) => (s.google_shared.maps_request_count = 0),
+      /maps_breakdown_mismatch/,
+    );
+    invalid(
+      (s) => (s.google_shared.tts_request_count = 0),
+      /google_breakdown_mismatch/,
+    );
+    invalid(
+      (s) => (s.google_shared.unsettled_reserved_usd = 0.000001),
+      /unsettled_reservation_mismatch/,
+    );
+    invalid((s) => {
+      s.global_hard_stop = createEmptyLedgerState().global_hard_stop;
+      s.google_shared.stopped = false;
+      s.google_shared.stop_reason = null;
+    }, /missing_usage_hard_stop/);
+  });
+});
+
+// No inherited environment, approval file, or credentials. Limit file access
+// to the implementation, synthetic receipts and one brand new output path.
+function cli(script: string, args: string[], writable = false) {
+  return spawnSync(
+    process.execPath,
+    [
+      "--permission",
+      `--allow-fs-read=${path.resolve("tools")}`,
+      `--allow-fs-read=${dir}`,
+      ...(writable ? [`--allow-fs-write=${output}`] : []),
+      script,
+      ...args,
+    ],
+    { timeout: 5000, env: {}, encoding: "utf8" },
+  );
+}
+
+describe("offline CLI and executor boundary", () => {
+  const tool = "tools/voice-comparison-ledger/carry-forward.mjs";
+  it("replays two pinned files without source writes and the executor refuses the result before authorization", () => {
+    trial(first);
+    nextRound();
+    trial(second);
+    gemini(second, true);
+    const sources = [pin(first), pin(second)];
+    const args = [
+      ...sources.map((s) => `--source=${s.sha256}:${s.path}`),
+      `--output=${output}`,
+    ];
+    const run = cli(tool, args, true);
+    expect(run.status, run.stderr).toBe(0);
+    const receipt = pin(output);
+    expect(
+      JSON.parse(readFileSync(output, "utf8")).global_hard_stop.reason,
+    ).toBe("invalid_usage_report");
+    const repeat = cli(tool, args, true);
+    expect(repeat.status).toBe(1);
+    expect(repeat.stderr).toContain("EEXIST");
+
+    // Exercise the real unarmed gate. It cannot load the audit as a ledger
+    // or use historical trial verification from the audit.
+    const gate = cli("tools/voice-provider-comparison/cli.mjs", [
+      "--mode=live",
+      "--stage=full",
+      `--ledger-file=${output}`,
+    ]);
+    expect(gate.status, gate.stderr).toBe(2);
+    expect(JSON.parse(gate.stderr)).toMatchObject({
+      error: "paid_execution_blocked",
+      reasons: expect.arrayContaining([
+        "persistent_ledger_not_loaded",
+        "openai_trial_verification_required",
+        "user_consent_not_recorded",
+        expect.stringMatching(/^ledger_unsupported_schema:/),
+      ]),
+    });
+    expect(pin(output)).toEqual(receipt);
+    expect([pin(first), pin(second)]).toEqual(sources);
+    expect(readdirSync(dir).sort()).toEqual([
+      "audit.json",
+      "first.json",
+      "second.json",
+    ]);
+  });
+
+  it("refuses to overwrite a source through the same name or a symlink", () => {
+    const source = pin(first);
+    expect(() =>
+      writeCarryForwardAudit({ sources: [source], output: first }),
+    ).toThrow(/EEXIST/);
+    symlinkSync(first, output);
+    expect(() => audit(source)).toThrow(/EEXIST/);
+    expect(pin(first)).toEqual(source);
+  });
+
+  it("rejects unknown switches and never reads a consent file", () => {
+    const result = cli(
+      tool,
+      [
+        `--source=${pin(first).sha256}:${first}`,
+        `--output=${output}`,
+        "--consent-file=not-an-input",
+      ],
+      true,
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("ERR_PARSE_ARGS_UNKNOWN_OPTION");
+    expect(existsSync(output)).toBe(false);
   });
 });
