@@ -453,15 +453,17 @@ export function inspectLedgerSource(source) {
   return { ...snapshot, google_delta: delta };
 }
 
-// A carry line records cumulative settled spend, not another charge. Verify
-// the exact predecessor and service split before using the closing balances.
+// Legacy OpenAI openings can include an additional conservative charge.
+// The round's closing balance already includes it. Report the difference
+// without adding it again or allowing a decrease in either pool.
 function checkLink(previous, round) {
   const { opening } = round;
+  let openaiDifference = 0;
   if (previous) {
     check(opening?.sha256 === previous.sha256, "prior_ledger_sha256_mismatch");
+    openaiDifference = opening.openai - previous.openai.spent;
     check(
-      opening.openai === previous.openai.spent &&
-        opening.google === previous.google.spent,
+      openaiDifference >= 0 && opening.google === previous.google.spent,
       "prior_spend_mismatch",
     );
     check(
@@ -478,6 +480,7 @@ function checkLink(previous, round) {
       "google_breakdown_mismatch",
     );
   }
+  return openaiDifference;
 }
 
 function poolTotals(rounds, name, blockers) {
@@ -521,6 +524,7 @@ export function writeCarryForwardAudit({ sources, output }) {
   check(Array.isArray(sources) && sources.length, "missing_sources");
   const seen = new Set();
   const rounds = [];
+  const openingAdjustments = [];
   const blockers = new Set([
     "fresh_approval_required",
     "new_trial_verification_required",
@@ -529,8 +533,16 @@ export function writeCarryForwardAudit({ sources, output }) {
     check(!seen.has(source.sha256), "duplicate_source");
     seen.add(source.sha256);
     const round = inspectLedgerSource(source);
-    checkLink(rounds.at(-1), round);
+    const difference = checkLink(rounds.at(-1), round);
     rounds.push(round);
+    if (difference > 0) {
+      openingAdjustments.push({
+        round: rounds.length,
+        pool: "openai",
+        difference,
+      });
+      blockers.add("openai_opening_exceeds_prior_spend");
+    }
     if (round.hard_stop.stopped) blockers.add(round.hard_stop.reason);
   }
   const openai = poolTotals(rounds, "openai", blockers);
@@ -542,6 +554,7 @@ export function writeCarryForwardAudit({ sources, output }) {
     paid_execution_blocked: true,
     approval_inherited: false,
     blocked_reasons: [...blockers],
+    opening_adjustments: openingAdjustments,
     global_hard_stop: (
       rounds.find((round) => round.hard_stop.stopped) ?? rounds[0]
     ).hard_stop,

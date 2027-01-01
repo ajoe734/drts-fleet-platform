@@ -51,8 +51,8 @@ function pin(file: string): Source {
 
 // Reproduce the historical manually carried first line in a synthetic
 // fixture only. Use the actual persistent meter for all subsequent entries.
-function nextRound() {
-  const prior = loadLedgerFile(first);
+function nextRound(previous = first, next = second) {
+  const prior = loadLedgerFile(previous);
   const state = createEmptyLedgerState();
   const g = prior.google_shared;
   state.openai_realtime.spent_usd = prior.openai_realtime.spent_usd;
@@ -67,14 +67,14 @@ function nextRound() {
   });
   state.entries.push({
     event: "carry_forward_prior_spend",
-    prior_ledger_sha256: pin(first).sha256,
+    prior_ledger_sha256: pin(previous).sha256,
     openai_spent_usd: prior.openai_realtime.spent_usd,
     google_spent_usd: Number(
       (g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd).toFixed(6),
     ),
     note: "historical-only",
   });
-  saveLedgerFile(second, state);
+  saveLedgerFile(next, state);
 }
 
 function openAi(file: string) {
@@ -256,6 +256,7 @@ describe("offline carry-forward audit", () => {
     const report = audit(...sources);
     expect(report).toMatchObject({
       monetary_unit: "USD_micros",
+      opening_adjustments: [],
       paid_execution_blocked: true,
       approval_inherited: false,
       global_hard_stop: { stopped: false },
@@ -279,6 +280,9 @@ describe("offline carry-forward audit", () => {
       },
     });
     expect(report.blocked_reasons).toContain("fresh_approval_required");
+    expect(report.blocked_reasons).not.toContain(
+      "openai_opening_exceeds_prior_spend",
+    );
     expect(report.rounds[1]).toMatchObject({
       sha256: sources[1]!.sha256,
       opening: { sha256: sources[0]!.sha256, openai: 3200, google: 5102 },
@@ -557,7 +561,54 @@ describe("source evidence, holds and ceilings", () => {
     reject([pin(first)], /ledger_unsupported_schema/);
   });
 
-  it("refuses internally balanced history with a one-micro opening discrepancy", () => {
+  it("counts a higher OpenAI opening once and preserves both stops across three rounds", () => {
+    const meter = openAi(first);
+    meter.beginCall("C");
+    meter.recordProviderObservation("C", {
+      provider: "openai_realtime",
+      kind: "provider_error",
+      error_code: "response_cancel_not_active",
+      response_failed: true,
+    });
+    meter.endCall("C");
+    nextRound();
+    // The legacy opening includes a second conservative charge of 475136.
+    alter(second, (state) => {
+      state.entries[0].openai_spent_usd = 0.950272;
+      state.openai_realtime.spent_usd = 0.950272;
+    });
+    trial(second);
+    const third = path.join(dir, "third.json");
+    nextRound(second, third);
+    gemini(third, true);
+
+    const sources = [first, second, third].map(pin);
+    const report = audit(...sources);
+    expect(report.opening_adjustments).toEqual([
+      { round: 2, pool: "openai", difference: 475136 },
+    ]);
+    expect(report.pools.openai).toMatchObject({
+      spent: 953472,
+      remaining: 4046528,
+      calls: 2,
+    });
+    expect(report.pools.google.spent).toBe(65102);
+    expect(report.global_hard_stop.reason).toBe(
+      "provider_error:response_cancel_not_active",
+    );
+    expect(report.blocked_reasons).toEqual(
+      expect.arrayContaining([
+        "provider_error:response_cancel_not_active",
+        "openai_opening_exceeds_prior_spend",
+        "invalid_usage_report",
+      ]),
+    );
+    expect(report.paid_execution_blocked).toBe(true);
+    expect(report.approval_inherited).toBe(false);
+    expect([first, second, third].map(pin)).toEqual(sources);
+  });
+
+  it("refuses an OpenAI opening one micro below the prior balance", () => {
     trial(first);
     nextRound();
     const b = alter(second, (state) => {
@@ -566,6 +617,22 @@ describe("source evidence, holds and ceilings", () => {
     });
     reject([pin(first), b], /prior_spend_mismatch/);
   });
+
+  it.each([
+    [0.005101, 0.000053],
+    [0.005103, 0.000055],
+  ])(
+    "refuses a Google opening of %s when the prior balance is 0.005102",
+    (opening, vertex) => {
+      gemini(first);
+      nextRound();
+      const b = alter(second, (state) => {
+        state.entries[0].google_spent_usd = opening;
+        state.google_shared.vertex_spent_usd = vertex;
+      });
+      reject([pin(first), b], /prior_spend_mismatch/);
+    },
+  );
 
   it("rejects a falsified Google service split even when both pool totals and carried hash agree", () => {
     gemini(first);
