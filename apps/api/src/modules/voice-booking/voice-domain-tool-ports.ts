@@ -414,7 +414,7 @@ const spokenOrder = (orderId: string) =>
 const sayNeeds = (needs: readonly string[], brief: boolean) =>
   needs.map((need) => (brief && NEED_LABELS[need]) || need).join("、");
 
-// Use the same Taipei clock and day parts for readback and trip lookup.
+// Readback and trip lookup share the Taipei clock.
 const taipeiClock = (ms: number) => new Date(ms + 8 * 60 * 60 * 1000);
 
 function pickupPeriod(hour: number) {
@@ -929,6 +929,26 @@ const bookingTimePattern = new RegExp(
   "u",
 );
 
+// Readback needs one label, but callers can describe 18:00 as either 下午
+// or 晚上. Keep overlapping hours until all filters determine uniqueness.
+function matchesBookingPeriod(period: string, hour: number) {
+  switch (period) {
+    case "凌晨":
+      return hour <= 5;
+    case "早上":
+    case "上午":
+      return hour >= 4 && hour <= 11;
+    case "中午":
+      return hour >= 11 && hour <= 13;
+    case "下午":
+      return hour >= 13 && hour <= 18;
+    case "晚上":
+      return hour >= 17;
+    default:
+      return false;
+  }
+}
+
 function bookingTimeHint(hint: string) {
   const text = normalizeTranscriptText(hint);
   const offset = relativeDays.get(text.slice(0, 2));
@@ -937,7 +957,7 @@ function bookingTimeHint(hint: string) {
   if (!parts) return;
 
   const day = taipeiDay.format(Date.now() + offset * 86_400_000);
-  const period = parts.period === "早上" ? "上午" : parts.period;
+  const period = parts.period;
   const hour = parseChineseNumber(parts.hour ?? parts.hh ?? "");
   const minute = parts.half
     ? 30
@@ -948,7 +968,7 @@ function bookingTimeHint(hint: string) {
     if (!time || taipeiDay.format(time.secondStartMs) !== day) return false;
     const at = taipeiClock(time.secondStartMs);
     const actual = at.getUTCHours();
-    if (period && pickupPeriod(actual) !== period) return false;
+    if (period && !matchesBookingPeriod(period, actual)) return false;
     if (hour === null) return true;
     if (at.getUTCMinutes() !== minute) return false;
     // A spoken 九點 can be 09:00 or 21:00. Keep both until all filters
