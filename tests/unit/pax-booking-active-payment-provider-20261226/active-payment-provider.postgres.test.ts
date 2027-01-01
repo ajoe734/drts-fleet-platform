@@ -1259,15 +1259,32 @@ describe.runIf(runPg)(
         charges.withOrder(orderId, (session) => session.load());
       // An in-flight Stage trip must not turn into invalid_method on a
       // rolling rollback. No fresh capture or readback is possible on fake.
-      const temporary = await buildStack(sim,paymentRuntimeFromEnv(sim),peerDatabase);
-      await temporary.chargeService.onTripCompleted(await completeRide(orderId, 8500));
+      const temporary = await buildStack(
+        sim,
+        paymentRuntimeFromEnv(sim),
+        peerDatabase,
+      );
+      await temporary.chargeService.onTripCompleted(
+        await completeRide(orderId, 8500),
+      );
       const deferred = await read();
-      expect(deferred).toMatchObject({provider:"ecpay",amountMinor:8500,status:"failed",attemptCount:0,nextOperation:"capture",lastError:"unavailable"});
-      expect(await charges.listDueOrders(100, temporary.chargeService.deferEcpay)).not.toContain(orderId);
+      expect(deferred).toMatchObject({
+        provider: "ecpay",
+        amountMinor: 8500,
+        status: "failed",
+        attemptCount: 0,
+        nextOperation: "capture",
+        lastError: "unavailable",
+      });
+      expect(
+        await charges.listDueOrders(100, temporary.chargeService.deferEcpay),
+      ).not.toContain(orderId);
       await temporary.chargeService.processOrder(orderId);
       expect(await read()).toEqual(deferred);
-      const resumed = await buildStack(stage,runtime);
-      expect(await charges.listDueOrders(100, resumed.chargeService.deferEcpay)).toContain(orderId);
+      const resumed = await buildStack(stage, runtime);
+      expect(
+        await charges.listDueOrders(100, resumed.chargeService.deferEcpay),
+      ).toContain(orderId);
       await resumed.chargeService.processOrder(orderId);
       const first = await read();
       expect(first).toMatchObject({

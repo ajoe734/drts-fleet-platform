@@ -81,7 +81,9 @@ export class PaymentChargeService {
   }
 
   get deferEcpay(): boolean {
-    return this.runtime.provider.name === "fake" && this.runtime.deferEcpay === true;
+    return (
+      this.runtime.provider.name === "fake" && this.runtime.deferEcpay === true
+    );
   }
 
   isCaptureConfigured(): boolean {

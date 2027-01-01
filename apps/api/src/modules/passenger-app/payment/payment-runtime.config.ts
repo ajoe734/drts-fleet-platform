@@ -123,6 +123,7 @@ export function paymentRuntimeFromEnv(
     provider: new FakePaymentProvider(env),
     cipher: new PaymentTokenCipher(env.PSP_TOKEN_ENCRYPTION_KEY_NAME!),
     ...(env.DRTS_ENV === "development" && env.PAX_REVIEW_DEMO_ENABLED === "true"
-      ? { deferEcpay: true } : {}),
+      ? { deferEcpay: true }
+      : {}),
   };
 }
