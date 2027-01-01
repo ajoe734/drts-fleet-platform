@@ -1943,6 +1943,7 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
     async function runPendingRefreshLateReadyScenario(
       scriptPath: string,
       releaseVersion = "27315",
+      options?: { observerDelayMs?: number },
     ) {
       const dir = mkdtempSync(join(tmpdir(), "clamd-n2-pending-refresh-"));
       const binDir = join(dir, "bin");
@@ -1959,9 +1960,12 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
         join(binDir, "freshclam"),
         [
           `n=0; [ ! -f "$STATE/freshclam_count" ] || n=$(cat "$STATE/freshclam_count")`,
-          `n=$((n + 1)); printf '%s' "$n" > "$STATE/freshclam_count"`,
+          `n=$((n + 1)); printf '%s' "$n" > "$STATE/freshclam_count.tmp" && mv "$STATE/freshclam_count.tmp" "$STATE/freshclam_count"`,
           `printf 'ClamAV-VDB:2026-10-21:27315:1:1:fixture:fixture:fixture:fixture\\n' > "$CLAMAV_DB_DIR/daily.cvd"`,
           `if [ "$n" -eq 2 ]; then`,
+          `  ping_before=0; [ ! -f "$STATE/ping_count" ] || ping_before=$(cat "$STATE/ping_count")`,
+          `  printf '%s' "$ping_before" > "$STATE/ping_count_before_engine_ready.tmp"`,
+          `  mv "$STATE/ping_count_before_engine_ready.tmp" "$STATE/ping_count_before_engine_ready"`,
           `  : > "$STATE/engine_ready"`,
           `  : > "$STATE/second_refresh_pending"`,
           `  while [ ! -f "$STATE/release_refresh" ]; do /bin/sleep 0.01; done`,
@@ -1980,7 +1984,7 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
         join(binDir, "clamdscan"),
         [
           `n=0; [ ! -f "$STATE/ping_count" ] || n=$(cat "$STATE/ping_count")`,
-          `n=$((n + 1)); printf '%s' "$n" > "$STATE/ping_count"`,
+          `n=$((n + 1)); printf '%s' "$n" > "$STATE/ping_count.tmp" && mv "$STATE/ping_count.tmp" "$STATE/ping_count"`,
           `[ -f "$STATE/engine_ready" ]`,
         ].join("\n"),
       );
@@ -2014,8 +2018,15 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
         );
         expect(pendingReached).toBe(true);
 
+        if (options?.observerDelayMs) {
+          await wait(options.observerDelayMs);
+        }
+
         const pingCountBefore = Number(
-          readFileSync(join(stateDir, "ping_count"), "utf8").trim(),
+          readFileSync(
+            join(stateDir, "ping_count_before_engine_ready"),
+            "utf8",
+          ).trim(),
         );
         await wait(1200);
         const pingCountAfter = Number(
@@ -2060,6 +2071,21 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
             process.kill(-child.pid, "SIGTERM");
           } catch {
             // already exited
+          }
+          const groupEmpty = await waitUntil(() => {
+            try {
+              process.kill(-child.pid!, 0);
+              return false;
+            } catch {
+              return true;
+            }
+          }, 2000);
+          if (!groupEmpty) {
+            try {
+              process.kill(-child.pid, "SIGKILL");
+            } catch {
+              // already exited
+            }
           }
         }
       }
@@ -2130,7 +2156,31 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
       readyMarkerExists: true,
       expectedVersion: "27316",
     });
-  }, 15000);
+
+    // Determinism probe: delaying observer sampling by 150ms past second_refresh_pending
+    // (after start_periodic_freshclam_refresh's 5x10ms wait and late-ready ping #63)
+    // still reads the pre-engine_ready baseline (62 -> 63, newPingCalls: 1).
+    const candidateDelayedObserver = await runPendingRefreshLateReadyScenario(
+      ENTRYPOINT,
+      "27315",
+      { observerDelayMs: 150 },
+    );
+    expect(candidateDelayedObserver.whilePending).toEqual({
+      enginePingReady: true,
+      freshclamCall2Pending: true,
+      pingCountBefore: 62,
+      pingCountAfter: 63,
+      newPingCalls: 1,
+      readyMarkerExists: true,
+      expectedVersion: "27315",
+    });
+    expect(candidateDelayedObserver.afterRelease).toEqual({
+      pingCount: 63,
+      freshclamCount: 2,
+      readyMarkerExists: true,
+      expectedVersion: "27315",
+    });
+  }, 20000);
 
   it("proves 760260 is red when clamd exits or entrypoint receives SIGTERM while periodic freshclam is pending whereas the candidate exits within the 5s shutdown window without waiting for refresh release and leaves no background processes (N3)", async () => {
     async function runEngineExitDuringPendingRefreshScenario(
