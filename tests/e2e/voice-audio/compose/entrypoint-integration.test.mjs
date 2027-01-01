@@ -104,3 +104,35 @@ for (const mode of ["--d2-execute", "--d2-finalize"]) {
     }
   });
 }
+
+test("neither a copied admission nor a trusted-looking preflight permits an ordinary LIVE harness call", async () => {
+  const { runHarness } = await import("./run-harness.mjs");
+  const { LIVE } = await import("../evidence/format.mjs");
+  const candidateSha = "ab".repeat(20);
+  const forged = {
+    candidateSha,
+    liveAuthorized: true,
+    cases: ["VA-R03"],
+    pins: {},
+  };
+  let acquired = 0;
+  const report = await runHarness({
+    request: { profile: LIVE, candidateSha },
+    admission: structuredClone(forged),
+    control: forged,
+    approvedScope: forged,
+    stageFactories: Object.fromEntries(
+      REQUIRED_STAGE_IDS.map((id) => [
+        id,
+        () => {
+          acquired++;
+        },
+      ]),
+    ),
+  });
+  assert.equal(report.firstFailure.reason, "live_not_authorized");
+  assert.equal(acquired, 0);
+  assert.equal(report.results.blocked.length, 10);
+  assert.equal(report.liveAuthorized, false);
+  assert.equal(report.livePasses, 0);
+});

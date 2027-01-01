@@ -269,6 +269,7 @@ async function launch(sources, control, cancellation) {
       }),
     ]),
   );
+  const executedCases = [];
   let caseConclusion;
   const invocation = {
     runId,
@@ -289,6 +290,7 @@ async function launch(sources, control, cancellation) {
       caseConclusion = undefined;
       const reply = await send("case", { caseId }, ctx.signal);
       need(conclusions.includes(reply.conclusion));
+      executedCases.push(caseId);
       caseConclusion = reply.conclusion;
       return reply.conclusion === "success"
         ? { status: "passed" }
@@ -317,6 +319,7 @@ async function launch(sources, control, cancellation) {
     return {
       conclusion,
       planSha256,
+      executedCases,
       confirmed:
         caseConclusion === conclusion &&
         (failure === null || failure.reason === caseConclusion),
@@ -384,6 +387,7 @@ export async function executeD2(sources, cancellation) {
     result = await launch(sources, control, cancellation);
   } catch {
     // A lost executor is a failure, never permission to launch a second one.
+    if (cancellation.cancelled) result.conclusion = "cancelled";
   } finally {
     const released = await teardown(sources, key);
     result.released = released && result.disposed === true;
@@ -398,11 +402,23 @@ export async function executeD2(sources, cancellation) {
 // reservation creation on recovery, even if the executor never reported back.
 export async function finalizeD2(sources) {
   const dispatch = identity(sources.env);
-  const { control, outcome, retained } = structuredClone(
-    await sources.pending(dispatch),
-  );
-  positive(control.jobId, "job");
-  need(matches(dispatch, control));
+  const pending = await read(() => sources.pending(dispatch));
+  if (
+    !matches(dispatch, pending?.control) ||
+    !Number.isSafeInteger(pending.control.jobId) ||
+    pending.control.jobId <= 0
+  ) {
+    // Even a damaged or unavailable private lock must not strand a paid
+    // session. Obtain just the teardown key from the independent job list.
+    // Never create a replacement lock or settle without the original.
+    const { run, job } = await github(sources, dispatch);
+    positive(job.id, "job");
+    const fallback = Object.freeze({ ...dispatch, jobId: job.id });
+    need(originalJob(fallback, run, job) && job.status === "completed");
+    await teardown(sources, fallback);
+    return "failed";
+  }
+  const { control, outcome, retained } = pending;
   const key = Object.freeze({ ...dispatch, jobId: control.jobId });
   const released = await teardown(sources, key);
   const [terminal, publication, material, bill, ledger, pin] =
@@ -449,6 +465,12 @@ export async function finalizeD2(sources) {
     (outcome.firstFailurePhase === null ||
       outcome.firstFailurePhase === "call") &&
     outcome.confirmed === true &&
+    isDeepStrictEqual(
+      outcome.executedCases,
+      material.source.bundle.cases
+        .filter((row) => row.execution)
+        .map((row) => row.caseId),
+    ) &&
     outcome.disposed === true &&
     outcome.released === true &&
     outcome.conclusion === originalConclusion &&

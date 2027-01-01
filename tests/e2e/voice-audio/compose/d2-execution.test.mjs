@@ -1053,3 +1053,21 @@ test("a missing pin and excess bill stay locked, including after another finaliz
   assert.equal(await s.cli("execute"), 2);
   assert.equal(s.events.filter((a) => a === "case").length, 1);
 });
+
+test("a case the controller did not confirm cannot be charged against a different case acknowledgement", async () => {
+  const s = await setup("cancelled", { mixed: true });
+  assert.equal(await s.execute(), 1);
+  s.active.outcome.executedCases = ["VA-R03"];
+  assert.equal(await s.finalize(), 1);
+  assert.equal(s.commits.length, 0);
+  assert.equal(s.holds[0].accountedUsdMicros, hold);
+});
+
+test("recovery still stops and cleans the original job if the private snapshot cannot be decoded", async () => {
+  const s = await setup("cancelled");
+  assert.equal(await s.execute(), 1);
+  s.d2.pending = denied;
+  assert.notEqual(await s.finalize(), 0);
+  assert.deepEqual(s.log.slice(-3), ["terminal", "stop", "cleanup"]);
+  assert.equal(s.commits.length, 0);
+});
