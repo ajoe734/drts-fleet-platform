@@ -121,6 +121,11 @@ export function paymentRuntimeFromEnv(
       ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
       ...(options?.now ? { now: options.now } : {}),
     });
+    const runtime = {
+      provider,
+      cipher,
+      ...(orderResultUrls ? { orderResultUrls } : {}),
+    };
     if (
       env.DRTS_ENV === "development" &&
       env.PAX_REVIEW_DEMO_ENABLED === "true"
@@ -128,9 +133,7 @@ export function paymentRuntimeFromEnv(
       // During a rollout, a fake order can complete on the new revision.
       // Keep its public profile separate from the mounted ECPay key ring.
       return {
-        provider,
-        cipher,
-        orderResultUrls,
+        ...runtime,
         stageReview: {
           priorCapture: {
             provider: new FakePaymentProvider(env),
@@ -143,7 +146,7 @@ export function paymentRuntimeFromEnv(
         },
       };
     }
-    return { provider, cipher, orderResultUrls };
+    return runtime;
   }
 
   if (selection !== "fake")
