@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
+import type { PoolClient } from "pg";
 
 import type {
   AgencyAccessLogAction,
@@ -199,10 +200,11 @@ export class AgencyAccessAuditService {
     subject: AgencyAccessSubject,
     meta: AgencyRequestMeta,
     entry: AgencyAccessEntry,
+    client?: PoolClient,
   ): Promise<AgencyAccessLogRecord> {
     this.assertAvailable();
     try {
-      return await this.accessLogRepository.append({
+      const input = {
         agencyId: subject.agencyId,
         principalId: subject.principalId,
         membershipId: subject.membershipId,
@@ -220,7 +222,10 @@ export class AgencyAccessAuditService {
         requestId: normalizeText(meta.requestId ?? null),
         sourceIpPrefix: toSourceIpPrefix(meta.sourceIp ?? null),
         userAgentHash: hashValue(meta.userAgent ?? null),
-      });
+      };
+      return client
+        ? await this.accessLogRepository.append(input, client)
+        : await this.accessLogRepository.append(input);
     } catch (error) {
       this.logger.warn(
         `Agency access log write failed (${entry.routeKey}): ${

@@ -1,0 +1,922 @@
+{
+  "captured_at": "2026-12-24",
+  "runs": [
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49442290474,
+      "event": "pull_request",
+      "headBranch": "codex/voice-e2e-live-provider-001-dev-4",
+      "headSha": "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+      "number": 1,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49445262508,
+      "event": "pull_request",
+      "headBranch": "codex/voice-e2e-live-provider-001-dev-4",
+      "headSha": "02efbbe6df537bee06421b4052ecfeb580c511e8",
+      "number": 2,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49450363819,
+      "event": "pull_request",
+      "headBranch": "codex/voice-e2e-live-provider-001-dev-4",
+      "headSha": "b489f69a8e170be4912ff79276d69da479a2fa6a",
+      "number": 3,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49520633316,
+      "event": "pull_request",
+      "headBranch": "codex/voice-e2e-live-provider-001-dev-4",
+      "headSha": "5c47e8f1820e49e7547274d8a216127bde0d5339",
+      "number": 4,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49530499165,
+      "event": "pull_request",
+      "headBranch": "codex/voice-e2e-live-provider-001-dev-4",
+      "headSha": "cd53fc9c2362e7fab07ba340b0c69034ad4d7107",
+      "number": 5,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49551311968,
+      "event": "pull_request",
+      "headBranch": "codex/voice-e2e-live-provider-001-dev-4",
+      "headSha": "67b48b43c60c03f5812c67f03bba98f2d043d86a",
+      "number": 6,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "skipped",
+      "databaseId": 49679720491,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "9c2105d95be7de2b7354b593637523bfb7a5fe31",
+      "number": 7,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49689432532,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "7466417ce11ed12e8c9b0367bb2f4a77e3d192ef",
+      "number": 8,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49696507468,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "053cdf0dcbf49db2421197a5e8c5c5a38addbbcb",
+      "number": 9,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49702843105,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "6fc6ab5681eb58f2cc3506a1404560cf75c38357",
+      "number": 10,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49710422019,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "7bbd712a1e77e495ab69d11aadb228c520fd7dde",
+      "number": 11,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49722688884,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "2a7b4bbca0ad15878d4b4f65b69cba7800395831",
+      "number": 12,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49733750833,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "c634bfb8cf58e6b2c3ec5cc4e7c966e768b0f4d8",
+      "number": 13,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49765085017,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "39f44bd0d9db2c0c88beed81f99dee2e31ae2d54",
+      "number": 14,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 49964927767,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "4fc871a1e3c40bbefd21b188d0788f83d5dda277",
+      "number": 15,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 50703447576,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "07228799f15c605a68862981656183f8dff386a5",
+      "number": 16,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 50847171779,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "880757c543003ab2b4d35d6915cb7c5d844bed62",
+      "number": 17,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 50866879350,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "7b7d9adfcff9ea150cf3a5af7351c287a0a2da37",
+      "number": 18,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "success",
+      "databaseId": 50871366696,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "601fd472fa74ac903e1164136bf2a1aa2a59a10a",
+      "number": 19,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 50886658598,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "7312aed6c300a864dda5b02d6d1a8263ad03043b",
+      "number": 20,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 50956886303,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "bbc92cd8c61131c1abff88b9d84bca4b520407c3",
+      "number": 21,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51012295807,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "017f2ad4b500960e8adcea369fbcb85dd9725cd4",
+      "number": 22,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51017955639,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "c1f6ae1aa3fee0907a7845fe73e2c77896b221a9",
+      "number": 23,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "success",
+      "databaseId": 51023730700,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "d00ed871e3791dbdec2f53d1a9b159f02f36d818",
+      "number": 24,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51403426450,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "bc3561dbfcdcd97eaca60837d3e6112968b09f90",
+      "number": 25,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51408490862,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "940416fe7c1ebc47ebe95b4ef367329e5a18a931",
+      "number": 26,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51474844704,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "5abf52234d068adabe7d6592ae717614e4a79a9d",
+      "number": 27,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51586795933,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "09c765d9d917ae3e3df8a4a09a9a9829d5f52030",
+      "number": 28,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51619135807,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "120d6314ab737701279a3829f39f58485c3568f0",
+      "number": 29,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51628936344,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "a566d8a20b43099fe4caedc0b8410f0a94c1edb5",
+      "number": 30,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51640650761,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "e5f1f576deb84f389dda65fe25b93ac4ffe7d5c4",
+      "number": 31,
+      "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51658563376,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "401dba376f0864f2264e7dc1635da897465bee5f",
+      "number": 32,
+      "status": "completed"
+    }
+  ],
+  "jobs": {
+    "1": [
+      {
+        "id": 152194509714,
+        "run_id": 49442290474,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "failure",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "failure"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run docker/build-push-action@v5",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run google-github-actions/auth@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run docker/setup-buildx-action@v3",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ],
+    "7": [
+      {
+        "id": 153025456468,
+        "run_id": 49679720491,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "skipped",
+        "steps": []
+      }
+    ],
+    "8": [
+      {
+        "id": 153059045730,
+        "run_id": 49689432532,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "failure",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "failure"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ],
+    "12": [
+      {
+        "id": 153169811194,
+        "run_id": 49722688884,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "failure",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "failure"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ],
+    "19": [
+      {
+        "id": 157018792161,
+        "run_id": 50871366696,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "success",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Determine whether this push changes more than the README",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ],
+    "22": [
+      {
+        "id": 157491368127,
+        "run_id": 51012295807,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "failure",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Determine whether this push changes more than the README",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "failure"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ],
+    "24": [
+      {
+        "id": 157529940858,
+        "run_id": 51023730700,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "success",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Determine whether this push changes more than the README",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ],
+    "25": [
+      {
+        "id": 158828502048,
+        "run_id": 51403426450,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "failure",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Determine whether this push changes more than the README",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "failure"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run docker/build-push-action@v5",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run google-github-actions/auth@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run docker/setup-buildx-action@v3",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ]
+  }
+}

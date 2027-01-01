@@ -1,31 +1,71 @@
 import type { DriverOnboardingRouter } from "@/lib/driver-identity-routing";
+import {
+  reconcileDriverTracking,
+  type DriverAvailabilityTrackingDeps,
+  type DriverShiftStatusLike,
+  type DriverTrackingTaskLike,
+} from "@/lib/driver-availability-tracking";
 
-type DriverTaskLike = {
-  taskId: string;
-  driverId: string;
-  vehicleId?: string | null;
-  status: string;
-};
+type DriverHeartbeatAssignment = DriverTrackingTaskLike | null;
 
-type DriverHeartbeatAssignment = {
-  taskId: string;
-  driverId: string;
-  vehicleId?: string | null;
-  status: string;
-} | null;
+export type DriverIdentityBootstrapResult = "synced" | "routed" | "retry";
+
+function isNonRetryableLocationSettingsError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const code =
+    "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : "";
+  if (
+    code === "ERR_LOCATION_SETTINGS_UNSATISFIED" ||
+    code === "ERR_LOCATION_CANCELLED"
+  ) {
+    return true;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : "message" in error &&
+          typeof (error as { message?: unknown }).message === "string"
+        ? (error as { message: string }).message
+        : "";
+  return /unsatisfied device settings|location request has been cancelled|locationsettingsunsatisfied/i.test(
+    message,
+  );
+}
 
 type DriverIdentityBootstrapDeps = {
-  allowUnprovisionedRoute?: boolean;
+  /**
+   * Which lifecycle trigger invoked this bootstrap check.
+   */
+  trigger?: "startup" | "foreground" | "periodic";
+  /**
+   * Whether the open screen may stay without a sign-in. As a function it is
+   * asked at the moment of routing: the router does not know yet which screen
+   * a link opened while the first effects of the root layout run.
+   */
+  allowUnprovisionedRoute?: boolean | (() => boolean);
   cancelled?: () => boolean;
   getDriverIdentityIssue: () => string | null;
   initializeDriverIdentity: () => Promise<void>;
   isDriverIdentityProvisioned: () => boolean;
-  listDriverTasks: () => Promise<DriverTaskLike[]>;
+  listDriverTasks: () => Promise<DriverTrackingTaskLike[]>;
+  listDriverShifts?: () => Promise<readonly DriverShiftStatusLike[]>;
+  availabilityTrackingDeps?: DriverAvailabilityTrackingDeps;
   onWarning?: (error: unknown) => void;
+  /**
+   * Controls whether tracking reconciliation may display an OS permission prompt.
+   * Defaults to read-only (`false`) for automatic startup/foreground/periodic
+   * triggers inside `reconcileDriverTracking`.
+   */
+  requestPermissions?: boolean;
   resetDriverAppToOnboarding: (router: DriverOnboardingRouter) => void;
   router: DriverOnboardingRouter;
   syncDriverLocationHeartbeat: (
     assignment: DriverHeartbeatAssignment,
+    options?: { requestPermissions?: boolean },
   ) => Promise<unknown>;
   /**
    * Restart-recovery hook (MOB-APP-004). Runs after the active task is resolved
@@ -37,27 +77,34 @@ type DriverIdentityBootstrapDeps = {
   }) => Promise<unknown>;
 };
 
-const ACTIVE_HEARTBEAT_TASK_STATUSES = new Set([
-  "accepted",
-  "enroute_pickup",
-  "arrived_pickup",
-  "on_trip",
-  "proof_pending",
-]);
-
 export async function syncDriverIdentityBootstrap(
   deps: DriverIdentityBootstrapDeps,
-): Promise<"synced" | "routed"> {
+): Promise<DriverIdentityBootstrapResult> {
   const handleUnprovisionedIdentity = async (): Promise<
     "continue" | "hold" | "routed"
   > => {
-    if (deps.cancelled?.() || deps.isDriverIdentityProvisioned()) {
+    if (deps.cancelled?.()) {
+      return "hold";
+    }
+    if (deps.isDriverIdentityProvisioned()) {
       return "continue";
     }
 
     await deps.syncDriverLocationHeartbeat(null);
 
-    if (deps.allowUnprovisionedRoute) {
+    if (deps.cancelled?.()) {
+      return "hold";
+    }
+    // An activation link can finish signing in during the call above.
+    if (deps.isDriverIdentityProvisioned()) {
+      return "continue";
+    }
+
+    const allowUnprovisionedRoute =
+      typeof deps.allowUnprovisionedRoute === "function"
+        ? deps.allowUnprovisionedRoute()
+        : deps.allowUnprovisionedRoute;
+    if (allowUnprovisionedRoute) {
       return "hold";
     }
 
@@ -76,31 +123,64 @@ export async function syncDriverIdentityBootstrap(
       return "synced";
     }
 
-    const tasks = await deps.listDriverTasks();
-    if (deps.cancelled?.()) {
-      return "synced";
-    }
+    let lookupFailed = false;
+    let lookupError: unknown = null;
 
-    const activeTask =
-      tasks.find((task) => ACTIVE_HEARTBEAT_TASK_STATUSES.has(task.status)) ??
-      null;
-
-    await deps.evaluateTrackingRecovery?.({
-      activeAssignment: activeTask
-        ? { taskId: activeTask.taskId, driverId: activeTask.driverId }
-        : null,
+    const result = await reconcileDriverTracking({
+      trigger: deps.trigger ?? "startup",
+      requestPermissions: deps.requestPermissions,
+      isProvisioned: deps.isDriverIdentityProvisioned,
+      cancelled: deps.cancelled,
+      listTasks: deps.listDriverTasks,
+      listShifts: deps.listDriverShifts,
+      evaluateTrackingRecovery: deps.evaluateTrackingRecovery,
+      onTaskLookupError: (error) => {
+        lookupFailed = true;
+        lookupError = error;
+      },
+      onShiftLookupError: (error) => {
+        lookupFailed = true;
+        lookupError = error;
+      },
+      deps: {
+        ...deps.availabilityTrackingDeps,
+        syncTaskHeartbeat: (task, options) =>
+          deps.syncDriverLocationHeartbeat(task, options),
+        stopHeartbeat:
+          deps.availabilityTrackingDeps?.stopHeartbeat ??
+          (deps.listDriverShifts
+            ? undefined
+            : async () => {
+                await deps.syncDriverLocationHeartbeat(null);
+              }),
+      },
     });
 
-    await deps.syncDriverLocationHeartbeat(
-      activeTask
-        ? {
-            taskId: activeTask.taskId,
-            driverId: activeTask.driverId,
-            vehicleId: activeTask.vehicleId ?? null,
-            status: activeTask.status,
-          }
-        : null,
-    );
+    if (result.outcome === "stopped_unprovisioned") {
+      const unprovisionedResult = await handleUnprovisionedIdentity();
+      return unprovisionedResult === "routed" ? "routed" : "synced";
+    }
+
+    if (lookupFailed || result.shouldRetry) {
+      const unprovisionedResult = await handleUnprovisionedIdentity();
+      if (unprovisionedResult === "routed") {
+        return "routed";
+      }
+      if (unprovisionedResult === "hold") {
+        return "synced";
+      }
+      if (lookupFailed) {
+        deps.onWarning?.(lookupError);
+      }
+      if (
+        result.shouldRetry &&
+        !deps.cancelled?.() &&
+        deps.isDriverIdentityProvisioned()
+      ) {
+        return "retry";
+      }
+    }
+
     return "synced";
   } catch (error) {
     const unprovisionedIdentityResult = await handleUnprovisionedIdentity();
@@ -110,8 +190,14 @@ export async function syncDriverIdentityBootstrap(
     if (unprovisionedIdentityResult === "hold") {
       return "synced";
     }
+    if (deps.cancelled?.()) {
+      return "synced";
+    }
 
     deps.onWarning?.(error);
-    return "synced";
+    if (isNonRetryableLocationSettingsError(error)) {
+      return "synced";
+    }
+    return deps.isDriverIdentityProvisioned() ? "retry" : "synced";
   }
 }

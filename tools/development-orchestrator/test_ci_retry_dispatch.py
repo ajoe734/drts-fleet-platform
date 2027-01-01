@@ -1,5 +1,6 @@
 """Detached board, worker state and GitHub evidence for owner CI retry routing."""
 import copy
+from datetime import timedelta
 import importlib.util
 import json
 import os
@@ -63,7 +64,7 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(self.task["reviewed_sha"], SHA)
         self.assertFalse(self.task.get("merge_sha"))
 
-    def reviewed_candidate_on_disk(self, **metadata):
+    def reviewed_candidate_on_disk(self, *, depends_on="", approve=True, **metadata):
         """Exercise both GitHub bus and worker transactions on a detached board."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
@@ -81,17 +82,17 @@ class RetryDispatchTest(unittest.TestCase):
         git("worktree", "add", "-q", "-b", "feature", str(owner))
         self.observation["headRefOid"] = self.run["head_sha"] = sha
 
-        def read():
-            return json.loads(path.read_text())["tasks"][0]
+        def read(task_id="T"):
+            return next(row for row in json.loads(path.read_text())["tasks"] if row["id"] == task_id)
 
-        def execute(command, *args, actor="Supervisor", run_id="", **env):
+        def execute(command, *args, actor="Supervisor", run_id="", task_id="T", **env):
             if run_id:
-                task = read()
-                env.update(ORCH_RUN_ID=run_id, ORCH_DISPATCH_AGENT=actor, ORCH_DISPATCH_TASK_ID="T",
+                task = read(task_id)
+                env.update(ORCH_RUN_ID=run_id, ORCH_DISPATCH_AGENT=actor, ORCH_DISPATCH_TASK_ID=task_id,
                            ORCH_DISPATCH_ROLE="owner" if actor == "Codex" else "reviewer",
                            ORCH_DISPATCH_CANDIDATE_SHA=task.get("candidate_sha", ""),
                            ORCH_DISPATCH_CANDIDATE_GENERATION=task.get("candidate_generation", ""))
-            result = bus.run_task_board_command(config, command, ["T", *args], environ=dict(env, AI_NAME=actor))
+            result = bus.run_task_board_command(config, command, [task_id, *args], environ=dict(env, AI_NAME=actor))
             self.assertTrue(result.ok, result.error)
 
         def poll():
@@ -102,15 +103,105 @@ class RetryDispatchTest(unittest.TestCase):
                 return bus.reconcile_candidate_lifecycle(
                     config, {}, json.loads(path.read_text()), REPO, runtime_state=self.runtime)
 
-        execute("assign", "Codex", "Codex2", "CI retry", TASK_METADATA_JSON=json.dumps(metadata))
+        execute("assign", "Codex", "Codex2", "CI retry", TASK_METADATA_JSON=json.dumps(metadata),
+                TASK_DEPENDS_ON=depends_on)
         execute("start", "Implement", actor="Codex", run_id="author")
         execute("handoff", "Codex2", "Ready", actor="Codex", run_id="author",
                 CANDIDATE_SHA=sha, CANDIDATE_BRANCH="feature", PR_URL=URL)
         original = read()
-        execute("approve", "Independent review", actor="Codex2", run_id="review", REVIEWED_SHA=sha)
+        if approve:
+            execute("approve", "Independent review", actor="Codex2", run_id="review", REVIEWED_SHA=sha)
         self.root, self.config, self.git = root, config, git
         self.read, self.execute, self.poll = read, execute, poll
         return original
+
+    def finish_on_disk(self, task_id):
+        """Take a report card to done with the same commands a worker uses."""
+        self.execute("assign", "Codex", "Codex2", "Report", task_id=task_id, TASK_MUTATES_CANONICAL="false")
+        self.execute("start", "Write", actor="Codex", run_id=task_id, task_id=task_id)
+        self.execute("handoff", "Codex2", "Ready", actor="Codex", run_id=task_id, task_id=task_id)
+        self.execute("approve", "Checked", actor="Codex2", run_id=task_id + "-review", task_id=task_id)
+
+    def board_on_disk(self):
+        return json.loads((self.root / "ai-status.json").read_text())
+
+    def failed_candidate_with_archived_dependency(self, **options):
+        """The dependency finishes, CI fails, and normal pruning then archives the dependency."""
+        original = self.reviewed_candidate_on_disk(depends_on="D", **options)
+        settings = self.root / ".orchestrator/config.json"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text(json.dumps({"supervisor": {"task_keep_count": 1}}))
+        self.finish_on_disk("D")
+        self.assertEqual(self.read("D")["status"], "done")
+        with mock.patch.dict(self.run, run_attempt=1, conclusion="failure"), \
+                mock.patch.dict(self.check, conclusion="FAILURE"):
+            self.assertTrue(self.poll())
+        self.assertEqual((self.read()["status"], self.read()["ci_status"]), ("in_progress", "failure"))
+        self.finish_on_disk("LATER")
+        board = self.board_on_disk()
+        self.assertEqual([row["id"] for row in board["tasks"]], ["T", "LATER"])
+        self.assertEqual(board["archived_task_ids"], ["D"])
+        archive = (self.root / "ai-task-archive.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["id"] for line in archive], ["D"])
+        self.assertEqual(self.read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        return original
+
+    def assert_same_candidate(self, task, original):
+        for key in ("owner", "reviewer", "depends_on", "candidate_review_handoff", "candidate_sha",
+                    "candidate_generation", "candidate_branch", "pr_url"):
+            self.assertEqual(task[key], original[key])
+        for key in ("merge_sha", "acceptance_evidence"):
+            self.assertNotIn(key, task)
+
+    def test_archived_dependency_returns_approved_candidate_to_integration_on_disk(self):
+        original = self.failed_candidate_with_archived_dependency()
+        approval = self.read()["worker_outcomes"]["review"]
+        self.poll()
+        task = self.read()
+        self.assertEqual((task["status"], task["ci_status"]), ("integrating", "success"))
+        self.assertEqual(task["reviewed_sha"], original["candidate_sha"])
+        self.assertEqual(task["worker_outcomes"]["review"], approval)
+        self.assert_same_candidate(task, original)
+
+    def test_archived_dependency_returns_unapproved_candidate_to_review_only(self):
+        original = self.failed_candidate_with_archived_dependency(approve=False)
+        self.poll()
+        task = self.read()
+        self.assertEqual((task["status"], task["ci_status"]), ("review", "success"))
+        self.assertFalse(task.get("reviewed_sha"))
+        self.assert_same_candidate(task, original)
+        events = [json.loads(line)["type"] for line in (self.root / "ai-activity-log.jsonl").read_text().splitlines()
+                  if json.loads(line).get("task_id") == "T"]
+        self.assertNotIn("candidate_approved", events)
+
+    def test_owner_start_keeps_approved_handoff_when_dependency_is_archived(self):
+        original = self.failed_candidate_with_archived_dependency()
+        self.execute("start", "Check existing retry", actor="Codex", run_id="retry")
+        self.assertEqual(self.read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        self.execute("progress", "Await existing checks", actor="Codex", run_id="retry")
+        self.assertTrue(self.poll())
+        task = self.read()
+        self.assertEqual((task["status"], task["reviewed_sha"]), ("integrating", original["candidate_sha"]))
+        self.assert_same_candidate(task, original)
+
+    def test_dependency_in_neither_place_or_reopened_still_refuses_on_disk(self):
+        self.failed_candidate_with_archived_dependency()
+        path = self.root / "ai-status.json"
+        archived = self.board_on_disk()
+        row = dict(next(row for row in archived["tasks"] if row["id"] == "LATER"), id="D")
+        for case, ids, rows in (
+            ("unknown", [], []),
+            ("another_card_archived", ["OTHER"], []),
+            ("back_on_board_unfinished", ["D"], [dict(row, status="in_progress")]),
+            ("back_on_board_superseded", ["D"], [dict(row, status="superseded")]),
+        ):
+            with self.subTest(case=case):
+                path.write_text(json.dumps(dict(archived, archived_task_ids=ids, tasks=archived["tasks"] + rows)))
+                before = path.read_bytes()
+                self.assertFalse(self.poll())
+                self.assertEqual(path.read_bytes(), before)
+                self.execute("start", "Check existing retry", actor="Codex", run_id="retry")
+                self.assertIsNone(self.read()["candidate_review_handoff"])
 
     def test_unlinked_failure_cannot_recover_on_lint_alone(self):
         self.reviewed_candidate_on_disk()
@@ -448,6 +539,24 @@ class RetryDispatchTest(unittest.TestCase):
                 self.apply(observed)
                 self.assertEqual(self.board, before)
 
+    def test_rechecks_archived_dependency_under_lock(self):
+        self.task.update(reviewed_sha=SHA, depends_on=["D"])
+        dependency = dict(id="D", status="done")
+        self.board["tasks"].append(dependency)
+        observed = self.reconcile()
+        # The board can change between the GitHub read and the locked write.
+        self.board["tasks"].remove(dependency)
+        for case, archived, rows in (("unknown", [], []), ("another_card_archived", ["OTHER"], []),
+                                     ("reopened", ["D"], [dict(id="D", status="todo")])):
+            with self.subTest(case=case), mock.patch.dict(
+                    self.board, archived_task_ids=archived, tasks=[self.task, *rows]):
+                before = copy.deepcopy(self.board)
+                self.apply(observed)
+                self.assertEqual(self.board, before)
+        self.board["archived_task_ids"] = ["D"]
+        self.apply(observed)
+        self.assertEqual((self.task["status"], self.task["reviewed_sha"]), ("integrating", SHA))
+
     def progress(self):
         self.task = dict(id="T", owner="Codex", status="in_progress", next=f"CI for {SHA}")
         self.board["tasks"] = [self.task]
@@ -474,6 +583,285 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(self.worker["progress_ci_wakeup"]["run_id"], 10)
         self.assertEqual(before, self.board)
         self.assertFalse(self.wake())
+
+    def waiting_owner(self):
+        """The owner reported progress while a new run tests the same, approved candidate."""
+        self.task["reviewed_sha"] = SHA
+        self.job = dict(self.check, status="QUEUED", conclusion="", name="unit",
+                        detailsUrl=f"https://github.com/{REPO}/actions/runs/11/job/30")
+        self.retry = dict(self.run, id=11, run_attempt=1, status="queued", conclusion=None,
+                          created_at="2026-01-01T00:16:00Z", updated_at="2026-01-01T00:17:00Z")
+        # The run that sent the candidate back stays listed under the same head.
+        self.run.update(run_attempt=1, conclusion="failure")
+        self.check["conclusion"] = "FAILURE"
+        self.observation.update(statusCheckRollup=[self.check], workflowRuns=[self.run])
+        self.config = {"paths": {"github_bus_state": str(
+            Path(self.enterContext(tempfile.TemporaryDirectory())) / "bus.json")}}
+        self.bus_state, self.events = {}, []
+        with mock.patch.dict(self.task, status="integrating", ci_status="running"):
+            write = self.sync(-10)
+        self.assertEqual(write.call_args.kwargs["extra_env"]["CANDIDATE_CI_STATUS"], "failure")
+        self.observation.update(statusCheckRollup=[self.check, self.job], workflowRuns=[self.run, self.retry])
+        self.report_progress(minute=-2, retry_after=3)
+
+    def report_progress(self, *, minute, retry_after):
+        """A finished owner attempt, as `consume_progress_outcome` records it."""
+        self.worker = dict(task_id="T", agent_id="codex", status="completed", terminal_outcome="progress",
+                           completed_at=self.at(minute), redispatch_after=self.at(minute + retry_after),
+                           request_snapshot=dict(metadata=dict(dispatch_role="owner")),
+                           progress_fingerprint=bus.material_task_fingerprint(self.task, {"T": self.task}))
+        self.runtime["workers"] = {"owner": self.worker}
+
+    @staticmethod
+    def at(minute):
+        return (bus._parse_iso(NOW) + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z")
+
+    def sync(self, minute, *, runs=None):
+        """One bus sync through the real PR read, with only `gh` and the board CLI stubbed."""
+        def gh(args):
+            if args[0] == "pr":
+                return copy.deepcopy({k: v for k, v in self.observation.items() if k != "workflowRuns"})
+            if runs:
+                raise runs
+            return [{"workflow_runs": copy.deepcopy(self.observation["workflowRuns"])}]
+
+        board = copy.deepcopy(self.board)
+        with mock.patch.object(bus, "_iso_now_dt", return_value=bus._parse_iso(self.at(minute))), \
+                mock.patch.object(bus, "gh_json", side_effect=gh) as self.gh, \
+                mock.patch.object(bus, "write_activity_log", side_effect=lambda _, row: self.events.append(row)), \
+                mock.patch.object(bus, "run_ai_status") as write:
+            bus.reconcile_candidate_lifecycle(
+                self.config, self.bus_state, self.board, REPO, runtime_state=self.runtime)
+        self.assertEqual(self.board, board)
+        # Every sync of the live bus writes its state to disk and reads it back.
+        bus.save_bus_state(self.config, self.bus_state)
+        self.bus_state = bus.load_bus_state(self.config)
+        return write
+
+    def dispatchable(self, minute):
+        return not redispatch_is_deferred(self.runtime["workers"], "T", "Codex", now=self.at(minute),
+                                          task=self.task, tasks_by_id={"T": self.task})
+
+    def test_pending_retry_ci_does_not_wake_the_owner(self):
+        done = dict(self.check, name="lint", detailsUrl=f"https://github.com/{REPO}/actions/runs/11/job/31")
+        self.waiting_owner()
+        for name, status, checks in [
+            ("reopened PR, no job yet", "queued", [self.check]),
+            ("queued", "queued", [self.check, self.job]),
+            ("some jobs passed", "in_progress", [self.check, done, self.job]),
+            ("job cancelled while the run goes on", "in_progress",
+             [self.check, dict(done, conclusion="CANCELLED"), self.job]),
+        ]:
+            with self.subTest(name), mock.patch.dict(self.retry, status=status), \
+                    mock.patch.dict(self.observation, statusCheckRollup=checks):
+                self.report_progress(minute=-2, retry_after=3)
+                for minute in range(0, 60, 2):
+                    self.sync(minute).assert_not_called()
+                    self.assertEqual(self.gh.call_count, 2)
+                    self.assertFalse(self.dispatchable(minute + 2), f"woken at minute {minute + 2}")
+        self.assertEqual(self.events, [])
+
+    def test_new_retry_failure_wakes_the_owner_once(self):
+        for name, run, job in [
+            ("run failed", dict(status="completed", conclusion="failure"), dict(status="COMPLETED", conclusion="FAILURE")),
+            ("job failed while the run goes on", dict(status="in_progress"), dict(status="COMPLETED", conclusion="FAILURE")),
+            ("run failed without a job", dict(status="completed", conclusion="startup_failure"), {}),
+        ]:
+            with self.subTest(name):
+                self.waiting_owner()
+                self.report_progress(minute=-2, retry_after=60)
+                self.sync(0)
+                self.assertFalse(self.dispatchable(2))
+                self.retry.update(run)
+                self.job.update(job)
+                self.sync(2).assert_not_called()
+                self.assertEqual(self.gh.call_count, 2)
+                self.assertTrue(self.dispatchable(2))
+                self.assertEqual([(row["task_id"], row["github_runs"]) for row in self.events], [("T", ["11:1"])])
+
+                # The owner has now seen this failure. It keeps its ordinary wait,
+                # also when more jobs of the same run attempt fail.
+                self.report_progress(minute=6, retry_after=60)
+                late = dict(self.check, name="ci-integ", detailsUrl=f"https://github.com/{REPO}/actions/runs/11/job/32")
+                for minute, checks in [(8, [self.check, self.job]), (10, [self.check, self.job, late])]:
+                    with mock.patch.dict(self.observation, statusCheckRollup=checks):
+                        self.sync(minute)
+                self.assertEqual(self.worker["redispatch_after"], self.at(66))
+                self.assertEqual(len(self.events), 1)
+
+                # GitHub can leave the failed rows out of one read. Their return is no news.
+                other = dict(self.retry, id=13, workflow_id=4, status="completed", conclusion="failure")
+                with mock.patch.dict(self.observation, workflowRuns=[self.run, other], statusCheckRollup=[
+                        dict(self.check, detailsUrl=f"https://github.com/{REPO}/actions/runs/13/job/50")]):
+                    self.sync(11)
+                self.assertEqual(self.events.pop()["github_runs"], ["13:1"])
+                self.report_progress(minute=11, retry_after=60)
+                self.sync(12)
+                self.assertEqual(self.worker["redispatch_after"], self.at(71))
+                self.assertEqual(len(self.events), 1)
+
+                # A rerun keeps the run id. Its own failure is news again.
+                self.retry.update(run_attempt=2, status="queued", conclusion=None)
+                self.job.update(status="QUEUED", conclusion="")
+                self.sync(13)
+                self.assertFalse(self.dispatchable(14))
+                self.retry.update(status="completed", conclusion="failure")
+                self.job.update(status="COMPLETED", conclusion="FAILURE")
+                self.sync(14)
+                self.assertTrue(self.dispatchable(14))
+                self.assertEqual(self.events[1]["github_runs"], ["11:2"])
+
+    def test_failure_that_sent_the_candidate_back_is_not_new(self):
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                self.waiting_owner()
+                self.observation.update(statusCheckRollup=[self.check], workflowRuns=[self.run])
+                if not recorded:  # Sent back by an older release.
+                    self.bus_state = {}
+                self.report_progress(minute=-2, retry_after=60)
+                for minute in (0, 2):
+                    self.sync(minute)
+                    self.assertEqual(self.worker["redispatch_after"], self.at(58))
+                # Without a new run the same run can only fail again as a rerun.
+                self.run["run_attempt"] = 2
+                self.sync(4)
+                self.assertTrue(self.dispatchable(4))
+                self.assertEqual([row["github_runs"] for row in self.events], [["10:2"]])
+
+    def test_rerun_that_failed_while_the_owner_worked_is_new(self):
+        self.waiting_owner()
+        self.observation.update(statusCheckRollup=[self.check], workflowRuns=[self.run])
+        self.run["run_attempt"] = 2
+        self.sync(0)
+        self.assertTrue(self.dispatchable(0))
+
+    def test_draft_and_superseded_failures_are_not_new(self):
+        self.waiting_owner()
+        draft = dict(self.run, id=12, created_at="2026-01-01T00:17:30Z", conclusion="failure")
+        checks = [dict(self.check, name=name, detailsUrl=f"https://github.com/{REPO}/actions/runs/12/job/{job}")
+                  for name, job in (("ci-integ (draft checkpoint)", 40), ("changes", 41))]
+        superseded = dict(self.run, id=9, created_at="2026-01-01T00:00:30Z", conclusion="cancelled")
+        self.observation["workflowRuns"] += [draft, superseded]
+        self.observation["statusCheckRollup"] += checks
+        for minute in range(0, 20, 2):
+            self.sync(minute)
+            self.assertFalse(self.dispatchable(minute + 2))
+        self.assertEqual(self.events, [])
+        # A finished draft checkpoint alone means that no full CI is coming.
+        self.report_progress(minute=18, retry_after=8)
+        self.task["ci_run_url"] = checks[0]["detailsUrl"]
+        self.observation.update(workflowRuns=[dict(draft, conclusion="success")],
+                                statusCheckRollup=[dict(checks[0], conclusion="SUCCESS")])
+        self.sync(20)
+        self.assertEqual(self.worker["redispatch_after"], self.at(26))
+
+    def test_unverified_read_keeps_the_original_retry_time(self):
+        self.waiting_owner()
+        failed = dict(status="completed", conclusion="failure")
+        for run in ({}, failed):
+            for changes in [
+                dict(headRefOid="b" * 40), dict(headRefName="another"), dict(url=URL + "0"), dict(isDraft=True),
+                dict(mergeCommit={"oid": SHA}), dict(mergeStateStatus="DIRTY"), dict(state="CLOSED"),
+                dict(state="MERGED"), dict(state=None), dict(statusCheckRollup={}),
+                dict(workflowRuns=[self.run]), dict(runs=bus.GitHubBusError("HTTP 502")),
+            ]:
+                with self.subTest(run=run, changes=changes), mock.patch.dict(self.retry, run), \
+                        mock.patch.dict(self.observation, {k: v for k, v in changes.items() if k != "runs"}):
+                    self.report_progress(minute=-2, retry_after=3)
+                    before = copy.deepcopy(self.worker)
+                    self.sync(0, runs=changes.get("runs"))
+                    self.assertEqual(self.worker, before)
+                    self.assertTrue(self.dispatchable(1))
+
+    def test_held_or_changed_work_keeps_the_original_retry_time(self):
+        self.waiting_owner()
+        reviewer = dict(request_snapshot=dict(metadata=dict(dispatch_role="reviewer")))
+        for run in ({}, dict(status="completed", conclusion="failure")):
+            for target, changes in [
+                (self.board, dict(blockers=[dict(task_id="T", status="open")])),
+                (self.task, dict(external_gate=True)), (self.task, dict(waiting_for="owner")),
+                (self.task, dict(dispatch_hold_reason="manual")), (self.task, dict(depends_on=["unknown"])),
+                (self.runtime["workers"], dict(active=dict(task_id="T", status="running"))),
+                (self.worker, dict(progress_fingerprint="earlier")), (self.worker, reviewer),
+                (self.worker, dict(status="failed")), (self.worker, dict(terminal_outcome="advanced")),
+            ]:
+                with self.subTest(run=run, changes=changes), mock.patch.dict(self.retry, run), \
+                        mock.patch.dict(target, changes):
+                    before = copy.deepcopy(self.runtime)
+                    self.sync(0)
+                    self.assertEqual(self.runtime, before)
+
+    def test_owner_starting_during_the_read_keeps_the_original_retry_time(self):
+        self.waiting_owner()
+        read = bus.candidate_pr_observation
+
+        def observe(*args):
+            self.runtime["workers"]["active"] = dict(task_id="T", status="running")
+            return read(*args)
+
+        with mock.patch.object(bus, "candidate_pr_observation", side_effect=observe):
+            self.sync(0)
+        self.assertEqual(self.worker["redispatch_after"], self.at(1))
+
+    def test_wait_for_pending_ci_ends(self):
+        self.waiting_owner()
+        limit = bus.RETRY_CI_WAIT_LIMIT_SECONDS // 60
+        for attempt in range(2):
+            start = attempt * 1000
+            self.report_progress(minute=start, retry_after=3)
+            woken = None
+            for minute in range(start + 1, start + 2 * limit, 2):
+                if self.dispatchable(minute):
+                    woken = woken or minute
+                self.sync(minute)
+            self.assertEqual(woken - start, limit + 1)
+            self.assertTrue(self.dispatchable(minute))
+        # The limit never shortens a longer wait that is already set.
+        self.report_progress(minute=0, retry_after=2 * limit)
+        self.sync(2)
+        self.assertEqual(self.worker["redispatch_after"], self.at(2 * limit))
+
+    def test_wait_outlasts_a_slow_poll_interval(self):
+        self.waiting_owner()
+        self.config["github_bus"] = dict(poll_interval_seconds=1800)
+        self.sync(0)
+        self.assertFalse(self.dispatchable(31))
+
+    def test_green_retry_ends_the_wait_and_later_failure_reaches_the_owner(self):
+        self.waiting_owner()
+        self.sync(0)
+        self.retry.update(status="completed", conclusion="success")
+        self.job.update(status="COMPLETED", conclusion="SUCCESS")
+        self.apply(self.sync(2))
+        self.assertEqual((self.task["status"], self.task["ci_status"], self.task["reviewed_sha"]),
+                         ("integrating", "success", SHA))
+        self.retry.update(run_attempt=2, conclusion="failure")
+        self.job["conclusion"] = "FAILURE"
+        write = self.sync(4)
+        with mock.patch.dict(os.environ, write.call_args.kwargs["extra_env"], clear=True), \
+                mock.patch.object(ai_status, "append_log"):
+            ai_status.command_reconcile_candidate(self.board, ["T"])
+        self.assertEqual((self.task["status"], self.task["ci_status"]), ("in_progress", "failure"))
+        self.assertTrue(self.dispatchable(4))
+
+    def test_unpublished_work_is_not_kept_waiting_for_ci(self):
+        workspace = self.successor_worktree()
+        worker = self.runtime["workers"]["successor"]
+        task = self.read()
+        worker.update(completed_at=self.at(-2), redispatch_after=self.at(1),
+                      progress_fingerprint=bus.material_task_fingerprint(task, {"T": task}))
+        board = (self.root / "ai-status.json").read_bytes()
+        pending = workspace / "pending-fix"
+        pending.write_text("unfinished")
+        with mock.patch.dict(self.run, status="queued", conclusion=None, run_attempt=2), \
+                mock.patch.dict(self.check, status="QUEUED", conclusion=""), \
+                mock.patch.object(bus, "_iso_now_dt", return_value=bus._parse_iso(NOW)):
+            self.assertFalse(self.poll())
+            self.assertEqual(worker["redispatch_after"], self.at(1))
+            pending.unlink()
+            self.assertTrue(self.poll())
+        self.assertGreater(worker["redispatch_after"], self.at(5))
+        self.assertEqual((self.root / "ai-status.json").read_bytes(), board)
 
     def test_unchanged_or_unbound_ci_does_not_wake(self):
         self.progress()

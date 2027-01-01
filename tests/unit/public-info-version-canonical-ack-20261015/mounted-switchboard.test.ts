@@ -20,6 +20,9 @@ import {
 } from "../../../apps/api/src/common/api-envelope";
 import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
+import { PlatformAdminService } from "../../../apps/api/src/modules/platform-admin/platform-admin.service";
+import { PlatformAdminController } from "../../../apps/api/src/modules/platform-admin/platform-admin.controller";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { fixture, identity, publicAudits } from "./wire-fixture";
 
 afterEach(() => {
@@ -29,6 +32,15 @@ afterEach(() => {
 async function mount() {
   const h = await fixture();
   const client = new ApiClient({ baseUrl: "https://public-info.example" });
+  // Replay a previously captured GET at the HTTP boundary to force split reads.
+  const replay: {
+    info?: Awaited<
+      ReturnType<PlatformAdminController["listPublicInfoVersions"]>
+    >;
+    placards?: Awaited<
+      ReturnType<PlatformAdminController["listPlacardVersions"]>
+    >;
+  } = {};
   const requests: { method: string; path: string }[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input));
@@ -40,9 +52,10 @@ async function mount() {
     try {
       let envelope: unknown;
       if (parts[0] === "placards" && method === "GET")
-        envelope = await h.controller.listPlacardVersions();
+        envelope =
+          replay.placards ?? (await h.controller.listPlacardVersions());
       else if (parts[0] === "public-info" && method === "GET")
-        envelope = h.controller.listPublicInfoVersions();
+        envelope = replay.info ?? (await h.controller.listPublicInfoVersions());
       else if (parts[0] === "public-info" && method === "DELETE")
         envelope = await h.controller.deleteDraftPublicInfoVersion(
           parts[1]!,
@@ -104,7 +117,7 @@ async function mount() {
   );
   render(React.createElement(Page));
   await screen.findByText(h.draft.title);
-  return { ...h, requests };
+  return { ...h, requests, replay };
 }
 async function prepare(operation: "create" | "publish" | "delete") {
   if (operation === "create") {
@@ -222,3 +235,159 @@ it.each(["create", "publish", "delete"] as const)(
     ).toHaveLength(1);
   },
 );
+
+async function refresh() {
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  });
+  await waitFor(() =>
+    expect(screen.queryByText("Loading switchboard...")).toBeNull(),
+  );
+}
+
+function assertEmpty() {
+  expect(screen.queryByText(/Current placard ·/)).toBeNull();
+  expect(screen.queryByRole("link", { name: "Download PDF" })).toBeNull();
+  expect(screen.getByText(/No published placard matches/)).toBeTruthy();
+}
+
+it("refreshes the original switchboard across releases without mislabelling mixed reads or losing history", async () => {
+  const { controller, repository, replay } = await mount();
+  const publisher = new PlatformAdminService(
+    new AuditNotificationService(),
+    repository,
+  );
+  await publisher.onModuleInit();
+  const writer = new PlatformAdminController(publisher);
+  async function publish(n: number) {
+    const source = (
+      await writer.createPublicInfoVersion({
+        title: `Disclosure ${n}`,
+        callPhone: `0000-000-00${n}`,
+        fareText: `Fare ${n}00`,
+      })
+    ).data;
+    await writer.publishPublicInfoVersion(source.versionId, {}, identity);
+    return (
+      await writer.generatePlacardVersion({
+        publicInfoVersionId: source.versionId,
+        versionCode: `paper-${n}`,
+        templateName: "seatback",
+      })
+    ).data;
+  }
+  assertEmpty();
+  const first = await publish(1);
+  await refresh();
+  expect(screen.getByText(/Current placard · paper-1/)).toBeTruthy();
+  const oldInfo = await controller.listPublicInfoVersions();
+  const oldPlacards = await controller.listPlacardVersions();
+  const second = await publish(2);
+  replay.placards = oldPlacards;
+  await refresh();
+  assertEmpty();
+  delete replay.placards;
+  replay.info = oldInfo;
+  await refresh();
+  assertEmpty();
+  delete replay.info;
+  await refresh();
+  expect(screen.getByText(/Current placard · paper-2/)).toBeTruthy();
+  expect(screen.getByText(/0000-000-002 ·/)).toBeTruthy();
+  expect(screen.getAllByText("Fare 200")).toHaveLength(2);
+  expect(screen.getAllByText("Fare 100")).toHaveLength(1);
+  expect(
+    screen.getByRole("link", { name: "Download PDF" }).getAttribute("href"),
+  ).toBe(second.artifactDownloadUrl);
+  fireEvent.click(screen.getByText("Placards (2)"));
+  expect(
+    screen
+      .getAllByRole("link", { name: "Download PDF" })
+      .map((node) => node.getAttribute("href")),
+  ).toContain(first.artifactDownloadUrl);
+  fireEvent.click(screen.getByText("History"));
+  expect(screen.getByText(first.placardVersionId)).toBeTruthy();
+  expect(screen.getByText(second.placardVersionId)).toBeTruthy();
+  fireEvent.click(screen.getByText(/Versions \(/));
+  fireEvent.click(screen.getByRole("button", { name: /Generate placard/ }));
+  expect(
+    (screen.getByLabelText("Source public info version") as HTMLSelectElement)
+      .value,
+  ).toBe(second.publicInfoVersionId);
+});
+
+it("checks the publication across identical placard lists and keeps the correct download on refresh", async () => {
+  const { replay } = await mount();
+  // Capture both sides of a real cutover without changing a single placard.
+  const service = new PlatformAdminService(new AuditNotificationService());
+  await service.onModuleInit();
+  const writer = new PlatformAdminController(service);
+  const initial = (await writer.listPlacardVersions()).data.items[0]!;
+  async function issueFromDraft(n: number) {
+    const source = (
+      await writer.createPublicInfoVersion({
+        title: `Draft ${n}`,
+        callPhone: `0000-000-00${n}`,
+        fareText: `Fare ${n}00`,
+      })
+    ).data;
+    const draft = (
+      await writer.generatePlacardVersion({
+        publicInfoVersionId: source.versionId,
+        versionCode: `paper-${n}`,
+        templateName: "seatback",
+      })
+    ).data;
+    return (
+      await writer.publishPlacardVersion(draft.placardVersionId, {}, identity)
+    ).data;
+  }
+  function download() {
+    return screen
+      .getByRole("link", { name: "Download PDF" })
+      .getAttribute("href");
+  }
+  const other = await issueFromDraft(3);
+  replay.placards = await writer.listPlacardVersions();
+  replay.info = await writer.listPublicInfoVersions();
+  await refresh();
+  expect(download()).toBe(initial.artifactDownloadUrl);
+  await writer.deleteDraftPublicInfoVersion(
+    other.publicInfoVersionId,
+    identity,
+  );
+  replay.info = await writer.listPublicInfoVersions();
+  replay.placards = await writer.listPlacardVersions();
+  await refresh();
+  expect(download()).toBe(initial.artifactDownloadUrl);
+
+  const next = await issueFromDraft(4);
+  const reissue = (
+    await writer.generatePlacardVersion({
+      publicInfoVersionId: initial.publicInfoVersionId,
+      versionCode: "paper-2b",
+      templateName: "seatback",
+    })
+  ).data;
+  const before = await writer.listPlacardVersions();
+  replay.info = await writer.listPublicInfoVersions();
+  replay.placards = before;
+  await refresh();
+  expect(download()).toBe(reissue.artifactDownloadUrl);
+  await writer.publishPublicInfoVersion(next.publicInfoVersionId, {}, identity);
+  const after = await writer.listPlacardVersions();
+  expect(after.data.items).toEqual(before.data.items);
+  replay.placards = after;
+  await refresh();
+  assertEmpty();
+  replay.info = await writer.listPublicInfoVersions();
+  replay.placards = before;
+  await refresh();
+  assertEmpty();
+  replay.placards = after;
+  await refresh();
+  expect(screen.getByText(/Current placard · paper-4/)).toBeTruthy();
+  expect(screen.getByText(/0000-000-004 ·/)).toBeTruthy();
+  expect(screen.getAllByText("Fare 400")).toHaveLength(2);
+  expect(download()).toBe(next.artifactDownloadUrl);
+});

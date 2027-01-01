@@ -170,9 +170,8 @@ export class RecordingContinuation {
       if (scope[key] !== input[key])
         throw new RecordingEvidenceError("Recording fork scope mismatch");
     const eventKey = `segment:${input.channel}:${input.startMs}:${input.endMs}`;
-    const previous = (await this.journal.read(voiceSessionId, scope)).find(
-      (e) => e.eventKey === eventKey,
-    );
+    const history = await this.journal.read(voiceSessionId, scope);
+    const previous = history.find((e) => e.eventKey === eventKey);
     if (previous?.kind === "segment") {
       const grant = await this.source.ingress.authorize(credential, scope);
       if (
@@ -193,6 +192,13 @@ export class RecordingContinuation {
       await verifyRecordedObject(this.store, scope, recorded);
       return recorded;
     }
+    // Exact retries above still require authorization and verified readback.
+    // Once closure is visible, reject fresh bytes before creating an object.
+    // The journal still fences a closure racing this read.
+    if (history.some((event) => event.kind === "closure"))
+      throw new RecordingEvidenceError(
+        "voice_recording_closed_history_immutable",
+      );
     const segment = await this.recorder.seal(credential, input);
     await this.appendSealedEvent(voiceSessionId, {
       kind: "segment",

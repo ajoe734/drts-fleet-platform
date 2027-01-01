@@ -26,6 +26,7 @@ it("matches the API pg driver's credentials without opening a connection", () =>
   }
 });
 
+// Hosted CI Unit tests shards take 65-82s (75.5s local); 240s/250s headroom prevents timeout flakes on slower runners.
 it("runs the real orchestration against offline CLI boundaries, including cleanup and missing evidence", () => {
   const output = execFileSync(
     "python3",
@@ -35,7 +36,7 @@ it("runs the real orchestration against offline CLI boundaries, including cleanu
       ),
       "-v",
     ],
-    { encoding: "utf8", timeout: 90_000, stdio: ["ignore", "pipe", "pipe"] },
+    { encoding: "utf8", timeout: 240_000, stdio: ["ignore", "pipe", "pipe"] },
   );
   expect(output).not.toContain("TOP-SECRET-PASSWORD");
-}, 95_000);
+}, 250_000);

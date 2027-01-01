@@ -135,6 +135,67 @@ const EVENT_FIELDS = new Set([
   "correlation_sha256",
   "generation",
 ]);
+// VA-R05 links four events across two sources. `correlation_sha256` names the
+// provider call on the API events and the media connection on the call events,
+// so it can never link one kind to the other. These named digests do.
+const BINDING_FIELDS_BY_EVENT_TYPE = new Map([
+  ["operation_accepted", ["session_sha256", "operation_ref_sha256"]],
+  ["terminal_receipt_observed", ["session_sha256", "operation_ref_sha256"]],
+  ["caller_interrupted", ["session_sha256"]],
+  ["output_fenced", ["session_sha256"]],
+]);
+const HEX_DIGEST_RE = /^[a-f0-9]{64}$/;
+
+// voiceOperationReceiptViewSchema.state (packages/contracts), split by whether
+// the operation still has a result to come.
+export const OPEN_OPERATION_STATUSES = new Set([
+  "accepted",
+  "pending",
+  "unknown",
+]);
+const FINAL_OPERATION_STATUSES = new Set(["succeeded", "rejected", "failed"]);
+
+function isToolAnswer(observation) {
+  return (
+    observation?.kind === "tool_execution" &&
+    observation.status_code >= 200 &&
+    observation.status_code < 300
+  );
+}
+
+/**
+ * Whether an answer states that this operation has its final result. Only the
+ * operation's own state says so, never the answer's outcome: apps/api reports a
+ * failed operation in "ok", "rejected" and "pending" answers alike, and reports
+ * an open one as "ok" too. The answer may be about the other operation of the
+ * same rebooking.
+ */
+export function statesFinalResult(observation, operationRefSha256) {
+  return (
+    isToolAnswer(observation) &&
+    HEX_DIGEST_RE.test(operationRefSha256) &&
+    [observation, ...(observation.related_operations ?? [])].some(
+      (stated) =>
+        stated.operation_ref_sha256 === operationRefSha256 &&
+        FINAL_OPERATION_STATUSES.has(stated.operation_status),
+    )
+  );
+}
+
+/**
+ * The answer that leaves a confirmed operation open. Outcome "pending" is not
+ * enough: when the confirmation was stored but its COMMIT reply was lost,
+ * apps/api answers "pending" together with the state of the stored receipt,
+ * which can already be final (voice-domain-tool-ports.ts, uncertainFailure).
+ */
+export function isPendingOperationAnswer(observation) {
+  return (
+    isToolAnswer(observation) &&
+    observation.tool_name === "respond_to_confirmation" &&
+    observation.outcome === "pending" &&
+    !statesFinalResult(observation, observation.operation_ref_sha256)
+  );
+}
 
 // Validate the public timeline projection only. The hosted collector must hash
 // opaque identifiers before calling this function. A valid envelope only
@@ -144,8 +205,12 @@ export function validateEvidenceEvent(event) {
     event !== null && typeof event === "object" && !Array.isArray(event),
     "invalid_evidence_event",
   );
+  const bindingFields =
+    BINDING_FIELDS_BY_EVENT_TYPE.get(event.event_type) ?? [];
   requireValue(
-    Object.keys(event).every((key) => EVENT_FIELDS.has(key)),
+    Object.keys(event).every(
+      (key) => EVENT_FIELDS.has(key) || bindingFields.includes(key),
+    ),
     "invalid_evidence_event",
   );
   requireValue(
@@ -161,7 +226,17 @@ export function validateEvidenceEvent(event) {
     event.correlation_sha256 === undefined ||
       (typeof event.correlation_sha256 === "string" &&
         event.correlation_sha256.length === 64 &&
-        /^[a-f0-9]{64}$/.test(event.correlation_sha256)),
+        HEX_DIGEST_RE.test(event.correlation_sha256)),
+    "invalid_evidence_event",
+  );
+  const bindings = bindingFields.filter((key) => event[key] !== undefined);
+  requireValue(
+    bindings.every(
+      (key) =>
+        typeof event[key] === "string" &&
+        event[key].length === 64 &&
+        HEX_DIGEST_RE.test(event[key]),
+    ),
     "invalid_evidence_event",
   );
   requireValue(
@@ -179,6 +254,7 @@ export function validateEvidenceEvent(event) {
       ? {}
       : { correlation_sha256: event.correlation_sha256 }),
     ...(event.generation === undefined ? {} : { generation: event.generation }),
+    ...Object.fromEntries(bindings.map((key) => [key, event[key]])),
   };
 }
 

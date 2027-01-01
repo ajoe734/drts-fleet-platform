@@ -35,6 +35,21 @@ static void read_disarmed_clock(void)
 }
 
 #ifdef HAVE_TIMERFD
+static uint64_t timeval_us(struct timeval value)
+{
+	return (uint64_t) value.tv_sec * 1000000ULL + (uint64_t) value.tv_usec;
+}
+
+static void assert_window_ended_before_now(const struct drts_paired_clock_window *window)
+{
+	struct timespec now;
+	uint64_t now_us, window_end_us;
+	assert(clock_gettime(CLOCK_REALTIME, &now) == 0);
+	now_us = (uint64_t) now.tv_sec * 1000000ULL + (uint64_t) (now.tv_nsec / 1000L);
+	window_end_us = timeval_us(window->utc_start) + DRTS_PAIRED_INTERVAL_MS * 1000ULL;
+	assert(now_us >= window_end_us);
+}
+
 static void actual_linux_timerfd(void)
 {
 	struct drts_paired_clock clock = { .fd = -1 };
@@ -44,6 +59,7 @@ static void actual_linux_timerfd(void)
 	struct pollfd descriptor = { .fd = clock.fd, .events = POLLIN };
 	assert(poll(&descriptor, 1, 1000) == 1);
 	assert(drts_paired_clock_read(&clock, &initial) == 0);
+	assert_window_ended_before_now(&initial);
 	assert(initial.first_sample == (initial.expirations - 1) * DRTS_PAIRED_WINDOW_SAMPLES);
 	assert(clock.utc_epoch.tv_usec % (DRTS_PAIRED_INTERVAL_MS * 1000) == 0);
 
@@ -58,6 +74,7 @@ static void actual_linux_timerfd(void)
 	while (nanosleep(&pause, &pause) < 0) assert(errno == EINTR);
 	assert(poll(&descriptor, 1, 1000) == 1);
 	assert(drts_paired_clock_read(&clock, &delayed) == 0 && delayed.expirations >= 3);
+	assert_window_ended_before_now(&delayed);
 	assert(delayed.first_sample - initial.first_sample == delayed.expirations * DRTS_PAIRED_WINDOW_SAMPLES);
 	assert(!drts_pair_offer(&pairer, DRTS_PAIR_INBOUND, delayed.first_sample, inbound, DRTS_PAIRED_WINDOW_SAMPLES));
 	assert(drts_pair_take(&pairer, &pair) == DRTS_PAIR_DISCONTINUITY);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -81,6 +81,7 @@ import {
   registerProtectedCacheClearHandler,
   rejectForwardedDriverOffer,
   replayPendingDriverTaskCompletion,
+  settlePendingDriverTaskCompletion,
   submitDriverTaskCompletion,
 } from "@/lib/api-client";
 import {
@@ -97,6 +98,13 @@ import {
   subscribeToDriverLocationUpdates,
   syncDriverLocationHeartbeat,
 } from "@/lib/driver-location-heartbeat";
+import {
+  getDriverAvailabilityStateEpoch,
+  observeDriverTaskListForTracking,
+  readActiveDriverHeartbeatSnapshotSync,
+  readDriverTrackingObservationBaseline,
+  reconcileDriverTracking,
+} from "@/lib/driver-availability-tracking";
 import {
   formatTrackingGapNotice,
   subscribeTrackingDiagnostic,
@@ -1298,6 +1306,42 @@ function acceptsOwnedTripRoutePair(
   );
 }
 
+type TripSubmission = {
+  action: string;
+  driverId: string;
+  isCurrent: () => boolean;
+  endWrite: () => void;
+  finish: () => void;
+};
+
+// The replay hook releases through its latest setter. Key this component by
+// task so a late replay cannot call the next task's setter, even on A → B → A.
+function TripCompletionReplay({
+  beginSubmission,
+  ...params
+}: Omit<
+  Parameters<typeof usePendingCompletionReplay>[0],
+  "setSubmittingAction"
+> & {
+  beginSubmission: (action: string) => TripSubmission | null;
+}) {
+  const replay = useRef<TripSubmission | null>(null);
+  usePendingCompletionReplay({
+    ...params,
+    setSubmittingAction(action) {
+      if (action) {
+        replay.current = beginSubmission(action);
+      } else {
+        replay.current?.finish();
+        replay.current = null;
+      }
+    },
+    replayPendingCompletion: async () =>
+      replay.current?.isCurrent() ? params.replayPendingCompletion() : null,
+  });
+  return null;
+}
+
 export default function TripScreen() {
   const locale = useDriverLocale();
   const { driverStrings, driverTaskActionLabels } = useDriverStringResources();
@@ -1335,20 +1379,54 @@ export default function TripScreen() {
   const [expenseAttachmentRef, setExpenseAttachmentRef] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | (() => string) | null>(null);
-  const [submittingAction, setSubmittingActionState] = useState<string | null>(
-    null,
-  );
-  const submittingActionRef = useRef(submittingAction);
-  function setSubmittingAction(action: string | null) {
-    submittingActionRef.current = action;
-    setSubmittingActionState(action);
+  const [submittingAction, setSubmittingAction] = useState<string | null>(null);
+  const submissionRef = useRef<TripSubmission | null>(null);
+  // A pending write follows its task across navigation. Once it settles,
+  // only the current screen stays locked for the subsequent readback.
+  const pendingWritesRef = useRef(new Map<string, TripSubmission>());
+
+  // All actions acquire synchronously, before React updates the buttons.
+  // Object identity distinguishes successive submissions of the same task.
+  function beginSubmission(
+    action: string,
+    source: "press" | "replay" = "press",
+  ): TripSubmission | null {
+    const taskId = taskDetail?.taskId;
+    if (!taskId || submissionRef.current || !isDriverIdentityProvisioned())
+      return null;
+    const driverId = getDriverId();
+    const isCurrentTask = () =>
+      tripMountedRef.current &&
+      selectedTaskIdRef.current === selectedTaskId &&
+      taskDetailRef.current?.taskId === taskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === driverId;
+    if (!isCurrentTask()) return null;
+    const submission: TripSubmission = {
+      action,
+      driverId,
+      isCurrent: () => submissionRef.current === submission && isCurrentTask(),
+      endWrite() {
+        if (pendingWritesRef.current.get(taskId) === submission)
+          pendingWritesRef.current.delete(taskId);
+      },
+      finish() {
+        submission.endWrite();
+        if (submissionRef.current !== submission) return;
+        submissionRef.current = null;
+        if (tripMountedRef.current) setSubmittingAction(null);
+      },
+    };
+    submissionRef.current = submission;
+    if (source === "press") pendingWritesRef.current.set(taskId, submission);
+    setSubmittingAction(action);
+    return submission;
   }
-  const waypointActionInFlightRef = useRef<string | null>(null);
+
   const [ownedRejectionOpen, setOwnedRejectionOpen] = useState(false);
   const [ownedRejectionError, setOwnedRejectionError] = useState<
     string | (() => string) | null
   >(null);
-  const ownedRejectionInFlight = useRef(false);
   type PendingForwardedRejectTarget = {
     taskId: string;
     offerEpoch: number | null;
@@ -1380,8 +1458,6 @@ export default function TripScreen() {
     pendingOwnedCompleteRef.current = next;
     setPendingOwnedCompleteState(next);
   }
-  const forwardedAcceptInFlightRef = useRef(false);
-  const forwardedRejectInFlightRef = useRef(false);
   const [forwardedActionResult, setForwardedActionResult] =
     useState<ForwardedDriverActionResponse | null>(null);
   type CompletedForwardedRejectState = {
@@ -1482,6 +1558,16 @@ export default function TripScreen() {
   const [trackingDiagnostic, setTrackingDiagnostic] =
     useState<TrackingDiagnosticState | null>(null);
   const lastTrackedCoordinateRef = useRef<TripCoordinate | null>(null);
+  const trackedTripTaskIdRef = useRef<string | null>(null);
+  const pendingTrackingRetryRef = useRef(false);
+  const pendingTrackingRetryEpochRef = useRef<number | null>(null);
+  const activeTripEndSyncRef = useRef<{
+    cancelled: () => boolean;
+  } | null>(null);
+  const [tripEndSyncRetryTick, setTripEndSyncRetryTick] = useState(0);
+  const hasActiveTripEndSync = () =>
+    activeTripEndSyncRef.current !== null &&
+    !activeTripEndSyncRef.current.cancelled();
   const tripStartTimeRef = useRef<number | null>(null);
   const durationIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
@@ -2078,7 +2164,70 @@ export default function TripScreen() {
     setExpenseAttachmentRef("");
   }
 
+  async function syncTrackingAfterTripEnd(options?: {
+    confirmedEndedTaskId?: string | null;
+    cancelled?: () => boolean;
+  }) {
+    const confirmedEndedTaskId = options?.confirmedEndedTaskId ?? null;
+    if (!isDriverIdentityProvisioned()) {
+      pendingTrackingRetryRef.current = false;
+      pendingTrackingRetryEpochRef.current = null;
+      trackedTripTaskIdRef.current = null;
+      await stopDriverLocationHeartbeat();
+      return;
+    }
+    const token = {
+      cancelled: options?.cancelled ?? (() => false),
+    };
+    activeTripEndSyncRef.current = token;
+    try {
+      const client = getDriverClient();
+      const driverId = getDriverId();
+      const result = await reconcileDriverTracking({
+        trigger: "trip_end",
+        confirmedEndedTaskId,
+        listTasks: () => client.listDriverTasks(),
+        listShifts: () => client.listShifts(driverId),
+        isProvisioned: isDriverIdentityProvisioned,
+        cancelled: options?.cancelled,
+        bestEffort: true,
+      });
+
+      if (result.outcome === "stopped_unprovisioned") {
+        pendingTrackingRetryRef.current = false;
+        pendingTrackingRetryEpochRef.current = null;
+        trackedTripTaskIdRef.current = null;
+        return;
+      }
+
+      if (result.shouldRetry) {
+        pendingTrackingRetryRef.current = true;
+        pendingTrackingRetryEpochRef.current =
+          getDriverAvailabilityStateEpoch();
+        return;
+      }
+
+      if (result.outcome !== "cancelled") {
+        pendingTrackingRetryRef.current = false;
+        pendingTrackingRetryEpochRef.current = null;
+        if (
+          confirmedEndedTaskId &&
+          trackedTripTaskIdRef.current === confirmedEndedTaskId
+        ) {
+          trackedTripTaskIdRef.current = null;
+        }
+      }
+    } finally {
+      if (activeTripEndSyncRef.current === token) {
+        activeTripEndSyncRef.current = null;
+      }
+    }
+  }
+
   async function routeToOnboardingAfterSessionFailure() {
+    trackedTripTaskIdRef.current = null;
+    pendingTrackingRetryRef.current = false;
+    pendingTrackingRetryEpochRef.current = null;
     await stopDriverLocationHeartbeat();
     clearDurationTicker();
     setLocationTrackingState("idle");
@@ -2138,6 +2287,9 @@ export default function TripScreen() {
       tripMountedRef.current = false;
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
+      trackedTripTaskIdRef.current = null;
+      pendingTrackingRetryRef.current = false;
+      pendingTrackingRetryEpochRef.current = null;
       clearTripRefreshTimer();
       if (
         typeof window !== "undefined" &&
@@ -2170,8 +2322,12 @@ export default function TripScreen() {
 
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
+      pendingWritesRef.current.clear();
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
+      trackedTripTaskIdRef.current = null;
+      pendingTrackingRetryRef.current = false;
+      pendingTrackingRetryEpochRef.current = null;
       clearTripRefreshTimer();
       setTripRefreshOfflineLocked(!readNavigatorOnline());
       requiresConfirmedFreshTaskUnlockRef.current = false;
@@ -2198,10 +2354,7 @@ export default function TripScreen() {
       !tripMountedRef.current ||
       selectedTaskIdRef.current !== selectedTaskId ||
       (background &&
-        (tripLoadPendingRef.current ||
-          submittingActionRef.current !== null ||
-          waypointActionInFlightRef.current ||
-          ownedRejectionInFlight.current))
+        (tripLoadPendingRef.current || submissionRef.current !== null))
     )
       return;
     const generation = ++tripLoadGenerationRef.current;
@@ -2216,10 +2369,7 @@ export default function TripScreen() {
       isCurrentRequest() &&
       isDriverIdentityProvisioned() &&
       getDriverId() === driverId &&
-      (!background ||
-        (submittingActionRef.current === null &&
-          !waypointActionInFlightRef.current &&
-          !ownedRejectionInFlight.current));
+      (!background || submissionRef.current === null);
     if (!isDriverIdentityProvisioned()) {
       tripLoadPendingRef.current = false;
       setTaskDetail(null);
@@ -2247,6 +2397,13 @@ export default function TripScreen() {
       let ownedMeta: DriverTaskListResponse | null = null;
       let tasks: DriverTaskRecord[] = [];
       let ownedReadError: unknown = null;
+      // Read before the tasks: a completion stored after this point is newer
+      // than what the server is about to report. A storage error surfaces
+      // below, where the value is used.
+      const storedCompletionRead = getPendingDriverTaskCompletion();
+      await storedCompletionRead.catch(() => undefined);
+      if (!isCurrentSelection()) return;
+      const trackingBaseline = readDriverTrackingObservationBaseline();
       try {
         if (typeof clientWithMeta.listDriverTasksWithMeta === "function") {
           const res = await clientWithMeta.listDriverTasksWithMeta();
@@ -2272,6 +2429,21 @@ export default function TripScreen() {
       }
       if (!isCurrentSelection()) return;
 
+      if (ownedReadError === null) {
+        const observation = observeDriverTaskListForTracking(
+          tasks,
+          trackingBaseline,
+        );
+        if (observation.trackedTaskEnded) {
+          pendingTrackingRetryRef.current = true;
+          pendingTrackingRetryEpochRef.current =
+            getDriverAvailabilityStateEpoch();
+        } else if (observation.confirmedEndedCleared) {
+          pendingTrackingRetryRef.current = false;
+          pendingTrackingRetryEpochRef.current = null;
+        }
+      }
+
       let unifiedMeta: UnifiedDriverTaskListResponse | null = null;
       const readUnifiedTasks = async (): Promise<UnifiedDriverTaskView[]> => {
         if (
@@ -2296,8 +2468,8 @@ export default function TripScreen() {
         : (tasks[0] ?? null);
 
       let unifiedReadError: unknown = null;
-      const [pendingCompletion, unifiedTasks] = await Promise.all([
-        getPendingDriverTaskCompletion(),
+      const [storedCompletion, unifiedTasks] = await Promise.all([
+        storedCompletionRead,
         readUnifiedTasks().catch((err) => {
           unifiedReadError = err;
           return null;
@@ -2363,6 +2535,26 @@ export default function TripScreen() {
         } else if (unifiedReadError !== null) {
           resolvedOwnedTask = { ...resolvedOwnedTask, availableActions: [] };
         }
+      }
+
+      const readWithoutDisconnect = () =>
+        startedOnline &&
+        networkEpochRef.current === startNetworkEpoch &&
+        readNavigatorOnline() &&
+        !networkOfflineRef.current;
+      let pendingCompletion = storedCompletion;
+      if (
+        storedCompletion &&
+        ownedReadError === null &&
+        readWithoutDisconnect()
+      ) {
+        pendingCompletion = await settlePendingDriverTaskCompletion({
+          pending: storedCompletion,
+          driverId,
+          tasks: resolvedOwnedTask ? [...tasks, resolvedOwnedTask] : tasks,
+          refresh: ownedMeta?.refresh,
+        });
+        if (!isCurrentSelection()) return;
       }
 
       const firstTask =
@@ -2521,11 +2713,7 @@ export default function TripScreen() {
         );
         const baseEffectiveRefresh =
           taskEffectiveRefresh ?? presenceSummary?.refresh ?? null;
-        const completedWithoutDisconnect =
-          startedOnline &&
-          networkEpochRef.current === startNetworkEpoch &&
-          readNavigatorOnline() &&
-          !networkOfflineRef.current;
+        const completedWithoutDisconnect = readWithoutDisconnect();
         const effectiveRefresh =
           !completedWithoutDisconnect && baseEffectiveRefresh
             ? { ...baseEffectiveRefresh, dataFreshness: "stale" as const }
@@ -2693,6 +2881,18 @@ export default function TripScreen() {
       if (isCurrentRequest()) {
         tripLoadPendingRef.current = false;
         setLoading(false);
+        if (pendingTrackingRetryRef.current) {
+          if (
+            pendingTrackingRetryEpochRef.current !== null &&
+            pendingTrackingRetryEpochRef.current !==
+              getDriverAvailabilityStateEpoch()
+          ) {
+            pendingTrackingRetryRef.current = false;
+            pendingTrackingRetryEpochRef.current = null;
+          } else if (isDriverIdentityProvisioned() && !hasActiveTripEndSync()) {
+            setTripEndSyncRetryTick((tick) => tick + 1);
+          }
+        }
       }
     }
   }
@@ -2709,8 +2909,6 @@ export default function TripScreen() {
   useEffect(() => {
     if (!identityReady || !isProvisioned || submittingAction !== null) return;
     const timer = setInterval(() => {
-      if (waypointActionInFlightRef.current || ownedRejectionInFlight.current)
-        return;
       void loadTrip(false, true);
       // `/trip` is refresh tier T1 Fast (3s) per
       // driver-app-design-handoff-packet-20260525.md §3.2 / §5.3; polling
@@ -2729,13 +2927,19 @@ export default function TripScreen() {
     return subscribeTrackingDiagnostic(setTrackingDiagnostic);
   }, []);
 
-  useEffect(() => {
+  // Reset before the first actionable commit can receive a press. A passive
+  // reset here can erase an acceptance that is already reading back its task.
+  useLayoutEffect(() => {
+    const pending = taskDetail?.taskId
+      ? pendingWritesRef.current.get(taskDetail.taskId)
+      : null;
+    submissionRef.current = pending ?? null;
+    setSubmittingAction(pending?.action ?? null);
     resetCompletionDraft();
     setForwardedActionResult(null);
-    setSubmittingAction(null);
   }, [taskDetail?.taskId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setOwnedRejectionOpen(false);
     setOwnedRejectionError(null);
     setPendingForwardedReject(null);
@@ -2836,16 +3040,38 @@ export default function TripScreen() {
   }, [isTripInProgress, taskDetail?.taskId, taskDetail?.startedAt]);
 
   useEffect(() => {
+    let cancelled = false;
+
     if (!shouldTrackTripHeartbeat) {
       lastTrackedCoordinateRef.current = null;
       setDriverMapLocation(null);
       setLocationTrackingState("idle");
       setLocationTrackingMessage(null);
-      void stopDriverLocationHeartbeat();
-      return;
+      const hasRuntimeTrackedTask =
+        readActiveDriverHeartbeatSnapshotSync().trackedOrPendingTaskId !== null;
+      if (
+        (pendingTrackingRetryRef.current ||
+          trackedTripTaskIdRef.current !== null ||
+          (identityReady &&
+            !loading &&
+            (!isDriverIdentityProvisioned() || hasRuntimeTrackedTask))) &&
+        !hasActiveTripEndSync()
+      ) {
+        void syncTrackingAfterTripEnd({
+          cancelled: () => cancelled,
+        });
+      }
+      return () => {
+        cancelled = true;
+      };
     }
 
-    let cancelled = false;
+    const currentTaskId = taskDetail?.taskId ?? null;
+    trackedTripTaskIdRef.current = currentTaskId;
+    if (currentTaskId && pendingTrackingRetryRef.current) {
+      pendingTrackingRetryRef.current = false;
+      pendingTrackingRetryEpochRef.current = null;
+    }
 
     const beginLocationTracking = async () => {
       setLocationTrackingState("requesting_permission");
@@ -2898,12 +3124,15 @@ export default function TripScreen() {
       cancelled = true;
     };
   }, [
+    identityReady,
+    loading,
     shouldTrackTripHeartbeat,
     taskDetail?.driverId,
     taskDetail?.status,
     taskDetail?.taskId,
     taskDetail?.vehicleId,
     trackingRetryKey,
+    tripEndSyncRetryTick,
   ]);
 
   useEffect(() => {
@@ -3006,10 +3235,12 @@ export default function TripScreen() {
     );
   }
 
-  usePendingCompletionReplay({
+  const replayProps: Parameters<typeof TripCompletionReplay>[0] = {
     activeTaskId: replayEligibleTaskId,
     submittingAction,
-    setSubmittingAction,
+    // The keyed replay hook unmounts on navigation. The API client already
+    // shares the pending request with the next instance by requestId.
+    beginSubmission: (action) => beginSubmission(action, "replay"),
     getPendingCompletion: async () => {
       const pending = await getPendingDriverTaskCompletion();
       claimedPendingCompletionRef.current = pending
@@ -3065,7 +3296,10 @@ export default function TripScreen() {
     },
     getIdentityIssue: getDriverIdentityIssue,
     onReplayCompleted: async (replayedTask) => {
-      if (!tripMountedRef.current) {
+      if (
+        !tripMountedRef.current ||
+        taskDetailRef.current?.taskId !== replayedTask.taskId
+      ) {
         return;
       }
       const replayDriverId = isDriverIdentityProvisioned()
@@ -3085,7 +3319,12 @@ export default function TripScreen() {
         });
       }
       if (replayedTask.status === "completed") {
-        await stopDriverLocationHeartbeat();
+        pendingTrackingRetryRef.current = true;
+        pendingTrackingRetryEpochRef.current =
+          getDriverAvailabilityStateEpoch();
+        void syncTrackingAfterTripEnd({
+          confirmedEndedTaskId: replayedTask.taskId,
+        });
         clearDurationTicker();
         setLocationTrackingState("idle");
         setLocationTrackingMessage(null);
@@ -3093,14 +3332,16 @@ export default function TripScreen() {
         setDriverMapLocation(null);
         lastTrackedCoordinateRef.current = null;
       }
-
       await loadTrip(false);
     },
     onIdentityFailure: routeToOnboardingAfterSessionFailure,
     onReplayError: (replayError) => {
       setError(() => () => getErrorMessage(replayError));
     },
-  });
+  };
+  const completionReplay = (
+    <TripCompletionReplay key={taskDetail?.taskId} {...replayProps} />
+  );
 
   async function requestPhotoPermission(
     source: "camera" | "library",
@@ -3218,9 +3459,7 @@ export default function TripScreen() {
   function requestOwnedComplete() {
     if (
       pendingOwnedCompleteRef.current !== null ||
-      submittingActionRef.current !== null ||
-      waypointActionInFlightRef.current !== null ||
-      ownedRejectionInFlight.current
+      submissionRef.current !== null
     ) {
       return;
     }
@@ -3257,12 +3496,7 @@ export default function TripScreen() {
 
   async function confirmOwnedComplete() {
     const target = pendingOwnedCompleteRef.current;
-    if (
-      !target ||
-      submittingActionRef.current !== null ||
-      waypointActionInFlightRef.current !== null ||
-      ownedRejectionInFlight.current
-    ) {
+    if (!target || submissionRef.current !== null) {
       return;
     }
     const currentTask = taskDetailRef.current ?? taskDetail;
@@ -3296,11 +3530,7 @@ export default function TripScreen() {
   }
 
   async function handleAction(action: TripPrimaryActionKey) {
-    if (
-      !taskDetail?.taskId ||
-      submittingAction !== null ||
-      waypointActionInFlightRef.current === taskDetail.taskId
-    ) {
+    if (!taskDetail?.taskId || submissionRef.current !== null) {
       return;
     }
 
@@ -3329,15 +3559,6 @@ export default function TripScreen() {
     const client = getDriverClient();
     const now = new Date().toISOString();
     const actionTaskId = taskDetail.taskId;
-    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
-    const isCurrentTask = () =>
-      tripMountedRef.current &&
-      selectedTaskIdRef.current === selectedTaskId &&
-      taskDetailRef.current?.taskId === actionTaskId &&
-      isDriverIdentityProvisioned() &&
-      getDriverId() === actionDriverId;
-
-    if (!isCurrentTask()) return;
 
     if (isForwardedTrip) {
       const descriptorAction = action === "arrived" ? "arrived_pickup" : action;
@@ -3373,10 +3594,10 @@ export default function TripScreen() {
       return;
     }
 
+    const submission = beginSubmission(action);
+    if (!submission) return;
+    const { driverId: actionDriverId, isCurrent: isCurrentTask } = submission;
     try {
-      waypointActionInFlightRef.current = actionTaskId;
-      setSubmittingAction(action);
-
       let updatedTaskReceipt: ActionReceipt | undefined;
       let completedTaskResultStatus: DriverTaskRecord["status"] | undefined;
       switch (action) {
@@ -3448,6 +3669,7 @@ export default function TripScreen() {
           return;
       }
 
+      submission.endWrite();
       if (!isCurrentTask()) return;
       if (updatedTaskReceipt) {
         setScopedActionReceipt({
@@ -3465,8 +3687,12 @@ export default function TripScreen() {
             updatedTaskReceipt.status !== "completed"));
 
       if (action === "complete" && !completionProofPending) {
-        await stopDriverLocationHeartbeat();
-        if (!isCurrentTask()) return;
+        pendingTrackingRetryRef.current = true;
+        pendingTrackingRetryEpochRef.current =
+          getDriverAvailabilityStateEpoch();
+        void syncTrackingAfterTripEnd({
+          confirmedEndedTaskId: actionTaskId,
+        });
         clearDurationTicker();
         setLocationTrackingState("idle");
         setLocationTrackingMessage(null);
@@ -3492,6 +3718,7 @@ export default function TripScreen() {
       }
       await loadTrip(false);
     } catch (actionError) {
+      submission.endWrite();
       const actionErrorMessage = getErrorMessage(actionError);
 
       if (getDriverIdentityIssue()) {
@@ -3515,9 +3742,7 @@ export default function TripScreen() {
       if (!isCurrentTask()) return;
       Alert.alert(driverMessage("m1618"), actionErrorMessage);
     } finally {
-      if (waypointActionInFlightRef.current === actionTaskId)
-        waypointActionInFlightRef.current = null;
-      if (isCurrentTask()) setSubmittingAction(null);
+      submission.finish();
     }
   }
 
@@ -3525,27 +3750,21 @@ export default function TripScreen() {
     if (
       !taskDetail?.taskId ||
       !ownedRejectAllowed ||
-      submittingAction !== null ||
-      ownedRejectionInFlight.current
+      submissionRef.current !== null
     ) {
       return;
     }
     const actionTaskId = taskDetail.taskId;
-    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
-    const isCurrentAction = () =>
-      tripMountedRef.current &&
-      selectedTaskIdRef.current === selectedTaskId &&
-      taskDetailRef.current?.taskId === actionTaskId &&
-      isDriverIdentityProvisioned() &&
-      getDriverId() === actionDriverId;
-    ownedRejectionInFlight.current = true;
-    setSubmittingAction("owned_reject");
+    const submission = beginSubmission("owned_reject");
+    if (!submission) return;
+    const { driverId: actionDriverId, isCurrent: isCurrentAction } = submission;
     setOwnedRejectionError(null);
     try {
       const rejected = await getDriverClient().rejectTask(actionTaskId, {
         reasonCode: "driver_rejected",
         ...(reasonNote ? { reasonNote } : {}),
       });
+      submission.endWrite();
       if (!isCurrentAction()) return;
       if (rejected.actionReceipt) {
         setScopedActionReceipt({
@@ -3556,9 +3775,10 @@ export default function TripScreen() {
         });
       }
       setOwnedRejectionOpen(false);
-      await loadTrip(false);
       Alert.alert(driverMessage("m1144"), driverMessage("m0565"));
+      await loadTrip(false);
     } catch (actionError) {
+      submission.endWrite();
       if (getDriverIdentityIssue()) {
         await routeToOnboardingAfterSessionFailure();
         return;
@@ -3567,17 +3787,12 @@ export default function TripScreen() {
       setOwnedRejectionError(() => () => getErrorMessage(actionError));
       await loadTrip(false);
     } finally {
-      ownedRejectionInFlight.current = false;
-      setSubmittingAction(null);
+      submission.finish();
     }
   }
 
   async function handleForwardedAccept() {
-    if (
-      forwardedAcceptInFlightRef.current ||
-      forwardedRejectInFlightRef.current ||
-      submittingActionRef.current !== null
-    ) {
+    if (submissionRef.current !== null) {
       return;
     }
     const currentView = taskViewDetailRef.current ?? taskViewDetail;
@@ -3607,17 +3822,11 @@ export default function TripScreen() {
       return;
     }
     const actionTaskId = taskDetail.taskId;
-    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
-    const isCurrentAction = () =>
-      tripMountedRef.current &&
-      selectedTaskIdRef.current === selectedTaskId &&
-      taskDetailRef.current?.taskId === actionTaskId &&
-      isDriverIdentityProvisioned() &&
-      getDriverId() === actionDriverId;
+    const submission = beginSubmission("forwarded_accept");
+    if (!submission) return;
+    const { driverId: actionDriverId, isCurrent: isCurrentAction } = submission;
 
     try {
-      forwardedAcceptInFlightRef.current = true;
-      setSubmittingAction("forwarded_accept");
       const actionOfferEpoch =
         (taskViewDetailRef.current ?? taskViewDetail)?.offerEpoch ?? null;
       const result =
@@ -3626,6 +3835,7 @@ export default function TripScreen() {
               expectedOfferEpoch: actionOfferEpoch,
             })
           : await acceptForwardedDriverOffer(actionTaskId);
+      submission.endWrite();
       if (!isCurrentAction()) return;
       setForwardedActionResult(result);
       if (result.actionReceipt) {
@@ -3643,6 +3853,7 @@ export default function TripScreen() {
       );
       await loadTrip(false);
     } catch (acceptError) {
+      submission.endWrite();
       if (getDriverIdentityIssue()) {
         await routeToOnboardingAfterSessionFailure();
         return;
@@ -3652,8 +3863,7 @@ export default function TripScreen() {
       invalidateTripReadAndLockRefresh();
       Alert.alert(driverMessage("m1618"), getErrorMessage(acceptError));
     } finally {
-      forwardedAcceptInFlightRef.current = false;
-      setSubmittingAction(null);
+      submission.finish();
     }
   }
 
@@ -3679,9 +3889,7 @@ export default function TripScreen() {
   function requestForwardedReject() {
     if (
       pendingForwardedRejectRef.current !== null ||
-      forwardedAcceptInFlightRef.current ||
-      forwardedRejectInFlightRef.current ||
-      submittingActionRef.current !== null
+      submissionRef.current !== null
     ) {
       return;
     }
@@ -3721,12 +3929,7 @@ export default function TripScreen() {
 
   async function confirmForwardedReject() {
     const target = pendingForwardedRejectRef.current;
-    if (
-      !target ||
-      forwardedAcceptInFlightRef.current ||
-      forwardedRejectInFlightRef.current ||
-      submittingActionRef.current !== null
-    ) {
+    if (!target || submissionRef.current !== null) {
       return;
     }
     const currentTask = taskDetailRef.current ?? taskDetail;
@@ -3762,11 +3965,7 @@ export default function TripScreen() {
   }
 
   async function handleForwardedReject() {
-    if (
-      forwardedAcceptInFlightRef.current ||
-      forwardedRejectInFlightRef.current ||
-      submittingActionRef.current !== null
-    ) {
+    if (submissionRef.current !== null) {
       return;
     }
     const currentView = taskViewDetailRef.current ?? taskViewDetail;
@@ -3799,17 +3998,11 @@ export default function TripScreen() {
     const actionTaskId = taskDetail.taskId;
     const actionTaskSnapshot = taskDetail;
     const actionTaskViewSnapshot = currentView;
-    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
-    const isCurrentAction = () =>
-      tripMountedRef.current &&
-      selectedTaskIdRef.current === selectedTaskId &&
-      taskDetailRef.current?.taskId === actionTaskId &&
-      isDriverIdentityProvisioned() &&
-      getDriverId() === actionDriverId;
+    const submission = beginSubmission("forwarded_reject");
+    if (!submission) return;
+    const { driverId: actionDriverId, isCurrent: isCurrentAction } = submission;
 
     try {
-      forwardedRejectInFlightRef.current = true;
-      setSubmittingAction("forwarded_reject");
       const actionOfferEpoch = actionTaskViewSnapshot?.offerEpoch ?? null;
       const result =
         typeof actionOfferEpoch === "number"
@@ -3822,6 +4015,7 @@ export default function TripScreen() {
               actionTaskId,
               "driver_declined_forwarded_offer",
             );
+      submission.endWrite();
       if (!isCurrentAction()) return;
       setPendingForwardedReject(null);
       if (result.outcome === "rejected") {
@@ -3867,6 +4061,7 @@ export default function TripScreen() {
       );
       await loadTrip(false);
     } catch (rejectError) {
+      submission.endWrite();
       if (getDriverIdentityIssue()) {
         await routeToOnboardingAfterSessionFailure();
         return;
@@ -3876,8 +4071,7 @@ export default function TripScreen() {
       invalidateTripReadAndLockRefresh();
       Alert.alert(driverMessage("m1618"), getErrorMessage(rejectError));
     } finally {
-      forwardedRejectInFlightRef.current = false;
-      setSubmittingAction(null);
+      submission.finish();
     }
   }
 
@@ -3891,6 +4085,7 @@ export default function TripScreen() {
         theme={driverCanvasTheme}
         contentContainerStyle={styles.shellContent}
       >
+        {completionReplay}
         <PageHeader
           title={driverMessage("m1350")}
           subtitle={driverMessage("m1456")}
@@ -3954,6 +4149,7 @@ export default function TripScreen() {
         ) : undefined
       }
     >
+      {completionReplay}
       <OwnedTaskRejectionDialog
         taskId={taskDetail?.taskId ?? null}
         visible={ownedRejectionOpen && ownedRejectAllowed}
@@ -4069,7 +4265,9 @@ export default function TripScreen() {
               theme={driverCanvasTheme}
               variant="ghost"
               size="sm"
-              onPress={() => void loadTrip(true)}
+              onPress={() => {
+                if (!submissionRef.current) void loadTrip(true);
+              }}
               disabled={submittingAction !== null}
               icon={
                 <Ionicons

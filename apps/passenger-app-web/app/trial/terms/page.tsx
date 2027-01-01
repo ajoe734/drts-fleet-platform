@@ -1,6 +1,10 @@
-import { trialT } from "../../../components/trial/translations";
+"use client";
+
+import { usePassengerMessages } from "../../../lib/i18n";
 
 export default function TrialTerms() {
+  const { trial: trialT } = usePassengerMessages();
+
   return (
     <main
       style={{ padding: 18, maxWidth: 640, margin: "0 auto", lineHeight: 1.7 }}

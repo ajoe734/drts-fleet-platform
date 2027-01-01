@@ -195,6 +195,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         decision: Decision;
         context: TrustedExecutionContext;
       }[] = [];
+      let prepareExecutions = 0;
       const loss = { next: undefined as Loss | undefined, count: 0 };
       const deliver = async (
         toolCall: VoiceAgentToolCall,
@@ -274,6 +275,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         ) => {
           const { toolCall, trustedContext } =
             voiceToolExecutionRequestSchema.parse(raw);
+          if (toolCall.name === "prepare_booking") prepareExecutions++;
           if (toolCall.name !== "respond_to_confirmation")
             return deliver(toolCall, trustedContext, signal);
           answers.push({
@@ -302,6 +304,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         clock: realClock,
         synthesize: async () => speechWav(600),
       });
+      call.model = "mute";
       const until = async (done: () => boolean, what: string) => {
         for (let i = 0; !done(); i++) {
           if (i > 200) throw new Error(`Timed out: ${what}`);
@@ -332,10 +335,40 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         expect(call.readbacks().at(-1)).toBe("completed");
         await call.caller(1_200);
       }
-      const prepared = await tool("prepare_booking", trip);
+      let proposalRef = "";
+      async function countProposals() {
+        const { rows } = await h.read().query<{
+          n: number;
+        }>("SELECT count(*)::int AS n FROM voice.proposal WHERE voice_session_id=$1", [sid]);
+        return rows[0]!.n;
+      }
+      async function prepareImmediateBooking(args: typeof trip) {
+        const executionsBefore = prepareExecutions;
+        const proposalsBefore = await countProposals();
+        const first = await tool("prepare_booking", args);
+        expect(first, JSON.stringify(first)).toMatchObject({
+          tool: "prepare_booking",
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+        expect(first.data).not.toHaveProperty("proposal_ref");
+        expect(prepareExecutions).toBe(executionsBefore);
+        expect(await countProposals()).toBe(proposalsBefore);
+        call.speak(400);
+        await call.caller(500);
+        const wire = await call.answer();
+        if (wire) {
+          wire.message(judged("unclear", proposalRef));
+          wire.message(heard("現在出發", true));
+          wire.message(turnComplete);
+          await call.caller(200);
+        }
+        return tool("prepare_booking", args);
+      }
+      const prepared = await prepareImmediateBooking(trip);
       expect(prepared.outcome, JSON.stringify(prepared)).toBe("ok");
-      const proposalRef = String(prepared.data.proposal_ref);
-      call.model = "mute";
+      expect(typeof prepared.data.proposal_ref).toBe("string");
+      proposalRef = String(prepared.data.proposal_ref);
       await readBack(proposalRef);
 
       const f = {
@@ -348,6 +381,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         deliver,
         until,
         tool,
+        prepareBooking: prepareImmediateBooking,
         readBack,
         /** Judged results as the main model received them. */
         told: () =>
@@ -803,13 +837,14 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             ...f.trip,
             task_ref: `trip_${randomUUID().slice(0, 8)}`,
           };
-          const waiting = await f.tool("prepare_booking", other);
+          const waiting = await f.prepareBooking(other);
           // An earlier preview of the trip that is stored next.
-          const renewed = await f.tool("prepare_booking", {
+          const renewed = await f.prepareBooking({
             ...f.trip,
             luggage_count: 1,
           });
           expect(renewed.outcome, JSON.stringify(renewed)).toBe("ok");
+          expect(typeof renewed.data.proposal_ref).toBe("string");
           const ref = String(renewed.data.proposal_ref);
           expect(renewed.data.operation_ref).toBeDefined();
           await f.readBack(ref);

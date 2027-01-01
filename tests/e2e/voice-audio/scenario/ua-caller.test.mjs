@@ -49,6 +49,8 @@ class Call:
     state, media = 1, []
     def __init__(self, _): calls.append(self)
     def makeCall(self, target, options):
+        if "EXPECTED_TARGET" in os.environ:
+            assert target == os.environ["EXPECTED_TARGET"]
         if os.environ.get("FAKE_FAILURE") == "call": raise Error()
         self.call_id_header = options.opt.customCallId
     def getInfo(self):
@@ -104,7 +106,10 @@ function decode(ulaw) {
   });
 }
 
-function start(t, { assets = playbackAssets, python, env = {} } = {}) {
+function start(
+  t,
+  { assets = playbackAssets, python, env = {}, ...options } = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "ua-caller-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   mkdirSync(join(directory, "library"));
@@ -130,6 +135,7 @@ function start(t, { assets = playbackAssets, python, env = {} } = {}) {
     assetRoot,
     clock,
     python: wrapper,
+    ...options,
     onFrame(frame) {
       frames.push(frame);
       ua.onFrame?.(frame);
@@ -196,6 +202,25 @@ test("the caller reports what it heard and sends the clip mixed with its noise",
   assert.deepEqual(find(sentSamples(directory), mixed), mixed);
 });
 
+test("the C10 question leaves the caller as its registered PCMU and nothing else", async (t) => {
+  const { ua, directory, arrival } = start(t);
+  const spoke = arrival("speech_ended");
+  ua.dial("call@test");
+  await spoke;
+  const question = clipFor("utt_c10_01");
+  ua.play({ transcoded_sha256: question.transcoded.sha256, overlays: [] });
+  await ua.spoken();
+  ua.hangup();
+  assert.equal((await ua.exited).code, 0);
+  const voice = decode(bytesOf(question));
+  assert.equal(voice.length, question.transcoded.frame_count);
+  const sent = sentSamples(directory);
+  assert.deepEqual(find(sent, voice), voice);
+  // No other sound went out before or after it.
+  const count = (samples) => samples.filter((value) => value !== 0).length;
+  assert.equal(count(sent), count(voice));
+});
+
 test("with snapshots the caller also reports speech that is still going on", async (t) => {
   const { ua, frames, arrival } = start(t);
   const spoke = arrival("speech_ended");
@@ -222,6 +247,40 @@ test("with snapshots the caller also reports speech that is still going on", asy
       createHash("sha256").update(readFileSync(frame.audio.path)).digest("hex"),
       frame.audio.sha256,
     );
+  }
+});
+
+test("the caller keeps a record of its own of what it reported on a call", async (t) => {
+  const { ua } = start(t);
+  assert.equal(ua.report(0), undefined);
+  // A directory holds the recordings of one call, so the next one ends early.
+  for (const [callId, last] of [
+    ["one@test", "speech_ended"],
+    ["two@test", "answered"],
+  ]) {
+    const said = [];
+    const until = (type) =>
+      new Promise((resolve) => {
+        ua.onFrame = (frame) => {
+          said.push(structuredClone(frame));
+          if (frame.type === type) resolve();
+          // Whoever gets a report may change it, and what is in it.
+          if (frame.audio) frame.audio.sha256 = "0".repeat(64);
+          frame.type = "something else";
+        };
+      });
+    const told = until(last);
+    ua.dial(callId);
+    await told;
+    assert.equal(said[0].callId, callId);
+    for (let n = 0; n <= said.length; n++) {
+      assert.deepEqual(ua.report(n), said[n]);
+      if (said[n]) ua.report(n).type = "something else";
+      assert.deepEqual(ua.report(n), said[n]);
+    }
+    const closed = until("closed");
+    ua.hangup();
+    await closed;
   }
 });
 
@@ -302,3 +361,55 @@ test("the run clock wakes once, at or after the deadline, and can be cancelled",
   const us = Number(process.hrtime.bigint() / 1000n);
   assert.ok(Math.abs(clock.fromMonotonicUs(us) - clock.now()) <= 1);
 });
+
+test("slot and observer validation precede spawning the caller", () => {
+  for (const callerSlot of [3, -1, 0.5, "1", true, null, 16004, NaN])
+    assert.throws(
+      () => createUaCaller({ callerSlot }),
+      /invalid local caller slot/,
+    );
+  for (const bad of [
+    { numberedLine: true },
+    { numberedLine: 1, callerSlot: 1 },
+    { onLifecycle: 1 },
+  ])
+    assert.throws(() => createUaCaller(bad), /invalid/);
+});
+
+for (const callerSlot of [0, 1, 2]) {
+  test(
+    "reports the UA clock and calls only loopback extension for slot " +
+      callerSlot,
+    { timeout: 5000 },
+    async (t) => {
+      const lifecycle = [];
+      const suffix = callerSlot ? "-" + callerSlot : "";
+      const { ua, clock, frames } = start(t, {
+        callerSlot,
+        numberedLine: !!callerSlot,
+        env: {
+          EXPECTED_TARGET: "sip:media-spike" + suffix + "@127.0.0.1:15060",
+        },
+        onLifecycle: (e) => lifecycle.push(e),
+      });
+      ua.onFrame = (f) => {
+        if (f.type === "answered") ua.hangup();
+      };
+      ua.dial("slot@test");
+      assert.equal((await ua.exited).code, 0);
+      assert.deepEqual(
+        lifecycle.map((e) => e.type),
+        ["calling", "answered", "ended"],
+      );
+      assert.equal(lifecycle[0].call_id, "slot@test");
+      assert.equal(lifecycle[1].status, 200);
+      for (const { type, at_us } of lifecycle) {
+        assert.ok(Number.isSafeInteger(at_us));
+        assert.equal(
+          clock.fromMonotonicUs(at_us),
+          frames.find((f) => f.type === type).atMs,
+        );
+      }
+    },
+  );
+}

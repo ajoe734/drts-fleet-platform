@@ -530,12 +530,19 @@ describe(
         )
         .digest("hex");
 
+      const expectedVerifierSha256 = sha256Hex(
+        readFileSync(VERIFIER_SCRIPT_PATH),
+      );
       const receipt = readReceipt();
       expect(receipt).toMatchObject({
         mode: "shared_dev_bank_check",
         status: "passed",
         candidate_sha: candidateSha,
         workflow_sha: workflowSha,
+        tool_sha: workflowSha,
+        verify_artifact_path:
+          "tests/unit/system-remediation/sr-bank-003/verify_artifact.py",
+        verify_artifact_sha256: expectedVerifierSha256,
         bank_console_origin: origin,
         bank_code: bankCode,
         statement_id: defaultStatementId,
@@ -556,6 +563,7 @@ describe(
         verification: {
           verifier_script:
             "tests/unit/system-remediation/sr-bank-003/verify_artifact.py",
+          verifier_script_sha256: expectedVerifierSha256,
           passed: true,
           exit_code: 0,
           hash_match: true,
@@ -586,6 +594,7 @@ describe(
           },
         },
       });
+      expect(receipt.candidate_sha).not.toBe(receipt.tool_sha);
       expect(receipt.missing_for_official_acceptance).toEqual(
         expect.arrayContaining([
           "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
@@ -1010,6 +1019,53 @@ describe(
         );
       },
     );
+
+    it.each(["statements", "pdf_200"] as const)(
+      "fails non-zero when x-drts-candidate-sha reports tool workflow_sha instead of candidate_sha on %s",
+      async (routeKey) => {
+        shaOverride = (current) =>
+          current === routeKey ? workflowSha : undefined;
+        const code = await runInProcess();
+        expect(code).toBe(1);
+        const receipt = readReceipt();
+        expect(receipt.status).toBe("failed");
+        expect(receipt.candidate_sha).toBe(candidateSha);
+        expect(receipt.tool_sha).toBe(workflowSha);
+        expect(receipt.errors.join(" ")).toMatch(/x-drts-candidate-sha/);
+      },
+    );
+
+    it.each([
+      ["empty WORKFLOW_SHA", ""],
+      ["invalid WORKFLOW_SHA", "not-a-sha"],
+    ])("fails non-zero before HTTP requests on %s", async (_label, badSha) => {
+      const code = await runInProcess({ WORKFLOW_SHA: badSha });
+      expect(code).toBe(1);
+      expect(requests).toEqual([]);
+      const receipt = readReceipt();
+      expect(receipt.status).toBe("failed");
+      expect(receipt.errors.join(" ")).toMatch(/WORKFLOW_SHA/);
+    });
+
+    it("fails non-zero before HTTP requests when verify_artifact.py is missing", async () => {
+      vi.spyOn(console, "log").mockImplementation((...args) => {
+        capturedLogs.push(args.map(String).join(" "));
+      });
+      vi.spyOn(console, "error").mockImplementation((...args) => {
+        capturedErrors.push(args.map(String).join(" "));
+      });
+      const code = (await runSharedDevBankCheck({
+        env: baseEnv(),
+        verifierScriptPath: join(root, "missing-verify_artifact.py"),
+      })) as number;
+      expect(code).toBe(1);
+      expect(requests).toEqual([]);
+      const receipt = readReceipt();
+      expect(receipt.status).toBe("failed");
+      expect(receipt.verify_artifact_sha256).toBeNull();
+      expect(receipt.missing_items).toEqual(["verify_artifact.py"]);
+      expect(receipt.errors.join(" ")).toMatch(/verify_artifact\.py/);
+    });
 
     it("masks all 6 cookie forms, keeps secrets out of logs and receipts, and passes a redaction counterexample test", async () => {
       const code = await runInProcess();

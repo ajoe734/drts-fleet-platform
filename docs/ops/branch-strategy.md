@@ -126,6 +126,8 @@ The `prod/v<date>` tag is created when `hourly-promote.yml` successfully merges 
 - a draft PR reports `ci-integ (draft checkpoint)` instead, so a draft run never satisfies the `ci-integ` requirement
 - on a PR the four `ui-*-e2e` jobs wait for review approval (§11.6), so `ci-integ` stays pending until they have run and passed
 - internal-tool-only PRs run orchestrator tests without product build/E2E; product and mixed PRs run product gates
+- a product PR skips the five E2E jobs, and nothing else, when those jobs read none of its changed files. The skippable paths are `E2E_INERT_PREFIXES` in `tools/ci/classify_change_scope.py`: root unit and integration tests, API tests, manual acceptance workflows, and the voice, native device, PSP sandbox and shared-dev runner directories. `ci.yml`, `ci-integ.yml`, the classifier, Playwright configs and any path not listed keep the E2E jobs
+- `tools/ci/test_classify_change_scope.py` follows what the E2E jobs read and fails when a skippable path becomes one of their inputs; add the path it names to `E2E_CONSUMED_PREFIXES`. To make another directory skippable, add it to `E2E_INERT_PREFIXES` and let the same test check it
 - 0 reviewers required
 - `auto-merge` enabled per PR
 

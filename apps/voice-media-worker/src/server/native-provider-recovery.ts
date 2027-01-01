@@ -23,6 +23,10 @@ import {
 
 type Session = GetSessionResult["session"];
 type Task = NonNullable<VoiceDialogueSnapshotContent["tasks"]>[number];
+type BookingArgs = Extract<
+  VoiceAgentToolCall,
+  { name: "prepare_booking" }
+>["args"];
 
 const taskEffects: Record<Task["kind"], readonly string[]> = {
   booking: ["create_booking"],
@@ -75,6 +79,48 @@ function validRef(value: unknown): value is string {
     value.length > 0 &&
     value.length <= 160 &&
     value.trim() === value
+  );
+}
+
+// Both session reads return the full VoiceSessionRecord. Require the fields
+// beyond the worker client's narrower type here, never default a missing one.
+function isOpeningSession(
+  session: Session & {
+    activeConfirmationId?: string | null;
+    lastResolvedInputEpoch?: number;
+    dialogueSnapshotFenceVersion?: number;
+    dialogueSnapshotHistoryUnavailableFloor?: number;
+    outcome?: string | null;
+    replyLanguagePreference?: string | null;
+  },
+) {
+  // V0086 starts at version 1. Before attach the PBX can record the notice
+  // and the caller's answer. Paired recording adds a third event,
+  // recording_disclosure_completed. Each advances the version once. Both
+  // V0106 writers require a separate resolveInput CAS before the first snapshot.
+  const sequence = session.lastAppliedControlSequence;
+  return (
+    validRef(session.voiceSessionId) &&
+    validRef(session.providerAccountId) &&
+    validRef(session.providerCallId) &&
+    session.leaseEpoch === 0 &&
+    session.controlOwner === "ai" &&
+    session.conversationMode === "active" &&
+    session.dialogState === "admitted" &&
+    ((sequence === 0 && session.mediaState === "connecting") ||
+      ((sequence === 1 || sequence === 2 || sequence === 3) &&
+        session.mediaState === "active")) &&
+    session.sessionVersion === 1 + sequence &&
+    session.inputEpoch === 0 &&
+    session.lastResolvedInputEpoch === 0 &&
+    session.pendingInput === false &&
+    session.commitStatus === "none" &&
+    session.confirmationState === "absent" &&
+    session.activeConfirmationId === null &&
+    session.outcome === null &&
+    session.replyLanguagePreference === null &&
+    session.dialogueSnapshotFenceVersion === 0 &&
+    session.dialogueSnapshotHistoryUnavailableFloor === 0
   );
 }
 
@@ -312,6 +358,16 @@ function locationEditDidNotWrite(
  * is discarded when replacing a provider connection. */
 class NativeTasks {
   private readonly fresh = new Map<string, Task>();
+  private readonly bookingDrafts = new Map<string, BookingArgs>();
+  // The API considers only the latest confirmation on this call. Never
+  // restore a caller's decision or transfer it to a new proposal.
+  private bookingReadback:
+    | {
+        proposalRef: string;
+        confirmationId: string;
+        declined: boolean;
+      }
+    | undefined;
   private readonly retired = new Set<string>();
   private readonly known = new Map<string, Task>();
   private readonly effects = new Map<string, string>();
@@ -335,6 +391,17 @@ class NativeTasks {
   private requireFreshConfirmation = false;
 
   beginRecovery(stored: Task[], interrupted?: PendingLocationUpdate) {
+    // Only a verified opening can have no stored tasks. In that case even a
+    // deferred receipt or an unbound selection would contradict the opening.
+    if (!stored.length)
+      requireValid(
+        !interrupted &&
+          !this.known.size &&
+          !this.collectingBookings.size &&
+          !this.locations.size &&
+          !this.unverifiedSelections.size &&
+          !this.retired.size,
+      );
     if (interrupted && !interrupted.locationTaskRef) {
       // The first search may already own a row, which rules out merging
       // placeholders. Without its reply there is no row to query. Keep
@@ -389,6 +456,9 @@ class NativeTasks {
   }
 
   retire(proposalRef: string) {
+    if (this.bookingReadback?.proposalRef === proposalRef)
+      this.bookingReadback = undefined;
+    this.bookingDrafts.delete(proposalRef);
     this.fresh.delete(proposalRef);
     this.retired.add(proposalRef);
   }
@@ -1011,7 +1081,54 @@ class NativeTasks {
         this.unverifiedSelections.add(location_ref);
       return changed;
     }
-    const { operation_ref, task_ref, proposal_ref, effect } = result.data;
+    const { operation_ref, task_ref, proposal_ref, effect, confirmation_id } =
+      result.data;
+    if (call.name === "present_confirmation" && result.outcome === "ok") {
+      this.bookingReadback =
+        result.tool === call.name &&
+        !result.error_code &&
+        result.correlation_ref === executionRef &&
+        (effect == null || effect === "create_booking") &&
+        proposal_ref === call.args.proposal_ref &&
+        this.bookingDrafts.has(proposal_ref) &&
+        validRef(confirmation_id)
+          ? {
+              proposalRef: proposal_ref,
+              confirmationId: confirmation_id,
+              declined: false,
+            }
+          : undefined;
+      return;
+    }
+    if (call.name === "respond_to_confirmation" && this.bookingReadback) {
+      const { decision } = call.args;
+      const readback = this.bookingReadback;
+      const matchesReadback =
+        call.args.proposal_ref === readback.proposalRef &&
+        result.tool === call.name &&
+        result.correlation_ref === executionRef;
+      // The main session can repeat an answer already recorded by the
+      // isolated session. With no active confirmation the API wrote nothing.
+      if (
+        matchesReadback &&
+        decision !== "confirm" &&
+        result.outcome === "rejected" &&
+        result.error_code === "CONFIRMATION_NOT_ARMED"
+      )
+        return;
+      // A replacement abandonment or a repeated receipt carries additional
+      // fields. Only the ordinary API decision can open a count correction.
+      readback.declined =
+        matchesReadback &&
+        (decision === "reject" || decision === "correct") &&
+        result.outcome === "ok" &&
+        !result.error_code &&
+        isDeepStrictEqual(result.data, {
+          proposal_ref: readback.proposalRef,
+          confirmation_id: readback.confirmationId,
+          decision_status: decision === "reject" ? "rejected" : "corrected",
+        });
+    }
     if (
       call.name === "respond_to_confirmation" &&
       call.args.decision === "confirm"
@@ -1113,6 +1230,14 @@ class NativeTasks {
     const target = preparationTarget(call);
     if (target) this.targets.set(task.taskRef, target);
     this.fresh.set(proposal_ref, task);
+    if (
+      call.name === "prepare_booking" &&
+      !task_ref.startsWith("task_rebook_") &&
+      !proposal_ref.startsWith("prop_new_rebook_") &&
+      result.data.booking_ref == null &&
+      result.data.replacement_summary == null
+    )
+      this.bookingDrafts.set(proposal_ref, call.args);
     return task;
   }
 
@@ -1200,6 +1325,32 @@ class NativeTasks {
     );
   }
 
+  private isPassengerCorrection(task: Task, args: BookingArgs) {
+    const ref = task.activeProposalRef;
+    if (
+      !ref ||
+      task.status !== "prepared" ||
+      !this.bookingReadback?.declined ||
+      this.bookingReadback.proposalRef !== ref ||
+      this.fresh.get(ref) !== task ||
+      this.hasUnavailableStop(ref)
+    )
+      return false;
+    const previous = this.bookingDrafts.get(ref);
+    return (
+      !!previous &&
+      previous.passenger_count !== args.passenger_count &&
+      isDeepStrictEqual(
+        {
+          ...previous,
+          task_ref: undefined,
+          passenger_count: args.passenger_count,
+        },
+        { ...args, task_ref: undefined },
+      )
+    );
+  }
+
   rejection(
     call: VoiceAgentToolCall,
     callId: string,
@@ -1259,6 +1410,14 @@ class NativeTasks {
         // model-supplied string alone cannot split a draft or a receipt.
         if (ref && kind === "booking" && this.collectingBookings.has(ref))
           return false;
+        // Let the API verify ownership under lock. Skip only this draft:
+        // a second task or receipt on the same route still blocks the call.
+        if (
+          !ref &&
+          call.name === "prepare_booking" &&
+          this.isPassengerCorrection(t, call.args)
+        )
+          return false;
         const existing = this.targets.get(t.taskRef);
         // A successful receipt identifies the result, not the original
         // trip or case request. Only the API can compare the consumed
@@ -1312,8 +1471,11 @@ export class NativeProviderRecovery {
   private attempts = 0;
   private current: Attempt | undefined;
   private readonly admittedLeg: boolean;
+  private untouchedAdmission: boolean;
   private cancelledWaitVersion: number | undefined;
   private waitingRef: string | undefined;
+  /** The session version at which an operator was seen taking over. */
+  private takeoverVersion = 0;
   // A confirm that replaces the wait with a callback. The API can store it
   // although its reply never arrives, so it stays open until a reply or the
   // API's own records settle it.
@@ -1345,6 +1507,7 @@ export class NativeProviderRecovery {
     /** The callback is proven to have ended the wait. */
     private readonly waitReplaced: () => void = () => undefined,
   ) {
+    this.untouchedAdmission = isOpeningSession(binding);
     this.admittedLeg =
       binding.dialogState === "admitted" &&
       binding.mediaState === "connecting" &&
@@ -1356,6 +1519,10 @@ export class NativeProviderRecovery {
     callId: string,
     generation: number,
   ) {
+    // onDispatch runs for every tool, including the first location search
+    // without a task_ref, confirmations and reads that can reveal a receipt.
+    // Neither a lost reply nor a cleared pending lookup restores eligibility.
+    this.untouchedAdmission = false;
     if (call.name === "resolve_location") {
       const pendingLocation = this.tasks.locationUpdateLookup(
         this.binding.voiceSessionId,
@@ -1464,10 +1631,19 @@ export class NativeProviderRecovery {
     // Nothing shows yet why the wait ended. No tool may run on that alone.
     const unexplained =
       !!this.replacement && session.conversationMode === "active";
+    const takeover = this.takeover(session);
     try {
       requireValid(this.live());
-      if (session.conversationMode === "handoff_wait") {
-        this.verifyBinding(session);
+      if (takeover === "pending") {
+        this.verifyCall(session);
+        requireValid(session.dialogState !== "closed");
+        this.takeoverVersion = Math.max(
+          this.takeoverVersion,
+          session.sessionVersion,
+        );
+      } else if (session.conversationMode === "handoff_wait") {
+        if (takeover === "failed") this.verifyCall(session);
+        else this.verifyBinding(session);
         requireValid(
           session.dialogState !== "closed" &&
             (session.mediaState === "active" ||
@@ -1484,9 +1660,41 @@ export class NativeProviderRecovery {
       this.stop();
       throw error;
     }
+    if (takeover === "pending")
+      throw new Error("A human is taking over this call.");
     // recordToolResult has the records checked if the reply was lost.
     if (unexplained)
       throw new Error("The wait just ended. Retry this request.");
+  }
+
+  /** What became of the wait when an operator picked up. The API then moves
+   * the call to a new lease. If their media never starts, it gives the caller
+   * back to this AI under another one (contract §8.3), which this route then
+   * follows. In between no tool may run, but this connection can still be
+   * needed. Any other change of lease or owner ends the route. */
+  private takeover(session: Session): "pending" | "failed" | undefined {
+    const { binding } = this;
+    if (
+      this.cancelledWaitVersion !== undefined ||
+      (!this.waitingRef && binding.conversationMode !== "handoff_wait")
+    )
+      return;
+    // Read before the takeover, but received after it.
+    if (session.sessionVersion < this.takeoverVersion) return "pending";
+    if (
+      !(session.leaseEpoch > binding.leaseEpoch) ||
+      !(session.sessionVersion > binding.sessionVersion)
+    )
+      return;
+    if (session.conversationMode === "connecting")
+      return session.controlOwner === "coordinator" ||
+        session.controlOwner === "human"
+        ? "pending"
+        : undefined;
+    return session.conversationMode === "handoff_wait" &&
+      session.controlOwner === "ai"
+      ? "failed"
+      : undefined;
   }
 
   private noteWaitOver(
@@ -1514,6 +1722,8 @@ export class NativeProviderRecovery {
     result: VoiceToolExecutionResult,
     waiting: boolean,
   ) {
+    // An executor can also return a result without invoking onDispatch.
+    this.untouchedAdmission = false;
     if (this.dispatched?.callId === callId) {
       // A transport failure on the current wire has no authoritative
       // outcome either. Do not let a subsequent prepare overwrite it.
@@ -1612,6 +1822,15 @@ export class NativeProviderRecovery {
   }
 
   private verifyBinding(session: Session) {
+    this.verifyCall(session);
+    requireValid(
+      session.leaseEpoch === this.binding.leaseEpoch &&
+        session.controlOwner === "ai",
+    );
+  }
+
+  /** The same call, no older than last seen. Says nothing about who owns it. */
+  private verifyCall(session: Session) {
     const binding = this.binding;
     requireValid(
       session.voiceSessionId === binding.voiceSessionId &&
@@ -1626,11 +1845,9 @@ export class NativeProviderRecovery {
         session.routeProfileVersion === binding.routeProfileVersion &&
         Number.isSafeInteger(session.leaseEpoch) &&
         session.leaseEpoch >= 0 &&
-        session.leaseEpoch === binding.leaseEpoch &&
         Number.isSafeInteger(session.sessionVersion) &&
         session.sessionVersion > 0 &&
-        session.sessionVersion >= binding.sessionVersion &&
-        session.controlOwner === "ai",
+        session.sessionVersion >= binding.sessionVersion,
     );
   }
 
@@ -1650,6 +1867,9 @@ export class NativeProviderRecovery {
 
   private verifySession(session: Session) {
     this.verifyBinding(session);
+    this.untouchedAdmission &&=
+      session.sessionVersion === this.binding.sessionVersion &&
+      isOpeningSession(session);
     const resumedAfterCancel =
       this.cancelledWaitVersion !== undefined &&
       session.sessionVersion > this.cancelledWaitVersion &&
@@ -1743,7 +1963,7 @@ export class NativeProviderRecovery {
         final.inputEpoch === session.inputEpoch &&
         final.lastAppliedControlSequence ===
           session.lastAppliedControlSequence &&
-        expiresAt > Date.now(),
+        (expiresAt === null ? this.canResumeOpening() : expiresAt > Date.now()),
     );
     requireValid(this.duplex.appendApplicationEvent);
     this.duplex.setApplicationEventsPaused?.(false);
@@ -2146,6 +2366,21 @@ export class NativeProviderRecovery {
     };
   }
 
+  private canResumeOpening() {
+    return (
+      this.untouchedAdmission &&
+      this.options.isPbxAttached?.() === true &&
+      this.snapshotVersion === 0 &&
+      !this.savedOperations.length &&
+      !this.persisting &&
+      !this.dispatched &&
+      !this.dispatchedLocation &&
+      !this.waitingRef &&
+      !this.replacement &&
+      this.cancelledWaitVersion === undefined
+    );
+  }
+
   private async restore(
     generation: number,
     signal: AbortSignal,
@@ -2156,12 +2391,16 @@ export class NativeProviderRecovery {
     const { session, binding, snapshot, content } = stored;
     check();
     const { voiceSessionId } = binding;
-    requireValid(snapshot && content?.tasks?.length);
+    if (snapshot === null) requireValid(this.canResumeOpening());
+    else requireValid(content?.tasks?.length);
     const pendingLocation =
       this.dispatchedLocation?.voiceSessionId === voiceSessionId
         ? this.dispatchedLocation
         : undefined;
-    const tasks = this.tasks.beginRecovery(content.tasks, pendingLocation);
+    const tasks = this.tasks.beginRecovery(
+      content?.tasks ?? [],
+      pendingLocation,
+    );
     const pending = this.dispatched;
     let repair: Task | undefined;
     if (pending) {
@@ -2184,10 +2423,10 @@ export class NativeProviderRecovery {
       else tasks.push(repair);
       validateTaskRefs(tasks);
     }
-    if (content.activeConfirmationSlot)
+    if (content?.activeConfirmationSlot)
       this.tasks.retire(content.activeConfirmationSlot.proposalRef);
     const locationRefs = tasks.some(canLocate)
-      ? [...new Set(content.locationTaskRefs)]
+      ? [...new Set(content?.locationTaskRefs)]
       : [];
     const completed = this.tasks.completedStops(tasks, locationRefs);
     let readToken: string | undefined;
@@ -2323,10 +2562,11 @@ export class NativeProviderRecovery {
     // Finish only the interrupted mutation's snapshot write. Read-only
     // recovery still cannot advance input. Keep both media and tools paused
     // until the CAS acknowledgement and final session check.
-    requireValid(Date.parse(snapshot.retentionExpiresAt) > Date.now());
+    const expiresAt = snapshot ? Date.parse(snapshot.retentionExpiresAt) : null;
+    requireValid(expiresAt === null || expiresAt > Date.now());
     const restored = repair
       ? await this.saveTask(repair, stored, signal, check)
-      : { session, expiresAt: Date.parse(snapshot.retentionExpiresAt) };
+      : { session, expiresAt };
     this.dispatched = undefined;
     this.dispatchedLocation = undefined;
     // Deliberate allowlist. Never pass through slots, caller history,
@@ -2338,7 +2578,7 @@ export class NativeProviderRecovery {
           ? { callId: pending.callId, taskRef: repair.taskRef }
           : undefined,
       publicProjection: {
-        active_task_ref: repair?.taskRef ?? content.activeTaskRef,
+        active_task_ref: repair?.taskRef ?? content?.activeTaskRef,
         tasks: projection,
         confirmation_armed: false,
         connection_generation: generation,

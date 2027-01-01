@@ -509,12 +509,48 @@ export async function updateTenantSettingsWithReadback(
     | "enabledModules"
   >,
   authority?: TenantLifecycleAuthorityInput | null,
+  original?: PlatformAdminTenantRecord,
 ): Promise<TenantLifecycleMutationOutcome> {
   if (authority !== undefined) {
     assertTenantLifecycleWriteAuthority(authority);
   }
 
   const command = buildUpdateTenantSettingsCommand(form);
+  if (original) {
+    assertCanonicalTenantRecord(original, tenantId, "update_settings.original");
+    // Only send edits. A peer may have updated other fields since this page loaded.
+    const expected: NonNullable<typeof command.expectedSettings> = {};
+    if (command.name === original.name) delete command.name;
+    else expected.name = original.name;
+
+    const modules = command.enabledModules;
+    if (
+      modules &&
+      modules.length === original.enabledModules.length &&
+      modules.every((code) => original.enabledModules.includes(code))
+    ) {
+      delete command.enabledModules;
+    } else {
+      expected.enabledModules = [...original.enabledModules];
+    }
+
+    if (command.quotas) {
+      for (const field of [
+        "activeDrivers",
+        "monthlyBookings",
+        "monthlyApiCalls",
+      ] as const) {
+        if (command.quotas[field] === original.quotas[field]) {
+          delete command.quotas[field];
+        } else {
+          expected.quotas ??= {};
+          expected.quotas[field] = original.quotas[field];
+        }
+      }
+      if (!expected.quotas) delete command.quotas;
+    }
+    if (Object.keys(expected).length) command.expectedSettings = expected;
+  }
 
   return commitWithAuthoritativeReadback(
     client,

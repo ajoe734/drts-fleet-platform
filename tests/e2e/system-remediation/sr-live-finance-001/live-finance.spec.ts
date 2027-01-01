@@ -9,10 +9,11 @@ import type { SrLiveFinanceLoadResult } from "./load-evidence";
 
 /**
  * Acceptance entry for parent task SR-LIVE-FINANCE-001 (one case per required
- * acceptance key). Offline: it only reads a submitted evidence file.
+ * acceptance key). Offline: it only reads submitted evidence files.
  *
- *   DRTS_LIVE_FINANCE_EVIDENCE_PATH   de-identified evidence bundle, or one raw
- *                                     ECPay Stage `evidence.json` (JSON)
+ *   DRTS_LIVE_FINANCE_EVIDENCE_PATH   de-identified evidence bundle (JSON), the
+ *                                     unpacked artifact directory of one ECPay
+ *                                     Stage run, or a single receipt of it
  *   DRTS_LIVE_FINANCE_CANDIDATE_SHA   candidate SHA, supplied independently of
  *                                     the bundle (or CANDIDATE_SHA)
  *
@@ -91,8 +92,11 @@ function describeItems(
     return [];
   }
   return [
-    ...Object.entries(items.scenarios).map(
-      ([scenario, { status }]) => `scenario ${scenario}: ${status}`,
+    ...Object.entries(items.scenarios).map(([scenario, { status, codes }]) =>
+      [
+        `scenario ${scenario}: ${status}`,
+        ...codes.map((code) => `    - ${code}`),
+      ].join("\n  "),
     ),
     `payment recovery: ${items.paymentRecovery}`,
     `refund: ${items.refund}`,

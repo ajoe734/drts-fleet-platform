@@ -86,19 +86,29 @@ export function getPreferredLivePlacard<
   T extends { publishedAt: string | null; publicInfoVersionId: string },
 >(
   placards: readonly T[],
-  publicInfoById: Record<string, Pick<PublicInfoVersionRecord, "status"> | undefined>,
+  publicInfoById: Record<
+    string,
+    Pick<PublicInfoVersionRecord, "status"> | undefined
+  >,
+  publishedPublicInfoVersionId: string | null | undefined,
 ): T | null {
-  // Prefer published placard whose public info source is active (not retired)
-  const activePublished = placards.find((placard) => {
-    if (placard.publishedAt == null) return false;
-    const source = publicInfoById[placard.publicInfoVersionId];
-    return source ? source.status !== "retired" : true;
-  });
-
+  // A placard may be issued before its source goes live. Only use list
+  // order to choose between placards for the same confirmed publication.
+  const publishedIds = Object.keys(publicInfoById).filter(
+    (id) => publicInfoById[id]?.status === "published",
+  );
+  if (
+    !publishedPublicInfoVersionId ||
+    publishedIds.length !== 1 ||
+    publishedIds[0] !== publishedPublicInfoVersionId
+  ) {
+    return null;
+  }
   return (
-    activePublished ??
-    placards.find((placard) => placard.publishedAt != null) ??
-    placards[0] ??
-    null
+    placards.find(
+      (placard) =>
+        placard.publishedAt &&
+        placard.publicInfoVersionId === publishedPublicInfoVersionId,
+    ) ?? null
   );
 }

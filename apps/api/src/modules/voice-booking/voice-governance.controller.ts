@@ -9,6 +9,7 @@ import {
   Post,
   Query,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import {
   EVIDENCE_RETENTION_FAMILIES,
   type AuditLogRecord,
@@ -25,6 +26,7 @@ import {
   type BootstrapRequestIdentity,
 } from "../../common/auth";
 import { DatabaseService } from "../../common/db";
+import { VOICE_OPS_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
 import { IdempotencyService } from "../../common/idempotency";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 
@@ -89,6 +91,7 @@ function assertObjectOrUndefined(
 
 @Controller("admin/voice/governance")
 @RequireRealms("platform", "ops")
+@Throttle(VOICE_OPS_RATE_LIMIT)
 export class VoiceGovernanceController {
   constructor(
     private readonly policyService: VoicePolicyService,

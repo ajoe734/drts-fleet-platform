@@ -145,6 +145,14 @@ export class PassengerPushPersistenceUnknownError extends Error {
   }
 }
 
+/** Shared because building one per record blocks long trip-record queries. */
+const TAIPEI_CALENDAR_DATE = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Taipei",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
 @Injectable()
 export class MultiTaxiService implements OnModuleInit {
   /**
@@ -457,16 +465,19 @@ export class MultiTaxiService implements OnModuleInit {
     // BUREAU-R13 / BUREAU-R11: reservedFrom/reservedTo are an inclusive date
     // range on the same reservedAt field as `month`; exact plateNo/orderNo/
     // orderId/tripId/recordId filters support statutory agency queries.
+    // All three use the Asia/Taipei day that the agency and platform pages
+    // show, whatever offset reservedAt was stored with.
     return records
-      .filter((record) =>
-        month ? record.reservedAt.slice(0, 7) === month : true,
-      )
-      .filter((record) =>
-        reservedFrom ? record.reservedAt.slice(0, 10) >= reservedFrom : true,
-      )
-      .filter((record) =>
-        reservedTo ? record.reservedAt.slice(0, 10) <= reservedTo : true,
-      )
+      .filter((record) => {
+        if (!month && !reservedFrom && !reservedTo) return true;
+        if (!Number.isFinite(Date.parse(record.reservedAt))) return false;
+        const reservedDate = this.toTaipeiCalendarDate(record.reservedAt);
+        return (
+          (!month || reservedDate.slice(0, 7) === month) &&
+          (!reservedFrom || reservedDate >= reservedFrom) &&
+          (!reservedTo || reservedDate <= reservedTo)
+        );
+      })
       .filter((record) =>
         plateNo
           ? record.plateNo.trim().toUpperCase() === plateNo.toUpperCase()
@@ -4093,17 +4104,12 @@ export class MultiTaxiService implements OnModuleInit {
   }
 
   private toTaipeiCalendarDate(value: string) {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: "Asia/Taipei",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    })
-      .formatToParts(new Date(value))
-      .reduce<Record<string, string>>((result, part) => {
-        result[part.type] = part.value;
-        return result;
-      }, {});
+    const parts = TAIPEI_CALENDAR_DATE.formatToParts(new Date(value)).reduce<
+      Record<string, string>
+    >((result, part) => {
+      result[part.type] = part.value;
+      return result;
+    }, {});
     return `${parts.year}-${parts.month}-${parts.day}`;
   }
 

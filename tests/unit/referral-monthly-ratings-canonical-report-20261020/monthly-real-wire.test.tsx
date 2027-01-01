@@ -332,10 +332,20 @@ describe("actual monthly repository/service/controller -> real wire serializer -
     });
     expect(screen.queryByText(/評價數：4；平均：2.50/)).toBeNull();
     expect(screen.getByText(/評價數：0；平均：無評價/)).toBeTruthy();
-    const latest = f.requests[1]!.signal;
-    expect(latest.aborted).toBe(false);
+    let latest: AbortSignal | undefined;
+    f.fetchBoundary.mockImplementationOnce(async (_url, init) => {
+      latest = init.signal as AbortSignal;
+      return await new Promise<Response>((_resolve, reject) => {
+        latest!.addEventListener("abort", () => reject(latest!.reason), {
+          once: true,
+        });
+      });
+    });
+    f.load();
+    await vi.waitFor(() => expect(latest).toBeDefined());
+    expect(latest!.aborted).toBe(false);
     f.view.unmount();
-    expect(latest.aborted).toBe(true);
-    expect(f.fetchBoundary).toHaveBeenCalledTimes(2);
+    expect(latest!.aborted).toBe(true);
+    expect(f.fetchBoundary).toHaveBeenCalledTimes(3);
   });
 });

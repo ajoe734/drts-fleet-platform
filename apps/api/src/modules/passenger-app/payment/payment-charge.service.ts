@@ -185,19 +185,49 @@ export class PaymentChargeService {
           };
         } else if (
           claim.provider === "ecpay" &&
-          typeof session.hasPriorDeclineForMethod === "function" &&
-          (await session.hasPriorDeclineForMethod(
-            claim.passengerId,
-            claim.methodId,
-          ))
+          (typeof session.getPriorFailureForMethod === "function" ||
+            typeof session.hasPriorDeclineForMethod === "function")
         ) {
-          // Durable cross-instance ECPay prohibition: never re-authorize a
-          // bound card that has already failed authorization on a prior order.
-          result = {
-            status: "failed",
-            error: "card_declined",
-            retryable: false,
-          };
+          const priorError: "card_declined" | "invalid_method" | null =
+            typeof session.getPriorFailureForMethod === "function"
+              ? await session.getPriorFailureForMethod(
+                  claim.passengerId,
+                  claim.methodId,
+                )
+              : (await session.hasPriorDeclineForMethod(
+                    claim.passengerId,
+                    claim.methodId,
+                  ))
+                ? "card_declined"
+                : null;
+          if (priorError !== null) {
+            // Durable cross-instance ECPay prohibition: never re-authorize a
+            // bound card that has already failed authorization or become
+            // invalid/unbound on a prior order.
+            result = {
+              status: "failed",
+              error: priorError,
+              retryable: false,
+            };
+          } else {
+            const token = this.runtime.cipher.decrypt(
+              claim.tokenEnvelope,
+              claim.passengerId,
+              claim.methodId,
+            );
+            result = await this.runtime.provider.capture({
+              idempotencyKey: claim.key,
+              token,
+              amountMinor: claim.amountMinor,
+              currency: "TWD",
+              ...(this.runtime.provider.capturePassengerContext
+                ? { passengerId: claim.passengerId }
+                : {}),
+              ...(this.runtime.provider.captureAttemptMetadata
+                ? { attemptCount: claim.attemptCount }
+                : {}),
+            });
+          }
         } else {
           const token = this.runtime.cipher.decrypt(
             claim.tokenEnvelope,

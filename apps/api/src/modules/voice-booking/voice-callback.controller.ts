@@ -8,6 +8,7 @@ import {
   Post,
   Query,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import {
   VoiceCallbackTaskIdSchema,
   VoiceCallbackActionKeySchema,
@@ -25,6 +26,7 @@ import {
   RequireRealms,
   type BootstrapRequestIdentity,
 } from "../../common/auth";
+import { VOICE_OPS_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import {
   VoiceCallbackService,
@@ -54,6 +56,7 @@ function parse<T>(
 
 @Controller("voice")
 @RequireRealms("ops", "platform")
+@Throttle(VOICE_OPS_RATE_LIMIT)
 export class VoiceCallbackController {
   constructor(
     @Inject(VoiceCallbackService)

@@ -1,5 +1,14 @@
 import type { ReactNode } from "react";
-import { resolveBankDemoTenant, resolveLocale } from "@/lib/demo-tenants";
+import {
+  resolveBankDemoTenant,
+  resolveLocale,
+  type BankDemoTenant,
+} from "@/lib/demo-tenants";
+import {
+  formatDateTime,
+  metricTarget,
+  metricValue,
+} from "@/lib/contracts-data";
 import {
   getTaipeiDateString,
   loadBankHomeSnapshot,
@@ -9,7 +18,7 @@ import {
   getBankConsoleSession,
   toHomeRole,
 } from "@/lib/session";
-import { tenantIssuerVars } from "@/lib/tenant-display";
+import { tenantDisplayText, tenantIssuerVars } from "@/lib/tenant-display";
 import { t, type Locale } from "@/lib/translations";
 import {
   quotaPct,
@@ -19,9 +28,16 @@ import {
   type QuotaRow,
 } from "@/lib/home-data";
 import type {
+  IssuerContractExceptionRecord,
+  IssuerContractSlaMetric,
   IssuerContractStatusRecord,
   TenantProgramUsageRecord,
 } from "@drts/contracts";
+
+// Only the exception preview is shortened. Totals, categories and the badge
+// always count the complete list.
+const EXCEPTION_PREVIEW_LIMIT = 3;
+const UPCOMING_PREVIEW_LIMIT = 6;
 
 function Card({
   title,
@@ -68,6 +84,14 @@ function Kpi({
       {sub ? <span className="bank-kpi-sub">{sub}</span> : null}
       {delta ? <span className="bank-kpi-delta">{delta}</span> : null}
     </article>
+  );
+}
+
+function EmptyNote({ children }: { children: ReactNode }) {
+  return (
+    <div className="empty-state">
+      <p>{children}</p>
+    </div>
   );
 }
 
@@ -130,47 +154,36 @@ function SlaRow({
   labelKey,
   value,
   target,
+  breached,
   unit,
   locale,
 }: {
   labelKey: "onTime" | "completion" | "response";
   value: number | null;
-  target: number | null;
+  target: string | null;
+  breached: boolean;
   unit: "%" | "s";
   locale: Locale;
 }) {
-  if (value === null || target === null) {
-    return (
-      <div className="sla-row">
-        <span className="sla-label">{t(`home.sla.${labelKey}`, locale)}</span>
-        <div className="sla-values">
-          <span className="sla-value">N/A</span>
-          <span className="sla-target">API</span>
-        </div>
-        <span className="pill dot tone-neutral">N/A</span>
-      </div>
-    );
-  }
-
-  const ok = unit === "s" ? value <= target : value >= target;
+  const verdict = breached
+    ? { tone: "danger", label: t("home.sla.breach", locale) }
+    : value !== null && target !== null
+      ? { tone: "success", label: t("home.sla.met", locale) }
+      : { tone: "neutral", label: "N/A" };
   return (
     <div className="sla-row">
       <span className="sla-label">{t(`home.sla.${labelKey}`, locale)}</span>
       <div className="sla-values">
-        <span className={ok ? "sla-value" : "sla-value is-breach"}>
-          {value}
-          {unit}
+        <span className={breached ? "sla-value is-breach" : "sla-value"}>
+          {value === null ? "N/A" : `${value}${unit}`}
         </span>
         <span className="sla-target">
-          {t("home.sla.target", locale, {
-            target,
-            unit,
-          })}
+          {target === null
+            ? "API"
+            : t("home.sla.target", locale, { target, unit })}
         </span>
       </div>
-      <span className={`pill dot tone-${ok ? "success" : "danger"}`}>
-        {ok ? t("home.sla.met", locale) : t("home.sla.breach", locale)}
-      </span>
+      <span className={`pill dot tone-${verdict.tone}`}>{verdict.label}</span>
     </div>
   );
 }
@@ -204,64 +217,105 @@ function formatMoney(amount: number, locale: Locale) {
   }).format(amount);
 }
 
-function toneForException(kind: ExceptionKind): ExceptionTone {
-  return kind === "no_supply" ? "danger" : "warning";
-}
+// An open case that is neither a manual review nor a supply shortage (for
+// example a dispatch timeout) belongs to the SLA group, but it is not a breach:
+// only the metrics the API lists in breachedTargets are.
+type HomeExceptionKind = ExceptionKind | "sla_exception";
 
-function mapExceptionKind(reasonCode: string): ExceptionKind {
+type HomeException = {
+  kind: HomeExceptionKind;
+  tone: ExceptionTone;
+  entity: string;
+  href: string;
+  params: Record<string, string>;
+};
+
+const isSlaKind = (kind: HomeExceptionKind) =>
+  kind === "sla_breach" || kind === "sla_exception";
+
+function mapExceptionKind(reasonCode: string): HomeExceptionKind {
   const normalized = (reasonCode ?? "").toLowerCase();
   if (normalized.includes("supply")) return "no_supply";
   if (normalized.includes("manual") || normalized.includes("review")) {
     return "manual_review";
   }
-  return "sla_breach";
+  return "sla_exception";
 }
 
-function buildHomeExceptions(contracts: IssuerContractStatusRecord[] = []) {
-  const exceptions = (contracts ?? []).flatMap((contract) => {
-    const openExceptions = (contract.exceptions ?? [])
+function buildOpenCase(
+  contract: IssuerContractStatusRecord,
+  item: IssuerContractExceptionRecord,
+  program: string,
+): HomeException {
+  const kind = mapExceptionKind(item.reasonCode);
+  const isSla = isSlaKind(kind);
+  const entity = isSla ? contract.contractId : item.orderId;
+  return {
+    kind,
+    tone: kind === "no_supply" ? "danger" : "warning",
+    entity,
+    href: isSla ? `/contracts/${entity}` : `/bookings/${entity}`,
+    params: {
+      program,
+      entity,
+      reason: item.reasonCode || "—",
+      occurredAt: formatDateTime(item.occurredAt),
+    },
+  };
+}
+
+function buildConfirmedBreach(
+  contract: IssuerContractStatusRecord,
+  program: string,
+  locale: Locale,
+): HomeException {
+  const attainment = contract.periodAttainment;
+  const percent = (value: number | null) =>
+    value === null ? t("home.ex.noData", locale) : `${value}%`;
+  const metrics = (attainment?.breachedTargets ?? [])
+    .map((metric) =>
+      t("home.ex.sla_breach.metric", locale, {
+        metric: t(`contracts.metric.${metric}`, locale),
+        value: percent(metricValue(attainment, metric)),
+        target: percent(metricTarget(contract, metric)),
+      }),
+    )
+    .join(locale === "zh" ? "；" : "; ");
+  return {
+    kind: "sla_breach",
+    tone: "warning",
+    entity: contract.contractId,
+    href: `/contracts/${contract.contractId}`,
+    params: {
+      program,
+      entity: contract.contractId,
+      period: attainment?.period || "—",
+      metrics: metrics || t("home.ex.noData", locale),
+      evaluatedAt: formatDateTime(attainment?.evaluatedAt),
+    },
+  };
+}
+
+// Every open case plus every breach the API has confirmed. "at_risk" alone is
+// not listed: the API also reports it for a contract without a single trip.
+function buildHomeExceptions(
+  contracts: IssuerContractStatusRecord[],
+  tenant: BankDemoTenant,
+  locale: Locale,
+): HomeException[] {
+  return contracts.flatMap((contract) => {
+    const program = tenantDisplayText(contract.displayName, tenant);
+    const items = (contract.exceptions ?? [])
       .filter((item) => item.status === "open")
-      .map((item) => {
-        const kind = mapExceptionKind(item.reasonCode ?? "");
-        const entity =
-          kind === "sla_breach" ? contract.contractId : item.orderId;
-        const href =
-          kind === "sla_breach"
-            ? `/contracts/${contract.contractId}`
-            : `/bookings/${item.orderId}`;
-
-        return {
-          kind,
-          tone: toneForException(kind),
-          entity,
-          href,
-        };
-      });
-
-    if (openExceptions.length > 0) {
-      return openExceptions;
-    }
-
+      .map((item) => buildOpenCase(contract, item, program));
     if (
-      contract.status === "at_risk" ||
       contract.status === "breached" ||
-      (contract.periodAttainment?.breachedTargets &&
-        contract.periodAttainment.breachedTargets.length > 0)
+      (contract.periodAttainment?.breachedTargets ?? []).length > 0
     ) {
-      return [
-        {
-          kind: "sla_breach" as const,
-          tone: "warning" as const,
-          entity: contract.contractId,
-          href: `/contracts/${contract.contractId}`,
-        },
-      ];
+      items.push(buildConfirmedBreach(contract, program, locale));
     }
-
-    return [];
+    return items;
   });
-
-  return exceptions.slice(0, 3);
 }
 
 function buildQuotaRows(usage: TenantProgramUsageRecord[] = []): QuotaRow[] {
@@ -282,39 +336,34 @@ function buildOverallQuota(rows: QuotaRow[]): QuotaRow {
   };
 }
 
-function buildSlaSummary(contracts: IssuerContractStatusRecord[] = []) {
-  const attained = (contracts ?? [])
-    .map((contract) => contract.periodAttainment)
-    .filter((record): record is NonNullable<typeof record> => Boolean(record));
-  const completedTrips = attained.reduce(
-    (sum, record) => sum + (record.completedTrips ?? 0),
-    0,
-  );
-  const totalTrips = attained.reduce(
-    (sum, record) => sum + (record.totalTrips ?? 0),
-    0,
-  );
-  const onTimeWeighted = attained.reduce(
-    (sum, record) =>
-      sum +
-      (record.pickupPunctualityPercent ?? 0) * (record.completedTrips ?? 0),
-    0,
-  );
-  const completionWeighted = attained.reduce(
-    (sum, record) =>
-      sum + (record.completionRatePercent ?? 0) * (record.totalTrips ?? 0),
-    0,
-  );
-
+// Both API rates are measured over the total trips of a contract, so that is
+// also the weight across contracts. Contracts without a measured value are left
+// out, and the target and the verdict always come from the contracts.
+function buildSlaMetric(
+  contracts: IssuerContractStatusRecord[],
+  metric: IssuerContractSlaMetric,
+) {
+  let trips = 0;
+  let weighted = 0;
+  const targets = new Set<number>();
+  for (const contract of contracts) {
+    const value = metricValue(contract.periodAttainment, metric);
+    const totalTrips = contract.periodAttainment?.totalTrips ?? 0;
+    if (value === null || totalTrips <= 0) continue;
+    trips += totalTrips;
+    weighted += value * totalTrips;
+    const target = metricTarget(contract, metric);
+    if (target !== null) targets.add(target);
+  }
+  const low = Math.min(...targets);
+  const high = Math.max(...targets);
   return {
-    onTimeValue:
-      completedTrips > 0
-        ? Number((onTimeWeighted / completedTrips).toFixed(1))
-        : null,
-    completionValue:
-      totalTrips > 0
-        ? Number((completionWeighted / totalTrips).toFixed(1))
-        : null,
+    value: trips > 0 ? Number((weighted / trips).toFixed(1)) : null,
+    target:
+      targets.size === 0 ? null : low === high ? `${low}` : `${low}–${high}`,
+    breached: contracts.some((contract) =>
+      contract.periodAttainment?.breachedTargets?.includes(metric),
+    ),
   };
 }
 
@@ -338,25 +387,43 @@ export default async function HomePage({
   const snapshot = await loadBankHomeSnapshot(tenant.tenantId, session.role);
   const quotaPrograms = buildQuotaRows(snapshot.data.usage);
   const quotaAll = buildOverallQuota(quotaPrograms);
-  const exceptions = buildHomeExceptions(snapshot.data.contracts);
+  const {
+    ordersAvailable,
+    contractsAvailable,
+    usageAvailable,
+    statementsAvailable,
+  } = snapshot.data;
+  // Finance does not see orders, so it counts and lists the SLA group only.
+  const exceptions = buildHomeExceptions(
+    snapshot.data.contracts,
+    tenant,
+    locale,
+  ).filter((item) => view.seeOrders || isSlaKind(item.kind));
   const currentStatement =
     snapshot.data.statements && snapshot.data.statements.length > 0
       ? [...snapshot.data.statements].sort((left, right) =>
           (right.period ?? "").localeCompare(left.period ?? ""),
         )[0]
       : undefined;
-  const sla = buildSlaSummary(snapshot.data.contracts);
-  const upcomingOrders = (snapshot.data.orders ?? [])
-    .filter((order) => order.state === "assigned" || order.state === "en_route")
-    .slice(0, 6);
-
-  const manualN = exceptions.filter((e) => e.kind === "manual_review").length;
-  const supplyN = exceptions.filter((e) => e.kind === "no_supply").length;
-  const slaN = exceptions.filter((e) => e.kind === "sla_breach").length;
-  const exceptionRows =
-    view.seeFinance && !view.seeOrders
-      ? exceptions.filter((e) => e.kind === "sla_breach")
-      : exceptions;
+  const onTimeSla = buildSlaMetric(
+    snapshot.data.contracts,
+    "pickup_punctuality",
+  );
+  const completionSla = buildSlaMetric(
+    snapshot.data.contracts,
+    "completion_rate",
+  );
+  const upcomingOrders = snapshot.data.orders.filter(
+    (order) => order.state === "assigned" || order.state === "en_route",
+  );
+  const tallies = snapshot.data.tallies;
+  // A figure from a source that did not answer is unknown, not zero.
+  const orderFigure = (value: number) =>
+    ordersAvailable ? value.toLocaleString() : "—";
+  const exceptionFigure = (matches: (kind: HomeExceptionKind) => boolean) =>
+    contractsAvailable
+      ? String(exceptions.filter((item) => matches(item.kind)).length)
+      : "—";
 
   return (
     <div className="page-shell bank-home" style={tenantIssuerVars(tenant)}>
@@ -389,12 +456,12 @@ export default async function HomePage({
       <section className="bank-home-kpis">
         <Kpi
           label={t("home.kpi.orders", locale)}
-          value={(snapshot.data.tallies?.total ?? 0).toLocaleString()}
+          value={orderFigure(tallies.total)}
           sub={t("home.kpi.orders.sub", locale, {
-            reserved: snapshot.data.tallies?.reserved ?? 0,
-            live: snapshot.data.tallies?.live ?? 0,
-            done: snapshot.data.tallies?.completed ?? 0,
-            cancelled: snapshot.data.tallies?.cancelled ?? 0,
+            reserved: orderFigure(tallies.reserved),
+            live: orderFigure(tallies.live),
+            done: orderFigure(tallies.completed),
+            cancelled: orderFigure(tallies.cancelled),
           })}
         />
         <Kpi
@@ -411,10 +478,12 @@ export default async function HomePage({
         />
         <Kpi
           label={t("home.kpi.onTime", locale)}
-          value={sla.onTimeValue !== null ? `${sla.onTimeValue}%` : "—"}
+          value={onTimeSla.value !== null ? `${onTimeSla.value}%` : "—"}
           delta={
-            sla.onTimeValue !== null
-              ? t("home.kpi.onTime.delta", locale, { target: 95 })
+            onTimeSla.target !== null
+              ? t("home.kpi.onTime.delta", locale, {
+                  target: onTimeSla.target,
+                })
               : "—"
           }
         />
@@ -445,11 +514,11 @@ export default async function HomePage({
         ) : (
           <Kpi
             label={t("home.kpi.exceptions", locale)}
-            value={String(exceptions.length)}
+            value={exceptionFigure(() => true)}
             delta={t("home.kpi.exceptions.delta", locale, {
-              manual: manualN,
-              supply: supplyN,
-              sla: slaN,
+              manual: exceptionFigure((kind) => kind === "manual_review"),
+              supply: exceptionFigure((kind) => kind === "no_supply"),
+              sla: exceptionFigure(isSlaKind),
             })}
           />
         )}
@@ -460,65 +529,82 @@ export default async function HomePage({
           {view.seeOrders ? (
             <Card
               title={t("home.upcoming.title", locale)}
-              subtitle={t("home.upcoming.subtitle", locale, {
-                n: upcomingOrders.length,
-              })}
+              subtitle={
+                ordersAvailable
+                  ? t("home.upcoming.subtitle", locale, {
+                      n: upcomingOrders.length,
+                    })
+                  : t("home.source.unavailable", locale)
+              }
               actions={
                 <a className="card-link" href={`/bookings?${bankQuery}`}>
                   {t("home.upcoming.cta", locale)} →
                 </a>
               }
             >
-              <div className="bank-table-scroll">
-                <table className="bank-table">
-                  <thead>
-                    <tr>
-                      <th>{t("home.col.id", locale)}</th>
-                      <th>{t("home.col.direction", locale)}</th>
-                      <th>{t("home.col.flight", locale)}</th>
-                      <th>{t("home.col.window", locale)}</th>
-                      <th>{t("home.col.cardholder", locale)}</th>
-                      <th>{t("home.col.state", locale)}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {upcomingOrders.map((order) => (
-                      <tr key={order.orderId}>
-                        <td className="bank-id">{order.orderNo}</td>
-                        <td>
-                          <span
-                            className={`pill tone-${
-                              order.direction === "outbound"
-                                ? "info"
-                                : "neutral"
-                            }`}
-                          >
-                            {t(`home.direction.${order.direction}`, locale)}
-                          </span>
-                        </td>
-                        <td className="mono-cell">
-                          {order.flightNo} · {order.terminal}
-                        </td>
-                        <td className="mono-cell">
-                          {order.scheduledAt
-                            ? order.scheduledAt.slice(5, 16).replace("T", " ")
-                            : "—"}
-                        </td>
-                        <td className="mono-cell muted">
-                          {order.cardholderRefMasked}
-                        </td>
-                        <td>
-                          <span className="pill dot tone-accent">
-                            {order.state === "en_route"
-                              ? t("home.state.live", locale)
-                              : t("home.state.reserved", locale)}
-                          </span>
-                        </td>
+              {upcomingOrders.length === 0 ? (
+                <EmptyNote>
+                  {t(
+                    ordersAvailable
+                      ? "home.upcoming.empty"
+                      : "home.source.unavailableBody",
+                    locale,
+                  )}
+                </EmptyNote>
+              ) : (
+                <div className="bank-table-scroll">
+                  <table className="bank-table">
+                    <thead>
+                      <tr>
+                        <th>{t("home.col.id", locale)}</th>
+                        <th>{t("home.col.direction", locale)}</th>
+                        <th>{t("home.col.flight", locale)}</th>
+                        <th>{t("home.col.window", locale)}</th>
+                        <th>{t("home.col.cardholder", locale)}</th>
+                        <th>{t("home.col.state", locale)}</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {upcomingOrders
+                        .slice(0, UPCOMING_PREVIEW_LIMIT)
+                        .map((order) => (
+                          <tr key={order.orderId}>
+                            <td className="bank-id">{order.orderNo}</td>
+                            <td>
+                              <span
+                                className={`pill tone-${
+                                  order.direction === "outbound"
+                                    ? "info"
+                                    : "neutral"
+                                }`}
+                              >
+                                {t(`home.direction.${order.direction}`, locale)}
+                              </span>
+                            </td>
+                            <td className="mono-cell">
+                              {order.flightNo} · {order.terminal}
+                            </td>
+                            <td className="mono-cell">
+                              {order.scheduledAt
+                                ? formatDateTime(order.scheduledAt).slice(5)
+                                : "—"}
+                            </td>
+                            <td className="mono-cell muted">
+                              {order.cardholderRefMasked}
+                            </td>
+                            <td>
+                              <span className="pill dot tone-accent">
+                                {order.state === "en_route"
+                                  ? t("home.state.live", locale)
+                                  : t("home.state.reserved", locale)}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </Card>
           ) : null}
 
@@ -594,9 +680,14 @@ export default async function HomePage({
                   </a>
                 }
               >
-                <div className="empty-state">
-                  <p>{t("statements.empty", locale)}</p>
-                </div>
+                <EmptyNote>
+                  {t(
+                    statementsAvailable
+                      ? "statements.empty"
+                      : "home.source.unavailableBody",
+                    locale,
+                  )}
+                </EmptyNote>
               </Card>
             )
           ) : null}
@@ -606,37 +697,55 @@ export default async function HomePage({
             subtitle={t("home.exceptions.subtitle", locale)}
             actions={
               <span className="pill tone-warning">
-                {t("home.exceptions.badge", locale, { n: exceptions.length })}
+                {contractsAvailable
+                  ? t("home.exceptions.badge", locale, { n: exceptions.length })
+                  : t("home.source.unavailable", locale)}
               </span>
             }
           >
+            {exceptions.length === 0 ? (
+              <EmptyNote>
+                {t(
+                  contractsAvailable
+                    ? "home.exceptions.empty"
+                    : "home.source.unavailableBody",
+                  locale,
+                )}
+              </EmptyNote>
+            ) : null}
             <div className="exception-list">
-              {exceptionRows.map((exception, index) => (
-                <div
-                  key={`${exception.entity}-${index}`}
-                  className={`exception is-${exception.tone}`}
-                >
-                  <div className="exception-head">
-                    <strong>
-                      {t(`home.ex.${exception.kind}.title`, locale, {
-                        entity: exception.entity,
-                      })}
-                    </strong>
-                    <span className="exception-code">{exception.kind}</span>
-                  </div>
-                  <p>
-                    {t(`home.ex.${exception.kind}.body`, locale, {
-                      entity: exception.entity,
-                    })}
-                  </p>
-                  <a
-                    className="card-link"
-                    href={`${exception.href}?bank=${tenant.code}&locale=${locale}&role=${session.role}`}
+              {exceptions
+                .slice(0, EXCEPTION_PREVIEW_LIMIT)
+                .map((exception, index) => (
+                  <div
+                    key={`${exception.entity}-${index}`}
+                    className={`exception is-${exception.tone}`}
                   >
-                    {exception.entity} →
-                  </a>
-                </div>
-              ))}
+                    <div className="exception-head">
+                      <strong>
+                        {t(
+                          `home.ex.${exception.kind}.title`,
+                          locale,
+                          exception.params,
+                        )}
+                      </strong>
+                      <span className="exception-code">{exception.kind}</span>
+                    </div>
+                    <p>
+                      {t(
+                        `home.ex.${exception.kind}.body`,
+                        locale,
+                        exception.params,
+                      )}
+                    </p>
+                    <a
+                      className="card-link"
+                      href={`${exception.href}?bank=${tenant.code}&locale=${locale}&role=${session.role}`}
+                    >
+                      {exception.entity} →
+                    </a>
+                  </div>
+                ))}
             </div>
           </Card>
         </div>
@@ -648,11 +757,17 @@ export default async function HomePage({
               subtitle={t("home.quota.subtitle", locale)}
               accent
             >
-              <QuotaBar
-                row={quotaAll}
-                label={t("home.program.all", locale)}
-                locale={locale}
-              />
+              {usageAvailable ? (
+                <QuotaBar
+                  row={quotaAll}
+                  label={t("home.program.all", locale)}
+                  locale={locale}
+                />
+              ) : (
+                <EmptyNote>
+                  {t("home.source.unavailableBody", locale)}
+                </EmptyNote>
+              )}
               {quotaPrograms.map((row) => (
                 <QuotaBar
                   key={`${row.program}-${row.total}`}
@@ -671,15 +786,13 @@ export default async function HomePage({
             >
               <SlaRow
                 labelKey="onTime"
-                value={sla.onTimeValue}
-                target={95}
+                {...onTimeSla}
                 unit="%"
                 locale={locale}
               />
               <SlaRow
                 labelKey="completion"
-                value={sla.completionValue}
-                target={99}
+                {...completionSla}
                 unit="%"
                 locale={locale}
               />
@@ -687,6 +800,7 @@ export default async function HomePage({
                 labelKey="response"
                 value={null}
                 target={null}
+                breached={false}
                 unit="s"
                 locale={locale}
               />
@@ -741,9 +855,14 @@ export default async function HomePage({
                 title={t("home.settlement.title", locale)}
                 subtitle={t("home.settlement.subtitle", locale)}
               >
-                <div className="empty-state">
-                  <p>{t("statements.empty", locale)}</p>
-                </div>
+                <EmptyNote>
+                  {t(
+                    statementsAvailable
+                      ? "statements.empty"
+                      : "home.source.unavailableBody",
+                    locale,
+                  )}
+                </EmptyNote>
               </Card>
             )
           ) : null}

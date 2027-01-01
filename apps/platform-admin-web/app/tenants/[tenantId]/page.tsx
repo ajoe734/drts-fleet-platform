@@ -440,6 +440,8 @@ export default function TenantDetailPage() {
     useState<TenantFormState>(EMPTY_TENANT_FORM);
   const [confirmSettings, setConfirmSettings] = useState(true);
   const [settingsSubmitting, setSettingsSubmitting] = useState(false);
+  const [settingsRefreshing, setSettingsRefreshing] = useState(false);
+  const settingsBusy = settingsSubmitting || settingsRefreshing;
 
   // Onboarding Package & Gate Readiness draft state
   const [onboardingForm, setOnboardingForm] =
@@ -557,6 +559,24 @@ export default function TenantDetailPage() {
     setSettingsForm((current) => toggleTenantModule(current, moduleCode));
   }, []);
 
+  const handleResetSettings = useCallback(async () => {
+    if (!tenant || settingsBusy) return;
+
+    setSettingsRefreshing(true);
+    setAckBanner(null);
+    setError(null);
+    try {
+      const latest = await fetchAuthoritativeTenant(client, tenant.id);
+      // Refresh this draft only. Other panels may contain unrelated edits.
+      setTenant(latest);
+      setSettingsForm(toTenantSettingsFormState(latest));
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSettingsRefreshing(false);
+    }
+  }, [client, settingsBusy, tenant]);
+
   const handleSaveSettings = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -579,6 +599,7 @@ export default function TenantDetailPage() {
           tenant.id,
           settingsForm,
           authority,
+          tenant,
         );
         syncDraftsFromAuthoritativeTenant(outcome.tenant);
         setAckBanner({
@@ -1359,7 +1380,7 @@ export default function TenantDetailPage() {
             onSubmit={(event) => void handleSaveSettings(event)}
           >
             <fieldset
-              disabled={!canWriteLifecycle || settingsSubmitting}
+              disabled={!canWriteLifecycle || settingsBusy}
               style={{ border: "none", margin: 0, padding: 0 }}
             >
               <TenantIdentityFields
@@ -1387,7 +1408,7 @@ export default function TenantDetailPage() {
                   type="checkbox"
                   data-testid="confirm-settings-checkbox"
                   checked={confirmSettings}
-                  disabled={!canWriteLifecycle || settingsSubmitting}
+                  disabled={!canWriteLifecycle || settingsBusy}
                   onChange={(event) => setConfirmSettings(event.target.checked)}
                 />
                 <span>
@@ -1401,10 +1422,8 @@ export default function TenantDetailPage() {
                   theme={theme}
                   variant="secondary"
                   size="sm"
-                  disabled={!canWriteLifecycle || settingsSubmitting}
-                  onClick={() =>
-                    setSettingsForm(toTenantSettingsFormState(tenant))
-                  }
+                  disabled={!canWriteLifecycle || settingsBusy}
+                  onClick={() => void handleResetSettings()}
                 >
                   {td("tenantLifecycle.resetForm")}
                 </Btn>
@@ -1413,7 +1432,7 @@ export default function TenantDetailPage() {
                   data-testid="save-tenant-settings-btn"
                   disabled={
                     !canWriteLifecycle ||
-                    settingsSubmitting ||
+                    settingsBusy ||
                     !(availableActions?.update_settings.enabled ?? true)
                   }
                   style={{
@@ -1425,11 +1444,10 @@ export default function TenantDetailPage() {
                     fontWeight: 600,
                     fontSize: 12.5,
                     cursor:
-                      !canWriteLifecycle || settingsSubmitting
+                      !canWriteLifecycle || settingsBusy
                         ? "not-allowed"
                         : "pointer",
-                    opacity:
-                      !canWriteLifecycle || settingsSubmitting ? 0.6 : 1,
+                    opacity: !canWriteLifecycle || settingsBusy ? 0.6 : 1,
                   }}
                 >
                   {settingsSubmitting

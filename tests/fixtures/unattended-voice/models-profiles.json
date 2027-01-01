@@ -294,7 +294,7 @@
       {
         "type": "function",
         "name": "list_bookings",
-        "description": "List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. If a hint does not identify one trip, ask for a time or place.",
+        "description": "List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. Prefer precise from/to bounds. On needs_input for a hint, clarify or retry without hint using those bounds or read-only list_bookings({}) for authorized trips. Ask the caller to confirm which trip. Never auto-select, change or cancel from a lookup, or use resolve_location to find an existing booking.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -312,7 +312,7 @@
             },
             "hint": {
               "type": "string",
-              "description": "1-600 UTF-16 units after trimming. One trip only. Use an exact booking_ref, pickup/dropoff address fragment or Taipei day (昨天, 今天, 明天, 後天, e.g. 明天那一趟)."
+              "description": "1-600 UTF-16 units after trimming. One trip only. Use an exact booking_ref, a pickup/dropoff address fragment, or a Taipei day (昨天, 今天, 明天, 後天) with optional period and pickup time, e.g. 明天早上九點那張預約單, 明天下午 or 明天09:30. For time plus place use from/to and an address hint."
             }
           },
           "additionalProperties": false
@@ -337,7 +337,7 @@
       {
         "type": "function",
         "name": "prepare_booking",
-        "description": "Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation.",
+        "description": "Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation. Use mode=scheduled with pickup_at and time_zone whenever the caller mentions a future date, a future clock time, or a reservation (預約); use mode=on_demand only when the caller asks to depart now or immediately (現在/馬上); if timing is unclear, ask the caller first instead of defaulting to on_demand.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -755,6 +755,26 @@
             }
           },
           "required": ["contact_ref", "callback_window", "pending_goal"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "contact_driver",
+        "description": "Initiate a privacy-masked voice contact session with the driver assigned to an authorized active booking. Never fabricates or discloses raw driver phone numbers. If no driver is assigned yet or masked calling is unavailable, reports the exact reason and suggests request_handoff.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "booking_ref": {
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
+            },
+            "reason": {
+              "type": "string",
+              "description": "1-200 UTF-16 units after trimming."
+            }
+          },
+          "required": ["booking_ref"],
           "additionalProperties": false
         }
       }
