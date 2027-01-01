@@ -27,10 +27,11 @@ const builders = (await readFile(url, "utf8"))
     /from "(\.{1,2}\/[^"\n]+)"/gu,
     (_, path) => `from "${new URL(path, url).href}"`,
   );
-const { fixture, sealBill, grant, publish, stage } = await import(
+const { fixture, sealBill, grant, publish, stage, stopped } = await import(
   "data:text/javascript;base64," +
     Buffer.from(
-      builders + "\nexport { fixture, sealBill, grant, publish, stage };\n",
+      builders +
+        "\nexport { fixture, sealBill, grant, publish, stage, stopped };\n",
     ).toString("base64")
 );
 
@@ -63,7 +64,7 @@ async function setup(conclusion = "success", options) {
   const d2 = {
     env,
     clock: () => preflight.hosted.provider.now,
-    preflight: () => ({ request, preflight }),
+    preflight: () => ({ request, preflight, pins: [] }),
     get(url, options) {
       const root =
         "https://api.github.com/repos/ajoe734/drts-fleet-platform/actions/runs/" +
@@ -330,7 +331,7 @@ for (const [label, change] of [
     },
   ],
   [
-    "unsettled prior run under total cap",
+    "prior run without its independent pin",
     (s) => {
       const { spend } = s.f.control.preflight;
       const prior = {
@@ -830,6 +831,7 @@ async function privateSources(conclusion) {
           jobs,
         },
       };
+      s.history?.(api);
       assert.ok(api[key], key);
       return api[key];
     }
@@ -965,6 +967,145 @@ async function privateSources(conclusion) {
     }
   }
   return Object.assign(s, { cli, objects, env, journal, events });
+}
+
+// Reproduce actual manual history through both ledger reads. A bare row is
+// still part of the cumulative spend even when the private journal is empty.
+function priorDispatch(s, conclusion, steps, settled, runId = 30) {
+  const record = {
+    version: 1,
+    taskId: "VOICE-E2E-CI-001",
+    runId,
+    attempt: 1,
+    candidateSha: s.f.control.candidateSha,
+    reservedUsdMicros: hold,
+  };
+  let receiptBytes;
+  if (settled !== undefined) {
+    record.settledUsdMicros = settled;
+    receiptBytes = manifestBytes(record);
+    record.settlementReceipt = artifactRef(manifestSha256(record));
+    s.objects["receipts/sha256/" + record.settlementReceipt.sha256] =
+      receiptBytes;
+  }
+  const pin = {
+    runId,
+    attempt: 1,
+    jobId: runId * 10,
+    recordSha256: manifestSha256(record),
+  };
+  for (const [role, row] of [
+    ["records", record],
+    ["pins", pin],
+  ]) {
+    const index = s.objects[role + "/" + role + ".json"];
+    index.totalCount++;
+    index.rows.push(row);
+  }
+  const previous = s.history;
+  s.history = (api) => {
+    previous?.(api);
+    const { run, job } = s.f.evidence;
+    const runs =
+      api["actions/workflows/voice-audio-e2e.yml/runs?per_page=100&page=1"];
+    runs.total_count++;
+    runs.workflow_runs.push({
+      ...run,
+      id: runId,
+      status: "completed",
+      conclusion,
+    });
+    api["actions/runs/" + runId + "/attempts/1/jobs?per_page=100&page=1"] = {
+      total_count: 1,
+      jobs: [{ ...job, id: pin.jobId, run_id: runId, conclusion, steps }],
+    };
+  };
+  return structuredClone({
+    record,
+    pin,
+    receiptBytes: receiptBytes?.toString("base64"),
+  });
+}
+
+for (const [name, step] of [
+  ["preflight only", 8],
+  ["refused at preflight", 6],
+  ["no steps", 0],
+]) {
+  test(
+    "journal proves no launch after " +
+      name +
+      " without discounting the full history row",
+    async () => {
+      const s = await privateSources("success");
+      const steps = step
+        ? stopped().map((item, i) => ({
+            ...item,
+            conclusion:
+              i < step ? "success" : i === step ? "failure" : "skipped",
+          }))
+        : [];
+      priorDispatch(s, step === 8 ? "success" : "failure", steps);
+      assert.equal(await s.cli("preflight"), 0);
+      assert.equal(await s.cli("execute"), 0);
+      const { records } = s.journal().pending.control.preflight.spend;
+      assert.equal(records[0].reservedUsdMicros, hold);
+      assert.equal(records[0].settledUsdMicros, undefined);
+      assert.equal(await s.cli("finalize"), 0);
+    },
+  );
+}
+
+test("the cumulative cap still counts every preflight-only row", async () => {
+  const s = await privateSources("success");
+  for (let id = 25; id < 30; id++)
+    priorDispatch(s, "failure", [], undefined, id);
+  assert.equal(await s.cli("execute"), 2);
+  assert.deepEqual(s.events, []);
+});
+
+for (const fault of [
+  "pending",
+  "missing journal",
+  "unpublished",
+  "extra settlement",
+  "pin",
+  "receipt",
+  "consistent",
+  "guard zero",
+  "unproven zero",
+]) {
+  test("historical ledger and private journal check " + fault, async () => {
+    const s = await privateSources("success");
+    const zero = fault.endsWith("zero");
+    const saved = priorDispatch(
+      s,
+      "failure",
+      fault === "guard zero" ? stopped() : [],
+      zero
+        ? 0
+        : ["pending", "missing journal"].includes(fault)
+          ? undefined
+          : 1000,
+    );
+    if (fault === "pending") s.journal().pending = { row: saved.record };
+    if (fault === "missing journal")
+      s.objects["journal/d2-journal.json"] = null;
+    if (["unpublished", "pin", "receipt", "consistent"].includes(fault)) {
+      s.journal().settlements.push(saved);
+      if (fault === "unpublished") {
+        s.objects["records/records.json"].rows = [];
+        s.objects["records/records.json"].totalCount = 0;
+        s.objects["pins/pins.json"] = { totalCount: 0, rows: [] };
+        s.history = undefined;
+      }
+      if (fault === "pin") saved.pin.jobId++;
+      if (fault === "receipt") saved.receiptBytes = "AA==";
+    }
+    const allowed = ["consistent", "guard zero"].includes(fault);
+    assert.equal(await s.cli("execute"), allowed ? 0 : 2);
+    assert.equal(s.events.includes("case"), allowed);
+  });
 }
 
 test("protected CLI keeps its snapshot private across the original job and recovery and commits exactly once", async () => {

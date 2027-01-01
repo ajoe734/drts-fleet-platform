@@ -463,21 +463,46 @@ function reservationStore(store) {
   }
 
   return {
-    async reserveOnce(key, control, row) {
+    async reserveOnce(key, control, row, pins) {
       const entry = await current();
       const { pending, settlements } = entry.state;
-      // Even a later, apparently valid ledger must include every committed
-      // row. This closes the interval before independent history catches up.
-      requireRead(
-        pending === null &&
-          settlements.every(
-            ({ record }) =>
-              record.runId !== key.runId &&
-              control.preflight.spend.records.some((prior) =>
-                isDeepStrictEqual(prior, record),
-              ),
-          ),
-      );
+      // Every launch since the first dispatch has gone through this object.
+      // Check both directions at the generation we will replace. A bare
+      // history row without a journal entry still costs its full ceiling.
+      requireRead(pending === null);
+      const { records, receipts } = control.preflight.spend;
+      const committed = new Map();
+      for (const item of settlements) {
+        const { runId, attempt, settledUsdMicros } = item.record;
+        requireRead(
+          attempt === 1 &&
+            runId !== key.runId &&
+            !committed.has(runId) &&
+            settledUsdMicros > 0,
+        );
+        committed.set(runId, item);
+      }
+      for (const record of records) {
+        const { runId, attempt, settlementReceipt, settledUsdMicros } = record;
+        if (settledUsdMicros === undefined && !settlementReceipt) continue;
+        const bytes = receipts.get(settlementReceipt?.uri);
+        requireRead(bytes && settledUsdMicros !== undefined);
+        // Only the ledger's explicit stopped-before-preflight proof admits 0.
+        if (settledUsdMicros === 0) continue;
+        const saved = committed.get(runId);
+        requireRead(
+          isDeepStrictEqual(saved?.record, record) &&
+            saved.receiptBytes === base64(bytes) &&
+            pins.some(
+              (pin) =>
+                pin.runId === runId &&
+                pin.attempt === attempt &&
+                isDeepStrictEqual(pin, saved.pin),
+            ),
+        );
+        committed.delete(runId);
+      }
+      requireRead(committed.size === 0);
       entry.state.pending = {
         row,
         control: {

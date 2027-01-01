@@ -198,7 +198,7 @@ async function checkedLedger(request, control, sources, reads) {
       recordSha256,
     })),
   ];
-  return { result, spend: { readAt: started, runs, records, receipts } };
+  return { result, pins, spend: { readAt: started, runs, records, receipts } };
 }
 
 const catalog = { ASTERISK_REQUIRED_MODULES, ASTERISK_PILOT_CUSTOM_MODULES };
@@ -438,7 +438,7 @@ export async function preflightD2Control(workflow, sources, capture) {
       approval: grant.approval,
       capabilities: deployment.capabilities,
     };
-    const { result, spend } = await checkedLedger(
+    const { result, spend, pins } = await checkedLedger(
       { candidateSha, profile: LIVE, provider },
       {
         ...control,
@@ -491,7 +491,9 @@ export async function preflightD2Control(workflow, sources, capture) {
       need(summary[field] === result[field]);
     }
     // Both independent verdicts and the common freshness bound must agree.
-    capture?.(verified);
+    // Keep the job IDs from the independent inventory for the journal CAS.
+    // They are private and are not part of the v1 spend or public summary.
+    capture?.({ ...verified, pins });
     return dispatch;
   } catch {
     return denied(reason);

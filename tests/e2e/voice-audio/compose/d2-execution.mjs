@@ -114,7 +114,7 @@ function checkWindow({ request, preflight }, now) {
   return approved;
 }
 
-function approve(key, { request, preflight }, now) {
+function approve(key, { request, preflight, pins }, now) {
   const { approval, hosted, spend, environment } = preflight;
   const approved = preflightApprovedD2(request, preflight);
   need(
@@ -129,14 +129,9 @@ function approve(key, { request, preflight }, now) {
       if (entry.name === approved.environment)
         need(entry.id === environment.settings.id);
 
-  // The historical preflight counts a missing receipt at the full ceiling.
-  // For execution even a fully funded outstanding hold is a hard stop.
-  for (const row of spend.records)
-    need(
-      row.settledUsdMicros !== undefined &&
-        row.settlementReceipt &&
-        spend.receipts.has(row.settlementReceipt.uri),
-    );
+  // Bare rows count in full. Only the atomic journal check in reserveOnce
+  // can distinguish a preflight-only dispatch from a real outstanding hold.
+  need(Array.isArray(pins) && pins.length === spend.records.length);
 
   checkWindow({ request, preflight }, now);
   return {
@@ -371,6 +366,7 @@ export async function executeD2(sources, cancellation) {
     key,
     structuredClone(control),
     reservation(control),
+    snapshot.pins,
   );
   need(claim?.created === true);
 
