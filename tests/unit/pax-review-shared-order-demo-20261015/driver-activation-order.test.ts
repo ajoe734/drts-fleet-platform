@@ -480,6 +480,8 @@ async function runJourney(options: Options = {}) {
     const orderSteps = [
       "B Ops create dispatch and assign",
       "C no supply, redispatch and cancellation across roles",
+      "C redispatch and load the same order's candidate",
+      "C Ops assign the loaded candidate",
     ];
     if (
       label.endsWith("browser context") ||

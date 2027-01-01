@@ -1052,18 +1052,21 @@ async function assign(
   driverId = "pax-review-driver-a",
   reassign = false,
 ) {
-  const response = ops.waitForResponse(
-    (r) =>
-      r.url().endsWith(reassign ? "/dispatch/reassign" : "/dispatch/assign") &&
-      r.request().method() === "POST",
-  );
-  await ops
-    .getByRole("button", {
-      name: `${reassign ? "改派" : "指派"} ${driverId}`,
-      exact: true,
-    })
-    .click();
-  const result = await response;
+  const [result] = await Promise.all([
+    ops.waitForResponse(
+      (r) =>
+        r
+          .url()
+          .endsWith(reassign ? "/dispatch/reassign" : "/dispatch/assign") &&
+        r.request().method() === "POST",
+    ),
+    ops
+      .getByRole("button", {
+        name: `${reassign ? "改派" : "指派"} ${driverId}`,
+        exact: true,
+      })
+      .click(),
+  ]);
   expect(
     result.status(),
     await dispatchResponseDiagnostic(result, reassign),
@@ -2140,11 +2143,41 @@ test(threeRoleJourney, async ({ browser }, info) => {
           DRIVER,
           step,
         );
-        await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
-        const cancelledAssignment = await assign(ops);
-        expect(
-          (await authority(pax, cancelled)).assignment?.driver.driverId,
-        ).toBe("pax-review-driver-a");
+        await step(
+          "C redispatch and load the same order's candidate",
+          async () => {
+            const [redispatch] = await Promise.all([
+              ops.waitForResponse(
+                (r) =>
+                  r.url().endsWith(`/orders/${cancelled}/redispatch`) &&
+                  r.request().method() === "POST",
+              ),
+              ops.getByRole("button", { name: "依原流程重新派遣" }).click(),
+            ]);
+            expect(redispatch.status()).toBe(201);
+            // Ops load() reads the order, jobs and candidates in sequence.
+            // The button is enabled only after that load finishes. Do not
+            // start an assignment waiter while the list is still empty.
+            await expect(
+              ops.getByRole("button", {
+                name: "指派 pax-review-driver-a",
+                exact: true,
+              }),
+            ).toBeEnabled();
+            await expect(ops.getByTestId("ops-review-order-id")).toHaveText(
+              cancelled,
+            );
+          },
+        );
+        const cancelledAssignment = await step(
+          "C Ops assign the loaded candidate",
+          () => assign(ops),
+        );
+        const assignedRide = await authority(pax, cancelled);
+        expect(assignedRide.order.orderId).toBe(cancelled);
+        expect(assignedRide.assignment?.driver.driverId).toBe(
+          "pax-review-driver-a",
+        );
         await step("C Driver reads assigned task in jobs", () =>
           observeSharedOrderDriverTasks(
             driver,
@@ -2196,7 +2229,11 @@ test(threeRoleJourney, async ({ browser }, info) => {
         expect(cancellation.status()).toBe(201);
         expect(await cancellation.finished()).toBeNull();
         await expect
-          .poll(async () => (await authority(pax, cancelled)).order.status)
+          .poll(async () => {
+            const { order } = await authority(pax, cancelled);
+            expect(order.orderId).toBe(cancelled);
+            return order.status;
+          })
           .toBe("cancelled");
         // The page can still reload just after showing the cancelled text. It
         // handles responses in order, so once it has read this later one, its own
