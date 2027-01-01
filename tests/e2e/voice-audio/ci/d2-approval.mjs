@@ -322,6 +322,7 @@ export async function preflightD2Dispatch(
   env,
   get = fetch,
   clock = () => new Date().toISOString(),
+  capture,
 ) {
   let reason = "invalid_dispatch";
   try {
@@ -394,22 +395,21 @@ export async function preflightD2Dispatch(
       ),
       reason,
     );
-    const result = preflightApprovedD2(
-      { candidateSha, profile, provider },
-      {
-        ...control,
-        hosted: {
-          ...hosted,
-          event: env.GITHUB_EVENT_NAME,
-          checkoutSha,
-          provider: { ...hosted.provider, now },
-          artifacts: decodeBytes(hosted.artifacts),
-        },
-        environment,
-        approval: { ...approval, history },
-        spend: { ...spend, receipts: decodeBytes(spend.receipts) },
+    const request = { candidateSha, profile, provider };
+    const preflight = {
+      ...control,
+      hosted: {
+        ...hosted,
+        event: env.GITHUB_EVENT_NAME,
+        checkoutSha,
+        provider: { ...hosted.provider, now },
+        artifacts: decodeBytes(hosted.artifacts),
       },
-    );
+      environment,
+      approval: { ...approval, history },
+      spend: { ...spend, receipts: decodeBytes(spend.receipts) },
+    };
+    const result = preflightApprovedD2(request, preflight);
     if (!result.ok) return result;
 
     // This is a preflight summary only. Never serialize the raw API responses,
@@ -432,6 +432,8 @@ export async function preflightD2Dispatch(
     };
     const json = manifestBytes(summary).toString("utf8");
     demand(scanObjectForDeniedPatterns({ summary, json }).ok, reason);
+    // Private in-process continuation only. Never add this to the summary.
+    capture?.(structuredClone({ request, preflight }));
     return { ok: true, json };
   } catch (error) {
     return denied(

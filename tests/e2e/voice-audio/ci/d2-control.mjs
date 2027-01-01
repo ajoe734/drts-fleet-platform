@@ -399,7 +399,7 @@ function githubReader(transport, plan, reads) {
 }
 
 /** Protected controller only. No default transport, ambient env or staging sink. */
-export async function preflightD2Control(workflow, sources) {
+export async function preflightD2Control(workflow, sources, capture) {
   let reason = "invalid_control";
   try {
     const env = structuredClone(workflow);
@@ -469,10 +469,15 @@ export async function preflightD2Control(workflow, sources) {
     reason = "unsafe_control";
     const D2_CONTROL = stage(provider, { ...control, spend });
     if (!fresh()) return denied("stale_control");
+    let verified;
     const dispatch = await preflightD2Dispatch(
       { ...env, D2_CONTROL },
       get,
       clock,
+      capture &&
+        ((snapshot) => {
+          verified = snapshot;
+        }),
     );
     if (!dispatch.ok) return dispatch;
     if (!fresh()) return denied("stale_control");
@@ -485,6 +490,8 @@ export async function preflightD2Control(workflow, sources) {
     ]) {
       need(summary[field] === result[field]);
     }
+    // Both independent verdicts and the common freshness bound must agree.
+    capture?.(verified);
     return dispatch;
   } catch {
     return denied(reason);

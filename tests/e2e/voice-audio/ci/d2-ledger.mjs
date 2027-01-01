@@ -141,7 +141,11 @@ async function d2Jobs(get, runs, current) {
             job.run_id === runId &&
             job.run_attempt === attempt &&
             job.head_sha === run.head_sha &&
-            [jobName, "Voice audio offline list"].includes(job.name),
+            [
+              jobName,
+              "Voice audio offline list",
+              "D2 cleanup and settlement",
+            ].includes(job.name),
         );
         ids.add(job.id);
         if (job.name !== jobName) continue;
@@ -168,7 +172,7 @@ async function d2Jobs(get, runs, current) {
   return jobs;
 }
 
-// This workflow has no paid step. A conclusion alone, absent steps, or an
+// A conclusion alone, absent steps, or an
 // unknown step that ran cannot prove non-execution. Accept only an explicit
 // skip of the preflight with no work beyond setup and the first guard.
 function stoppedBeforePreflight(job) {
