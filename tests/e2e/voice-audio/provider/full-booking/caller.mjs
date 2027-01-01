@@ -11,10 +11,36 @@ import {
   callerSpeed,
   callerVoices,
   decisiveAnswers,
+  formatOtpSpeech,
   maxTakes,
   phrases,
 } from "./policy.mjs";
+import { SYNTHETIC_REVIEW_CALLER_NUMBER } from "./media.mjs";
 import { lettersOf } from "./provider-trace.mjs";
+
+const MANDARIN_PHONE_DIGITS = Object.freeze([
+  "零",
+  "一",
+  "二",
+  "三",
+  "四",
+  "五",
+  "六",
+  "七",
+  "八",
+  "九",
+]);
+
+// Spoken local Taiwan mobile form of SYNTHETIC_REVIEW_CALLER_NUMBER for the
+// cross-call OTP verification prompt. Never stored in policy.mjs or receipts.
+export function spokenReviewPhone(phone = SYNTHETIC_REVIEW_CALLER_NUMBER) {
+  const local = /^\+886(9\d{8})$/.exec(phone)?.[1];
+  if (!local) throw Error("invalid_review_phone");
+  const digits = `0${local}`;
+  const say = (part) =>
+    [...part].map((ch) => MANDARIN_PHONE_DIGITS[Number(ch)]).join("");
+  return `我的手機號碼是${say(digits.slice(0, 4))}，${say(digits.slice(4, 7))}，${say(digits.slice(7))}，請傳簡訊驗證碼給我。`;
+}
 
 // Match unrestricted Vosk results after companding, never a supplied grammar.
 // Identifiers in the receipt are fixed script branches, not recognized text.
@@ -28,7 +54,19 @@ const keywords = {
   contact: /[來来][電电].*[聯联][絡络]/,
   repeat: /完整.*[資资]料/,
   pardon: /[沒没][聽听][清清]楚/,
+  b02_request: /明天.*(六[點点]半|6[點点]半|6:30).*[計计]程[車车]/,
+  b02_timing: /明天.*(六[點点]半|6[點点]半|6:30)/,
+  b03_request: /(改|換|换).*(九[點点]|9[點点]|9:00)/,
+  b03_timing: /(改|換|换).*(九[點点]|9[點点]|9:00)/,
+  c01_request:
+    /先.*[問问].*取消.*(多少[錢钱]|費用|费用)|取消.*(多少[錢钱]|費用|费用).*先不/,
+  b04_cancel: /(正式)?取消.*([預预][約约]|明天|九[點点]|改期)/,
+  phone: /(手[機机]|號[碼码]|号码|簡訊|短信|驗[證证]|验证)/,
 };
+
+function phraseFor(branch) {
+  return branch === "phone" ? spokenReviewPhone() : phrases[branch];
+}
 /** `heard` is what Vosk and SenseVoice wrote down. An answer that decides has
  * to be the whole sentence for both. Only the form of its characters may
  * differ. For the others Vosk must find the words that matter. */
@@ -71,7 +109,7 @@ export function recognize(bytes, python = interpreter) {
 // line (8 s) comes first, and the caller has to start over with more audio.
 export function startListening(signal, python = interpreter) {
   const child = spawn(python, [here("listen.py")], {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "ignore", "ignore"],
     signal,
   });
   let text = "";
@@ -98,9 +136,23 @@ export function startListening(signal, python = interpreter) {
 
 // One process answers every request, because loading its models takes longer
 // than a sentence. A request that fails or takes too long ends it.
-function lineProcess(python, script, args = [], limitMs = 120_000) {
+function lineProcess(
+  python,
+  script,
+  args = [],
+  limitMs = 120_000,
+  signal = null,
+) {
   const child = spawn(python, [here(script), ...args], {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "ignore", "ignore"],
+  });
+  const onAbort = () => child.kill("SIGKILL");
+  if (signal) {
+    if (signal.aborted) child.kill("SIGKILL");
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  child.once("close", () => {
+    if (signal) signal.removeEventListener("abort", onAbort);
   });
   child.on("error", () => {});
   child.stdin.on("error", () => {});
@@ -111,6 +163,7 @@ function lineProcess(python, script, args = [], limitMs = 120_000) {
     async ask(request) {
       const late = setTimeout(() => child.kill("SIGKILL"), limitMs);
       try {
+        if (signal?.aborted) throw Error();
         child.stdin.write(JSON.stringify(request) + "\n");
         const { value, done } = await lines.next();
         if (done) throw Error();
@@ -121,12 +174,15 @@ function lineProcess(python, script, args = [], limitMs = 120_000) {
         clearTimeout(late);
       }
     },
-    stop: () => child.kill("SIGKILL"),
+    stop: () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      child.kill("SIGKILL");
+    },
   };
 }
 
-export const callerProcess = (python = interpreter) =>
-  lineProcess(python, "caller.py", Object.values(digests));
+export const callerProcess = (python = interpreter, signal = null) =>
+  lineProcess(python, "caller.py", Object.values(digests), 120_000, signal);
 
 /** `plan` lists the sentences each voice has to say. `cut` returns the bytes
  * the worker would send for an answer, or null when it takes none. Resolves to
@@ -157,8 +213,9 @@ export async function checkClips(summary, plan, { say, hear, cut }) {
       for (takes[branch] = 0; !checks[branch] && takes[branch] < maxTakes; ) {
         takes[branch]++;
         summary.stage = "synthesis";
+        const text = phraseFor(branch);
         const said = {
-          text: phrases[branch],
+          text,
           speaker,
           speed: callerSpeed(branch),
           edges: decides,
@@ -175,7 +232,7 @@ export async function checkClips(summary, plan, { say, hear, cut }) {
         // reuse them unchanged. No grammar or expected text to ASR.
         const frames = packetizeUlaw20ms(bytes);
         const sent = decides
-          ? await cut(frames, phrases[branch])
+          ? await cut(frames, text)
           : ulawToPcm16Le(Buffer.concat(frames));
         if (!sent) continue;
         const rate = decides ? 16000 : 8000;
@@ -198,15 +255,169 @@ export async function checkClips(summary, plan, { say, hear, cut }) {
   return clips;
 }
 
-export async function corpus(summary, plan, cut, python = interpreter) {
-  const caller = callerProcess(python);
-  const clarity = lineProcess(python, "clarity.py");
+const DIGIT_CHARS = Object.freeze({
+  0: "零0〇",
+  1: "一1壹",
+  2: "二2兩两",
+  3: "三3",
+  4: "四4",
+  5: "五5",
+  6: "六6",
+  7: "七7",
+  8: "八8",
+  9: "九9",
+});
+
+function otpDigitsHeard(text, code) {
+  const normalized = text.replace(/\s+/gu, "");
+  let cursor = 0;
+  for (const ch of code) {
+    const allowed = DIGIT_CHARS[ch];
+    if (!allowed) return false;
+    let found = -1;
+    for (let i = cursor; i < normalized.length; i++) {
+      if (allowed.includes(normalized[i])) {
+        found = i;
+        break;
+      }
+    }
+    if (found < 0) return false;
+    cursor = found + 1;
+  }
+  return true;
+}
+
+// Synthesize a 6-digit OTP dynamically with Kokoro speaker A and verify
+// SenseVoice hears all 6 digits in order (Vosk small-cn conflates 九/有/角 and
+// 一七/一期 on isolated digits). Never logs or persists the OTP code.
+export async function synthesizeOtpClip(code, { say, hear }) {
+  const text = formatOtpSpeech(code);
+  for (let take = 0; take < maxTakes; take++) {
+    const bytes = Buffer.from(
+      await say({ text, speaker: callerVoices.A, speed: 0.85, edges: true }),
+      "base64",
+    );
+    if (
+      bytes.length < 320 ||
+      bytes.length > 160000 ||
+      computeUlawRms(bytes) < 0.01
+    )
+      continue;
+    const frames = packetizeUlaw20ms(bytes);
+    const pcm = Buffer.from(ulawToPcm16Le(Buffer.concat(frames))).toString(
+      "base64",
+    );
+    const heard = await hear({ pcm, rate: 8000, only: "sense" });
+    if (
+      Array.isArray(heard) &&
+      typeof heard[1] === "string" &&
+      otpDigitsHeard(heard[1], code)
+    )
+      return frames;
+  }
+  throw Error("otp_synthesis");
+}
+
+export function createOtpSynthesizer(python = interpreter) {
+  let caller;
+  let clarity;
+  const cache = new Map();
+  const warm = () => {
+    caller ??= callerProcess(python);
+    clarity ??= lineProcess(python, "clarity.py");
+  };
+  return {
+    warm,
+    synthesize(code) {
+      if (cache.has(code)) return cache.get(code);
+      warm();
+      const pending = synthesizeOtpClip(code, {
+        say: caller.ask,
+        hear: clarity.ask,
+      }).catch((error) => {
+        cache.delete(code);
+        throw error;
+      });
+      cache.set(code, pending);
+      return pending;
+    },
+    close() {
+      cache.clear();
+      caller?.stop();
+      clarity?.stop();
+      caller = undefined;
+      clarity = undefined;
+    },
+  };
+}
+
+// Synthesize optional alternate verified takes of phrases.confirm so a reask
+// never replays the exact same homophone take three times in a row. Does not
+// alter summary.caller (keeping collect.py's 17 required checks intact).
+export async function synthesizeConfirmAlternates(cut, { say, hear }) {
+  const specs = [
+    ["confirm_reask_1", callerVoices.A, 0.85],
+    ["confirm_reask_2", callerVoices.B, 1.0],
+  ];
+  const alternates = new Map();
+  const text = phrases.confirm;
+  for (const [key, speaker, speed] of specs) {
+    for (let take = 0; take < maxTakes; take++) {
+      const bytes = Buffer.from(
+        await say({ text, speaker, speed, edges: true }),
+        "base64",
+      );
+      if (
+        bytes.length < 320 ||
+        bytes.length > 160000 ||
+        computeUlawRms(bytes) < 0.01
+      )
+        continue;
+      const frames = packetizeUlaw20ms(bytes);
+      const sent = await cut(frames, text);
+      if (!sent) continue;
+      const pcm = Buffer.from(sent).toString("base64");
+      const heard = await hear({ pcm, rate: 16000 });
+      if (intelligible("confirm", heard)) {
+        alternates.set(key, {
+          frames,
+          sentSha256: createHash("sha256").update(sent).digest("hex"),
+        });
+        break;
+      }
+    }
+  }
+  return alternates;
+}
+
+export async function corpus(
+  summary,
+  plan,
+  cut,
+  python = interpreter,
+  signal = null,
+  { alternateConfirms = false } = {},
+) {
+  const caller = callerProcess(python, signal);
+  const clarity = lineProcess(python, "clarity.py", [], 120_000, signal);
   try {
-    return await checkClips(summary, plan, {
+    const clips = await checkClips(summary, plan, {
       say: caller.ask,
       hear: clarity.ask,
       cut,
     });
+    if (alternateConfirms && clips.A) {
+      try {
+        const alternates = await synthesizeConfirmAlternates(cut, {
+          say: caller.ask,
+          hear: clarity.ask,
+        });
+        for (const [key, value] of alternates) clips.A.set(key, value);
+      } catch {
+        // Optional alternates fall back cleanly to the primary confirm clip.
+      }
+    }
+    return clips;
   } finally {
     caller.stop();
     clarity.stop();

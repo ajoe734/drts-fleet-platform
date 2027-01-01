@@ -1,0 +1,7 @@
+{
+  "extends": "../../../tsconfig.json",
+  "include": [
+    "./*.ts",
+    "../../integration/voice-passenger-count-after-rejection-20261230/*.ts"
+  ]
+}

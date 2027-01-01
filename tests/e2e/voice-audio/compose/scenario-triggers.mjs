@@ -11,6 +11,7 @@ import {
   isTriggerPlan,
   loadTriggers,
   triggerRows,
+  triggerText,
   TRIGGER_ROWS,
 } from "../scenario/audio-triggers.mjs";
 import { createCallSource, createRunClock } from "../scenario/call-source.mjs";
@@ -21,7 +22,13 @@ import {
   EXTERNAL_OBSERVATIONS,
   HANGUP_BASES,
 } from "../scenario/trigger-execution.mjs";
+import { checkCallbackRace, diagnostics } from "./callback-race.mjs";
 import { createUaCaller } from "../scenario/ua-caller.mjs";
+import {
+  isToolExecutionRoute,
+  observeTriggerIngress,
+  trackTriggerSource,
+} from "./trigger-source-attribution.mjs";
 
 function check(ok, code) {
   if (!ok) throw Object.assign(Error(code), { code });
@@ -108,6 +115,38 @@ export function scenarioGaps(plan, observations) {
     "invalid_trigger_plan",
   );
   if (plan.missing.length) return plan.missing;
+  if (plan.case_id === "VA-H11") {
+    const required = [
+      ["requestHandoff", "reservation"],
+      ["requestCallback", "originalContact"],
+      ["confirmCallback", "armedReadback"],
+      ["confirmCallback", "raceBarrier"],
+      ["confirmCallback", "callbackReceipt"],
+      ["confirmCallback", "pairedRecording"],
+    ];
+    const gaps = required
+      .filter(
+        ([, name]) => typeof observations?.callback?.[name] !== "function",
+      )
+      .map(([role, observation]) => ({
+        case_id: plan.case_id,
+        role,
+        reason: "missing_observation",
+        observation,
+      }));
+    const adapter = observations?.callback;
+    if (
+      ["agent_first", "withdrawal_failed"].includes(adapter?.race) &&
+      adapter.handoffRecordingClock !== true
+    )
+      gaps.push({
+        case_id: plan.case_id,
+        role: "confirmCallback",
+        reason: "missing_observation",
+        observation: "handoffRecordingClock",
+      });
+    return gaps;
+  }
   return plan.turns.flatMap(({ role, after }) =>
     after
       .filter(
@@ -148,7 +187,17 @@ export function triggerClips(plan, playbackAssets) {
         digestBytes(ulaw) === turn.pcmu_sha256,
       "trigger_clip_changed",
     );
-    return { id: turn.key, sha256: turn.pcmu_sha256, ulaw };
+    const clip = { id: turn.key, sha256: turn.pcmu_sha256, ulaw };
+    // The Worker checks a separate transcript of the recognised PCMU.
+    // No transcript is returned by the peer for an unmatched input.
+    if (turn.role === "confirmCallback") {
+      clip.text = triggerText(turn.source);
+      check(
+        clip.text && digestBytes(clip.text) === turn.text_sha256,
+        "trigger_callback_transcript",
+      );
+    }
+    return clip;
   });
 }
 
@@ -156,6 +205,7 @@ export async function prepareScenario({
   library,
   id,
   feeds,
+  callback,
   clock = createRunClock(),
 }) {
   const plan = await library.prepare(id);
@@ -169,6 +219,7 @@ export async function prepareScenario({
     clock,
     hashId,
   );
+  if (id === "VA-H11") observations.callback = callback;
   const gaps = scenarioGaps(plan, observations);
   const trace = {
     case_id: id,
@@ -264,6 +315,7 @@ export function createScenarioCall(
         signal.throwIfAborted();
         check(
           !trace.dialed &&
+            !scenarioGaps(plan, observations).length &&
             id === callId &&
             library.playbackAssets.every((asset) => assets.includes(asset)),
           "invalid_trigger_dial",
@@ -284,6 +336,7 @@ export function createScenarioCall(
       return { turnId: role.key };
     },
   });
+  trackTriggerSource(line, context, { frames });
   function healthy() {
     const d = line.diagnostics();
     if (
@@ -325,6 +378,8 @@ export function createScenarioCall(
             command.case_id === plan.case_id,
           "foreign_trigger_command",
         );
+        if (command.role === "confirmCallback")
+          observations.callback.armedReadback(command);
         line.send(command);
       },
     });
@@ -357,14 +412,51 @@ export function createScenarioCall(
     trace.plays = plays;
     trace.events = line
       .recording()
-      .map(({ type, atMs, name, attemptIdHash }) => ({
-        type,
-        atMs,
-        name,
-        attemptIdHash,
-      }));
+      .map(
+        ({
+          type,
+          atMs,
+          name,
+          attemptIdHash,
+          leaseIdHash,
+          ownerIdHash,
+          agentChannelIdHash,
+          proposalIdHash,
+          playbackIdHash,
+          playbackGeneration,
+          workerSessionIdHash,
+          toolCallIdHash,
+          receiptIdHash,
+          outcome,
+        }) => ({
+          type,
+          atMs,
+          name,
+          attemptIdHash,
+          ...(trace.race && {
+            leaseIdHash,
+            ownerIdHash,
+            agentChannelIdHash,
+            proposalIdHash,
+            playbackIdHash,
+            playbackGeneration,
+            workerSessionIdHash,
+            toolCallIdHash,
+            receiptIdHash,
+            outcome,
+          }),
+        }),
+      );
     trace.commands = commands.map(
-      ({ role, atMs, sessionIdHash, playbackIdHash, proposalIdHash }) => ({
+      ({
+        role,
+        atMs,
+        sessionIdHash,
+        playbackIdHash,
+        proposalIdHash,
+        playbackGeneration,
+      }) => ({
+        playbackGeneration,
         role,
         atMs,
         sessionIdHash,
@@ -449,18 +541,41 @@ export function triggerApi({
   let resend, reservation;
   async function observe(url, request, forward) {
     let reply;
-    const tool =
-      url.endsWith("/tool-executions") && JSON.parse(request.body).toolCall;
+    let tool;
+    if (isToolExecutionRoute(url, request)) {
+      try {
+        const rawBody =
+          typeof request?.body === "string"
+            ? request.body
+            : ArrayBuffer.isView(request?.body)
+              ? Buffer.from(
+                  request.body.buffer,
+                  request.body.byteOffset,
+                  request.body.byteLength,
+                ).toString("utf8")
+              : undefined;
+        const parsed = rawBody !== undefined ? JSON.parse(rawBody) : undefined;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          tool = parsed.toolCall;
+        }
+      } catch {
+        tool = undefined;
+      }
+    }
     const confirmation =
       plan.ending &&
       tool?.name === "respond_to_confirmation" &&
       tool.args?.decision === "confirm";
     let lost = false;
+    const ingress = observeTriggerIngress(line, url, request);
     const through = line.observeFetch(async () => {
       // observeFetch has already joined the request to ARI admission and
       // the provider wire. A foreign tool must not reach the product API.
       healthy();
-      reply = await forward();
+      reply = context.observations?.callback
+        ? await context.observations.callback.raceBarrier(url, request, forward)
+        : await forward();
+      check(reply.statusCode !== 429, "trigger_api_rate_limited");
       if (
         url.endsWith("/pbx-handoff-reservation") &&
         reply.statusCode >= 200 &&
@@ -532,7 +647,13 @@ export function triggerApi({
       );
     });
     try {
-      await through(url, request);
+      if (ingress?.rejectBeforeObserve?.()) {
+        healthy();
+        check(false, "trigger_source_error");
+      }
+      const operation = through(url, request);
+      ingress?.entered?.();
+      await operation;
       if (confirmation && plan.ending === "hangup" && resend) {
         check(
           trigger.commands().at(-1)?.type === "hangup",
@@ -545,10 +666,13 @@ export function triggerApi({
         );
         trace.responseHeldThroughBye = true;
       }
+      ingress?.completed?.();
       return reply;
     } catch (error) {
       if (!lost) onFailure(error);
       throw error;
+    } finally {
+      ingress?.done?.(reply);
     }
   }
   return {
@@ -645,14 +769,30 @@ export async function verifyTriggerDiagnostics({
   const { readCall } = await import("../rtp/pbx-capture.mjs");
   const library = await loadScenarioTriggers({ candidateSha, env: {} });
   const refused = [];
+  const missingObservations = [];
   const calls = new Set();
   let played = 0;
-  for (const { id } of library.rows) {
-    const { plan, trace: expected } = await prepareScenario({ library, id });
+  const races = [];
+  const identities = new Set();
+  for (const { id, race, file } of diagnostics(library.rows)) {
+    const { plan, trace: expected } = await prepareScenario({
+      library,
+      id,
+      callback: race ? { race } : undefined,
+    });
     const trace = JSON.parse(
-      readFileSync(directory + "/trigger-" + id + ".json"),
+      readFileSync(directory + "/trigger-" + file + ".json"),
     );
-    const root = directory + "/" + id;
+    const root = directory + "/" + file;
+    // On replay the live observers have already been released. Recognise
+    // only named preflight gaps, in order, with no extra fields or media.
+    // A refusal cannot satisfy any race in isolated-check.
+    const gaps =
+      race && !plan.missing.length
+        ? expected.gaps.filter((gap) =>
+            trace.gaps.some((g) => isDeepStrictEqual(g, gap)),
+          )
+        : expected.gaps;
     check(
       trace.candidateSha === candidateSha &&
         trace.runNamespaceHash === runNamespaceHash &&
@@ -663,20 +803,28 @@ export async function verifyTriggerDiagnostics({
         trace.transport_only === false &&
         !trace.failure &&
         isDeepStrictEqual(trace.probes, plan.probes) &&
-        isDeepStrictEqual(trace.gaps, expected.gaps) &&
+        trace.race === race &&
+        isDeepStrictEqual(trace.gaps, gaps) &&
         trace.hangupBasis === expected.hangupBasis,
       "trigger_trace_mismatch",
     );
-    if (expected.gaps.length) {
+    if (gaps.length) {
       check(
         !existsSync(root) &&
           isDeepStrictEqual(trace, {
             ...expected,
+            gaps,
+            ...(race && { race }),
             candidateSha,
             runNamespaceHash,
           }),
         "trigger_unexpected_dial",
       );
+      if (race && !plan.missing.length)
+        missingObservations.push({
+          race,
+          observations: gaps.map((g) => g.observation),
+        });
       refused.push(id);
       continue;
     }
@@ -691,19 +839,90 @@ export async function verifyTriggerDiagnostics({
     );
     calls.add(captured.callId);
     checkTriggerPlayback(plan, trace);
-    const packets = readCall(bytes, 0).packets.filter(
+    const media = readCall(bytes, 0).packets;
+    const packets = media.filter(
       (p) => p.direction === "caller" && p.payloadType === 0,
     );
     let last = 0;
+    const ranges = [];
     for (const { ulaw } of triggerClips(plan, library.playbackAssets)) {
       const range = contiguousPlayback(packets, ulaw);
       check(range[0].atUs > last, "trigger_packet_order");
       last = range.at(-1).atUs;
+      ranges.push(range);
+    }
+    if (race) {
+      const { voice } = await import("../faults/isolated/provider-peer.mjs");
+      const { toneMs, decodeUlaw, SEAT_TONE } =
+        await import("../scenario/seat-audio.mjs");
+      const inbound = media.filter(
+        (p) => p.direction === "callee" && p.payloadType === 0,
+      );
+      const question = contiguousPlayback(inbound, voice("other"));
+      const readback = contiguousPlayback(inbound, voice("readback"));
+      const after = inbound.filter((p) => p.atUs > last);
+      const heard = toneMs(
+        decodeUlaw(Buffer.concat(after.map((p) => p.payload))),
+        SEAT_TONE.hz,
+      );
+      // The archive is the original call's own two tracks, up to its end.
+      // The seat must be in it, or it stopped at the change of speaker.
+      const [, recorded] = ["inbound", "outbound"].map((name) => {
+        const pcm = readFileSync(root + "/" + name + ".pcm");
+        check(
+          digestBytes(pcm) === trace.recording[name + "Sha256"] &&
+            pcm.length === trace.recording.durationMs * 16,
+          "trigger_callback_archive",
+        );
+        return toneMs(new Int16Array(new Uint8Array(pcm).buffer), SEAT_TONE.hz);
+      });
+      check(
+        race === "callback_first"
+          ? recorded === 0
+          : recorded >= SEAT_TONE.ms * 0.8,
+        "trigger_callback_archive",
+      );
+      check(
+        trace.callback.readback.marker === digestBytes(voice("readback")) &&
+          ranges[0].at(-1).atUs < question[0].atUs &&
+          question.at(-1).atUs < ranges[1][0].atUs &&
+          ranges[1].at(-1).atUs < readback[0].atUs &&
+          readback.at(-1).atUs < ranges[2][0].atUs &&
+          (race === "callback_first"
+            ? heard === 0
+            : heard >= SEAT_TONE.ms * 0.8),
+        "trigger_callback_media",
+      );
+      for (const key of [
+        trace.sessionIdHash,
+        trace.channel,
+        trace.seatChannel,
+        trace.transfer.attempt,
+        trace.callback.readback.confirmation,
+        trace.callback.readback.proposal,
+        trace.recording.captureSha256,
+        trace.recording.manifestSha256,
+      ]) {
+        check(!identities.has(key), "trigger_reused_callback");
+        identities.add(key);
+      }
+      races.push({
+        race,
+        seatMs: heard,
+        recordedSeatMs: recorded,
+        recordingMs: trace.recording.durationMs,
+        stasisLagMs: trace.callback.stasisLagMs,
+        scheduled: trace.callback.scheduled,
+        owner: trace.callback.owner,
+        manifest: trace.recording.manifestSha256,
+      });
     }
     played += trace.plays.played;
   }
   return {
     rows: library.rows.length,
+    races,
+    missingObservations,
     dialed: calls.size,
     played,
     refused,
@@ -745,6 +964,7 @@ export function checkTriggerPlayback(plan, trace) {
       }),
     "trigger_playback_mismatch",
   );
+  if (plan.case_id === "VA-H11") checkCallbackRace(trace);
   if (["VA-H06", "VA-H07"].includes(plan.case_id)) {
     const request = event("handoff_requested");
     const withdraw = event("handoff_withdrawn");
@@ -771,6 +991,10 @@ export function checkTriggerPlayback(plan, trace) {
       "trigger_transfer_mismatch",
     );
   }
+  check(
+    plan.ending || hash(trace.recording?.manifestSha256),
+    "trigger_unsealed_recording",
+  );
   if (plan.ending)
     check(
       trace.audit?.missing.length === 0 &&

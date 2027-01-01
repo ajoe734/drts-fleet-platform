@@ -221,6 +221,33 @@
           "type": "string",
           "pattern": "^utt_[a-z][0-9]{2}_[0-9]{2}$"
         },
+        "segment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scenario", "role"],
+          "properties": {
+            "scenario": {
+              "enum": [
+                "inside_free_window",
+                "late_cancel_brand_b",
+                "not_entrance",
+                "separate_rear_entrance_case",
+                "bystander",
+                "aside_to_family"
+              ]
+            },
+            "role": {
+              "enum": [
+                "fee_question_no_commit",
+                "after_verified_playout",
+                "caller",
+                "separate_rear_entrance_case",
+                "bystander",
+                "aside_to_family"
+              ]
+            }
+          }
+        },
         "speaker_id": {
           "type": "string",
           "pattern": "^spk_[a-f0-9]{32}$"
@@ -358,7 +385,7 @@
       "properties": {
         "command": {
           "type": "string",
-          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt(,zh-tw-location\\.txt)?( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
+          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt(,zh-tw-(location|b06-boundary|c10-before|l03-02|b08-01|b10-01|b11-02|s04-01|tongyice)\\.txt)?( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=(0\\.95|1\\.1|1\\.15|1\\.2))? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
         },
         "version": {
           "const": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1"
@@ -383,14 +410,98 @@
           }
         },
         "lexicon_files": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["zh-tw-location.txt"],
-          "properties": {
-            "zh-tw-location.txt": {
-              "const": "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1"
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-location.txt"],
+              "properties": {
+                "zh-tw-location.txt": {
+                  "const": "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-b06-boundary.txt"],
+              "properties": {
+                "zh-tw-b06-boundary.txt": {
+                  "const": "6a26fcaec1eaf59ab3baca7dfc7126fefb2c9ba15a1687406eb41947a642eaa3"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-c10-before.txt"],
+              "properties": {
+                "zh-tw-c10-before.txt": {
+                  "const": "d549e920993dccefcb9ff2ba284ebdcefa31038b3552080e704dc4ba223dee2f"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-l03-02.txt"],
+              "properties": {
+                "zh-tw-l03-02.txt": {
+                  "const": "c1c3efb1e0fd577222ebf2362b06be275b9285acaa71d6c018ab1f3fcda630c1"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-b08-01.txt"],
+              "properties": {
+                "zh-tw-b08-01.txt": {
+                  "const": "3015452e33937f1d7f4003d543ed0930e36b87602faab9c46779438fe0481cbf"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-b10-01.txt"],
+              "properties": {
+                "zh-tw-b10-01.txt": {
+                  "const": "b48ba64c7d2e743fe0dcf9edd588e4d75c2bddd0e2281dfcfb44c9693bae2891"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-b11-02.txt"],
+              "properties": {
+                "zh-tw-b11-02.txt": {
+                  "const": "ca3cb158dd3a9cd0b11248b6696ac5f5383d1e0147ebf23820c4eb0af492bc2a"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-s04-01.txt"],
+              "properties": {
+                "zh-tw-s04-01.txt": {
+                  "const": "5920c36cccd05a30b93d1c02ae37571d18cb06b1eab4ce0c446eb55a1642a086"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-tongyice.txt"],
+              "properties": {
+                "zh-tw-tongyice.txt": {
+                  "const": "77fa687c5cde8a480ed7deb01895f82e900bb6bc41d306503ab3f6cbcf62f6cd"
+                }
+              }
             }
-          }
+          ]
         },
         "input_sha256": {
           "$ref": "#/$defs/sha256"

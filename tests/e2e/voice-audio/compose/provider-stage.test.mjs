@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { test } from "node:test";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
@@ -214,6 +216,7 @@ async function withSession(kind, exercise, hasDisclosure = () => true) {
       connect,
       update: await connect(),
       exchange,
+      first: sockets[0],
       async closeFirst() {
         sockets[0].end();
         for (let i = 0; i < 200 && peer.open(); i++)
@@ -281,6 +284,49 @@ for (const kind of ["provider", "booking"]) {
     );
   });
 }
+
+test("the Worker closing during a stream of replies is an ordinary close, not a peer failure", async () => {
+  for (let round = 0; round < 6; round++)
+    await withSession("booking", async ({ peer, session, update, first }) => {
+      assert.equal(await update(session), "session.updated");
+      assert.equal(peer.state.ready, true);
+      for (let n = 0; n < 30; n++)
+        first.write(JSON.stringify({ type: "session.update", session }) + "\n");
+      await new Promise((resolve) => setTimeout(resolve, round));
+      first.end();
+      for (let i = 0; i < 200 && peer.open(); i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      // The lost connection still stops the dialogue, as any close does.
+      assert.equal(peer.state.ready, false);
+      assert.ok(!peer.state.failed);
+    });
+});
+
+test("any other connection error after the Worker hung up is still a peer failure", async () => {
+  for (const [code, failed] of [
+    ["EPIPE", undefined],
+    ["ECONNRESET", true],
+    ["ETIMEDOUT", true],
+  ]) {
+    const accepted = [];
+    const note = ({ socket }) => accepted.push(socket);
+    subscribe("net.server.socket", note);
+    try {
+      await withSession("booking", async ({ peer, session, update, first }) => {
+        assert.equal(await update(session), "session.updated");
+        const socket = accepted.find((s) => s.remotePort === first.localPort);
+        first.end();
+        await once(socket, "end");
+        socket.destroy(Object.assign(new Error("synthetic"), { code }));
+        await new Promise((resolve) => socket.once("close", resolve));
+        assert.equal(peer.state.failed, failed, code);
+        assert.equal(peer.state.ready, false);
+      });
+    } finally {
+      unsubscribe("net.server.socket", note);
+    }
+  }
+});
 
 test("a new booking dialogue connection must also match the original baseline", async () => {
   await withSession("booking", async ({ peer, session, connect, update }) => {

@@ -3,6 +3,7 @@ import {
   validateBatchLegs,
   callerFilter,
 } from "./concurrent-calls.mjs";
+import { callbackAdapter, RACES } from "./callback-race.mjs";
 import { positionBeforeCall } from "./dispatch-isolation.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
@@ -971,7 +972,7 @@ export async function openCall({
     const state = peer.state;
     const baseline = { content: state.content, audioProfile: negotiated };
     let booking, library;
-    async function triggerScenario(id, signal) {
+    async function triggerScenario(id, signal, race) {
       requireCheck(
         booking &&
           closing &&
@@ -993,12 +994,18 @@ export async function openCall({
         });
         await current.useTriggerApi(signal);
       }
+      const callback =
+        id === "VA-H11"
+          ? await callbackAdapter({ run, modules, current, race })
+          : undefined;
       const context = await prepareScenario({
+        callback,
         library,
         id,
         feeds: system.triggerFeeds,
       });
       const trace = context.trace;
+      if (race) trace.race = race;
       trace.candidateSha = candidateSha;
       trace.runNamespaceHash = current.runNamespaceHash;
       try {
@@ -1022,7 +1029,7 @@ export async function openCall({
         throw error;
       } finally {
         writeFileSync(
-          directory + "/trigger-" + id + ".json",
+          directory + "/trigger-" + id + (race ? "-" + race : "") + ".json",
           JSON.stringify(trace, null, 2),
           { mode: 0o600, flag: "wx" },
         );
@@ -1033,6 +1040,7 @@ export async function openCall({
         !cutReturn &&
         !system.environment.VOICE_COMPOSE_REJECTION_DIAGNOSTIC && {
           triggerScenario,
+          triggerDelay: (id) => current.observer.dialDelay?.(id) ?? 0,
         }),
       runId,
       candidateSha,
@@ -1208,6 +1216,7 @@ export async function driveCall({
   step,
   profile,
   scenarioId,
+  race,
   resources,
   runId,
   candidateSha,
@@ -1224,11 +1233,12 @@ export async function driveCall({
       !step &&
         profile === "media_only_deterministic" &&
         triggerRows().some((row) => row.id === scenarioId) &&
+        (scenarioId === "VA-H11" ? RACES.includes(race) : race === undefined) &&
         typeof call.triggerScenario === "function",
       "invalid_trigger",
     );
     signal.throwIfAborted();
-    await call.triggerScenario(scenarioId, signal);
+    await call.triggerScenario(scenarioId, signal, race);
     return { status: "not_run" };
   }
   requireCheck(SMOKE_STEP_IDS[step.order - 1] === step.id, "step_mismatch");
@@ -2113,6 +2123,46 @@ async function runBooking({
   }
 }
 
+// apps/api gives one service identity 60 requests to one route in any minute,
+// then refuses that route for five minutes. Every call of the Worker uses the
+// same identity, so calls dialed back to back can exhaust it together.
+export const API_LIMIT = Object.freeze({ requests: 60, windowMs: 60_000 });
+// The most requests one diagnostic call has sent to one route, with a margin.
+const CALL_REQUESTS = { "VA-H06": 25, "VA-H07": 25, "VA-H11": 40 };
+// They are spread over the call. No call has sent a route more requests than
+// this many plus one for every second since the dial.
+const CALL_BURST = 8;
+export function apiRoom(now) {
+  const routes = new Map();
+  return {
+    count(method, path) {
+      const route =
+        method +
+        " " +
+        path.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27}(?=\/|$)/giu, "/:id");
+      const times = routes.get(route) ?? [];
+      times.push(now());
+      routes.set(route, times.slice(-API_LIMIT.requests));
+    },
+    /** Milliseconds until every route has room for this case. */
+    delay(id) {
+      const due = [...routes.values()].flatMap((times) =>
+        Array.from(
+          { length: CALL_REQUESTS[id] ?? 15 },
+          // An older request must have expired when this one is sent, not yet
+          // at the dial. One second covers the time from this proxy to the API.
+          (_, sent) =>
+            (times.at(sent - API_LIMIT.requests) ?? -Infinity) +
+            API_LIMIT.windowMs +
+            1000 -
+            Math.max(0, sent + 1 - CALL_BURST) * 1000,
+        ),
+      );
+      return Math.max(0, Math.ceil(Math.max(...due) - now()));
+    },
+  };
+}
+
 // The Worker keeps the original audience. The observer only forwards API
 // requests in this network, with the existing upstream SHA check enabled.
 export async function observeBookingApi({
@@ -2129,6 +2179,7 @@ export async function observeBookingApi({
   const requests = [];
   const executions = [];
   const lifetime = new AbortController();
+  const room = apiRoom(monotonicMs);
   if (inline) {
     const target = new URL(baseUrl);
     requireCheck(
@@ -2178,6 +2229,7 @@ export async function observeBookingApi({
     const path = new URL(req.url, baseUrl).pathname;
     const endpoint = classifyVoiceApiEndpoint(req.method, path);
     const requestedMs = monotonicMs();
+    room.count(req.method, path);
     const request = {
       method: req.method,
       url: req.url,
@@ -2239,6 +2291,7 @@ export async function observeBookingApi({
     port: server ? server.address().port : Number(new URL(baseUrl).port),
     ...(inline ? { forward } : {}),
     exchanges,
+    dialDelay: room.delay,
     onVoice(observe) {
       requireCheck(
         !observeVoice && typeof observe === "function",
@@ -2456,6 +2509,8 @@ async function observeTransfer({
   seat,
   proof,
   wait,
+  api,
+  frames,
 }) {
   const { plan, trace, hashId } = context;
   const notes = peer.state.notes;
@@ -2545,6 +2600,20 @@ async function observeTransfer({
     ringing: true,
     queue: ringing.status,
   };
+  if (plan.case_id === "VA-H11")
+    return context.observations.callback.run({
+      context,
+      request,
+      reserved,
+      reservation: api.reservation(),
+      heard,
+      session,
+      peer,
+      seat,
+      wait,
+      line,
+      frames,
+    });
   if (plan.case_id === "VA-H06") {
     const withdrawal = await heard(plan.turns[1]);
     requireCheck(
@@ -2710,8 +2779,10 @@ async function runTriggerDialog({
   const { startSeat } = await import("../scenario/api-seat.mjs");
   const { matchesHeardNoticeAudio } = await import("../scenario/ua-caller.mjs");
   const { plan, clock, callId, hashId, trace } = context;
-  const transfer = ["VA-H06", "VA-H07"].includes(plan.case_id);
-  const root = directory + "/" + plan.case_id;
+  const callback = context.observations.callback;
+  const transfer = ["VA-H06", "VA-H07", "VA-H11"].includes(plan.case_id);
+  const root =
+    directory + "/" + plan.case_id + (trace.race ? "-" + trace.race : "");
   mkdirSync(root, { mode: 0o700 });
   const pcap = root + "/call.pcap";
   const events = [];
@@ -2745,10 +2816,9 @@ async function runTriggerDialog({
   const wait = (read, code, ms) =>
     waitFor(
       () => {
-        requireCheck(
-          !current.gap && !peer?.state.failed && !failed,
-          "trigger_interrupted",
-        );
+        requireCheck(!current.gap, "trigger_ari_gap");
+        requireCheck(!peer?.state.failed, "trigger_peer_failed");
+        requireCheck(!failed, "trigger_interrupted");
         dialog.healthy();
         return read();
       },
@@ -2789,7 +2859,16 @@ async function runTriggerDialog({
       operationRef,
       proposalRef,
       confirmationId,
+      data,
     }) {
+      if (callback)
+        return callback.callbackReceipt({
+          sessionId,
+          operationRef,
+          proposalRef,
+          confirmationId,
+          data,
+        });
       const row = await readRow();
       if (
         row.sessionId === sessionId &&
@@ -2807,7 +2886,7 @@ async function runTriggerDialog({
       const marker = peer.state.notes.find(
         (n) => n.type === "spoke" && n.prompt === "other",
       );
-      if (!marker || plan.case_id !== "VA-H06") return;
+      if (!marker || (!callback && plan.case_id !== "VA-H06")) return;
       const bytes = readFileSync(audio.path);
       requireCheck(
         digestBytes(bytes) === audio.sha256 &&
@@ -2815,7 +2894,7 @@ async function runTriggerDialog({
         "unknown_trigger_prompt",
       );
       trace.prompt = audio.sha256;
-      return "VA-H06/withdrawHandoff";
+      return callback ? "VA-H11/requestCallback" : "VA-H06/withdrawHandoff";
     },
   });
   const { line, ua, frames, clips } = dialog;
@@ -2874,7 +2953,7 @@ async function runTriggerDialog({
       }
     });
     if (transfer) {
-      seat = startSeat(clock);
+      seat = startSeat(clock, callback ? root : undefined);
       await seat.until("listening", 4000);
     }
     // Reuse the loopback peer, including its PCMU recogniser and separate
@@ -2884,21 +2963,24 @@ async function runTriggerDialog({
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
       profile,
       clips,
-      script: plan.ending
-        ? {
-            request: plan.turns[0].key,
-            consent: plan.turns[1].key,
-            stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
-          }
-        : {},
+      script: callback
+        ? { consent: plan.turns[2].key }
+        : plan.ending
+          ? {
+              request: plan.turns[0].key,
+              consent: plan.turns[1].key,
+              stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
+            }
+          : {},
       now: clock.now,
       makeTools() {
         const main = proof && !business;
         if (main) business = true;
-        const collector = modules.createNativeToolEvidenceConnection(
+        const source = modules.createNativeToolEvidenceConnection(
           "openai",
           clock.now,
         );
+        const collector = callback ? callback.wire.attach(source) : source;
         const project = modules.createNativeProviderProjection(
           "openai",
           (event) => {
@@ -3004,6 +3086,7 @@ async function runTriggerDialog({
         !initial.orderId,
       "trigger_session_binding",
     );
+    if (callback) await callback.originalContact(initial);
     line.observeProvider(connected);
     const first = trigger.commands()[0];
     requireCheck(
@@ -3023,6 +3106,8 @@ async function runTriggerDialog({
         peer,
         seat,
         proof: proof.disclosure,
+        api,
+        frames,
         wait,
       });
     const result = await trigger.done;
@@ -3037,7 +3122,13 @@ async function runTriggerDialog({
       await wait(
         () =>
           clips.every((c) =>
-            peer.state.notes.some((n) => n.type === "heard" && n.clip === c.id),
+            peer.state.notes.some(
+              (n) =>
+                n.type ===
+                  (callback && c.id === plan.turns[2].key
+                    ? "judged"
+                    : "heard") && n.clip === c.id,
+            ),
           ),
         "trigger_unheard",
       );
@@ -3113,9 +3204,27 @@ async function runTriggerDialog({
         recordingRefSha256: digestBytes(state.evidenceRef),
         closureSha256: digestBytes(JSON.stringify(close)),
       });
+      if (callback)
+        saveRecording(
+          root,
+          journal,
+          current.recordingStore.objects,
+          trace.recording,
+        );
       return { callIdHash: line.callIdHash, archived: true };
     }
-    if (transfer) await readRecording();
+    // The Worker seals a recording after the hangup. Dial the next case only
+    // once this one is sealed, or its late requests reach the wrong call.
+    if (!plan.ending) await readRecording();
+    if (callback) {
+      callback.pairedRecording(trace.recording, {
+        ends: events.filter(
+          (e) => e.type === "StasisEnd" && e.channel?.id === links.caller,
+        ),
+        ...proof,
+      });
+      await callback.closed();
+    }
     if (plan.ending) {
       const readers = triggerReaders({
         context,
@@ -3140,7 +3249,10 @@ async function runTriggerDialog({
       await auditScenario(context, result, readers);
     } else
       requireCheck(
-        isDeepStrictEqual(await modules.effects(run), trace.before),
+        isDeepStrictEqual(await modules.effects(run), {
+          ...trace.before,
+          consumed: trace.before.consumed + (trace.callback?.scheduled ?? 0),
+        }),
         "trigger_unexpected_effect",
       );
   } catch (error) {
@@ -3175,6 +3287,7 @@ async function runTriggerDialog({
         ?.close()
         .then((exit) => requireCheck(exit.code === 0, "trigger_seat_exit")),
       peer?.close(),
+      callback?.dispose(),
       capture ? finish(capture) : null,
     ]);
     detach?.();

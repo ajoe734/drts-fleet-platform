@@ -34,7 +34,7 @@ import { capture } from "./media.mjs";
 import { paceReturnAudio } from "./playback.mjs";
 import {
   callCost,
-  maxConnections,
+  policyForScenario,
   profile,
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
@@ -98,7 +98,19 @@ const endpoint = hosting.hostedNativeVoiceEndpoint(vertex);
 // `judge(n)` is the provider's reply to the nth judgment: a decision with its
 // own transcription (null when it never sends one) or undefined for silence.
 // `ask(n, model)` is what the main model does after the nth re-ask prompt.
-async function call(scenario, { judge, ask, chat }) {
+// `rejectFirstConfirm` makes the API reject the first confirm attempt with a
+// non-reaskable error code so the formal `readback.replayAllowed` path runs.
+// `onResult(model)` runs when `[CONFIRMATION_RESULT]` arrives on the main
+// socket (used to trigger a legitimate replay after `replayAllowed = true`).
+// `onBusyPresent(model)` runs when `present_confirmation` returns the formal
+// busy-gate instruction; by default the model obeys it and speaks verbally.
+const BUSY_INSTRUCTION =
+  "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。";
+
+async function call(
+  scenario,
+  { judge, ask, chat, rejectFirstConfirm, onResult, onBusyPresent },
+) {
   const abort = new AbortController();
   const signal = AbortSignal.any([
     abort.signal,
@@ -215,6 +227,17 @@ async function call(scenario, { judge, ask, chat }) {
     assert.equal(toolCall.name, "respond_to_confirmation");
     const { decision } = toolCall.args;
     if (decision === "unclear") return ok({ decision_status: "unclear" });
+    if (decision === "confirm" && rejectFirstConfirm) {
+      const error_code = rejectFirstConfirm;
+      rejectFirstConfirm = undefined;
+      return {
+        tool: toolCall.name,
+        outcome: "rejected",
+        error_code,
+        error_message: "reaskable",
+        data: {},
+      };
+    }
     if (decision === "confirm" && !context.confirmationUtterance)
       return {
         tool: toolCall.name,
@@ -378,8 +401,19 @@ async function call(scenario, { judge, ask, chat }) {
       const text = frame.clientContent?.turns[0].parts[0].text ?? "";
       if (text.startsWith("[CONFIRMATION_ANSWER_DISCARDED]"))
         later(300, () => (ask ?? ((_, model) => model.say(900)))(++asks, this));
+      else if (text.startsWith("[CONFIRMATION_RESULT]") && onResult)
+        later(300, () => onResult(this));
       else if (/^\[CONFIRMATION_(ANSWER_RETRY_LIMIT|HANDOFF)/.test(text))
         later(300, () => this.say(600));
+      for (const item of frame.toolResponse?.functionResponses ?? []) {
+        if (
+          item.name === "present_confirmation" &&
+          item.response?.data?.readback_instruction === BUSY_INSTRUCTION
+        ) {
+          if (onBusyPresent) onBusyPresent(this);
+          else later(300, () => this.say(900));
+        }
+      }
     }
     decide(n) {
       const reply = judge(n);
@@ -421,6 +455,7 @@ async function call(scenario, { judge, ask, chat }) {
       },
       observeVertex(Provider, {
         endpoint,
+        scenario,
         contracts,
         publish,
         stop: () => publish({ stop: true }),
@@ -630,7 +665,9 @@ function check(result, { answers, prompts, sockets, stall }) {
   );
   assert.equal(report.diagnostics.judgments.length, sockets);
   assert.equal(report.connections, 1 + sockets);
-  assert(report.connections <= maxConnections);
+  assert(
+    report.connections <= policyForScenario(report.scenario).maxConnections,
+  );
   // Each answer started only after the caller had heard the prompt before it.
   for (const [i, answer] of report.answers.answers.entries()) {
     assert(answer.start_ms <= answer.end_ms);
@@ -721,20 +758,74 @@ describe("answers against the production route", { concurrency: true }, () => {
 
   it("a repeated summary is proven again before it is answered", async () => {
     const result = await call("B01", {
-      judge: (n) => (n === 1 ? lowered : yes),
-      ask: (_, model) => model.present(),
+      rejectFirstConfirm: "CONFIRMATION_NOT_ARMED",
+      judge: () => yes,
+      onResult: (model) => model.present(),
     });
     const report = check(result, {
       answers: [
         ["confirm", "summary"],
         ["confirm", "repeated_summary"],
       ],
-      prompts: ["reask"],
+      prompts: [],
       sockets: 2,
     });
     assert.equal(report.playback.markers, 2);
     assert.equal(report.playback.sequence, 2);
+    const presents = report.diagnostics.tool_calls.filter(
+      (c) => c.tool === "present_confirmation",
+    );
+    assert.equal(presents.length, 2);
+    assert.equal(presents[1].busy, false);
+    assert.equal(report.diagnostics.decisions[0].outcome, "rejected");
+    assert.equal(report.diagnostics.decisions[1].outcome, "ok");
     assert.equal(passes(result), true);
+  });
+
+  it("a busy duplicate present_confirmation during reask obeys the gate and settles without replaying", async () => {
+    const result = await call("B01", {
+      judge: (n) => (n === 1 ? lowered : yes),
+      ask: (_, model) => model.present(),
+    });
+    const report = check(result, {
+      answers: [
+        ["confirm", "summary"],
+        ["confirm", "reask"],
+      ],
+      prompts: ["reask"],
+      sockets: 2,
+    });
+    assert.equal(report.playback.markers, 1);
+    assert.equal(report.playback.sequence, 1);
+    const presents = report.diagnostics.tool_calls.filter(
+      (c) => c.tool === "present_confirmation",
+    );
+    assert.equal(presents.length, 2);
+    assert.equal(presents[1].busy, true);
+    assert.equal(passes(result), true);
+  });
+
+  it("ignoring the busy present_confirmation instruction ends in handoff without booking", async () => {
+    const result = await call("B01", {
+      judge: (n) => (n === 1 ? lowered : yes),
+      ask: (_, model) => model.present(),
+      onBusyPresent: () => {},
+    });
+    const report = check(result, {
+      answers: [["confirm", "summary"]],
+      prompts: ["reask", "reask"],
+      sockets: 1,
+      stall: "handoff_wait",
+    });
+    assert.equal(result.slot.order_id, null);
+    assert.equal(report.playback.markers, 1);
+    const presents = report.diagnostics.tool_calls.filter(
+      (c) => c.tool === "present_confirmation",
+    );
+    assert.equal(presents.length, 3);
+    assert.equal(presents[1].busy, true);
+    assert.equal(presents[2].busy, true);
+    assert.equal(passes(result), false);
   });
 
   it("a judgment that never replies is asked again and still priced", async () => {

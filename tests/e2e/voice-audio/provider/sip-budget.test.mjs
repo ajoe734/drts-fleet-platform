@@ -15,11 +15,8 @@ import {
 } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { evaluateAllCases } from "../../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
 import {
-  TASK_MAX_BUDGET_USD as FULL_BOOKING_TASK_MAX_BUDGET_USD,
-  cases as FULL_BOOKING_CASES,
-  maxCallMs as FULL_BOOKING_MAX_CALL_MS,
-  maxConnections as FULL_BOOKING_MAX_CONNECTIONS,
-  maxConsentConnections as FULL_BOOKING_MAX_CONSENT_CONNECTIONS,
+  DEV4_POLICY as ARI_LOOPBACK_BOOKING_POLICY,
+  DEV5_POLICY as DEV5_CANCEL_CHANGE_POLICY,
   profile as FULL_BOOKING_PROFILE,
 } from "./full-booking/policy.mjs";
 import {
@@ -525,24 +522,68 @@ test("SIP_BUDGET_SPEC pins limits, runtime bounds, protocol limits, and marks AR
   const loopback = SIP_BUDGET_SPEC.nonTransferablePolicies.ariLoopbackBooking;
   assert.equal(loopback.mediaPath, FULL_BOOKING_PROFILE.media_path);
   assert.equal(loopback.mediaPath, "ari_loopback");
-  assert.deepEqual(loopback.cases, [...FULL_BOOKING_CASES]);
-  assert.equal(loopback.maxCallMs, FULL_BOOKING_MAX_CALL_MS);
+  assert.equal(loopback.provider, "gemini_live");
+  assert.deepEqual(loopback.cases, [...ARI_LOOPBACK_BOOKING_POLICY.cases]);
+  assert.deepEqual(loopback.cases, ["B01", "B01-reject"]);
+  assert.equal(loopback.maxCallsPerRun, 2);
+  assert.equal(loopback.maxTurns, 10);
+  assert.equal(loopback.maxCallMs, ARI_LOOPBACK_BOOKING_POLICY.maxCallMs);
+  assert.equal(loopback.maxCallMs, 235_000);
+  assert.equal(loopback.dialogueConnections, 1);
+  assert.equal(loopback.maxRepeatedAnswers, 2);
+  assert.equal(loopback.maxReadbackCorrections, 0);
+  assert.equal(loopback.maxConfirmationConnections, 3);
+  assert.equal(loopback.maxConsentConnections, 1);
   assert.equal(
     loopback.perCallConnections,
-    FULL_BOOKING_MAX_CONNECTIONS + FULL_BOOKING_MAX_CONSENT_CONNECTIONS,
+    ARI_LOOPBACK_BOOKING_POLICY.maxConnections +
+      ARI_LOOPBACK_BOOKING_POLICY.maxConsentConnections,
   );
   assert.equal(loopback.perCallConnections, 5);
   assert.equal(loopback.pairConnections, 10);
   assert.equal(
     loopback.taskMaxBudgetUsdMicros,
-    Math.round(FULL_BOOKING_TASK_MAX_BUDGET_USD * 1_000_000),
+    ARI_LOOPBACK_BOOKING_POLICY.taskMaxBudgetUsdMicros,
   );
+  assert.equal(loopback.taskMaxBudgetUsdMicros, 8_000_000);
   assert.equal(loopback.transferableToSip, false);
+
+  const dev5 = SIP_BUDGET_SPEC.nonTransferablePolicies.dev5CancelChangePolicy;
+  assert.equal(dev5.mediaPath, "ari_loopback");
+  assert.equal(dev5.provider, "gemini_live");
+  assert.deepEqual(dev5.cases, [...DEV5_CANCEL_CHANGE_POLICY.cases]);
+  assert.deepEqual(dev5.cases, ["B02", "B03", "C01-B04"]);
+  assert.equal(dev5.maxCallsPerRun, 6);
+  assert.equal(dev5.maxTurns, 14);
+  assert.equal(dev5.maxCallMs, 355_000);
+  assert.equal(dev5.dialogueConnections, 1);
+  assert.equal(dev5.maxRepeatedAnswers, 2);
+  assert.equal(dev5.maxReadbackCorrections, 1);
+  assert.equal(dev5.maxConfirmationConnections, 4);
+  assert.equal(dev5.maxConsentConnections, 1);
   assert.equal(
-    SIP_BUDGET_SPEC.nonTransferablePolicies.dev5CancelChangePolicy
-      .transferableToSip,
-    false,
+    dev5.perCallConnections,
+    DEV5_CANCEL_CHANGE_POLICY.maxConnections +
+      DEV5_CANCEL_CHANGE_POLICY.maxConsentConnections,
   );
+  assert.equal(dev5.perCallConnections, 6);
+  assert.equal(dev5.taskMaxBudgetUsdMicros, 6_000_000);
+  assert.equal(dev5.transferableToSip, false);
+
+  // Explicit cross-scenario separation: DEV-4 B01 pair and DEV-5 never share limits or caps.
+  for (const field of [
+    "maxCallsPerRun",
+    "maxTurns",
+    "maxCallMs",
+    "maxReadbackCorrections",
+    "maxConfirmationConnections",
+    "perCallConnections",
+    "taskMaxBudgetUsdMicros",
+  ]) {
+    assert.notEqual(loopback[field], dev5[field], field);
+  }
+  assert.equal(loopback.transferableToSip, false);
+  assert.equal(dev5.transferableToSip, false);
 });
 
 test("syntheticSipBoundContractForCase anchors repo files, manifest clips, and excludes unsupported cases", () => {
@@ -683,6 +724,7 @@ test("scenario audio trigger status distinguishes ready material, missing materi
     "VA-R01",
     "VA-H06",
     "VA-H07",
+    "VA-H11",
   ]);
   const expectedMissingRoles = {
     "VA-R03": [{ role: "main", reason: "clip_missing" }],
@@ -690,7 +732,6 @@ test("scenario audio trigger status distinguishes ready material, missing materi
       { role: "requestFirst", reason: "clip_missing" },
       { role: "requestSecond", reason: "clip_missing" },
     ],
-    "VA-H11": [{ role: "requestCallback", reason: "clip_missing" }],
     "VA-H09": [{ role: "request", reason: "clip_not_recognisable" }],
     "VA-R09": [{ role: "request", reason: "clip_not_recognisable" }],
     "VA-S05": [{ role: "request", reason: "clip_not_recognisable" }],
@@ -719,8 +760,8 @@ test("scenario audio trigger status distinguishes ready material, missing materi
     assert.equal(report.triggerCatalogVersion, TRIGGER_CATALOG_VERSION);
     assert.match(report.triggerManifestSha256, /^[a-f0-9]{64}$/u);
     assert.equal(report.counts.scenarioAudioTriggerRequiredCases, 16);
-    assert.equal(report.counts.scenarioAudioTriggerMaterialReadyCases, 7);
-    assert.equal(report.counts.scenarioAudioTriggerMaterialMissingCases, 9);
+    assert.equal(report.counts.scenarioAudioTriggerMaterialReadyCases, 8);
+    assert.equal(report.counts.scenarioAudioTriggerMaterialMissingCases, 8);
     assert.equal(report.counts.scenarioAudioTriggerWiredToSipCases, 0);
     assert.equal(report.counts.formalEstimableCases, 0);
     assert.equal(report.counts.reservableCases, 0);

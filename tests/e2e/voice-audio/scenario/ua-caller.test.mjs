@@ -202,6 +202,25 @@ test("the caller reports what it heard and sends the clip mixed with its noise",
   assert.deepEqual(find(sentSamples(directory), mixed), mixed);
 });
 
+test("the C10 question leaves the caller as its registered PCMU and nothing else", async (t) => {
+  const { ua, directory, arrival } = start(t);
+  const spoke = arrival("speech_ended");
+  ua.dial("call@test");
+  await spoke;
+  const question = clipFor("utt_c10_01");
+  ua.play({ transcoded_sha256: question.transcoded.sha256, overlays: [] });
+  await ua.spoken();
+  ua.hangup();
+  assert.equal((await ua.exited).code, 0);
+  const voice = decode(bytesOf(question));
+  assert.equal(voice.length, question.transcoded.frame_count);
+  const sent = sentSamples(directory);
+  assert.deepEqual(find(sent, voice), voice);
+  // No other sound went out before or after it.
+  const count = (samples) => samples.filter((value) => value !== 0).length;
+  assert.equal(count(sent), count(voice));
+});
+
 test("with snapshots the caller also reports speech that is still going on", async (t) => {
   const { ua, frames, arrival } = start(t);
   const spoke = arrival("speech_ended");
@@ -228,6 +247,40 @@ test("with snapshots the caller also reports speech that is still going on", asy
       createHash("sha256").update(readFileSync(frame.audio.path)).digest("hex"),
       frame.audio.sha256,
     );
+  }
+});
+
+test("the caller keeps a record of its own of what it reported on a call", async (t) => {
+  const { ua } = start(t);
+  assert.equal(ua.report(0), undefined);
+  // A directory holds the recordings of one call, so the next one ends early.
+  for (const [callId, last] of [
+    ["one@test", "speech_ended"],
+    ["two@test", "answered"],
+  ]) {
+    const said = [];
+    const until = (type) =>
+      new Promise((resolve) => {
+        ua.onFrame = (frame) => {
+          said.push(structuredClone(frame));
+          if (frame.type === type) resolve();
+          // Whoever gets a report may change it, and what is in it.
+          if (frame.audio) frame.audio.sha256 = "0".repeat(64);
+          frame.type = "something else";
+        };
+      });
+    const told = until(last);
+    ua.dial(callId);
+    await told;
+    assert.equal(said[0].callId, callId);
+    for (let n = 0; n <= said.length; n++) {
+      assert.deepEqual(ua.report(n), said[n]);
+      if (said[n]) ua.report(n).type = "something else";
+      assert.deepEqual(ua.report(n), said[n]);
+    }
+    const closed = until("closed");
+    ua.hangup();
+    await closed;
   }
 });
 

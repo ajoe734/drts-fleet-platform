@@ -1328,16 +1328,22 @@ test("B01 reads back the actual versions of both tracks, including the exact rec
   }
 });
 
-test("the isolated diagnostic needs all three steps on the same recording and one completed dispatch", () => {
-  const before = {
-    orders: 0,
-    jobs: 0,
-    assignments: 0,
-    tasks: 0,
-    dispatch: 0,
-    receipts: 0,
-    consumed: 0,
-  };
+test("the isolated diagnostic needs all three steps on the same recording and one completed dispatch", async () => {
+  // Take the counters from the query that writes them to the receipt. A
+  // counter added there and not judged here refuses every booking.
+  let before;
+  await isolatedSystem
+    .loadProduct()
+    .loadCallModules()
+    .effects({
+      database: {
+        query: async (sql) => {
+          const names = [...sql.matchAll(/\) (\w+)(?=,|$)/gu)];
+          before = Object.fromEntries(names.map(([, name]) => [name, 0]));
+          return { rows: [before] };
+        },
+      },
+    });
   const common = {
     call: digest("caller"),
     session: digest("session"),
@@ -1388,7 +1394,16 @@ test("the isolated diagnostic needs all three steps on the same recording and on
       dispatch: "completed",
       dispatch_error: null,
     },
-    effects: Object.fromEntries(Object.keys(before).map((k) => [k, 1])),
+    effects: {
+      ...before,
+      orders: 1,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      dispatch: 1,
+      receipts: 1,
+      consumed: 1,
+    },
     offer: {
       work: "completed",
       receipt_sha256: booking.command,
@@ -1418,6 +1433,11 @@ test("the isolated diagnostic needs all three steps on the same recording and on
     (_, d) => (d.offer.work_sha256 = digest("other")),
     (_, d) => d.effects.dispatch++,
     (_, d) => d.effects.jobs++,
+    (_, d) => d.effects.change_receipts++,
+    (_, d) => d.effects.cancel_receipts++,
+    (_, d) => d.effects.identity_grants++,
+    (_, d) => (d.effects.unjudged = 0),
+    (b) => b.before.identity_grants++,
     (_, d) => delete d.offer.task_sha256,
   ]) {
     const pair = structuredClone([booking, dispatch]);

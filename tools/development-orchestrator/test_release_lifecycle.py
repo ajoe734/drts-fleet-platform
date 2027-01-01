@@ -1,13 +1,60 @@
+import contextlib
+import errno
+import importlib.util
+import io
 import json
 import os
+import shutil
+import socket
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "development-orchestrator" / "bin" / "release-lifecycle.py"
+_spec = importlib.util.spec_from_file_location("release_lifecycle", SCRIPT)
+LIFECYCLE = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(LIFECYCLE)
+
+
+def release_name(name: str) -> str:
+    """Retention looks for names host-wide, and other runs of this suite share the host."""
+    return f"orchestrator-{name}-{os.getpid()}"
+
+
+def showing(*processes: Path):
+    """Let retention see only these: a command anyone runs on the host may quote `releases/active`."""
+    real = Path.iterdir
+    return mock.patch.object(Path, "iterdir", lambda path: iter(processes) if path == Path("/proc") else real(path))
+
+
+def children() -> list[Path]:
+    found = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            if int(stat.read_bytes().rpartition(b")")[2].split()[1]) == os.getpid():
+                found.append(stat.parent)
+        except OSError:
+            pass
+    return found
+
+
+def prune(repo: Path, artifact_root: Path, *options: str) -> tuple[subprocess.CompletedProcess, dict[str, dict]]:
+    """The command itself, run here so that `showing` applies."""
+    argv = [str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "--keep", "1", *options, "prune"]
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(sys, "argv", argv), showing(*children()), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = LIFECYCLE.main()
+    result = subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+    return result, {item["release"]: item for item in json.loads(result.stdout)["releases"]}
 
 
 class ReleaseLifecycleTests(unittest.TestCase):
@@ -74,19 +121,523 @@ class ReleaseLifecycleTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "README"], check=True)
             subprocess.run(["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"], check=True)
             artifact_root = repo / ".artifacts"
-            release = artifact_root / "releases" / "orchestrator-old"
-            active_release = artifact_root / "releases" / "orchestrator-new"
+            release = artifact_root / "releases" / release_name("old")
+            active_release = artifact_root / "releases" / release_name("new")
             release.parent.mkdir(parents=True)
             subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(release), "HEAD"], check=True)
             subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(active_release), "HEAD"], check=True)
             old_timestamp = release.stat().st_mtime - 2 * 86400
             os.utime(release, (old_timestamp, old_timestamp))
-            subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "activate", "--skip-verify", "orchestrator-new"], check=True)
-            result = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "--keep", "1", "prune"], capture_output=True, text=True, check=False)
+            subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "activate", "--skip-verify", release_name("new")], check=True)
+            result, entries = prune(repo, artifact_root)
             self.assertEqual(result.returncode, 0, result.stderr)
-            entry = next(item for item in json.loads(result.stdout)["releases"] if item["release"] == "orchestrator-old")
+            entry = entries[release_name("old")]
             self.assertTrue(entry["eligible"])
             self.assertEqual(entry["cleanup_action"], "git_worktree_remove")
+
+    def _repo_with_old_releases(self, tmpdir: str, locks: dict[str, str | None]) -> tuple[Path, Path]:
+        """One live release plus old ones; a lock of None means not locked."""
+        repo = Path(tmpdir) / "repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "README").write_text("release test\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "initial"], check=True)
+        artifact_root = repo / ".artifacts"
+        releases = artifact_root / "releases"
+        releases.mkdir(parents=True)
+        for age, (name, reason) in enumerate({release_name("live"): None, **locks}.items()):
+            lock = [] if reason is None else ["--lock", "--reason", reason] if reason else ["--lock"]
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", *lock,
+                            str(releases / name), "HEAD"], check=True)
+            stamp = (releases / name).stat().st_mtime - age * 2 * 86400
+            os.utime(releases / name, (stamp, stamp))
+        activated = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                                    "activate", "--skip-verify", release_name("live")],
+                                   capture_output=True, text=True, check=False)
+        self.assertEqual(activated.returncode, 0, activated.stderr)
+        return repo, artifact_root
+
+    def test_prune_keeps_every_locked_release_and_still_removes_the_rest(self) -> None:
+        """`git worktree remove` refuses a locked tree.
+
+        The first one ended the pass, and 31 releases, 4.4 GB, sat behind it
+        on 2026-12-30. A lock means keep, whatever reason it carries.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            locks = {release_name("a"): "Reviewed tooling release", release_name("b"): "", release_name("c"): "keep"}
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, {**locks, release_name("old"): None})
+            result, entries = prune(repo, artifact_root, "--apply")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in locks:
+                self.assertEqual(entries[name]["reason"], "locked")
+                self.assertTrue((artifact_root / "releases" / name / "README").is_file(), name)
+            listed = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+                                    capture_output=True, text=True, check=True).stdout
+            self.assertEqual(listed.count("\nlocked"), 3)
+            self.assertTrue(entries[release_name("old")]["removed"])
+            self.assertFalse((artifact_root / "releases" / release_name("old")).exists())
+
+    def test_prune_keeps_a_release_a_process_still_runs_from(self) -> None:
+        """On 2026-12-30 this deleted the tree under the live dashboard."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {release_name("served"): None})
+            served = artifact_root / "releases" / release_name("served")
+            process = subprocess.Popen(["sleep", "60"], cwd=served)
+            try:
+                result, entries = prune(repo, artifact_root, "--apply")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(entries[release_name("served")]["reason"], "in_use")
+                self.assertTrue(served.is_dir())
+            finally:
+                process.kill()
+                process.wait()
+
+            _, entries = prune(repo, artifact_root, "--apply")
+            self.assertTrue(entries[release_name("served")]["removed"])
+
+    def test_prune_keeps_what_a_process_started_through_the_pointer_may_use(self) -> None:
+        """Both services name only `releases/active`, which has moved on since.
+
+        They come up through scripts that end in `exec`, so the pid tells when
+        the script began and not which release was there when the service did.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            service = Path(tmpdir) / "repo" / ".artifacts" / "releases" / "active" / "service.py"
+            process = subprocess.Popen(
+                ["sh", "-c", 'echo ready; read _; exec "$@"', "sh", sys.executable, "-c",
+                 "import sys; print('up', flush=True); sys.stdin.read()", str(service)],
+                cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                process.stdout.readline()
+                repo, artifact_root = self._repo_with_old_releases(tmpdir, {release_name("old"): None})
+                releases = artifact_root / "releases"
+                process.stdin.write(b"\n")
+                process.stdin.flush()
+                self.assertEqual(process.stdout.readline(), b"up\n")
+                for name in (release_name("later"), release_name("new")):
+                    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach",
+                                    str(releases / name), "HEAD"], check=True)
+                for _ in range(2):  # Twice, so the first release is no longer the rollback target.
+                    for name in (release_name("later"), release_name("new")):
+                        subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                                        "activate", "--skip-verify", name], capture_output=True, check=True)
+                manifest = artifact_root / "orchestrator-release.json"
+                state = json.loads(manifest.read_text(encoding="utf-8"))
+                manifest.write_text(json.dumps({**state, "previous": []}), encoding="utf-8")
+                unused = [release_name("live"), release_name("old"), release_name("later")]
+                _, entries = prune(repo, artifact_root, "--min-age-hours", "0", "--apply")
+                self.assertEqual([entries[name]["reason"] for name in unused], ["in_use"] * 3)
+            finally:
+                process.kill()
+                process.communicate()
+
+            _, entries = prune(repo, artifact_root, "--min-age-hours", "0", "--apply")
+            self.assertTrue(all(entries[name]["removed"] for name in unused))
+
+    def test_every_way_to_start_from_a_release_counts_as_using_it(self) -> None:
+        """Each of these served pages until retention took the release away.
+
+        Only the text a process was started with tells them apart: a path relative
+        to somewhere, through a link kept elsewhere, one entry in a list, in quotes
+        inside a program, or a command name the kernel cut short.
+        """
+        old, spare = release_name("old"), release_name("spare")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, {old: None, spare: None})
+            releases = artifact_root / "releases"
+            alias = Path(tmpdir) / "alias"
+            alias.symlink_to(releases)
+            other = Path(tmpdir) / "other"
+            (other / "active").mkdir(parents=True)
+            links = Path(tmpdir) / "links"
+            links.mkdir()
+            for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README", "line\nbreak": releases / old, "two words": releases / old,
+                                 "active": "../repo/.artifacts/releases/active", "again": "active",
+                                 "elsewhere": repo, "loop": "loop"}.items():
+                (links / name).symlink_to(target)
+            shut = Path(tmpdir) / "shut"
+            shut.mkdir()
+            (shut / "old").symlink_to(releases / old)
+            shut.chmod(0o111)  # Its names lead on, but nobody can list them.
+            odd_name = Path(tmpdir) / "python3-儀表板"  # Cut at 15 bytes, inside the last character.
+            odd_name.symlink_to(shutil.which("sh"))
+
+            def in_use(argument: str = "", cwd: Path = Path("/"), paths: str = "", shell: str = "sh",
+                       moved: bool = False, program: str = "", argv: tuple[str, ...] = ()) -> set[str]:
+                process = subprocess.Popen(
+                    argv or [shell, "-c", program + "echo ready; read _", "sh", argument],
+                    cwd=cwd, env={"PATH": os.environ["PATH"], "PYTHONPATH": paths},
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+                shown = Path("/proc") / str(process.pid)
+                try:
+                    said = process.stdout.readline().decode().strip()
+                    if said.isdigit():
+                        shown = shown.parent / said
+                    if moved:  # One that really moved would count as a user of every other run's releases.
+                        real, shown = shown, Path(tmpdir) / "moved" / shown.name
+                        shown.mkdir(parents=True)
+                        (shown / "cwd").symlink_to("/")
+                        for name in ("cmdline", "environ", "stat"):
+                            (shown / name).symlink_to(real / name)
+                    with showing(shown):
+                        used, unread = LIFECYCLE.releases_in_use(releases, LIFECYCLE.survey(releases, {})[0], manifest)
+                    self.assertIsNone(unread)
+                    return used & {old, spare}
+                finally:
+                    process.communicate()
+
+            either, service, odd = {old, spare}, "tools/service.py", f"{links}/it's a:b=c"
+            attached = "-cimport sys; print('ready', flush=True); sys.stdin.read()\n"
+            manifest: dict = {}  # The last activation is later than any start.
+            for label, expected, start in [
+                ("relative to the repository", either, {"argument": f".artifacts/releases/active/{service}", "cwd": repo}),
+                ("relative to the releases", either, {"argument": f"active/{service}", "cwd": releases}),
+                ("relative, up and down again", either, {"argument": f"../../.artifacts/releases/active/{service}", "cwd": releases}),
+                ("relative, and has left since", either, {"argument": f"releases/active/{service}", "cwd": artifact_root, "moved": True}),
+                ("relative to the releases, and has left since", either, {"argument": f"active/{service}", "cwd": releases, "moved": True}),
+                ("by another path", either, {"argument": f"{alias}/active/{service}"}),
+                ("a list of paths, relative", either, {"paths": "/nowhere:releases/active:/also", "cwd": artifact_root}),
+                ("a list of paths, first", {old}, {"paths": f"{releases / old}:{repo}"}),
+                ("a list of paths, last", {old}, {"paths": f"{repo}:{releases / old}"}),
+                ("a list of paths, relative to a release", {old}, {"paths": f"releases/{old}:/also", "cwd": artifact_root}),
+                ("a list of paths, before a line break", either, {"paths": ".artifacts/releases/active:/nowhere\n", "cwd": repo}),
+                ("a list of paths, after a line break", either, {"paths": "no where\n:.artifacts/releases/active", "cwd": repo}),
+                ("a list of paths with a line break, a link", {old}, {"paths": f"{links}/it's a:/nowhere\n:{links}/a=b"}),
+                ("a list of paths with a line break, and has left since", either, {"paths": "releases/active:/nowhere\n", "cwd": artifact_root, "moved": True}),
+                ("a list of paths with a line break, below a name", either, {"paths": "/no where\nold=/nowhere:.artifacts/releases/active", "cwd": repo}),
+                ("a list with a line break, as an option", either, {"argument": "--directories=/no where\n,.artifacts/releases/active", "cwd": repo}),
+                ("a list with a line break, of plain names", {old}, {"argument": "links/old:nowhere\n", "cwd": Path(tmpdir)}),
+                ("a list with a line break, in a short option", {old}, {"argument": f"-I{links}/old:/nowhere\n"}),
+                ("a list with a line break, beside words", either, {"argument": "no where\n:.artifacts/releases/active", "cwd": repo}),
+                ("a list with a line break, between words", either, {"argument": "see\nhere:.artifacts/releases/active:or\nthere", "cwd": repo}),
+                ("a list with a line break, a link of two words", {old}, {"argument": "/nowhere\n:links/two words", "cwd": Path(tmpdir)}),
+                ("a list with a line break, of named values", either, {"argument": "name=our pages\n,source=.artifacts/releases/active", "cwd": repo}),
+                ("a list with a line break, and has left since", either, {"argument": "no where\n:releases/active", "cwd": artifact_root, "moved": True}),
+                ("a list with a line break, in a short option, and has left since", either, {"argument": "-Ireleases/active:no where\n", "cwd": artifact_root, "moved": True}),
+                ("a short option, and has left since", either, {"argument": "-Ireleases/active", "cwd": artifact_root, "moved": True}),
+                ("a link with a line break", {old}, {"argument": f"{links}/line\nbreak"}),
+                ("a link with a line break, on the way", {old}, {"argument": f"--set=script={links}/line\nbreak/{service}"}),
+                ("a link with a line break, in a short option", {old}, {"argument": f"-d{links}/line\nbreak"}),
+                ("a link with a line break, in a list", {old}, {"argument": f"/nowhere,{links}/line\nbreak:/also"}),
+                ("inside quotes", {old}, {"argument": f"sys.path.insert(0, '{releases / old}')"}),
+                ("a link to a release", {old}, {"argument": f"{links}/old/{service}"}),
+                ("a link to a release, relative", {old}, {"argument": f"links/old/{service}", "cwd": Path(tmpdir)}),
+                ("a link to a release, in a list", {old}, {"paths": f"/nowhere:{links}/a=b"}),
+                ("a link into a release, as an option", {old}, {"argument": f"--directory={links}/file"}),
+                ("a link into a release, as part of an option", {old}, {"argument": f"--set=pages={links}/file"}),
+                ("a link with an odd name", {old}, {"argument": f"--directory={links}/it's a:b=c"}),
+                ("a link to the pointer", either, {"argument": f"{links}/active/{service}"}),
+                ("a link to a link to the pointer", either, {"argument": f"{links}/again"}),
+                ("a link in quotes", either, {"argument": f"sys.path.insert(0, '{links}/active')"}),
+                ("a link with an odd name, in quotes", {old}, {"argument": f"open('{links}/a=b')"}),
+                ("relative, in quotes", either, {"argument": f"run_path('.artifacts/releases/active/{service}')", "cwd": repo}),
+                ("relative to a release, in quotes", {old}, {"argument": f'sys.path.insert(0, ".artifacts/releases/{old}")', "cwd": repo}),
+                ("relative to the releases, in quotes", {old}, {"argument": f"sys.path.insert(0, '{old}')", "cwd": releases}),
+                ("relative, in quotes, and has left since", either, {"argument": "sys.path.insert(0, 'releases/active')", "cwd": artifact_root, "moved": True}),
+                ("a release in quotes, and has left since", {old}, {"argument": f"sys.path.insert(0, 'releases/{old}')", "cwd": artifact_root, "moved": True}),
+                ("a list of paths, in quotes", either, {"argument": "path = '/nowhere:.artifacts/releases/active'", "cwd": repo}),
+                ("in a program of many lines", either, {"program": f"# it's\n: '.artifacts/releases/active/{service}'\n", "cwd": repo}),
+                ("in a program that is part of the option", either, {"argv": (sys.executable, "-S", attached + f"'.artifacts/releases/active/{service}'"), "cwd": repo}),
+                ("an apostrophe between double quotes", {old}, {"program": f': "{odd}/{service}"\n'}),
+                ("an apostrophe between double quotes, at the end", {old}, {"argument": f'sys.path.insert(0, "{odd}")'}),
+                ("an apostrophe after a backslash", {old}, {"program": ': "' + odd.replace("'", "\\'") + '"\n'}),
+                ("without quotes, in a program", {old}, {"program": f": {links}/file; "}),
+                ("a link by its name alone, in a program", {old}, {"program": ": old; ", "cwd": links}),
+                ("in a directory that cannot be listed", {old}, {"argument": f"sys.path.insert(0, '{shut}/old')"}),
+                ("a list with commas", {old}, {"argument": f"--directories=/nowhere,{links}/old,/also"}),
+                ("the value of a short option", {old}, {"argument": f"-d{links}/old"}),
+                ("a link elsewhere", set(), {"argument": f"{links}/elsewhere/{service}"}),
+                ("a link that leads nowhere", set(), {"argument": f"{links}/loop/{service}"}),
+                ("a path below a file", set(), {"argument": f"{repo}/README/{service}"}),
+                ("a name that is too long", set(), {"argument": f"{repo}/{'long' * 100}/{service}"}),
+                ("a link that leads nowhere, before a line break", set(), {"argument": f"{links}/loop/line\nbreak"}),
+                ("a sentence", set(), {"argument": "note='see .artifacts/releases/active first'", "cwd": repo}),
+                ("a command name that is not UTF-8", either, {"argument": f"{releases}/active/{service}", "shell": str(odd_name)}),
+                ("a pointer elsewhere", set(), {"argument": f"active/{service}", "cwd": other}),
+                ("another folder, and has left since", set(), {"argument": f"jobs/active/{service}", "cwd": Path(tmpdir), "moved": True}),
+                ("the word alone", set(), {"argument": "active"}),
+                ("a prompt", set(), {"argument": f"argv=active/{service}\nplease check"}),
+                ("a prompt that begins with a list", set(), {"argument": f"- run_path('.artifacts/releases/active/{service}')\n- fails", "cwd": repo}),
+                ("a prompt that begins with a path", set(), {"argument": f".artifacts/releases/active/{service} fails\nplease check", "cwd": repo}),
+                ("a prompt that quotes a list", set(), {"argument": "please check\nPATH=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
+                ("a prompt that quotes an option", set(), {"argument": "please run\n  --path=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
+                ("a prompt with a path among words", set(), {"argument": "two things, please: see .artifacts/releases/active, then\nsay why", "cwd": repo}),
+                ("a prompt with a path to a line", set(), {"argument": "--prompt=see .artifacts/releases/active:12,\n.artifacts/releases/active, and so on", "cwd": repo}),
+                ("a variable with quotes", set(), {"paths": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
+                ("a prompt with quotes", set(), {"argument": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
+            ]:
+                with self.subTest(label):
+                    self.assertEqual(in_use(**start), expected)
+
+            through_pointer = {"argument": f"{releases}/active/{service}"}
+            with mock.patch.object(LIFECYCLE, "loaded_since", side_effect=ValueError):
+                self.assertEqual(in_use(**through_pointer), either, "alive, but its start is unknown")
+            with mock.patch.object(LIFECYCLE, "loaded_since", side_effect=ProcessLookupError):
+                self.assertEqual(in_use(**through_pointer), set(), "it has exited")
+            manifest["activated_at"] = "2020-01-01T00:00:00+00:00"
+            self.assertEqual(in_use(**through_pointer, shell=str(odd_name)), set(), "started after the last activation")
+            fork = "import os, sys\nchild = os.fork()\nif child: print(child, flush=True); os.wait()\nelse: sys.stdin.read()"
+            self.assertEqual(in_use(argv=(sys.executable, "-S", "-c", fork, through_pointer["argument"])), either,
+                             "a fork that never turned into another program runs what its parent had loaded")
+
+    def test_a_dashboard_keeps_serving_until_it_stops(self) -> None:
+        """It finds its folder once, at the start, so a removed release is a 404 for every page."""
+        dashboard = str(ROOT / "tools" / "development-orchestrator" / "bin" / "dashboard_server.py")
+        linked, quoted, spare = release_name("linked"), release_name("quoted"), release_name("spare")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, {linked: None, quoted: None, spare: None})
+            link = Path(tmpdir) / "pages"
+            link.symlink_to(artifact_root / "releases" / linked)
+            program = (f"import runpy, sys; sys.argv += ['--directory', '.artifacts/releases/{quoted}']; "
+                       f"runpy.run_path({dashboard!r}, run_name='__main__')")
+            servers = {}
+            try:
+                for name, start in {linked: [dashboard, "--directory", str(link)], quoted: ["-c", program]}.items():
+                    with socket.socket() as free:
+                        free.bind(("127.0.0.1", 0))
+                        port = free.getsockname()[1]
+                    server = subprocess.Popen([sys.executable, "-B", *start, "--port", str(port)],
+                                              cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    servers[name] = (server, f"http://127.0.0.1:{port}/README")
+
+                def page(name: str) -> bytes:
+                    for _ in range(200):
+                        try:
+                            with urllib.request.urlopen(servers[name][1], timeout=5) as response:
+                                return response.read()
+                        except urllib.error.HTTPError as error:
+                            return str(error).encode()
+                        except OSError:
+                            time.sleep(0.05)  # Not listening yet.
+                    return b"no answer"
+
+                for name in servers:
+                    self.assertEqual(page(name), b"release test\n", name)
+                _, entries = prune(repo, artifact_root, "--apply")
+                for name, (server, _) in servers.items():
+                    self.assertEqual(entries[name]["reason"], "in_use", name)
+                    self.assertIsNone(server.poll(), name)
+                    self.assertEqual(page(name), b"release test\n", name)
+                self.assertTrue(entries[spare]["removed"])
+            finally:
+                for server, _ in servers.values():
+                    server.kill()
+                    server.wait()
+
+            _, entries = prune(repo, artifact_root, "--apply")
+            self.assertTrue(entries[linked]["removed"])
+            self.assertTrue(entries[quoted]["removed"])
+
+    def test_a_failed_read_does_not_show_that_a_release_is_unused(self) -> None:
+        """Each of these processes shows its release in one place only, and that read fails.
+
+        A process that has exited, or is not ours to read, has nothing to show;
+        some of this user's own never can be read, and must not hold every release.
+        """
+        dashboard = str(ROOT / "tools" / "development-orchestrator" / "bin" / "dashboard_server.py")
+        named, listed, linked, opened, inside, spare = names = [
+            release_name(name) for name in ("named", "listed", "linked", "opened", "inside", "spare")]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names))
+            releases, link = artifact_root / "releases", Path(tmpdir) / "line\nbreak"
+            link.symlink_to(releases / linked)
+            pages = f"import os, runpy, sys; sys.argv += ['--directory', os.environ['PAGES'].split(':')[0]]; runpy.run_path({dashboard!r}, run_name='__main__')"
+            ports, running = {}, {}
+
+            def page(name: str) -> bytes:
+                for _ in range(200):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{ports[name]}/README", timeout=5) as response:
+                            return response.read()
+                    except urllib.error.HTTPError as error:
+                        return str(error).encode()
+                    except OSError:
+                        time.sleep(0.05)  # Not listening yet.
+                return b"no answer"
+
+            try:
+                for name, start, paths in [
+                    (named, [dashboard, "--directory", f".artifacts/releases/{named}"], ""),
+                    (listed, ["-c", pages], f".artifacts/releases/{listed}:/nowhere\n"),
+                    (linked, [dashboard, "--directory", str(link)], ""),
+                ]:
+                    with socket.socket() as free:
+                        free.bind(("127.0.0.1", 0))
+                        ports[name] = free.getsockname()[1]
+                    running[name] = subprocess.Popen([sys.executable, "-B", *start, "--port", str(ports[name])], cwd=repo,
+                                                     env={**os.environ, "PAGES": paths}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                with open(releases / opened / "README", encoding="utf-8") as text:
+                    running[opened] = subprocess.Popen(["sleep", "120"], cwd=repo, stdin=text)
+                running[inside] = subprocess.Popen(["sleep", "120"], cwd=releases / inside)
+                running["other"] = subprocess.Popen(["sleep", "120"], cwd="/")
+                proc = {name: Path("/proc") / str(process.pid) for name, process in running.items()}
+                for name in ports:
+                    self.assertEqual(page(name), b"release test\n", name)
+
+                def judge(faults: list[tuple], times: int, code: int = errno.EIO, *options: str) -> tuple[subprocess.CompletedProcess, dict]:
+                    """Retention, while reading these fails so many times."""
+                    failed: dict[tuple, int] = {}
+                    with contextlib.ExitStack() as patches:
+                        for owner, method in ((Path, "read_bytes"), (Path, "iterdir"), (os, "readlink"), (os, "lstat")):
+                            def read(path, *args, real=getattr(owner, method), method=method, **options):
+                                fault = (method, Path(os.fsdecode(path)))
+                                if fault in faults and failed.get(fault, 0) < times:
+                                    failed[fault] = failed.get(fault, 0) + 1
+                                    raise OSError(code, os.strerror(code), str(path))
+                                return real(path, *args, **options)
+                            patches.enter_context(mock.patch.object(owner, method, read))
+                        judged = prune(repo, artifact_root, *options)
+                    self.assertEqual(set(failed), set(faults))
+                    return judged
+
+                evidence = [("read_bytes", proc[named] / "cmdline"), ("read_bytes", proc[listed] / "environ"), ("lstat", link), ("readlink", link),
+                            ("iterdir", proc[opened] / "fd"), ("readlink", proc[opened] / "fd" / "0"), ("readlink", proc[inside] / "cwd")]
+                for fault in evidence:
+                    with self.subTest(fault[0], path=fault[1].name):
+                        result, entries = judge([fault], 99, errno.EIO, "--apply")
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn(f"failed to check {spare}: what process ", result.stderr)
+                        self.assertIn("[Errno 5]", entries[spare]["error"])
+                        self.assertLessEqual({entries[name]["reason"] for name in names}, {"in_use", "process_unreadable"})
+                        self.assertEqual(entries[spare]["reason"], "process_unreadable")
+                        self.assertTrue(all((releases / name / "README").is_file() for name in names))
+
+                unreadable = [("read_bytes", proc["other"] / name) for name in ("cmdline", "environ", "maps")]
+                unreadable += [("iterdir", proc["other"] / "fd"), ("readlink", proc["other"] / "cwd"), ("readlink", proc["other"] / "exe")]
+                for code in (errno.EACCES, errno.ESRCH):
+                    result, entries = judge(unreadable, 99, code)
+                    self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True), errno.errorcode[code])
+
+                result, entries = judge(evidence, 1, errno.EIO, "--apply")
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual({name for name in names if entries[name]["reason"] == "in_use"}, set(names) - {spare})
+                self.assertTrue(entries[spare]["removed"])
+                for name, process in running.items():
+                    self.assertIsNone(process.poll(), name)
+                for name in ports:
+                    self.assertEqual(page(name), b"release test\n", name)
+                self.assertEqual(os.readlink(proc[opened] / "fd" / "0"), str(releases / opened / "README"))
+            finally:
+                for process in running.values():
+                    process.kill()
+                    process.wait()
+
+            _, entries = prune(repo, artifact_root, "--apply")
+            self.assertTrue(all(entries[name]["removed"] for name in names if name != spare))
+
+    def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
+        """Git's messages quote paths and hooks, so they need not be valid text."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {release_name("first"): None, release_name("stuck"): None, release_name("old"): None})
+            shim = Path(tmpdir) / "bin" / "git"
+            shim.parent.mkdir()
+            shim.write_text(
+                "#!/bin/sh\nprintf 'refused \\377\\n' >&2\n"
+                "case \"$*\" in *'worktree remove'*orchestrator-stuck-*) exit 128;; esac\n"
+                f"exec {shutil.which('git')} \"$@\"\n", encoding="utf-8")
+            shim.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"}):
+                result, entries = prune(repo, artifact_root, "--apply")
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(release_name("stuck") + ": refused \\xff", result.stderr)
+            self.assertEqual(entries[release_name("stuck")]["error"], "refused \\xff")
+            self.assertFalse(entries[release_name("stuck")]["removed"])
+            self.assertTrue(entries[release_name("first")]["removed"])
+            self.assertTrue(entries[release_name("old")]["removed"])
+            self.assertFalse((artifact_root / "releases" / release_name("old")).exists())
+            self.assertTrue((artifact_root / "releases" / release_name("stuck") / "README").is_file())
+            results = [json.loads(line) for line in
+                       (artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()]
+            self.assertEqual(results[-1]["mode"], "apply_result")
+            self.assertEqual({item["release"]: item["removed"] for item in results[-1]["releases"]},
+                             {release_name("first"): True, release_name("stuck"): False, release_name("old"): True})
+
+    def test_one_release_that_cannot_be_checked_does_not_stop_the_rest(self) -> None:
+        """Starting git fails for a moment when the host is out of processes."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {release_name("first"): None, release_name("stuck"): None, release_name("old"): None})
+            stuck, real = artifact_root / "releases" / release_name("stuck"), subprocess.run
+
+            def run(argv, *args, **options):
+                if argv[2:4] == [str(stuck), "status"]:
+                    raise BlockingIOError(errno.EAGAIN, "no more processes")
+                return real(argv, *args, **options)
+
+            with mock.patch.object(subprocess, "run", run):
+                result, entries = prune(repo, artifact_root, "--apply")
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"failed to check {stuck.name}: [Errno 11] no more processes", result.stderr)
+            self.assertEqual(entries[stuck.name]["reason"], "check_failed")
+            self.assertIn("no more processes", entries[stuck.name]["error"])
+            self.assertNotIn("removed", entries[stuck.name])
+            self.assertTrue((stuck / "README").is_file())
+            for name in (release_name("first"), release_name("old")):
+                self.assertTrue(entries[name]["removed"])
+                self.assertFalse((artifact_root / "releases" / name).exists())
+            last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()[-1])
+            self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
+                             {release_name("first"): True, stuck.name: None, release_name("old"): True})
+
+    def test_one_entry_that_cannot_be_read_does_not_stop_the_rest(self) -> None:
+        """Reading a directory entry can fail for a moment, and this came before any release was judged."""
+        first, stuck, old = (release_name(name) for name in ("first", "stuck", "old"))
+        for method, broken, removed in [("is_symlink", stuck, {first, old}), ("is_dir", stuck, {first, old}),
+                                        ("stat", stuck, {first, old}), ("is_symlink", "current", set()),
+                                        ("resolve", "current", set())]:
+            with self.subTest(method, broken=broken), tempfile.TemporaryDirectory() as tmpdir:
+                repo, artifact_root = self._repo_with_old_releases(tmpdir, {first: None, stuck: None, old: None})
+                releases = artifact_root / "releases"
+                (releases / "current").symlink_to(old if broken == "current" else release_name("live"))
+                real, is_dir, faults = getattr(Path, method), Path.is_dir, []
+
+                def fail(path, *args, **options):
+                    if path == releases / broken and not faults and (method != "stat" or looked):
+                        faults.append(path)
+                        raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+                    return real(path, *args, **options)
+
+                def look(path):
+                    try:
+                        return is_dir(path)
+                    finally:
+                        if path == releases / broken:
+                            looked.append(path)  # The next call reads its time.
+
+                looked: list[Path] = []
+                with mock.patch.object(Path, "is_dir", look), mock.patch.object(Path, method, fail):
+                    result, entries = prune(repo, artifact_root, "--apply")
+
+                self.assertEqual(len(faults), 1)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"failed to check {broken}: [Errno 5]", result.stderr)
+                self.assertEqual(entries[broken]["reason"], "check_failed")
+                self.assertIn("[Errno 5]", entries[broken]["error"])
+                self.assertEqual({name for name in entries if entries[name].get("removed")}, removed)
+                self.assertEqual({name for name in (first, stuck, old) if not (releases / name).exists()}, removed)
+                last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()[-1])
+                self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
+                                 {broken: None, **dict.fromkeys(removed, True)})
+                if broken == "current":  # Which release it selects is not known, so it may be any of them.
+                    self.assertEqual({entries[name]["reason"] for name in (first, stuck, old)}, {"pointer_unreadable"})
+                    result, entries = prune(repo, artifact_root, "--apply")
+                    self.assertEqual(entries[old]["reason"], "retained_by_policy")
+                    self.assertTrue(entries[first]["removed"] and entries[stuck]["removed"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            loop, gone = Path(tmpdir) / "loop", Path(tmpdir) / "gone"
+            gone.symlink_to("nowhere")
+            self.assertEqual(LIFECYCLE.survey(Path(tmpdir), {}), ({}, set(), {}), "it selects nothing")
+            loop.symlink_to("loop")
+            releases, pointed, unread = LIFECYCLE.survey(Path(tmpdir), {})
+            self.assertEqual((releases, pointed, set(unread)), ({}, None, {loop}))
 
     def _repo_with_release(self, tmpdir: str, name: str, *, on_integration_branch: bool = True,
                            tests_pass: bool = True) -> tuple[Path, Path]:

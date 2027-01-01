@@ -322,11 +322,15 @@ async function armConfirmation(
   primary: Wire,
   previous?: Uint8Array,
   prepare = false,
+  route?: NativeVoiceCallRoute,
 ) {
   primary.open();
   primary.message({ setupComplete: { sessionId: "main" } });
   await tick();
   if (prepare) {
+    if (route) {
+      await unlockImmediateBookingRoute(primary, route, "prepare1Ask");
+    }
     primary.message({
       toolCall: {
         functionCalls: [
@@ -457,6 +461,51 @@ function sendSilenceFrames(route: NativeVoiceCallRoute, count: number) {
   for (let frame = 0; frame < count; frame++) {
     route.handleInboundAudio(new Uint8Array(160).fill(0xff));
   }
+}
+
+async function unlockImmediateBookingRoute(
+  primary: Wire,
+  route: NativeVoiceCallRoute,
+  askId: string,
+) {
+  primary.message({
+    toolCall: {
+      functionCalls: [
+        {
+          id: askId,
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: "loc-1",
+            dropoff_location_ref: "loc-2",
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+      ],
+    },
+  });
+  await tick();
+  sendGeminiAudio(primary, makeSpeechMuLawFrame(1501));
+  primary.message({ serverContent: { turnComplete: true } });
+  route.handleInboundAudio(makeSpeechMuLawFrame());
+  sendSilenceFrames(route, 40);
+  await tick();
+}
+
+async function unlockImmediateBookingCall(
+  activeCall: Call,
+  postSilenceMs = 800,
+) {
+  activeCall.tool("prepare_booking", {
+    pickup_location_ref: "loc-1",
+    dropoff_location_ref: "loc-2",
+    timing: { mode: "on_demand" },
+    passenger_count: 1,
+  });
+  await activeCall.caller(200);
+  activeCall.speak(200);
+  await activeCall.caller(300, 2_000);
+  await activeCall.caller(postSilenceMs);
 }
 
 function assertNonPiiShortCircuitReply(
@@ -650,19 +699,39 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
   it("keeps the prepare and present summaries off the main Gemini wire", async () => {
     const played = vi.fn(playPackets(readbackToneFrame(0)));
     const { route, sockets } = setupGeminiConfirmationRoute({
+      pbx: {
+        sendAudio: (_s, _c, onTransmitted) => {
+          onTransmitted?.();
+        },
+        flush: () => undefined,
+      },
       playConfirmationReadback: played,
     });
     try {
       const primary = sockets[0]!;
-      await armConfirmation(primary, undefined, true);
-      const results = primary.sent.flatMap(
+      await armConfirmation(primary, undefined, true, route);
+      const allResults = primary.sent.flatMap(
         (frame) =>
           (
             frame.toolResponse as
-              | { functionResponses: { response: VoiceToolExecutionResult }[] }
+              | {
+                  functionResponses: {
+                    id?: string;
+                    response: VoiceToolExecutionResult;
+                  }[];
+                }
               | undefined
           )?.functionResponses ?? [],
       );
+      expect(allResults[0]).toMatchObject({
+        id: "prepare1Ask",
+        response: {
+          tool: "prepare_booking",
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        },
+      });
+      const results = allResults.slice(1);
       expect(results).toHaveLength(2);
       for (const [index, { response }] of results.entries()) {
         expect.soft(response).toMatchObject({
@@ -2927,79 +2996,85 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
   });
 
   it("short-circuits duplicate prepare_booking with identical args while confirmation is playing or armed", async () => {
-    const sockets: Wire[] = [];
-    let releasePlayback!: () => void;
-    const playbackGate = new Promise<boolean>((resolve) => {
-      releasePlayback = () => resolve(true);
-    });
-    const executedTools: Array<{ name: string; args: unknown }> = [];
-    const route = new NativeVoiceCallRoute({
-      sessionId: "sess_dup_prepare_same",
-      scopeId: "gemini-preempt-scope",
-      principalId: "native_voice_provider",
-      pbx: { sendAudio: () => undefined, flush: () => undefined },
-      outputSampleRateHz: 8_000,
-      createDuplexSession: () =>
-        new GeminiLiveDuplexSession(
-          () => {
-            const s = new Wire();
-            sockets.push(s);
-            return s;
+    const sameArgs = {
+      pickup_location_ref: "loc-1",
+      dropoff_location_ref: "loc-2",
+      timing: { mode: "on_demand" },
+      passenger_count: 1,
+    };
+    const startWindow = async (sessionId: string) => {
+      const sockets: Wire[] = [];
+      let releasePlayback!: () => void;
+      const playbackGate = new Promise<boolean>((resolve) => {
+        releasePlayback = () => resolve(true);
+      });
+      const executedTools: Array<{ name: string; args: unknown }> = [];
+      const route = new NativeVoiceCallRoute({
+        sessionId,
+        scopeId: "gemini-preempt-scope",
+        principalId: "native_voice_provider",
+        pbx: {
+          sendAudio: (_s, _c, onTransmitted) => {
+            onTransmitted?.();
           },
-          {
-            url: "wss://fixture.invalid",
-            headers: {},
-            model: "models/test",
-            voice: "Aoede",
-          },
-        ),
-      executeToolCall: async (proposal) => {
-        executedTools.push({ name: proposal.name, args: proposal.args });
-        if (proposal.name === "prepare_booking") {
-          return {
-            tool: "prepare_booking",
-            outcome: "ok",
-            data: { proposal_ref: PROPOSAL_REF },
-            correlation_ref: "corr_prep_1",
-          };
-        }
-        if (proposal.name === "present_confirmation") {
-          return {
-            tool: "present_confirmation",
-            outcome: "ok",
-            data: {
-              proposal_ref: PROPOSAL_REF,
-              confirmation_id: "conf_dup_prep_1",
-              authoritative_readback: "預約確認摘要",
-              expires_at: new Date(Date.now() + 180_000).toISOString(),
+          flush: () => undefined,
+        },
+        outputSampleRateHz: 8_000,
+        createDuplexSession: () =>
+          new GeminiLiveDuplexSession(
+            () => {
+              const s = new Wire();
+              sockets.push(s);
+              return s;
             },
-            correlation_ref: "corr_pres_1",
+            {
+              url: "wss://fixture.invalid",
+              headers: {},
+              model: "models/test",
+              voice: "Aoede",
+            },
+          ),
+        executeToolCall: async (proposal) => {
+          executedTools.push({ name: proposal.name, args: proposal.args });
+          if (proposal.name === "prepare_booking") {
+            return {
+              tool: "prepare_booking",
+              outcome: "ok",
+              data: { proposal_ref: PROPOSAL_REF },
+              correlation_ref: "corr_prep_1",
+            };
+          }
+          if (proposal.name === "present_confirmation") {
+            return {
+              tool: "present_confirmation",
+              outcome: "ok",
+              data: {
+                proposal_ref: PROPOSAL_REF,
+                confirmation_id: "conf_dup_prep_1",
+                authoritative_readback: "預約確認摘要",
+                expires_at: new Date(Date.now() + 180_000).toISOString(),
+              },
+              correlation_ref: "corr_pres_1",
+            };
+          }
+          return {
+            tool: proposal.name,
+            outcome: "ok",
+            data: {},
+            correlation_ref: "corr_other",
           };
-        }
-        return {
-          tool: proposal.name,
-          outcome: "ok",
-          data: {},
-          correlation_ref: "corr_other",
-        };
-      },
-      playConfirmationReadback: async (_result, _signal, meta) => {
-        meta?.onArmed?.(1);
-        return playbackGate;
-      },
-    });
-    try {
+        },
+        playConfirmationReadback: async (_result, _signal, meta) => {
+          meta?.onArmed?.(1);
+          return playbackGate;
+        },
+      });
       const primary = sockets[0]!;
       primary.open();
-      primary.message({ setupComplete: { sessionId: "primary-dup-prep" } });
+      primary.message({ setupComplete: { sessionId: `primary-${sessionId}` } });
       await tick();
 
-      const sameArgs = {
-        pickup_location_ref: "loc-1",
-        dropoff_location_ref: "loc-2",
-        timing: { mode: "on_demand" },
-        passenger_count: 1,
-      };
+      await unlockImmediateBookingRoute(primary, route, "prep1Ask");
       primary.message({
         toolCall: {
           functionCalls: [
@@ -3014,6 +3089,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       await tick();
       await tick();
 
+      await unlockImmediateBookingRoute(primary, route, "prep2Ask");
       primary.message({
         toolCall: {
           functionCalls: [
@@ -3027,99 +3103,129 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       });
       await tick();
       await tick();
+      return { route, primary, executedTools, releasePlayback };
+    };
 
-      // While playback is in flight, duplicate prepare_booking (even omitting task_ref)
-      // must short-circuit without calling executeToolCall.
-      primary.message({
-        toolCall: {
-          functionCalls: [
-            {
-              id: "prepDupPlaying",
-              name: "prepare_booking",
-              args: { ...sameArgs },
-            },
-          ],
-        },
-      });
-      await tick();
-      await tick();
-      expect(
-        executedTools.filter((t) => t.name === "prepare_booking"),
-      ).toHaveLength(1);
-      const dupPlayingResp = primary.sent.find((frame) =>
-        JSON.stringify(frame).includes("prepDupPlaying"),
-      );
-      expect(
-        (
-          dupPlayingResp as {
-            toolResponse?: {
-              functionResponses?: Array<{ response?: { data?: unknown } }>;
-            };
-          }
-        )?.toolResponse?.functionResponses?.[0]?.response?.data,
-      ).toEqual({
-        proposal_ref: PROPOSAL_REF,
-        readback_instruction:
-          "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
-      });
+    // Sub-window 1: While playback is in flight, duplicate prepare_booking (even omitting task_ref)
+    // must short-circuit without calling executeToolCall.
+    {
+      const { route, primary, executedTools, releasePlayback } =
+        await startWindow("sess_dup_prepare_playing");
+      try {
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "prepDupPlaying",
+                name: "prepare_booking",
+                args: { ...sameArgs },
+              },
+            ],
+          },
+        });
+        await tick();
+        await tick();
+        expect(
+          executedTools.filter((t) => t.name === "prepare_booking"),
+        ).toHaveLength(1);
+        const dupPlayingResp = primary.sent.find((frame) =>
+          JSON.stringify(frame).includes("prepDupPlaying"),
+        );
+        expect(
+          (
+            dupPlayingResp as {
+              toolResponse?: {
+                functionResponses?: Array<{ response?: { data?: unknown } }>;
+              };
+            }
+          )?.toolResponse?.functionResponses?.[0]?.response?.data,
+        ).toEqual({
+          proposal_ref: PROPOSAL_REF,
+          readback_instruction:
+            "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+        });
+      } finally {
+        releasePlayback();
+        route.close();
+      }
+    }
 
-      // Finish playback -> confirmation is now armed; duplicate prepare_booking with matching task_ref must still short-circuit.
-      releasePlayback();
-      await tick();
-      await tick();
-      primary.message({
-        toolCall: {
-          functionCalls: [
-            {
-              id: "prepDupArmed",
-              name: "prepare_booking",
-              args: { ...sameArgs, task_ref: "task_alpha" },
-            },
-          ],
-        },
-      });
-      await tick();
-      await tick();
-      expect(
-        executedTools.filter((t) => t.name === "prepare_booking"),
-      ).toHaveLength(1);
-      const dupArmedResp = primary.sent.find((frame) =>
-        JSON.stringify(frame).includes("prepDupArmed"),
-      );
-      expect(
-        (
-          dupArmedResp as {
-            toolResponse?: {
-              functionResponses?: Array<{ response?: { data?: unknown } }>;
-            };
-          }
-        )?.toolResponse?.functionResponses?.[0]?.response?.data,
-      ).toEqual({
-        proposal_ref: PROPOSAL_REF,
-        readback_instruction:
-          "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
-      });
+    // Sub-window 2: Finish playback -> confirmation is now armed; duplicate prepare_booking with
+    // matching task_ref must still short-circuit.
+    {
+      const { route, primary, executedTools, releasePlayback } =
+        await startWindow("sess_dup_prepare_armed");
+      try {
+        releasePlayback();
+        await tick();
+        await tick();
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "prepDupArmed",
+                name: "prepare_booking",
+                args: { ...sameArgs, task_ref: "task_alpha" },
+              },
+            ],
+          },
+        });
+        await tick();
+        await tick();
+        expect(
+          executedTools.filter((t) => t.name === "prepare_booking"),
+        ).toHaveLength(1);
+        const dupArmedResp = primary.sent.find((frame) =>
+          JSON.stringify(frame).includes("prepDupArmed"),
+        );
+        expect(
+          (
+            dupArmedResp as {
+              toolResponse?: {
+                functionResponses?: Array<{ response?: { data?: unknown } }>;
+              };
+            }
+          )?.toolResponse?.functionResponses?.[0]?.response?.data,
+        ).toEqual({
+          proposal_ref: PROPOSAL_REF,
+          readback_instruction:
+            "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+        });
+      } finally {
+        releasePlayback();
+        route.close();
+      }
+    }
 
-      // An explicit distinct task_ref with identical trip fields represents a separate booking task and must reach executeToolCall.
-      primary.message({
-        toolCall: {
-          functionCalls: [
-            {
-              id: "prepDistinctTask",
-              name: "prepare_booking",
-              args: { ...sameArgs, task_ref: "task_beta" },
-            },
-          ],
-        },
-      });
-      await tick();
-      await tick();
-      expect(
-        executedTools.filter((t) => t.name === "prepare_booking"),
-      ).toHaveLength(2);
-    } finally {
-      releasePlayback();
-      route.close();
+    // Sub-window 3: An explicit distinct task_ref with identical trip fields represents a separate
+    // booking task and must reach executeToolCall.
+    {
+      const { route, primary, executedTools, releasePlayback } =
+        await startWindow("sess_dup_prepare_distinct");
+      try {
+        releasePlayback();
+        await tick();
+        await tick();
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "prepDistinctTask",
+                name: "prepare_booking",
+                args: { ...sameArgs, task_ref: "task_beta" },
+              },
+            ],
+          },
+        });
+        await tick();
+        await tick();
+        expect(
+          executedTools.filter((t) => t.name === "prepare_booking"),
+        ).toHaveLength(2);
+      } finally {
+        releasePlayback();
+        route.close();
+      }
     }
   });
 
@@ -3135,7 +3241,12 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       sessionId: "sess_dup_prepare_diff",
       scopeId: "gemini-preempt-scope",
       principalId: "native_voice_provider",
-      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      pbx: {
+        sendAudio: (_s, _c, onTransmitted) => {
+          onTransmitted?.();
+        },
+        flush: () => undefined,
+      },
       outputSampleRateHz: 8_000,
       createDuplexSession: () =>
         new GeminiLiveDuplexSession(
@@ -3199,6 +3310,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       primary.message({ setupComplete: { sessionId: "primary-diff-prep" } });
       await tick();
 
+      await unlockImmediateBookingRoute(primary, route, "prep1Ask");
       primary.message({
         toolCall: {
           functionCalls: [
@@ -3218,6 +3330,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       await tick();
       await tick();
 
+      await unlockImmediateBookingRoute(primary, route, "prep2Ask");
       primary.message({
         toolCall: {
           functionCalls: [
@@ -3271,7 +3384,12 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       sessionId: "sess_reconfirm_after_change",
       scopeId: "gemini-preempt-scope",
       principalId: "native_voice_provider",
-      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      pbx: {
+        sendAudio: (_s, _c, onTransmitted) => {
+          onTransmitted?.();
+        },
+        flush: () => undefined,
+      },
       outputSampleRateHz: 8_000,
       createDuplexSession: () =>
         new GeminiLiveDuplexSession(
@@ -3352,6 +3470,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       primary.message({ setupComplete: { sessionId: "primary-reconfirm" } });
       await tick();
 
+      await unlockImmediateBookingRoute(primary, route, "prepInitialAsk");
       primary.message({
         toolCall: {
           functionCalls: [
@@ -3416,6 +3535,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
 
       // Main session prepares the updated trip (new turn after caller spoke) and presents the new proposal_ref.
       primary.message({ serverContent: { turnComplete: true } });
+      await unlockImmediateBookingRoute(primary, route, "prepUpdatedAsk");
       primary.message({
         toolCall: {
           functionCalls: [
@@ -3495,7 +3615,12 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       sessionId: "sess_reconfirm_bargein",
       scopeId: "gemini-preempt-scope",
       principalId: "native_voice_provider",
-      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      pbx: {
+        sendAudio: (_s, _c, onTransmitted) => {
+          onTransmitted?.();
+        },
+        flush: () => undefined,
+      },
       outputSampleRateHz: 8_000,
       createDuplexSession: () =>
         new GeminiLiveDuplexSession(
@@ -3583,6 +3708,8 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
 
       // Model prepares updated booking (new turn after barge-in) and presents new confirmation proposal.
       primary.message({ serverContent: { turnComplete: true } });
+      sendSilenceFrames(route, 40);
+      await unlockImmediateBookingRoute(primary, route, "prepBargeInAsk");
       primary.message({
         toolCall: {
           functionCalls: [
@@ -4690,10 +4817,13 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
-  it("F3(g): preserves OpenAI Realtime route parity and unchanged behavior", async () => {
-    // 1. Uncorrelated automatic main-session confirm on OpenAI is NOT Gemini-short-circuited:
-    //    it still retires confirmation input (restoring create_response: true) and reaches
-    //    executeToolCall with empty evidence -> CONFIRMATION_SOURCE_AMBIGUOUS.
+  it("F3(g): preserves OpenAI Realtime route parity and preempts premature main-session confirm", async () => {
+    // 1. Uncorrelated automatic main-session confirm on OpenAI for the armed
+    //    proposal_ref is preempted (VOICE-OPENAI-CONFIRM-ISOLATION-20261228):
+    //    live gpt-realtime emits premature main-session confirm calls without
+    //    confirmationRequestId, so it must receive CONFIRMATION_NOT_ARMED,
+    //    never reach executeToolCall, and never prematurely restore
+    //    create_response: true while the isolated decision is pending.
     {
       const { route, sockets, confirmCalls } = setupOpenAiConfirmationRoute();
       try {
@@ -4737,9 +4867,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         await tick();
 
         const autoCall = confirmCalls.find((c) => c.callId === "autoConfirm1");
-        expect(autoCall).toBeDefined();
-        expect(autoCall?.meta?.confirmationUtterance).toBeUndefined();
-        expect(autoCall?.meta?.sourceUtteranceRefs).toEqual([]);
+        expect(autoCall).toBeUndefined();
         expect(
           socket.sent.some(
             (msg) =>
@@ -4748,7 +4876,10 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
                 "autoConfirm1" &&
               (
                 msg.item as { call_id?: string; output?: string }
-              )?.output?.includes("CONFIRMATION_SOURCE_AMBIGUOUS"),
+              )?.output?.includes("CONFIRMATION_NOT_ARMED") &&
+              (
+                msg.item as { call_id?: string; output?: string }
+              )?.output?.includes("Wait for the caller's spoken response"),
           ),
         ).toBe(true);
         expect(
@@ -4763,7 +4894,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
                 }
               )?.audio?.input?.turn_detection?.create_response === true,
           ),
-        ).toBe(true);
+        ).toBe(false);
       } finally {
         route.close();
       }
@@ -5108,6 +5239,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
         });
         call.model = "mute";
 
+        await unlockImmediateBookingCall(call);
         call.tool("prepare_booking", {
           task_ref: "task_1",
           pickup_location_ref: "loc-1",
@@ -5128,6 +5260,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
         });
         await call.caller(200);
 
+        await unlockImmediateBookingCall(call);
         call.tool("prepare_booking", {
           task_ref: "task_1",
           pickup_location_ref: "loc-1",
@@ -5137,6 +5270,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
         });
         await call.caller(200);
 
+        await unlockImmediateBookingCall(call);
         call.tool("prepare_booking", {
           task_ref: "task_1",
           pickup_location_ref: "loc-1",
@@ -5179,6 +5313,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
         });
         call.model = "mute";
 
+        await unlockImmediateBookingCall(call);
         call.tool("prepare_booking", {
           task_ref: "task_1",
           pickup_location_ref: "loc-1",
@@ -5199,6 +5334,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
         });
         await call.caller(200);
 
+        await unlockImmediateBookingCall(call);
         call.tool("prepare_booking", {
           task_ref: "task_1",
           pickup_location_ref: "loc-1",
@@ -5351,10 +5487,23 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
     return backend;
   };
 
+  const SCHEDULED_TIMING = {
+    mode: "scheduled" as const,
+    pickup_at: "2026-12-31T06:30:00+08:00",
+    time_zone: "Asia/Taipei",
+  };
+
   async function startR2BookingCall(
     recovery: boolean,
-    opts?: { onPrepare?: (count: number) => Promise<void> | void },
+    opts?: {
+      onPrepare?: (count: number) => Promise<void> | void;
+      preUnlockNext?: boolean;
+      timing?:
+        | { mode: "on_demand" }
+        | { mode: "scheduled"; pickup_at: string; time_zone: string };
+    },
   ) {
+    const timing = opts?.timing ?? { mode: "on_demand" as const };
     const backend = makeVersionedPrepareApi(opts);
     call = await startCall(backend.api, {
       recovery,
@@ -5363,12 +5512,16 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
     });
     call.model = "mute";
     const activeCall = call;
-    const prepare = async (passengerCount: number) => {
+    const prepare = async (
+      passengerCount: number,
+      unlock = timing.mode === "on_demand",
+    ) => {
+      if (unlock) await unlockImmediateBookingCall(activeCall);
       activeCall.tool("prepare_booking", {
         task_ref: "task_1",
         pickup_location_ref: "loc-1",
         dropoff_location_ref: "loc-2",
-        timing: { mode: "on_demand" },
+        timing,
         passenger_count: passengerCount,
       });
       await activeCall.caller(200);
@@ -5386,6 +5539,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
             c.toolCall.args.proposal_ref,
         );
     await prepare(1);
+    if (opts?.preUnlockNext) await unlockImmediateBookingCall(activeCall);
     activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
     await activeCall.caller(2_500);
     expect(activeCall.readbacks()).toEqual(["completed"]);
@@ -5441,11 +5595,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
       "aborts pending isolated judgment and plays B when P(2) supersedes A (recovery=%s)",
       async (recovery) => {
         const { backend, activeCall, prepare, speak, presents } =
-          await startR2BookingCall(recovery);
+          await startR2BookingCall(recovery, { preUnlockNext: true });
         await speak();
         const oldWire = activeCall.wires.at(-1)!;
         expect(oldWire).toBeDefined();
-        await prepare(2);
+        await prepare(2, false);
         expect(oldWire.closed).toBe(true);
 
         activeCall.tool("present_confirmation", {
@@ -5491,9 +5645,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
       "allocates a third ref on S -> P(2) -> S -> P(1) without reusing A (recovery=%s)",
       async (recovery) => {
         const { backend, activeCall, prepare, speak, presents } =
-          await startR2BookingCall(recovery);
+          await startR2BookingCall(recovery, { preUnlockNext: true });
         await speak();
-        await prepare(2);
+        await prepare(2, false);
         await speak();
         await prepare(1);
 
@@ -5516,14 +5670,65 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
       "completes second prepare when P(1) immediately follows queued main-session reject(A) (recovery=%s)",
       async (recovery) => {
         const { backend, activeCall, prepare, speak, presents } =
-          await startR2BookingCall(recovery);
+          await startR2BookingCall(recovery, { timing: SCHEDULED_TIMING });
         await speak();
         activeCall.tool("respond_to_confirmation", {
           proposal_ref: "prop_prep_1",
           decision: "reject",
         });
-        await prepare(1);
+        await prepare(1, false);
 
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(2);
+
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(2);
+      },
+    );
+
+    it.each([false, true])(
+      "blocks pre-unlocked on_demand immediately following queued main-session reject(A) until re-asked (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speak, presents } =
+          await startR2BookingCall(recovery, { preUnlockNext: true });
+        await speak();
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        await prepare(1, false);
+
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(1);
+        const latestPrepare = activeCall.main.sent
+          .flatMap((frame) => {
+            const toolResponse = frame.toolResponse as
+              | {
+                  functionResponses?: Array<{
+                    name?: string;
+                    response?: VoiceToolExecutionResult;
+                  }>;
+                }
+              | undefined;
+            return (toolResponse?.functionResponses ?? []).flatMap((r) =>
+              r.name === "prepare_booking" && r.response ? [r.response] : [],
+            );
+          })
+          .at(-1);
+        expect(latestPrepare).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+
+        await prepare(1, true);
         expect(
           backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
         ).toHaveLength(2);
@@ -5566,8 +5771,8 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
 
     it("still suppresses genuine duplicate prepare_booking and present_confirmation while A is active", async () => {
       const { backend, activeCall, prepare, presents } =
-        await startR2BookingCall(true);
-      await prepare(1);
+        await startR2BookingCall(true, { preUnlockNext: true });
+      await prepare(1, false);
       activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
       await activeCall.caller(200);
 
@@ -5583,6 +5788,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
         let releasePrepare2: (() => void) | undefined;
         const { backend, activeCall, speak, presents } =
           await startR2BookingCall(true, {
+            preUnlockNext: true,
             onPrepare: async (count) => {
               if (count === 2) {
                 await new Promise<void>((resolve) => {
@@ -5869,7 +6075,8 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R3 counterexample re
     });
     call.model = "mute";
     const activeCall = call;
-    const prepare = async (passengerCount: number) => {
+    const prepare = async (passengerCount: number, unlock = true) => {
+      if (unlock) await unlockImmediateBookingCall(activeCall);
       activeCall.tool("prepare_booking", {
         task_ref: "task_1",
         pickup_location_ref: "loc-1",
@@ -6168,6 +6375,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R3 counterexample re
         call.model = "mute";
         const activeCall = call;
 
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("prepare_booking", {
           task_ref: "task_1",
           pickup_location_ref: "loc-1",
@@ -6176,6 +6384,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R3 counterexample re
           passenger_count: 1,
         });
         await activeCall.caller(200);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_1",
         });
@@ -6588,7 +6797,8 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     });
     call.model = "mute";
     const activeCall = call;
-    const prepare = async (passengerCount: number) => {
+    const prepare = async (passengerCount: number, unlock = true) => {
+      if (unlock) await unlockImmediateBookingCall(activeCall);
       activeCall.tool("prepare_booking", {
         task_ref: "task_1",
         pickup_location_ref: "loc-1",
@@ -6705,6 +6915,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           confirmWith,
         } = await startR4Call(recovery);
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_1",
         });
@@ -6712,7 +6923,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
         await activeCall.caller(8_000);
         expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
 
-        await prepare(1);
+        await prepare(1, false);
         expect(prepares()).toHaveLength(1);
         expect(lastToolResponseText("prepare_booking")).toContain(
           "確認摘要正在播放或已播放",
@@ -6741,6 +6952,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           confirmWith,
         } = await startR4Call(recovery);
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_1",
         });
@@ -6757,7 +6969,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           proposal_ref: "prop_prep_1",
         });
         await activeCall.caller(2_500);
-        await prepare(1);
+        await prepare(1, false);
 
         expect(presents()).toEqual(["prop_prep_1"]);
         expect(prepares()).toHaveLength(1);
@@ -6790,6 +7002,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           confirmWith,
         } = await startR4Call(recovery);
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_1",
         });
@@ -6797,7 +7010,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
         await activeCall.caller(8_000);
         expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
 
-        await prepare(2);
+        await prepare(2, false);
         expect(prepares()).toHaveLength(2);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_2",
@@ -6870,6 +7083,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           confirmWith,
         } = await startR4Call(recovery, { presentTtlMs: 6_000 });
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_1",
         });
@@ -6883,7 +7097,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           ),
         ).toBe(true);
 
-        await prepare(1);
+        await prepare(1, false);
         expect(prepares()).toHaveLength(2);
         expect(lastToolResponseText("prepare_booking")).toContain(
           "prop_prep_2",
@@ -6910,6 +7124,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
         const { backend, activeCall, prepare, prepares, lastToolResponseText } =
           await startR4Call(recovery, { presentTtlMs: 6_000 });
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_1",
         });
@@ -6917,7 +7132,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
         await activeCall.caller(4_000);
 
         // Prepare directly past expiry (without any caller speech setting answerAttempted).
-        await prepare(1);
+        await prepare(1, false);
         expect(prepares()).toHaveLength(2);
         expect(lastToolResponseText("prepare_booking")).toContain(
           "prop_prep_2",
@@ -6950,6 +7165,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
         },
       });
       await ctx.prepare(1);
+      await unlockImmediateBookingCall(ctx.activeCall);
       ctx.activeCall.tool("present_confirmation", {
         proposal_ref: "prop_prep_1",
       });
@@ -7003,7 +7219,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           proposal_ref: "prop_prep_1",
           decision: "unclear",
         });
-        await prepare(1);
+        await prepare(1, false);
         activeCall.tool("present_confirmation", {
           proposal_ref: "prop_prep_1",
         });
@@ -7039,7 +7255,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           expect(presents()).toEqual(["prop_prep_1"]);
           expect(backend.state.effects).toBe(0);
         } else {
-          await prepare(2);
+          await prepare(2, false);
           await activeCall.caller(8_000);
           expect(presents()).toEqual(["prop_prep_1"]);
           activeCall.tool("present_confirmation", {
@@ -7349,7 +7565,8 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
     });
     call.model = "mute";
     const activeCall = call;
-    const prepare = async (passengerCount: number) => {
+    const prepare = async (passengerCount: number, unlock = true) => {
+      if (unlock) await unlockImmediateBookingCall(activeCall);
       activeCall.tool("prepare_booking", {
         task_ref: "task_1",
         pickup_location_ref: "loc-1",
@@ -8461,6 +8678,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
         w.message(turnComplete);
       };
       const preparePairAndCancel = async () => {
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("prepare_booking", {
           task_ref: REBOOK_TASK,
           passenger_count: 3,
@@ -8616,6 +8834,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
       await speakTurn();
 
       // New independent proposal C stays intact even if same batch starts with abandoned A.
+      await unlockImmediateBookingCall(activeCall);
       activeCall.tool("prepare_booking", {
         task_ref: "task_other_1",
         passenger_count: 1,
@@ -8672,6 +8891,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
       await preparePairAndCancel();
 
       // A2 on same task_rebook_1 without replacement_proposal_ref supersedes A.
+      await unlockImmediateBookingCall(activeCall);
       activeCall.tool("prepare_booking", {
         task_ref: REBOOK_TASK,
         passenger_count: 4,
@@ -8909,12 +9129,24 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
     });
     call.model = "mute";
     const activeCall = call;
-    const prepare = async (passengerCount: number, taskRef = "task_1") => {
+    const prepare = async (
+      passengerCount: number,
+      taskRef = "task_1",
+      unlock = true,
+      timing:
+        | { mode: "on_demand" }
+        | { mode: "scheduled"; pickup_at: string; time_zone: string } = {
+        mode: "on_demand",
+      },
+    ) => {
+      if (unlock && timing.mode === "on_demand") {
+        await unlockImmediateBookingCall(activeCall);
+      }
       activeCall.tool("prepare_booking", {
         task_ref: taskRef,
         pickup_location_ref: "loc-1",
         dropoff_location_ref: "loc-2",
-        timing: { mode: "on_demand" },
+        timing,
         passenger_count: passengerCount,
       });
       await activeCall.caller(200);
@@ -9238,6 +9470,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
           },
         });
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.present();
         await activeCall.caller(2_500);
         await speakTurn();
@@ -9304,6 +9537,57 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       });
 
       it("2c-2 (control): defers identical prepare_booking during in-flight reject(A) and creates prop_prep_2", async () => {
+        const scheduledTiming = {
+          mode: "scheduled" as const,
+          pickup_at: "2026-12-31T06:30:00+08:00",
+          time_zone: "Asia/Taipei",
+        };
+        const {
+          backend,
+          activeCall,
+          prepare,
+          speakTurn,
+          presents,
+          confirmWith,
+        } = await startR7Call(recovery, {
+          onRespond: async (decision) => {
+            if (decision === "reject") {
+              await new Promise((resolve) => setTimeout(resolve, 1_000));
+            }
+          },
+        });
+        await prepare(1, "task_1", false, scheduledTiming);
+        activeCall.present();
+        await activeCall.caller(2_500);
+        await speakTurn();
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        await activeCall.caller(100);
+        activeCall.tool("prepare_booking", {
+          task_ref: "task_1",
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: scheduledTiming,
+          passenger_count: 1,
+        });
+        await activeCall.caller(1_500);
+
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(2);
+
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+      });
+
+      it("2c-2b (N3): blocks pre-unlocked on_demand during in-flight reject(A) until re-asked", async () => {
         const {
           backend,
           activeCall,
@@ -9319,6 +9603,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
           },
         });
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.present();
         await activeCall.caller(2_500);
         await speakTurn();
@@ -9336,6 +9621,31 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         });
         await activeCall.caller(1_500);
 
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(1);
+        expect(backend.state.confirmations.get("conf_1")).toBe("invalidated");
+        const latestPrepare = activeCall.main.sent
+          .flatMap((frame) => {
+            const toolResponse = frame.toolResponse as
+              | {
+                  functionResponses?: Array<{
+                    name?: string;
+                    response?: VoiceToolExecutionResult;
+                  }>;
+                }
+              | undefined;
+            return (toolResponse?.functionResponses ?? []).flatMap((r) =>
+              r.name === "prepare_booking" && r.response ? [r.response] : [],
+            );
+          })
+          .at(-1);
+        expect(latestPrepare).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+
+        await prepare(1);
         expect(
           backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
         ).toHaveLength(2);
@@ -9442,6 +9752,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         const { backend, activeCall, prepare, presents } =
           await startR7Call(recovery);
         await prepare(1, "task_1");
+        await unlockImmediateBookingCall(activeCall);
         activeCall.tool("prepare_booking", {
           task_ref: "task_2",
           pickup_location_ref: "loc-3",
@@ -9538,11 +9849,12 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         const { backend, activeCall, prepare, presents, confirmWith } =
           await startR7Call(true, { synthesize: stallFirstSummary() });
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall, 200);
         activeCall.present();
         await activeCall.caller(d);
         expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
 
-        await prepare(1, "task_2");
+        await prepare(1, "task_2", false);
         const prepareResults = mainToolResults(activeCall, "prepare_booking");
         expect(prepareResults.at(-1)).toMatchObject({
           outcome: "rejected",
@@ -9583,6 +9895,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         const { backend, activeCall, prepare, presents, confirmWith } =
           await startR7Call(true, { synthesize: stallFirstSummary() });
         await prepare(1);
+        await unlockImmediateBookingCall(activeCall);
         activeCall.present();
         await activeCall.caller(8_300);
         expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
@@ -9595,7 +9908,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
           passenger_count: 1,
         });
         await activeCall.caller(200);
-        expect(mainToolResults(activeCall, "prepare_booking").at(-1)).toMatchObject({
+        expect(
+          mainToolResults(activeCall, "prepare_booking").at(-1),
+        ).toMatchObject({
           outcome: "ok",
           data: { proposal_ref: "prop_prep_1" },
         });
@@ -9631,11 +9946,12 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       const { backend, activeCall, prepare, presents, confirmWith } =
         await startR7Call(true, { synthesize: stallFirstSummary() });
       await prepare(1, "task_1");
+      await unlockImmediateBookingCall(activeCall);
       activeCall.present();
       await activeCall.caller(8_300);
       expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
 
-      await prepare(2, "task_1");
+      await prepare(2, "task_1", false);
       await activeCall.caller(7_500);
       expect(
         backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
@@ -9655,6 +9971,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         { synthesize: stallFirstSummary() },
       );
       await prepare(1, "task_1");
+      await unlockImmediateBookingCall(activeCall);
       activeCall.present();
       await activeCall.caller(8_300);
       expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
@@ -9667,7 +9984,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         passenger_count: 1,
       });
       await activeCall.caller(200);
-      expect(mainToolResults(activeCall, "prepare_booking").at(-1)).toMatchObject({
+      expect(
+        mainToolResults(activeCall, "prepare_booking").at(-1),
+      ).toMatchObject({
         outcome: "ok",
         data: { proposal_ref: "prop_prep_2" },
       });
@@ -9765,7 +10084,8 @@ describe("non-gemini_live providers preserve in-flight confirmation revocation o
             const finish = () => resolve();
             releaseConfirm = finish;
             if (confirmSignal.aborted) finish();
-            else confirmSignal.addEventListener("abort", finish, { once: true });
+            else
+              confirmSignal.addEventListener("abort", finish, { once: true });
           });
           if (confirmSignal.aborted) {
             throw confirmSignal.reason ?? new Error("aborted");

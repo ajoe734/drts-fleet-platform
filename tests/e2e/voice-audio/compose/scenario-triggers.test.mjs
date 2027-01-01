@@ -25,6 +25,7 @@ import {
   reservedSeat,
   scenarioGaps,
   triggerApi,
+  triggerClips,
   triggerObservations,
 } from "./scenario-triggers.mjs";
 
@@ -34,7 +35,6 @@ const library = await loadScenarioTriggers({
 });
 const missing = {
   "VA-H09": { request: "clip_not_recognisable" },
-  "VA-H11": { requestCallback: "clip_missing" },
   "VA-R03": { main: "clip_missing" },
   "VA-R06": { requestFirst: "clip_missing", requestSecond: "clip_missing" },
   "VA-R09": { request: "clip_not_recognisable" },
@@ -77,6 +77,26 @@ test("the authoritative map leaves 70 cases alone, including the D1 reference of
       assert.equal(trace.kind, "variant");
       assert.equal(ctx.plan.ending, "lost_reply");
     }
+    if (id === "VA-H11") {
+      assert.deepEqual(ctx.plan.missing, []);
+      assert.equal(trace.reason, "missing_observation");
+      assert.deepEqual(
+        trace.gaps.map((g) => g.observation),
+        [
+          "reservation",
+          "originalContact",
+          "armedReadback",
+          "raceBarrier",
+          "callbackReceipt",
+          "pairedRecording",
+        ],
+      );
+      assert.throws(
+        () => createScenarioCall(ctx, { makeUa: () => ua++ }),
+        /trigger_not_ready/u,
+      );
+      assert.equal(trace.dialed, false);
+    }
     if (!missing[id]) {
       available.push(id);
       continue;
@@ -104,11 +124,89 @@ test("the authoritative map leaves 70 cases alone, including the D1 reference of
     "VA-A05",
     "VA-H06",
     "VA-H07",
+    "VA-H11",
     "VA-R01",
   ]);
   assert.throws(() => scenarioGaps({}), /invalid_trigger_plan/u);
   const bypass = await library.prepare("VA-R09", { transportOnly: true });
   assert.throws(() => scenarioGaps(bypass), /invalid_trigger_plan/u);
+});
+
+test("the separate transcript can only come from the source of the recognised H11 confirmation", async () => {
+  const { plan } = await prepareScenario({ library, id: "VA-H11" });
+  const clips = triggerClips(plan, library.playbackAssets);
+  assert.deepEqual(
+    clips.map((clip) => clip.text),
+    [undefined, undefined, "好，確認。"],
+  );
+  assert.equal(digestBytes(clips[2].text), plan.turns[2].text_sha256);
+  const { createRecogniser } =
+    await import("../faults/isolated/provider-peer.mjs");
+  const recognise = createRecogniser(clips);
+  assert.equal(recognise(clips[1].ulaw).text, undefined);
+  assert.equal(recognise(clips[2].ulaw).text, clips[2].text);
+  assert.equal(recognise(Buffer.alloc(8000, 255)).text, undefined);
+});
+
+test("H11 names each absent observation and checks again before opening a UA", async () => {
+  const id = "VA-H11";
+  const { trace } = await prepareScenario({ library, id });
+  for (const missing of trace.gaps) {
+    const callback = Object.fromEntries(
+      trace.gaps.map(({ observation }) => [observation, () => {}]),
+    );
+    const ready = await prepareScenario({ library, id, callback });
+    assert.deepEqual(ready.trace.gaps, []);
+    delete callback[missing.observation];
+    const refused = await prepareScenario({ library, id, callback });
+    assert.deepEqual(refused.trace.gaps, [missing]);
+    for (const ctx of [ready, refused]) {
+      assert.throws(
+        () => createScenarioCall(ctx, { makeUa: () => assert.fail("dial") }),
+        /trigger_not_ready/u,
+      );
+      assert.equal(ctx.trace.dialed, false);
+    }
+  }
+});
+
+test("a missing handoff recording clock refuses both seat winners before opening a UA", async () => {
+  const id = "VA-H11";
+  const { trace } = await prepareScenario({ library, id });
+  const observers = Object.fromEntries(
+    trace.gaps.map((g) => [g.observation, () => {}]),
+  );
+  for (const race of ["agent_first", "withdrawal_failed"]) {
+    const callback = { ...observers, race, handoffRecordingClock: true };
+    const ready = await prepareScenario({ library, id, callback });
+    assert.deepEqual(ready.trace.gaps, []);
+    callback.handoffRecordingClock = false;
+    const refused = await prepareScenario({ library, id, callback });
+    assert.deepEqual(refused.trace.gaps, [
+      {
+        case_id: id,
+        role: "confirmCallback",
+        reason: "missing_observation",
+        observation: "handoffRecordingClock",
+      },
+    ]);
+    for (const ctx of [ready, refused]) {
+      assert.throws(
+        () => createScenarioCall(ctx, { makeUa: () => assert.fail("dial") }),
+        /trigger_not_ready/u,
+      );
+      assert.equal(ctx.trace.dialed, false);
+    }
+  }
+  const callback = {
+    ...observers,
+    race: "callback_first",
+    handoffRecordingClock: false,
+  };
+  assert.deepEqual(
+    (await prepareScenario({ library, id, callback })).trace.gaps,
+    [],
+  );
 });
 
 test("grant and observations are independently required, checked again before dialing", async (t) => {
@@ -660,6 +758,23 @@ test("the proxy stops a foreign session or an unobserved tool before forwarding 
   }
 });
 
+test("a reply refused by the API's rate limit is reported as such, never as a product result", async () => {
+  const h = await phone("VA-H06");
+  await h.admit();
+  const { api, failed } = confirmation(h);
+  await assert.rejects(
+    api.observe(
+      apiRoot + "sessions/s",
+      { method: "GET", body: "" },
+      async () => ({ statusCode: 429, body: Buffer.from("{}") }),
+    ),
+    { code: "trigger_api_rate_limited" },
+  );
+  assert.equal(failed(), true);
+  h.controller.abort();
+  await h.trigger.done;
+});
+
 test("R09 observer holds the matching commit until BYE, requires the archive and permits one replay", async (t) => {
   const h = await phone("VA-R09", { library: await fixtureLibrary(t) });
   await h.admit();
@@ -821,6 +936,31 @@ test("isolated acceptance rejects a spliced H06 attempt, different session, swap
       /trigger_(playback|transfer)_mismatch/u,
     );
   }
+});
+
+test("a call is complete only once its own recording is sealed", async () => {
+  const h = await phone("VA-A01");
+  await h.admit();
+  h.step();
+  h.frame("ended", { status: 200 });
+  const result = await h.trigger.done;
+  h.dialog.played(result);
+  const { trace, plan } = h.ctx;
+  Object.assign(trace, {
+    reason: result.reason,
+    released: true,
+    sessionIdHash: trace.commands[0].sessionIdHash,
+    channel: digestBytes("ch"),
+    bridge: digestBytes("br"),
+    consent: { digit: "1" },
+    recording: { manifestSha256: digestBytes("archive") },
+  });
+  checkTriggerPlayback(plan, trace);
+  for (const recording of [undefined, {}, { manifestSha256: "archive" }])
+    assert.throws(
+      () => checkTriggerPlayback(plan, { ...trace, recording }),
+      /trigger_unsealed_recording/u,
+    );
 });
 
 test("only the operator channel reserved for this caller can be separated from inbound ARI events", () => {
