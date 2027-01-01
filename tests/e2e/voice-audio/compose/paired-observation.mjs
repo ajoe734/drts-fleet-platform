@@ -4,6 +4,16 @@ import { contiguousPlayback, readbackLimitMs } from "./booking-integration.mjs";
 // Arrival gaps on the UA side do not establish whether the PBX lost a frame.
 const FRAME_US = 20_000;
 const FRAME_SAMPLES = 160;
+// "missing" says that no finalize_recording item exists. The rest are the
+// states that voice.work_item allows. Anything else stays unknown.
+const WORK_STATES = Object.freeze([
+  "missing",
+  "pending",
+  "leased",
+  "completed",
+  "failed",
+  "dead_letter",
+]);
 
 function identity(value) {
   return (
@@ -143,6 +153,10 @@ export function pairedObservation(
       carrierEnds(events, caller, asteriskId, start),
     ),
     closureSeen: flag("closureSeen"),
+    recordingWork: observe(() => {
+      const work = snapshot?.recordingWork;
+      return WORK_STATES.includes(work) ? work : null;
+    }),
     completed: flag("completed"),
     orderBound: flag("orderBound"),
     evidenceSeen: flag("evidenceSeen"),

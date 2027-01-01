@@ -1,11 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
-import { readFileSync } from "node:fs";
+import {
+  encodeWavPcm16,
+  ulawToPcm16Le,
+} from "../sip-to-llm-sim/audio-synth.mjs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { tmpdir } from "node:os";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { digestBytes } from "../evidence/format.mjs";
+import { voice } from "../faults/isolated/provider-peer.mjs";
+import { readCall } from "../rtp/pbx-capture.mjs";
+import { formalReply } from "../scenario/formal-wire.mjs";
+import { callbackAdapter } from "./callback-race.mjs";
+import {
+  createScenarioCall,
+  loadScenarioTriggers,
+  prepareScenario,
+  triggerApi,
+} from "./scenario-triggers.mjs";
 import {
   API_LIMIT,
   apiRoom,
@@ -15,7 +30,8 @@ import {
   checkBridge,
   bookingReadback,
   waitForTriggerArchive,
-  checkTriggerRelease,
+  recordReadbackFailure,
+  checkRelease,
   carrierEnded,
 } from "./drive-call.mjs";
 
@@ -1093,6 +1109,7 @@ test("missing recording retains the last same-call facts, even when no receipt c
     callee: null,
     sameCarrierEnds: 2,
     closureSeen: false,
+    recordingWork: "completed",
     completed: true,
     orderBound: false,
     evidenceSeen: true,
@@ -1189,6 +1206,7 @@ test("a different SIP dialog and unavailable ARI log cannot change a blocked out
     callee: null,
     sameCarrierEnds: null,
     closureSeen: true,
+    recordingWork: "leased",
     completed: false,
     orderBound: null,
     evidenceSeen: false,
@@ -1615,32 +1633,29 @@ test("only a timely, uncancelled trigger read may reach archive validation", asy
   }
 });
 
-test("cleanup failure is visible and cannot replace the first trigger rejection", () => {
+test("a failed clean-up cannot replace the first error of a booking or a trigger", () => {
   const rejected = [{ status: "fulfilled" }, { status: "rejected" }];
-  for (const reason of [
-    "trigger_partial_callback_readback",
-    "missing_trigger_archive",
+  for (const [code, reason] of [
+    ["booking_cleanup", "readback_timeout"],
+    ["booking_cleanup", "work_failed"],
+    ["trigger_release", "trigger_partial_callback_readback"],
+    ["trigger_release", "missing_trigger_archive"],
   ]) {
-    const trace = {};
     const first = Error(reason);
     assert.throws(
       () => {
         try {
           throw first;
         } finally {
-          checkTriggerRelease(trace, rejected, first);
+          checkRelease(rejected, first, code);
         }
       },
       (e) => e === first,
     );
-    assert.deepEqual(trace, { released: false });
+    // Without an earlier error the clean-up itself is the failure.
+    assert.throws(() => checkRelease(rejected, undefined, code), { code });
+    checkRelease([{ status: "fulfilled" }], undefined, code);
   }
-  assert.throws(() => checkTriggerRelease({}, rejected), {
-    code: "trigger_release",
-  });
-  const trace = {};
-  checkTriggerRelease(trace, [{ status: "fulfilled" }]);
-  assert.deepEqual(trace, { released: true });
 });
 
 test("a pending diagnostic cannot hold up settlement or publish after the trigger exits", async () => {
@@ -1725,4 +1740,681 @@ test("a slow journal sample stays single and cannot cross a mismatched leg", asy
   });
   assert.equal(trace.pairedObservation.closureSeen, null);
   assert.equal(trace.pairedObservation.completed, false);
+});
+
+// The evidence of a finished call can be in one of these states when the
+// original limit ends. Only the last one may pass, and no two look the same.
+const archiveStates = [
+  ["nothing stored yet", { closure: false, recording: null }, "missing"],
+  ["work without a closure", { closure: false, recording: "pending" }],
+  ["a closure that waits", { closure: true, recording: "pending" }],
+  ["a closure under lease", { closure: true, recording: "leased" }],
+  ["a closure, then sealed", { closure: true, recording: "completed" }],
+];
+for (const [name, state, work = state.recording] of archiveStates) {
+  const sealed = state.recording === "completed";
+  const facts = {
+    closureSeen: state.closure,
+    recordingWork: work,
+    completed: sealed,
+  };
+  const pick = ({ closureSeen, recordingWork, completed }) => ({
+    closureSeen,
+    recordingWork,
+    completed,
+  });
+  test("a booking and a trigger both report " + name, async () => {
+    const b = await pendingFinalization();
+    const trace = {};
+    const observation = captureForBooking(trace);
+    if (!state.closure) b.journal.length = 0;
+    b.settlement.report.recording = state.recording;
+    if (!sealed) {
+      b.settlement.report.order_bound = null;
+      b.settlement.evidenceRef = null;
+    }
+    const booked = await b.readback.afterHangup(
+      undefined,
+      trace,
+      0,
+      observation,
+    );
+    assert.equal(booked.status, sealed ? "passed" : "blocked");
+    if (sealed) assert.equal(trace.pairedObservation, undefined);
+    else {
+      assert.equal(booked.reason, "missing_recording_proof");
+      assert.deepEqual(pick(trace.pairedObservation), facts);
+    }
+
+    const t = triggerArchiveFixture();
+    if (!state.closure) t.journal.length = 0;
+    t.settlement.report.recording = state.recording;
+    const archive = waitForTriggerArchive(t.input);
+    if (sealed) {
+      assert.equal(await archive, t.settlement);
+      assert.equal(t.trace.pairedObservation, undefined);
+    } else {
+      await assert.rejects(archive, { code: "missing_trigger_archive" });
+      assert.deepEqual(pick(t.trace.pairedObservation), facts);
+    }
+  });
+}
+
+test("a trigger archive that failed for good is not reported as still pending", async () => {
+  for (const recording of ["failed", "dead_letter", "not a state"]) {
+    const { input, trace, settlement, journal } = triggerArchiveFixture();
+    journal.length = 0;
+    settlement.report.recording = recording;
+    await assert.rejects(waitForTriggerArchive(input), {
+      code: "missing_trigger_archive",
+    });
+    assert.equal(
+      trace.pairedObservation.recordingWork,
+      recording === "not a state" ? null : recording,
+    );
+    assert.equal(trace.pairedObservation.completed, false);
+  }
+});
+
+test("the archive limit stays at 8 s: 7999 ms counts, 8000 ms does not", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const elapsed of [7999, 8000]) {
+    const inTime = elapsed < 8000;
+    const b = await pendingFinalization();
+    b.store.readSettlement = async () => {
+      now += elapsed;
+      return b.settlement;
+    };
+    const trace = {};
+    const booked = await b.readback.afterHangup(undefined, trace);
+    assert.equal(booked.status, inTime ? "passed" : "blocked");
+    assert.equal(
+      trace.recordingRefSha256,
+      inTime ? digestBytes("manifest") : undefined,
+    );
+    // What came too late does not help the next step either.
+    b.store.readSettlement = async () => b.settlement;
+    b.dispatchJob(true);
+    assert.equal(
+      (await b.readback.dispatch(undefined, 0)).status,
+      inTime ? "passed" : "blocked",
+    );
+
+    const { input, settlement } = triggerArchiveFixture();
+    input.modules.readSettlement = async () => {
+      now += elapsed;
+      return settlement;
+    };
+    const archive = waitForTriggerArchive(input);
+    if (inTime) assert.equal(await archive, settlement);
+    else await assert.rejects(archive, { code: "missing_trigger_archive" });
+  }
+});
+
+/**
+ * One synthetic dialog in the wire format that tcpdump stores. Both RTP
+ * counters wrap during the call. `frames` of the readback arrive, the others
+ * are silence, as in the call that lost its first frame.
+ */
+function dialogCapture(
+  callId,
+  { frames = [0, 100], byeAfterUs = 47_216, bye = true } = {},
+) {
+  const silence = Buffer.alloc(160, 255);
+  const marker = voice("readback");
+  const startUs = 1_798_000_000_000_000;
+  const [ua, pbx] = [16000, 16010];
+  const sip = (first, method, port) => {
+    const body = port
+      ? `v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio ${port} RTP/AVP 0\r\n`
+      : "";
+    return Buffer.from(
+      `${first}\r\nCall-ID: ${callId}\r\nCSeq: 1 ${method}\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+    );
+  };
+  const wire = [
+    [0, 15061, 15060, sip("INVITE sip:a SIP/2.0", "INVITE", ua)],
+    [100, 15060, 15061, sip("SIP/2.0 200 OK", "INVITE", pbx)],
+    [200, 15061, 15060, sip("ACK sip:a SIP/2.0", "ACK")],
+  ];
+  const rtp = (slot, ssrc, payload) =>
+    encodeRtpPacket({
+      ssrc,
+      payload,
+      sequenceNumber: 65_530 + slot,
+      timestamp: 0xffff_ff00 + slot * 160,
+    });
+  for (let slot = 0; slot < 110; slot++) {
+    const n = slot - 10;
+    const spoken = n >= frames[0] && n < frames[1];
+    wire.push(
+      [1000 + slot * 20_000, ua, pbx, rtp(slot, 11, silence)],
+      [
+        1500 + slot * 20_000,
+        pbx,
+        ua,
+        rtp(
+          slot,
+          22,
+          spoken ? marker.subarray(n * 160, (n + 1) * 160) : silence,
+        ),
+      ],
+    );
+  }
+  const endUs = 1500 + 109 * 20_000 + byeAfterUs;
+  if (bye)
+    wire.push(
+      [endUs, 15061, 15060, sip("BYE sip:a SIP/2.0", "BYE")],
+      [endUs + 100, 15060, 15061, sip("SIP/2.0 200 OK", "BYE")],
+    );
+  const header = Buffer.alloc(24);
+  header.writeUInt32LE(0xa1b2c3d4, 0);
+  header.writeUInt32LE(1, 20);
+  return Buffer.concat([
+    header,
+    ...wire.flatMap(([offsetUs, from, to, payload]) => {
+      const atUs = startUs + offsetUs;
+      const head = Buffer.alloc(58);
+      head.writeUInt32LE(Math.floor(atUs / 1e6), 0);
+      head.writeUInt32LE(atUs % 1e6, 4);
+      head.writeUInt32LE(42 + payload.length, 8);
+      head.writeUInt32LE(42 + payload.length, 12);
+      head.writeUInt16BE(0x0800, 28);
+      head[30] = 0x45;
+      head[39] = 17;
+      head.writeUInt32BE(0x7f000001, 42);
+      head.writeUInt32BE(0x7f000001, 46);
+      head.writeUInt16BE(from, 50);
+      head.writeUInt16BE(to, 52);
+      head.writeUInt16BE(8 + payload.length, 54);
+      return [head, payload];
+    }),
+  ]);
+}
+
+function scratch(t) {
+  const directory = mkdtempSync(tmpdir() + "/drive-call-");
+  t.after(() => rmSync(directory, { recursive: true }));
+  return directory;
+}
+
+test("a B01 readback timeout keeps the capture's interval and only the states seen in time", (t) => {
+  const pcap = scratch(t) + "/booking.pcap";
+  const target = { pcap, rtp: 16000, callId: "b01@compose", callerSlot: 0 };
+  const record = (timing, options, change) => {
+    writeFileSync(pcap, dialogCapture("b01@compose", options));
+    const trace = { failedGate: "readback_timeout", readbackTiming: timing };
+    recordReadbackFailure(trace, { ...target, ...change });
+    return trace.readbackTiming;
+  };
+  const unknown = { speechEndedMs: null, ackMs: null, awaitingMs: null };
+  assert.deepEqual(record({ ackMs: 16859 }), {
+    ...unknown,
+    ackMs: 16859,
+    prefixFrames: 100,
+    readbackLastToByeUs: 47_216,
+  });
+  assert.deepEqual(
+    record({ speechEndedMs: 17240, ackMs: 16537, awaitingMs: 17499 }),
+    {
+      speechEndedMs: 17240,
+      ackMs: 16537,
+      awaitingMs: 17499,
+      prefixFrames: 100,
+      readbackLastToByeUs: 47_216,
+    },
+  );
+  // Seen only after the limit, or in a form that no clock produces.
+  assert.deepEqual(
+    record({ speechEndedMs: 17500, ackMs: 17501, awaitingMs: "17000" }),
+    { ...unknown, prefixFrames: 100, readbackLastToByeUs: 47_216 },
+  );
+  // An incomplete readback, no BYE, another line and another call: unknown.
+  for (const [options, change, prefixFrames] of [
+    [{ frames: [0, 99] }, {}, 99],
+    [{ frames: [1, 100] }, {}, 0],
+    [{ bye: false }, {}, 100],
+    [{}, { callerSlot: 1 }, 100],
+    [{}, { callerSlot: -1 }, 100],
+    [{}, { callId: "other@compose" }, 100],
+    [{}, { rtp: 16002 }, 0],
+  ])
+    assert.deepEqual(
+      record({ ackMs: 16190 }, options, change),
+      { ...unknown, ackMs: 16190, prefixFrames, readbackLastToByeUs: null },
+      JSON.stringify([options, change]),
+    );
+  // No capture at all.
+  const lost = { failedGate: "readback_timeout", readbackTiming: {} };
+  recordReadbackFailure(lost, { ...target, pcap: pcap + ".missing" });
+  assert.deepEqual(lost.readbackTiming, {
+    ...unknown,
+    prefixFrames: null,
+    readbackLastToByeUs: null,
+  });
+  // Any other outcome, and an earlier receipt, keeps the fields it had.
+  for (const [trace, expected] of [
+    [{}, {}],
+    [
+      { readbackTiming: { ackMs: 1 }, receivedFrames: 100 },
+      { readbackTiming: { ackMs: 1 }, receivedFrames: 100 },
+    ],
+    [
+      { readbackTiming: { ackMs: 1 }, failedGate: "booking_interrupted" },
+      {
+        readbackTiming: { ackMs: 1, prefixFrames: 100 },
+        failedGate: "booking_interrupted",
+      },
+    ],
+  ]) {
+    recordReadbackFailure(trace, target);
+    assert.deepEqual(trace, expected);
+  }
+});
+
+/**
+ * The H11 caller up to its confirmation, with the real adapter, caller source,
+ * API proxy and audio comparison. The phone, the Worker's wire, the database
+ * and the API are stand-ins. `received` is what the phone recorded.
+ */
+async function callbackReadback(t, received) {
+  const directory = scratch(t);
+  const sessionId = "00000000-0000-4000-8000-000000000001";
+  const handoff = "00000000-0000-4000-8000-000000000002";
+  const marker = voice("readback");
+  const contact = {
+    contactRef: "contact",
+    grantRef: "grant",
+    eventRef: "event",
+    maskedDestination: "masked",
+  };
+  const script = contact.maskedDestination + " 取消目前專員排隊等候";
+  const agent = {
+    agentEndpoint: "seat",
+    scopeId: "scope",
+    agentId: "agent",
+    handoffQueueTarget: "queue",
+  };
+  const present = () => {};
+  let callbackWindow;
+  const database = {
+    async query(sql) {
+      if (sql.includes("current_database"))
+        return { rows: [{ name: "voice_audio_h11", isolated: true }] };
+      if (sql.includes("AS observable"))
+        return {
+          rows: [{ tasks: 0, attempts: 0, binding: true, observable: true }],
+        };
+      if (sql.includes("h.handoff_id"))
+        return {
+          rows: [
+            {
+              handoff_id: handoff,
+              bridge_attempts: 1,
+              confirmation_id: "confirmation",
+              proposal_ref: "proposal",
+              operation_ref: "operation",
+              attempts: 0,
+              tasks: 0,
+              no_writes: true,
+              confirmation: "awaiting_answer",
+            },
+          ],
+        };
+      return { rows: [] };
+    },
+  };
+  const modules = {
+    VoiceHandoffQueueRepository: present,
+    VoiceHandoffQueueService: present,
+    ObjectStoreRecorderObjectStore: present,
+    ImmutableRecordingManifests: present,
+    FinalRecordingManifests: present,
+    matchPbxRecordedAudio: present,
+    readSettlement: present,
+    createNativeToolEvidenceConnection: present,
+    createNativeProviderProjection: present,
+    triggerDb: { readCall: present, countEffects: present },
+    effects: present,
+    VoiceBookingRepository: class {
+      createIdentityGrant() {}
+      appendApplicationEvent() {}
+      readRecordingContinuation() {}
+      async findProposalByRef() {
+        return {
+          voiceSessionId: sessionId,
+          proposalId: "stored-proposal",
+          effect: "schedule_callback",
+          operationRef: "operation",
+          identityGrantRef: contact.grantRef,
+          authoritativeReadback: script,
+          payload: {
+            contactRef: contact.contactRef,
+            verificationEventRef: contact.eventRef,
+            maskedDestination: contact.maskedDestination,
+            callbackWindow,
+            replaceHandoffRef: handoff,
+            waitingLeaseEpoch: 1,
+          },
+        };
+      }
+      async findConfirmationById() {
+        return {
+          voiceSessionId: sessionId,
+          proposalId: "stored-proposal",
+          confirmationId: "confirmation",
+          state: "awaiting_answer",
+          confirmationPurpose: "schedule_callback",
+          readbackPlaybackId: "playback",
+          playbackGeneration: 1,
+          leaseEpoch: 1,
+          armedAfterPlaybackSeq: 7,
+        };
+      }
+    },
+  };
+  const adapter = await callbackAdapter({
+    run: { runId: "h11", database },
+    modules,
+    race: "callback_first",
+    current: {
+      triggerFixture: agent,
+      originalContact: async () => contact,
+      recordingStore: { objects: {} },
+      observer: { onVoice: present, onDisclosure: present },
+      emptyPbx: present,
+    },
+  });
+  let ms = 5;
+  const clock = { now: () => ms, at: () => present };
+  const ctx = await prepareScenario({
+    library: await loadScenarioTriggers({
+      candidateSha: "a".repeat(40),
+      env: {},
+    }),
+    id: "VA-H11",
+    callback: adapter,
+    clock,
+  });
+  assert.deepEqual(ctx.trace.gaps, []);
+  const controller = new AbortController();
+  const sent = [];
+  let frame;
+  const dialog = createScenarioCall(ctx, {
+    signal: controller.signal,
+    handoff: { queueId: agent.handoffQueueTarget, ringTimeoutMs: 20_000 },
+    judge: (audio) => audio.key,
+    readReceipt: present,
+    makeUa({ onFrame }) {
+      frame = (type, fields) => onFrame({ type, atMs: ms, ...fields });
+      return {
+        dial: present,
+        hangup: present,
+        play: (media) => sent.push(media.transcoded_sha256),
+      };
+    },
+  });
+  const { line, frames } = dialog;
+  const trigger = dialog.start();
+  const wait = async (read) => {
+    for (;;) {
+      controller.signal.throwIfAborted();
+      const value = await read();
+      if (value) return value;
+      await new Promise(setImmediate);
+    }
+  };
+  const proxy = triggerApi({
+    context: ctx,
+    line,
+    healthy: dialog.healthy,
+    trigger,
+    query: database.query,
+    wait,
+    onFailure: present, // The observed call rejects as well.
+  });
+  const connection = digestBytes("connection");
+  const api = (path, body, result) =>
+    proxy.observe(
+      "http://127.0.0.1/api/callcenter/voice/" + path,
+      { method: "POST", body: JSON.stringify(body) },
+      async () => {
+        const reply = formalReply(result);
+        return { statusCode: reply.status, body: await reply.text() };
+      },
+    );
+  const notes = [];
+  const session = {
+    asked: [],
+    asDialogue: () => session,
+    respond: present,
+    call(name, args) {
+      session.asked.push({ name, args });
+    },
+  };
+  async function tool(name, args, data) {
+    const providerCallId = "call-" + name;
+    line.observeProvider({
+      event_type: "arguments_complete",
+      provider: "openai",
+      connection_sha256: connection,
+      call_id_sha256: digestBytes(providerCallId),
+      tool_name: name,
+    });
+    await api(
+      `sessions/${sessionId}/tool-executions`,
+      {
+        toolCall: { name, args },
+        trustedContext: {
+          voiceSessionId: sessionId,
+          providerCallId,
+          providerConnectionGeneration: 1,
+        },
+      },
+      { tool: name, outcome: "ok", data },
+    );
+    notes.push({ session, type: "result", call: { name } });
+  }
+  const spoken = async (id, audio) => {
+    frame("speech_started", { id });
+    ms += 5;
+    frame("speech_ended", { id, audio });
+    await new Promise(setImmediate);
+  };
+  const played = () => {
+    const startedAtMs = ms;
+    ms += 5;
+    frame("played", { startedAtMs, sha256: sent.at(-1) });
+  };
+
+  const channel = { id: "channel", protocol_id: ctx.callId };
+  const ari = (type, more) =>
+    line.observeAri(JSON.stringify({ type, channel, ...more }));
+  frame("calling", { callId: ctx.callId });
+  ari("StasisStart");
+  frame("answered", { status: 200 });
+  ari("ChannelEnteredBridge", { bridge: { id: "bridge" } });
+  frame("rtp", { direction: "ua_to_pbx_rtp" });
+  await api("pbx/admissions", { providerCallId: channel.id }, { sessionId });
+  await adapter.originalContact({ sessionId });
+  line.observeProvider({
+    event_type: "provider_connected",
+    provider: "openai",
+    connection_sha256: connection,
+  });
+  played();
+  await tool("request_handoff", {}, { handoff_ref: handoff });
+  await api(
+    `sessions/${sessionId}/pbx-handoff-reservation`,
+    { agentChannelId: "seat-channel", carrierChannelId: channel.id },
+    {
+      reservation: {
+        voiceSessionId: sessionId,
+        handoffId: handoff,
+        agentId: agent.agentId,
+        agentChannelId: "seat-channel",
+        carrierChannelId: channel.id,
+        expectedBridgeAttempt: 1,
+        leaseEpoch: 1,
+      },
+    },
+  );
+  await spoken("question", { key: "VA-H11/requestCallback" });
+  played();
+  assert.equal(sent.length, 2);
+
+  const reserved = line
+    .recording()
+    .find((event) => event.type === "handoff_requested");
+  const race = adapter.run({
+    session,
+    peer: { state: { notes } },
+    context: ctx,
+    seat: { seen: () => false },
+    wait,
+    line,
+    frames,
+    request: { handoff_ref: handoff },
+    reserved,
+    reservation: proxy.reservation(),
+    heard: async () => ({ session, atMs: ms }),
+  });
+  race.catch(present); // Settled below, once the call has ended.
+  t.after(async () => {
+    controller.abort();
+    await Promise.allSettled([race, trigger.done, adapter.dispose()]);
+  });
+  await wait(() => session.asked.length === 1);
+  const refs = { proposal_ref: "proposal", operation_ref: "operation" };
+  await tool("get_handoff_status", session.asked[0].args, {
+    handoff_ref: handoff,
+    status: "ringing",
+    can_cancel: true,
+    conversation_mode: "handoff_wait",
+  });
+  session.next();
+  callbackWindow = session.asked[1].args.callback_window;
+  await tool("prepare_callback", session.asked[1].args, {
+    ...refs,
+    effect: "schedule_callback",
+    authoritative_readback: script,
+  });
+  session.next();
+  await tool("present_confirmation", session.asked[2].args, {
+    ...refs,
+    effect: "schedule_callback",
+    authoritative_readback: script,
+    proposal_version: 1,
+    confirmation_id: "confirmation",
+    readback_playback_id: "playback",
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+  });
+
+  // The readback is rendered on its own connection of the Worker.
+  const collector = adapter.wire.attach({ hook: present });
+  const onWire = (direction, event) =>
+    collector.hook(direction, JSON.stringify(event));
+  onWire("sent", {
+    type: "conversation.item.create",
+    item: {
+      content: [
+        {
+          text:
+            "[APPLICATION_EVENT:confirmation_readback_request] " +
+            JSON.stringify({
+              confirmation_id: "confirmation",
+              verbatim_only: true,
+              authoritative_readback: script,
+            }),
+        },
+      ],
+    },
+  });
+  const response = { id: "response", status: "completed" };
+  const part = { response_id: response.id };
+  onWire("message", { type: "response.created", response });
+  onWire("message", {
+    ...part,
+    type: "response.output_audio.delta",
+    delta: marker.toString("base64"),
+  });
+  onWire("message", { ...part, type: "response.output_audio.done" });
+  onWire("message", { type: "response.done", response });
+  notes.push({
+    type: "spoke",
+    prompt: "readback",
+    responseId: response.id,
+    audio: marker,
+  });
+  const wav = encodeWavPcm16(ulawToPcm16Le(received));
+  const path = directory + "/heard.wav";
+  writeFileSync(path, wav);
+  await spoken("readback", { path, sha256: digestBytes(wav) });
+  await api(
+    `sessions/${sessionId}/confirmations/confirmation/readback-completed`,
+    {},
+    { armed: true, playbackGeneration: 1, playbackSequence: 7 },
+  );
+  return { ctx, sent, trigger };
+}
+
+test("H11: a readback that lost one frame is refused by name, a complete one still needs its archive", async (t) => {
+  const marker = voice("readback");
+  const silence = Buffer.alloc(160, 255);
+  for (const [name, received] of [
+    // As captured on 2026-12-29: 99 of 100 frames, the first one silent.
+    ["first frame silent", Buffer.concat([silence, marker.subarray(160)])],
+    ["last frame missing", marker.subarray(0, -160)],
+  ]) {
+    const { ctx, sent, trigger } = await callbackReadback(t, received);
+    const partial = await trigger.done.then(
+      () => assert.fail(name),
+      (error) => error,
+    );
+    assert.equal(partial.code, "trigger_partial_callback_readback", name);
+    assert.equal(sent.length, 2, "the confirmation must never be played");
+    assert.equal(ctx.trace.callback.readback, undefined);
+    // The archive is never awaited, so nothing can report it as late.
+    assert.equal(ctx.trace.pairedObservation, undefined);
+    checkRelease([{ status: "rejected" }], partial, "trigger_release");
+  }
+
+  const { ctx, sent, trigger } = await callbackReadback(t, marker);
+  const result = await trigger.done;
+  assert.equal(result.reason, "triggers_complete");
+  assert.equal(sent.length, 3);
+  assert.equal(ctx.trace.callback.readback.marker, digestBytes(marker));
+
+  // The same call: BYE seen, no empty slot either way, and nothing sealed.
+  const bytes = dialogCapture(ctx.callId);
+  assert.ok(readCall(bytes, 0).byeUs);
+  const { input, trace, journal, settlement } = triggerArchiveFixture();
+  journal.length = 0;
+  settlement.report = { recording: "pending", order_bound: null };
+  settlement.evidenceRef = null;
+  Object.assign(input, {
+    callId: ctx.callId,
+    capture: () => readCall(bytes, 0),
+  });
+  await assert.rejects(waitForTriggerArchive(input), {
+    code: "missing_trigger_archive",
+  });
+  const steady = {
+    pairs: 109,
+    peakUs: 20_000,
+    gaps: 0,
+    emptySlots: 0,
+    longest: 0,
+  };
+  assert.deepEqual(trace.pairedObservation, {
+    caller: steady,
+    callee: steady,
+    sameCarrierEnds: 1,
+    closureSeen: false,
+    recordingWork: "pending",
+    completed: false,
+    orderBound: null,
+    evidenceSeen: false,
+  });
 });

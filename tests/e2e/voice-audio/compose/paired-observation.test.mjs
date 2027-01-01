@@ -37,6 +37,7 @@ const unknown = {
   callee: null,
   sameCarrierEnds: null,
   closureSeen: null,
+  recordingWork: null,
   completed: null,
   orderBound: null,
   evidenceSeen: null,
@@ -180,18 +181,21 @@ test("no observation, no closure, incomplete storage and completed storage diffe
   for (const snapshot of [
     {
       closureSeen: false,
+      recordingWork: "missing",
       completed: false,
       orderBound: null,
       evidenceSeen: false,
     },
     {
       closureSeen: true,
+      recordingWork: "pending",
       completed: false,
       orderBound: false,
       evidenceSeen: false,
     },
     {
       closureSeen: true,
+      recordingWork: "completed",
       completed: true,
       orderBound: true,
       evidenceSeen: true,
@@ -207,6 +211,7 @@ test("no observation, no closure, incomplete storage and completed storage diffe
 test("invalid values, inherited flags and failing accessors cannot replace the first error", () => {
   const snapshot = Object.create({ closureSeen: true });
   snapshot.completed = "true";
+  snapshot.recordingWork = "private";
   snapshot.evidenceSeen = 1;
   Object.defineProperty(snapshot, "orderBound", {
     get() {
@@ -234,7 +239,7 @@ test("invalid values, inherited flags and failing accessors cannot replace the f
   );
 });
 
-test("only counts and booleans survive, with no audio, identifiers or error text", () => {
+test("only counts, booleans and known states survive, with no audio, identifiers or error text", () => {
   const payload = Buffer.alloc(160, "private");
   const snapshot = {
     closureSeen: false,

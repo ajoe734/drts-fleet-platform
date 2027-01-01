@@ -389,10 +389,13 @@ function recordingClosure(
 }
 
 function recordingSnapshot(closureSeen, report, evidenceRef) {
+  const work = report.recording;
   return {
     closureSeen,
-    completed:
-      report.recording == null ? null : report.recording === "completed",
+    // The settlement query joins the work item. A null row means that the
+    // item does not exist yet, which differs from a state nobody has read.
+    recordingWork: work === null ? "missing" : work,
+    completed: work === undefined ? null : work === "completed",
     orderBound: report.order_bound,
     evidenceSeen:
       evidenceRef === null
@@ -1373,6 +1376,7 @@ async function runBooking({
     removeObserver;
   let peer,
     capture,
+    primaryError,
     started = false,
     hangup = false;
   try {
@@ -2031,6 +2035,7 @@ async function runBooking({
       },
     };
   } catch (error) {
+    primaryError = error;
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.
     if (leg) leg.stopBatch(error);
@@ -2088,17 +2093,12 @@ async function runBooking({
         }
       })(),
     ]);
-    if (trace.readbackTiming && trace.receivedFrames === undefined)
-      trace.readbackTiming.prefixFrames = failedReadbackFrames(pcap, rtp);
-    if (trace.failedGate === "readback_timeout" && trace.readbackTiming)
-      Object.assign(
-        trace.readbackTiming,
-        readbackTimeoutObservation(
-          () => readCall(readFileSync(pcap), leg ? (leg.slot ?? -1) : 0),
-          callId,
-          trace.readbackTiming,
-        ),
-      );
+    recordReadbackFailure(trace, {
+      pcap,
+      rtp,
+      callId,
+      callerSlot: leg ? (leg.slot ?? -1) : 0,
+    });
     if (leg) {
       trace.lifecycle = leg.caller.map(({ at_us, type, status }) => ({
         at_us,
@@ -2116,11 +2116,39 @@ async function runBooking({
       flag: "wx",
       mode: 0o600,
     });
+    checkRelease(releases, primaryError, "booking_cleanup");
+  }
+}
+
+// What the closed capture and the run's own clock still tell about a readback
+// that was never answered. Neither can complete the failed step.
+export function recordReadbackFailure(
+  trace,
+  { pcap, rtp, callId, callerSlot },
+) {
+  const timing = trace.readbackTiming;
+  if (!timing) return;
+  if (trace.receivedFrames === undefined)
+    timing.prefixFrames = failedReadbackFrames(pcap, rtp);
+  if (trace.failedGate === "readback_timeout")
+    Object.assign(
+      timing,
+      readbackTimeoutObservation(
+        () => readCall(readFileSync(pcap), callerSlot),
+        callId,
+        timing,
+      ),
+    );
+}
+
+// Every dialog reports its own clean-up. It may fail a call that succeeded so
+// far, but never replaces the first error of one that had already failed.
+export function checkRelease(releases, primaryError, code) {
+  if (!primaryError)
     requireCheck(
       releases.every((r) => r.status === "fulfilled"),
-      "booking_cleanup",
+      code,
     );
-  }
 }
 
 // apps/api gives one service identity 60 requests to one route in any minute,
@@ -2752,11 +2780,6 @@ export async function waitForTriggerArchive({
   }
 }
 
-export function checkTriggerRelease(trace, closed, primaryError) {
-  trace.released = closed.every((r) => r.status === "fulfilled");
-  if (!primaryError) requireCheck(trace.released, "trigger_release");
-}
-
 async function runTriggerDialog({
   context,
   run,
@@ -3293,6 +3316,8 @@ async function runTriggerDialog({
     detach?.();
     detachDisclosure?.();
     current.triggerAri = undefined;
-    checkTriggerRelease(trace, closed, primaryError);
+    // Record the outcome first: the check below may throw.
+    trace.released = closed.every((r) => r.status === "fulfilled");
+    checkRelease(closed, primaryError, "trigger_release");
   }
 }
