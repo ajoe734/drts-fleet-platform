@@ -20,6 +20,10 @@ import {
   replyComplete,
 } from "./booking-integration.mjs";
 import {
+  pairedObservation,
+  readbackTimeoutObservation,
+} from "./paired-observation.mjs";
+import {
   useRefusal,
   rejectionClip,
   effectNames,
@@ -265,11 +269,24 @@ async function pollSettlement(signal, limit, read) {
   const deadline = performance.now() + limit;
   do {
     signal?.throwIfAborted();
-    const result = await read();
+    // A database or offer read may finish after the deadline. Stage all
+    // evidence, including the pins used by the next step, until it returns.
+    const attempt = { updates: [] };
+    let result, remaining;
+    try {
+      result = await read(attempt);
+    } finally {
+      // A timely work_failed still replaces the previous pending report.
+      // An exception must never commit the receipt, job, or recording pins.
+      remaining = deadline - performance.now();
+      if (!signal?.aborted && (limit === 0 || remaining > 0))
+        attempt.diagnostic?.();
+    }
     signal?.throwIfAborted();
+    if (limit !== 0 && remaining <= 0) break;
+    for (const publish of attempt.updates) publish();
     if (result) return result;
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) break;
+    if (limit === 0) break; // an explicit single read, with no retry
     await delay(Math.min(250, remaining), undefined, { signal });
   } while (performance.now() < deadline);
   return missingRecording;
@@ -323,7 +340,70 @@ function pinRecording(channel, session, { events, proof } = {}) {
       disclosure.endMs > 0,
     "unbound_pbx_consent",
   );
-  return { leg: consent.carrierLegId, origin, through: disclosure.endMs };
+  return {
+    leg: consent.carrierLegId,
+    asteriskId: consent.asteriskId,
+    createdAt: Date.parse(created),
+    protocolId: start.channel.protocol_id,
+    origin,
+    through: disclosure.endMs,
+  };
+}
+
+function recordingClosure(
+  journal,
+  session,
+  legId,
+  brandId,
+  apiCallId,
+  recording,
+  previous,
+) {
+  const [closure, ...others] = journal.filter((e) => e.kind === "closure");
+  if (!closure) {
+    requireCheck(!previous, "lost_recording");
+    return;
+  }
+  const { endedAt, endMs } = closure.payload;
+  const close = {
+    voiceSessionId: session,
+    pbxCarrierLegId: legId,
+    endedAt,
+    endMs,
+  };
+  requireCheck(
+    !others.length &&
+      closure.eventKey === "closure" &&
+      closure.scope.brandId === brandId &&
+      closure.scope.callId === apiCallId &&
+      closure.scope.legId === legId &&
+      closure.scope.recordingId ===
+        digestBytes(JSON.stringify([session, legId])) &&
+      Number.isSafeInteger(endMs) &&
+      endMs >= recording.through &&
+      Date.parse(endedAt) - recording.origin === endMs &&
+      (!previous || isDeepStrictEqual(previous, close)),
+    "unbound_recording",
+  );
+  return close;
+}
+
+function recordingSnapshot(closureSeen, report, evidenceRef) {
+  const work = report.recording;
+  return {
+    closureSeen,
+    // The settlement query joins the work item. A null row means that the
+    // item does not exist yet, which differs from a state nobody has read.
+    recordingWork: work === null ? "missing" : work,
+    completed: work === undefined ? null : work === "completed",
+    orderBound: report.order_bound,
+    evidenceSeen:
+      evidenceRef === null
+        ? false
+        : typeof evidenceRef === "string"
+          ? Boolean(evidenceRef.trim())
+          : null,
+  };
 }
 
 // The C04 store reads the current run's database. Keep the original
@@ -363,48 +443,36 @@ export function bookingReadback(run, fixture, store, tools) {
       carrier?.ended === true && legId && carrier.leg_id === legId,
       "unbound_carrier",
     );
+    requireCheck(pinned.recording.leg === legId, "unbound_recording");
     const journal = await new store.VoiceBookingRepository(
       run.database,
     ).readRecordingContinuation(armed.session);
-    const [closure, ...others] = journal.filter((e) => e.kind === "closure");
-    if (!closure) {
-      requireCheck(!pinned.close, "lost_recording");
-      return;
-    }
-    const { endedAt, endMs } = closure.payload;
-    const close = {
-      voiceSessionId: armed.session,
-      pbxCarrierLegId: legId,
-      endedAt,
-      endMs,
-    };
-    requireCheck(
-      !others.length &&
-        closure.eventKey === "closure" &&
-        closure.scope.brandId === fixture.brandId &&
-        closure.scope.callId === presentation.callId &&
-        closure.scope.legId === legId &&
-        closure.scope.recordingId ===
-          digestBytes(JSON.stringify([armed.session, legId])) &&
-        pinned.recording.leg === legId &&
-        Number.isSafeInteger(endMs) &&
-        endMs >= pinned.recording.through &&
-        Date.parse(endedAt) - pinned.recording.origin === endMs &&
-        (!pinned.close || isDeepStrictEqual(pinned.close, close)),
-      "unbound_recording",
+    return recordingClosure(
+      journal,
+      armed.session,
+      legId,
+      fixture.brandId,
+      presentation.callId,
+      pinned.recording,
+      pinned.close,
     );
-    pinned.close = close;
-    return close;
   }
 
-  async function settlement(trace) {
+  async function settlement(trace, attempt) {
     const state = await store.readSettlement(run, pinned.armed.session);
     const { report } = state;
-    trace.settlement = report;
+    attempt.diagnostic = () => {
+      trace.settlement = { ...report };
+    };
     for (const status of [report.recording, report.dispatch])
       requireCheck(!["failed", "dead_letter"].includes(status), "work_failed");
     const close = await recorderClose(state.legId);
-    if (close) trace.closure = digestBytes(JSON.stringify(close));
+    attempt.updates.push(() => {
+      if (close) {
+        pinned.close = close;
+        trace.closure = digestBytes(JSON.stringify(close));
+      }
+    });
     return { ...state, close };
   }
   return Object.freeze({
@@ -441,8 +509,8 @@ export function bookingReadback(run, fixture, store, tools) {
     // a command, an order binding or dispatch work during finalization.
     async verifyRefusalRecording(signal, trace, limit = 8000) {
       requireCheck(pinned && !accepted && pinned.rejected, "missing_refusal");
-      const result = await pollSettlement(signal, limit, async () => {
-        const { close, report, evidenceRef } = await settlement(trace);
+      const result = await pollSettlement(signal, limit, async (attempt) => {
+        const { close, report, evidenceRef } = await settlement(trace, attempt);
         requireCheck(
           report.order_bound == null && report.dispatch == null,
           "unexpected_booking",
@@ -456,8 +524,10 @@ export function bookingReadback(run, fixture, store, tools) {
           "lost_recording",
         );
         await effects(0);
-        pinned.recordingRef = evidenceRef;
-        trace.recordingRefSha256 = digestBytes(evidenceRef);
+        attempt.updates.push(() => {
+          pinned.recordingRef = evidenceRef;
+          trace.recordingRefSha256 = digestBytes(evidenceRef);
+        });
         return true;
       });
       requireCheck(result === true, "missing_recording_proof");
@@ -573,15 +643,28 @@ export function bookingReadback(run, fixture, store, tools) {
       });
       return { status: "passed" };
     },
-    async afterHangup(signal, trace, limit = 8000) {
+    async afterHangup(signal, trace, limit = 8000, observation) {
       if (!accepted) {
         await effects(0);
         return { status: "blocked", reason: "booking_rejected" };
       }
       trace.command = digestBytes(accepted.receipt);
       trace.work = digestBytes(accepted.work);
-      return pollSettlement(signal, limit, async () => {
-        const { close, report, evidenceRef } = await settlement(trace);
+      let snapshot, events;
+      const result = await pollSettlement(signal, limit, async (attempt) => {
+        // Only inspect the ARI log already available when this read starts.
+        // Never fetch more evidence after the last poll.
+        if (observation) {
+          try {
+            events = observation.events().slice();
+          } catch {
+            events = undefined;
+          }
+        }
+        const { close, report, evidenceRef } = await settlement(trace, attempt);
+        attempt.updates.push(() => {
+          snapshot = recordingSnapshot(Boolean(close), report, evidenceRef);
+        });
         // Closure records the cutoff. Finalization and the order binding
         // commit later. Keep the existing deadline while waiting for both.
         if (
@@ -597,10 +680,35 @@ export function bookingReadback(run, fixture, store, tools) {
           !accepted.recordingRef || accepted.recordingRef === evidenceRef,
           "lost_recording",
         );
-        accepted.recordingRef = evidenceRef;
-        trace.recordingRefSha256 = digestBytes(evidenceRef);
+        attempt.updates.push(() => {
+          accepted.recordingRef = evidenceRef;
+          trace.recordingRefSha256 = digestBytes(evidenceRef);
+        });
         return { status: "passed" };
       });
+      if (observation && result.reason === "missing_recording_proof") {
+        const { channel, recording } = pinned;
+        let call;
+        try {
+          const capture = observation.call;
+          if (capture?.callId && digestBytes(capture.callId) === trace.call)
+            call = capture;
+        } catch {
+          // Diagnostics must not replace the original failure.
+        }
+        trace.pairedObservation = pairedObservation(
+          call,
+          events,
+          channel,
+          recording.asteriskId,
+          snapshot,
+          {
+            createdAt: recording.createdAt,
+            protocolId: recording.protocolId ?? call?.callId,
+          },
+        );
+      }
+      return result;
     },
     async dispatch(signal, limit = 38_000, trace = {}) {
       if (!accepted) {
@@ -608,8 +716,8 @@ export function bookingReadback(run, fixture, store, tools) {
         return { status: "blocked", reason: "missing_booking_receipt" };
       }
       const { order, presentation, receipt, work } = accepted;
-      return pollSettlement(signal, limit, async () => {
-        const { close, report, evidenceRef } = await settlement(trace);
+      return pollSettlement(signal, limit, async (attempt) => {
+        const { close, report, evidenceRef } = await settlement(trace, attempt);
         if (accepted.recordingRef !== undefined) {
           requireCheck(
             evidenceRef === accepted.recordingRef &&
@@ -618,7 +726,9 @@ export function bookingReadback(run, fixture, store, tools) {
               report.order_bound === true,
             "lost_recording",
           );
-          trace.recordingRefSha256 = digestBytes(evidenceRef);
+          attempt.updates.push(() => {
+            trace.recordingRefSha256 = digestBytes(evidenceRef);
+          });
         }
         const s = await reread();
         requireCheck(
@@ -643,21 +753,21 @@ export function bookingReadback(run, fixture, store, tools) {
             ["pending", "leased", "completed"].includes(rows[0].status),
           "dispatch_mismatch",
         );
-        trace.effects = await store.effects(run);
+        const counts = await store.effects(run);
         // Pin even a job first observed under lease. A later poll must
         // reconcile the same job, receipt and work, including the offer.
-        if (s.job_id) accepted.job ??= s.job_id;
-        checkBookingCounts(
-          trace.effects,
-          Boolean(accepted.job || trace.effects.jobs),
-          rows[0].status,
-        );
+        const job = accepted.job ?? s.job_id;
+        attempt.updates.push(() => {
+          trace.effects = { ...counts };
+          if (job) accepted.job ??= job;
+        });
+        checkBookingCounts(counts, Boolean(job || counts.jobs), rows[0].status);
         // A commit may land between reads. Re-read until the work, slot and
         // settlement agree, then use the transactional offer verifier.
         if (
           report.dispatch !== rows[0].status ||
           s.work_status !== rows[0].status ||
-          Boolean(s.job_id) !== Boolean(trace.effects.jobs)
+          Boolean(s.job_id) !== Boolean(counts.jobs)
         )
           return;
         if (
@@ -688,8 +798,10 @@ export function bookingReadback(run, fixture, store, tools) {
             offer.assignment_sha256,
           "dispatch_mismatch",
         );
-        trace.offer = offer;
         await effects(1);
+        attempt.updates.push(() => {
+          trace.offer = offer;
+        });
         return { status: "passed" };
       });
     },
@@ -1264,6 +1376,7 @@ async function runBooking({
     removeObserver;
   let peer,
     capture,
+    primaryError,
     started = false,
     hangup = false;
   try {
@@ -1803,7 +1916,10 @@ async function runBooking({
         (leg || (await current.emptyPbx(signal))),
       "booking_not_closed",
     );
-    const booked = await readback.afterHangup(signal, trace);
+    const booked = await readback.afterHangup(signal, trace, undefined, {
+      call: captureData,
+      events: ownEvents,
+    });
     requireCheck(
       !state.failed &&
         !current.gap &&
@@ -1919,6 +2035,7 @@ async function runBooking({
       },
     };
   } catch (error) {
+    primaryError = error;
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.
     if (leg) leg.stopBatch(error);
@@ -1976,8 +2093,12 @@ async function runBooking({
         }
       })(),
     ]);
-    if (trace.readbackTiming && trace.receivedFrames === undefined)
-      trace.readbackTiming.prefixFrames = failedReadbackFrames(pcap, rtp);
+    recordReadbackFailure(trace, {
+      pcap,
+      rtp,
+      callId,
+      callerSlot: leg ? (leg.slot ?? -1) : 0,
+    });
     if (leg) {
       trace.lifecycle = leg.caller.map(({ at_us, type, status }) => ({
         at_us,
@@ -1995,11 +2116,39 @@ async function runBooking({
       flag: "wx",
       mode: 0o600,
     });
+    checkRelease(releases, primaryError, "booking_cleanup");
+  }
+}
+
+// What the closed capture and the run's own clock still tell about a readback
+// that was never answered. Neither can complete the failed step.
+export function recordReadbackFailure(
+  trace,
+  { pcap, rtp, callId, callerSlot },
+) {
+  const timing = trace.readbackTiming;
+  if (!timing) return;
+  if (trace.receivedFrames === undefined)
+    timing.prefixFrames = failedReadbackFrames(pcap, rtp);
+  if (trace.failedGate === "readback_timeout")
+    Object.assign(
+      timing,
+      readbackTimeoutObservation(
+        () => readCall(readFileSync(pcap), callerSlot),
+        callId,
+        timing,
+      ),
+    );
+}
+
+// Every dialog reports its own clean-up. It may fail a call that succeeded so
+// far, but never replaces the first error of one that had already failed.
+export function checkRelease(releases, primaryError, code) {
+  if (!primaryError)
     requireCheck(
       releases.every((r) => r.status === "fulfilled"),
-      "booking_cleanup",
+      code,
     );
-  }
 }
 
 // apps/api gives one service identity 60 requests to one route in any minute,
@@ -2520,6 +2669,117 @@ async function observeTransfer({
   requireCheck(!seat.seen("answered"), "unexpected_trigger_takeover");
 }
 
+// Keep the trigger's existing 25 ms poll and health checks. The extra journal
+// read is diagnostic only. Sample at most once a second while still pending.
+export async function waitForTriggerArchive({
+  wait,
+  signal,
+  trace,
+  modules,
+  run,
+  session,
+  brandId,
+  apiCallId,
+  recording,
+  events,
+  channel,
+  callId,
+  capture,
+}) {
+  const limit = 8000;
+  const deadline = performance.now() + limit;
+  let nextSample = 0,
+    sampling = false,
+    generation = 0,
+    closureSeen,
+    snapshot,
+    observedEvents;
+  // Do not wait for the diagnostic query on the settlement path. Only one
+  // probe may be in flight. Invalidate it on a leg mismatch or on exit.
+  async function sample(generationAtStart) {
+    sampling = true;
+    let seen;
+    try {
+      const journal = await new modules.VoiceBookingRepository(
+        run.database,
+      ).readRecordingContinuation(session);
+      seen = Boolean(
+        recordingClosure(
+          journal,
+          session,
+          recording.leg,
+          brandId,
+          apiCallId,
+          recording,
+        ),
+      );
+    } catch {
+      // A failed query or foreign cutoff is not an empty journal.
+      seen = undefined;
+    } finally {
+      sampling = false;
+    }
+    if (
+      generation === generationAtStart &&
+      !signal.aborted &&
+      performance.now() < deadline
+    )
+      closureSeen = seen;
+  }
+  try {
+    return await wait(
+      async () => {
+        if (performance.now() >= deadline) return false;
+        observedEvents = Array.isArray(events) ? events.slice() : undefined;
+        const s = await modules.readSettlement(run, session);
+        signal.throwIfAborted();
+        if (performance.now() >= deadline) return false;
+        if (s.report.recording === "completed") return s;
+        if (s.legId !== recording.leg) {
+          generation++;
+          snapshot = undefined;
+          closureSeen = undefined;
+          return false;
+        }
+        if (!sampling && performance.now() >= nextSample) {
+          nextSample = performance.now() + 1000;
+          void sample(generation);
+        }
+        signal.throwIfAborted();
+        if (performance.now() < deadline)
+          snapshot = recordingSnapshot(undefined, s.report, s.evidenceRef);
+        return false;
+      },
+      "missing_trigger_archive",
+      limit,
+    );
+  } catch (error) {
+    if (error?.code === "missing_trigger_archive" && !signal.aborted) {
+      let call;
+      try {
+        const c = capture();
+        if (c?.callId === callId) call = c;
+      } catch {
+        // Keep the first failure even if the closed capture cannot be read.
+      }
+      trace.pairedObservation = pairedObservation(
+        call,
+        observedEvents,
+        channel,
+        recording.asteriskId,
+        snapshot && { ...snapshot, closureSeen },
+        {
+          createdAt: recording.createdAt,
+          protocolId: recording.protocolId ?? callId,
+        },
+      );
+    }
+    throw error;
+  } finally {
+    generation++;
+  }
+}
+
 async function runTriggerDialog({
   context,
   run,
@@ -2570,6 +2830,7 @@ async function runTriggerDialog({
     connected,
     detach,
     detachDisclosure,
+    primaryError,
     failed;
   const fail = (error) => {
     failed ??= error;
@@ -2840,7 +3101,7 @@ async function runTriggerDialog({
       "trigger_session_ready",
     );
     const session = proof.disclosure.voiceSessionId;
-    pinRecording(links.caller, session, { events, proof });
+    const recording = pinRecording(links.caller, session, { events, proof });
     const initial = await readRow();
     requireCheck(
       initial.sessionId === session &&
@@ -2922,10 +3183,21 @@ async function runTriggerDialog({
     trace.byeMs = captured.endedMs - captured.inviteMs;
     dialog.played(result);
     async function readRecording() {
-      const state = await wait(async () => {
-        const s = await modules.readSettlement(run, session);
-        return s.report.recording === "completed" && s;
-      }, "missing_trigger_archive");
+      const state = await waitForTriggerArchive({
+        wait,
+        signal: active,
+        trace,
+        modules,
+        run,
+        session,
+        brandId: fixture.brandId,
+        apiCallId: proof.disclosure.callId,
+        recording,
+        events,
+        channel: links.caller,
+        callId,
+        capture: () => readCall(bytes, 0),
+      });
       requireCheck(
         state.legId === proof.disclosure.carrierLegId &&
           state.evidenceRef &&
@@ -3007,6 +3279,7 @@ async function runTriggerDialog({
         "trigger_unexpected_effect",
       );
   } catch (error) {
+    primaryError = failed ?? error;
     trace.events = line
       .recording()
       .map(({ type, atMs, name, outcome, status }) => ({
@@ -3023,7 +3296,7 @@ async function runTriggerDialog({
     }));
     trace.frames = frames.map(({ type, atMs }) => ({ type, atMs }));
     trace.source = line.diagnostics().failure;
-    throw failed ?? error;
+    throw primaryError;
   } finally {
     controller.abort();
     dialog.hangup();
@@ -3043,7 +3316,8 @@ async function runTriggerDialog({
     detach?.();
     detachDisclosure?.();
     current.triggerAri = undefined;
+    // Record the outcome first: the check below may throw.
     trace.released = closed.every((r) => r.status === "fulfilled");
-    requireCheck(trace.released, "trigger_release");
+    checkRelease(closed, primaryError, "trigger_release");
   }
 }
