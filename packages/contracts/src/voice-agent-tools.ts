@@ -686,14 +686,15 @@ const SEARCH_TASK_RULE = locationFields.fieldGuidance("task_ref");
 const LOCATION_TASK_RULE = locationFields.fieldGuidance("location_task_ref");
 const LOCATION_REFERENCE_RULES = `${SEARCH_TASK_RULE} ${LOCATION_TASK_RULE}`;
 const SEARCH_TASK_SOURCE =
-  "Omit task_ref for a new task. Reuse the returned task_ref to search for the other stop of the same trip.";
+  "Omit task_ref for new tasks. Reuse the returned task_ref for the other stop of the same trip.";
 const LOCATION_VERSION_RULE =
-  "Use this field's returned location_task_ref and set expected_resolution_version to its latest resolution_version.";
+  "Reuse this field's location_task_ref. Set expected_resolution_version to the latest resolution_version.";
 const SELECT_CANDIDATE_RULE = "Use a candidate_ref from data.candidates.";
-const RESOLVE_LOCATION_SELECT_GUIDANCE = `${LOCATION_REFERENCE_RULES} Modes search and refine return data.candidates and never set data.location_ref. To obtain location_ref, call mode=select with the same field. ${LOCATION_VERSION_RULE} ${SELECT_CANDIDATE_RULE} Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Select directly only when exactly one entry is returned and it matches what the caller described.`;
+// The catalog counts against the session input budget before the caller speaks.
+const RESOLVE_LOCATION_SELECT_GUIDANCE = `${LOCATION_REFERENCE_RULES} Search and refine return candidates. Only mode=select sets data.location_ref. ${LOCATION_VERSION_RULE} ${SELECT_CANDIDATE_RULE} With zero or more than one candidate, ask the caller to clarify. Select directly only if exactly one is returned and matches.`;
 const BOOKING_TASK_PARAMETER = {
   ...REF,
-  description: `${REF.description} For a new booking, omit task_ref unless both selected stops share a server-issued task_ref. For a correction, reuse the draft's prepare_booking task_ref. For a vehicle replacement, use the task_ref returned by prepare_booking_change with requires_rebooking=true. Never use a location_task_ref here.`,
+  description: `${REF.description} For a new booking, omit task_ref unless both selected stops share a server-issued task_ref. Reuse the draft's prepare_booking task_ref for corrections. For vehicle replacement use the task_ref returned by prepare_booking_change with requires_rebooking=true. Never use location_task_ref.`,
 };
 const APPEND_RULE = "append requires case_ref. It is optional for create.";
 const TIMING_MODE_GUIDANCE =
@@ -737,7 +738,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   resolve_location: {
     name: "resolve_location",
     argSchema: voiceAgentToolArgsSchemas.resolve_location,
-    description: `Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates. ${RESOLVE_LOCATION_SELECT_GUIDANCE}`,
+    description: `Resolve a stop. Never invent coordinates. ${RESOLVE_LOCATION_SELECT_GUIDANCE}`,
     executionMode: "read",
     allowedInHandoffWait: true,
     concurrency: "serialized_state",
@@ -755,7 +756,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
         },
         location_task_ref: {
           ...REF,
-          description: `${REF.description} ${LOCATION_TASK_RULE} Use the returned location_task_ref for this field.`,
+          description: `${REF.description} ${LOCATION_TASK_RULE}`,
         },
         expected_resolution_version: POSITIVE_INTEGER,
         description: TEXT,
