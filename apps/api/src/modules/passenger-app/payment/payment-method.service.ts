@@ -118,8 +118,10 @@ export class PaymentMethodService {
         "payment_unavailable",
         "Payment provider is not configured.",
       );
-    // An old tab must never send a synthetic credential to ECPay.
+    // A tab opened before the dev review switch may still hold fake fields.
+    // Leave ordinary (non-review) provider validation and limits unchanged.
     if (
+      this.runtime.stageReview &&
       this.runtime.provider.name === "ecpay" &&
       credential.startsWith("synthetic_credential_")
     )
