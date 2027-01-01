@@ -52,7 +52,11 @@ type Reply = {
     allHeaders(): Promise<Record<string, string>>;
   };
 };
-type Options = { slow?: Label[]; activationFails?: Label };
+type Options = {
+  slow?: Label[];
+  activationFails?: Label;
+  candidateDelayMs?: number;
+};
 
 const env = {
   PAX_REVIEW_SHARED_DEV_SMOKE: "true",
@@ -68,6 +72,10 @@ const env = {
 
 async function runJourney(options: Options = {}) {
   let now = 0;
+  let overallBudgetMs = 0;
+  let activationEndMs = 0;
+  let waitingForAssignment = false;
+  const totalTimeout = new Error("Playwright total timeout");
   const orders: Order[] = [];
   const events: { at: number; order: Label; event: string }[] = [];
   const devices: FakePage[] = [];
@@ -149,6 +157,17 @@ async function runJourney(options: Options = {}) {
       return { setOffline: async () => {}, cookies: async () => [] };
     }
     waitForResponse(matches: (response: Reply) => boolean) {
+      if (
+        current()?.label === "C" &&
+        matches(
+          reply(
+            "POST",
+            env.PAX_REVIEW_OPS_ORIGIN + "/control-plane-proxy/dispatch/assign",
+            {},
+          ),
+        )
+      )
+        waitingForAssignment = true;
       return new Promise<Reply>((resolve) =>
         this.waiting.push({ matches, resolve }),
       );
@@ -291,7 +310,23 @@ async function runJourney(options: Options = {}) {
         throw new Error(`${this.name} is not on the page`);
       return text;
     }
+    async waitForCandidate() {
+      if (
+        this.name !== "指派 pax-review-driver-a" ||
+        current()?.label !== "C" ||
+        this.page.candidates.length
+      )
+        return;
+      now += options.candidateDelayMs! / 1000;
+      if (now * 1000 >= overallBudgetMs) {
+        log("total timeout");
+        throw totalTimeout;
+      }
+      this.page.candidates = ["pax-review-driver-a"];
+      log("candidate loaded");
+    }
     async click() {
+      await this.waitForCandidate();
       const { page, name } = this;
       settle();
       const post = (path: string, data: unknown) =>
@@ -323,6 +358,10 @@ async function runJourney(options: Options = {}) {
         }
         case "driver: 任務":
           now += activationCost().jobs;
+          if (activatingFor() === "C" && options.candidateDelayMs) {
+            activationEndMs = overallBudgetMs - 4868;
+            now = activationEndMs / 1000;
+          }
           page.currentURL += "jobs";
           return log("activation finished", activatingFor());
         case "ops: 隱藏啟用連結":
@@ -334,7 +373,9 @@ async function runJourney(options: Options = {}) {
           return openJob("dispatch");
         case "ops: 依原流程重新派遣":
           log("redispatched");
-          return openJob("redispatch");
+          openJob("redispatch");
+          if (options.candidateDelayMs) page.candidates = [];
+          return;
         case "ops: 暫停演練供給":
           supply = false;
           return log("supply paused");
@@ -391,6 +432,7 @@ async function runJourney(options: Options = {}) {
       if (actual instanceof FakeLocator)
         return {
           toBeVisible: async () => void actual.text(),
+          toBeEnabled: () => actual.waitForCandidate(),
           toHaveText: async (text: string) => expect(actual.text()).toBe(text),
         };
       if (actual instanceof FakePage) {
@@ -454,11 +496,18 @@ async function runJourney(options: Options = {}) {
   };
 
   const cases = new Map<string, (...args: unknown[]) => Promise<void>>();
+  type Setup = (
+    fixtures: object,
+    info: { title: string; setTimeout(ms: number): void },
+  ) => void;
+  let initialize: Setup | undefined;
   const register = Object.assign(
     (title: string, run: (...args: unknown[]) => Promise<void>) =>
       cases.set(title, run),
     {
-      beforeEach: () => {},
+      beforeEach: (hook: Setup) => {
+        initialize = hook;
+      },
       step: (_label: string, action: () => Promise<unknown>) => action(),
     },
   );
@@ -500,10 +549,20 @@ async function runJourney(options: Options = {}) {
     {},
     { env },
   );
-  const journey = [...cases].find(([title]) =>
+  const entry = [...cases].find(([title]) =>
     title.startsWith("three new PG orders"),
-  )?.[1];
-  if (!journey) throw new Error("Missing the actual three-order journey");
+  );
+  if (!entry) throw new Error("Missing the actual three-order journey");
+  const [title, journey] = entry;
+  initialize?.(
+    {},
+    {
+      title,
+      setTimeout: (ms) => {
+        overallBudgetMs = ms;
+      },
+    },
+  );
 
   const roles = ["pax", "ops"] as const;
   let opened = 0;
@@ -536,6 +595,10 @@ async function runJourney(options: Options = {}) {
   return {
     error,
     reachedPendingC,
+    overallBudgetMs,
+    activationEndMs,
+    waitingForAssignment,
+    totalTimeout,
     activationFailure,
     events,
     devices,
@@ -567,6 +630,21 @@ describe("a 45-second device activation in the actual three-order journey", () =
       expect(run.answered("C", "pending task read")).toBe(2 * READ_SECONDS);
     },
   );
+
+  it("53103444823 runs out of total time during C candidate loading without starting an assignment waiter", async () => {
+    const run = await runJourney({ candidateDelayMs: 5000 });
+    expect(run.overallBudgetMs).toBe(960000);
+    expect(run.activationEndMs).toBe(955132);
+    expect(run.error).toBe(run.totalTimeout);
+    expect(
+      run.events
+        .filter((e) => e.order === "C")
+        .slice(-2)
+        .map((e) => e.event),
+    ).toEqual(["redispatched", "total timeout"]);
+    expect(run.handedOver).toHaveLength(1);
+    expect(run.waitingForAssignment).toBe(false);
+  });
 
   it("activates each device after the previous order and before its own assignment", async () => {
     const run = await runJourney();
