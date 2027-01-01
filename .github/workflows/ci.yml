@@ -631,6 +631,10 @@ jobs:
             echo "SIP spike tests must run and pass without skips or expected failures."
             exit 1
           fi
+      - name: Verify passenger iOS delivery checks offline
+        run: |
+          python3 -m unittest discover -s tests/e2e/pax-native-ios-preview -p 'test_*.py' -v
+          node --test tests/e2e/pax-native-ios-preview/install-request.test.mjs
       - name: Verify every test file is on a path CI runs
         run: python3 tools/ci/check_test_coverage.py
       - name: Check PR head for the voice audio API DB module

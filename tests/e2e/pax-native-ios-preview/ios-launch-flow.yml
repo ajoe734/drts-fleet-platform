@@ -1,0 +1,53 @@
+appId: com.cctechsupport.drts.passenger
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible:
+      id: auth-channel-phone
+    timeout: 30000
+- assertVisible: 登入或註冊
+- assertVisible:
+    id: auth-channel-email
+- assertNotVisible:
+    id: passenger-bootstrap-unavailable
+- assertNotVisible:
+    id: passenger-policy-config-missing
+- assertNotVisible:
+    id: auth-demo-banner
+- assertNotVisible:
+    id: auth-request-otp
+- assertNotVisible:
+    id: auth-reload-providers
+- takeScreenshot: 01-login
+- tapOn:
+    id: auth-channel-phone
+- assertVisible: 手機號碼登入
+- assertVisible:
+    id: auth-target
+- assertVisible:
+    id: auth-request-otp
+    enabled: false
+- takeScreenshot: 02-phone-login
+- tapOn:
+    id: auth-target
+- inputText: "0900000000"
+- assertVisible:
+    id: auth-request-otp
+    enabled: true
+- tapOn: 返回
+- tapOn:
+    id: auth-channel-email
+- assertVisible: Email 登入
+- assertVisible:
+    id: auth-target
+- assertVisible:
+    id: auth-request-otp
+    enabled: false
+- takeScreenshot: 03-email-login
+- tapOn:
+    id: auth-target
+- inputText: "demo@example.invalid"
+- assertVisible:
+    id: auth-request-otp
+    enabled: true

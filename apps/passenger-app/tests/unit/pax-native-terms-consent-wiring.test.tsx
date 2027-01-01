@@ -557,15 +557,32 @@ describe("PAX-NATIVE-TERMS-CONSENT-WIRING-20261209: configured bootstrap wiring 
     ]);
   });
 
-  it("shows an explicit missing-config alert in configured mode instead of silently skipping policy", async () => {
+  it("keeps missing policy details on the account screen, off login and booking", async () => {
     configuredBaseEnv();
     const server = createServerBoundary(makeAccount());
     vi.stubGlobal("fetch", server.fetchImpl);
 
+    const login = await mountBootstrap();
+    expect(present(login, "auth-channel-email")).toBe(true);
+    expect(present(login, "passenger-policy-config-missing")).toBe(false);
+    expect(present(login, "account-policy-unavailable")).toBe(false);
+
+    external.stored = JSON.stringify({
+      accessToken: "token-no-policy",
+      refreshToken: "refresh-no-policy",
+    });
     const tree = await mountBootstrap();
-    expect(present(tree, "passenger-policy-config-missing")).toBe(true);
-    expect(textOf(tree, "passenger-policy-config-missing")).toContain("條款");
+    expect(present(tree, "app-nav-account")).toBe(true);
+    expect(present(tree, "passenger-policy-config-missing")).toBe(false);
+    expect(present(tree, "account-policy-unavailable")).toBe(false);
     expect(present(tree, "passenger-policy-consent-gate")).toBe(false);
+
+    await press(tree, "app-nav-account");
+    expect(textOf(tree, "account-policy-unavailable")).toContain(
+      "無法顯示連結或記錄同意版本",
+    );
+    expect(present(tree, "account-save-policy")).toBe(false);
+    expect(server.patches).toEqual([]);
   });
 
   it("requires explicit consent on first login, opens legal URLs, persists via PATCH /me, and unlocks the app", async () => {

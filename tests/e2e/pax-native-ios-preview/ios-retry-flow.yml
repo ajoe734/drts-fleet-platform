@@ -1,0 +1,141 @@
+appId: com.cctechsupport.drts.passenger
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible:
+      id: auth-channel-email
+    timeout: 30000
+- assertNotVisible:
+    id: auth-demo-banner
+- tapOn:
+    id: auth-channel-email
+- tapOn:
+    id: auth-target
+- inputText: demo@example.invalid
+- tapOn:
+    id: auth-request-otp
+- extendedWaitUntil:
+    visible:
+      id: auth-code
+    timeout: 15000
+- takeScreenshot: 01-otp
+- tapOn:
+    id: auth-code
+- inputText: "123456"
+- tapOn:
+    id: auth-verify-otp
+- extendedWaitUntil:
+    visible:
+      id: auth-error
+    timeout: 30000
+- assertVisible: 暫時無法讀取帳號，請重試。
+- assertNotVisible:
+    id: auth-verify-otp
+- assertVisible:
+    id: auth-retry-account
+    enabled: true
+- takeScreenshot: 01-account-retry
+- tapOn:
+    id: auth-retry-account
+- extendedWaitUntil:
+    visible:
+      id: booking-loading
+    timeout: 15000
+- assertNotVisible:
+    id: booking-reload
+- takeScreenshot: 02-loading
+- extendedWaitUntil:
+    visible:
+      id: booking-reload
+    timeout: 30000
+- assertVisible:
+    id: booking-error
+- assertNotVisible:
+    id: booking-loading
+- takeScreenshot: 03-retry
+- tapOn:
+    id: booking-reload
+- extendedWaitUntil:
+    visible:
+      id: booking-current-fare
+    timeout: 15000
+- scrollUntilVisible:
+    element:
+      id: booking-acknowledge-fees
+    direction: DOWN
+- takeScreenshot: 04-fee
+- tapOn:
+    id: booking-acknowledge-fees
+- extendedWaitUntil:
+    visible:
+      id: booking-origin-query
+    timeout: 15000
+- assertVisible:
+    id: booking-destination-query
+- assertVisible:
+    id: app-nav-account
+- assertNotVisible:
+    id: app-push-notice
+- assertNotVisible:
+    id: booking-demo-notice
+- assertNotVisible:
+    id: passenger-policy-config-missing
+- assertNotVisible:
+    id: booking-error
+- takeScreenshot: 05-booking
+- scrollUntilVisible:
+    element:
+      id: booking-time
+    direction: DOWN
+- tapOn:
+    id: booking-time
+- tapOn:
+    id: booking-time-day-1
+- takeScreenshot: 06-time
+- tapOn:
+    id: booking-time-other-date
+- tapOn:
+    id: booking-time-month-next
+- takeScreenshot: 07-calendar
+- tapOn:
+    id: booking-time-back
+- tapOn:
+    id: app-nav-account
+- extendedWaitUntil:
+    visible:
+      id: account-policy-unavailable
+    timeout: 15000
+- assertVisible:
+    id: app-nav-history
+- assertVisible:
+    id: app-nav-payment
+- extendedWaitUntil:
+    visible:
+      id: account-phone
+      enabled: true
+    timeout: 15000
+- assertVisible:
+    id: account-name
+- takeScreenshot: 08-account
+- scrollUntilVisible:
+    element:
+      id: account-email
+    direction: DOWN
+    visibilityPercentage: 100
+- assertVisible: 要綁定的 Email
+- takeScreenshot: 08-email-empty
+- tapOn:
+    id: account-email
+- inputText: contact@example.invalid
+- assertVisible: contact@example.invalid
+- takeScreenshot: 08-email-keyboard
+- tapOn:
+    id: app-nav-home
+- extendedWaitUntil:
+    visible:
+      id: booking-origin-query
+    timeout: 15000
+- assertVisible:
+    id: booking-destination-query
+- stopApp

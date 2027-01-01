@@ -17,6 +17,8 @@ import {
   type PassengerClient,
   type PassengerLoginIdentity,
 } from "@drts/passenger-client";
+import { PASSENGER_P5_COLORS as p5 } from "@drts/ui-tokens";
+import { readWithTimeout } from "../../lib/native/read-with-timeout";
 import {
   callbackFields,
   type PassengerOAuthBrowserPort,
@@ -45,12 +47,14 @@ export interface PassengerAccountScreenProps {
 }
 type Proof = { provider: "phone" | "email"; target: string; challenge: string };
 function message(error: unknown) {
+  if (error instanceof Error && error.message === "read_timeout")
+    return "暫時無法讀取帳號，請重試。";
   if (error instanceof PassengerApiError) {
     if (error.code === "invalid_code") return "驗證碼不正確，請重新輸入。";
     if (error.code === "pending_payment_block")
       return "尚有未結清款項，請處理後再刪除帳號。";
     if (error.code === "not_configured")
-      return "此驗證服務尚未設定，已略過外部驗證。";
+      return "目前無法使用這項驗證服務，請稍後再試。";
     if (error.code === "too_many_requests") return "請求過於頻繁，請稍後重試。";
     if (error.status === 401) return "登入已失效，請重新登入。";
   }
@@ -132,7 +136,7 @@ export function PassengerAccountScreen({
   }
   async function loadProviders() {
     try {
-      const result = await passenger.getProviders();
+      const result = await readWithTimeout(passenger.getProviders());
       if (active.current) {
         setProviders(result.providers);
         setProviderError("");
@@ -146,14 +150,14 @@ export function PassengerAccountScreen({
   }
   async function reload() {
     await run(async () => {
-      accept(await passenger.getAccount());
-      await loadProviders();
-      await loadIdentities();
+      accept(await readWithTimeout(passenger.getAccount()));
+      if (active.current)
+        await Promise.all([loadProviders(), loadIdentities()]);
     });
   }
   async function loadIdentities(): Promise<boolean> {
     try {
-      const result = await passenger.getIdentities();
+      const result = await readWithTimeout(passenger.getIdentities());
       if (active.current) {
         setIdentities(result.identities);
         setIdentityError("");
@@ -291,7 +295,7 @@ export function PassengerAccountScreen({
       setProof(null);
       setCode("");
       try {
-        accept(await passenger.getAccount());
+        accept(await readWithTimeout(passenger.getAccount()));
         setNotice("驗證完成，帳號資料已更新。");
       } catch {
         setNotice("驗證已完成；暫時無法讀取更新資料，請重新讀取。");
@@ -335,6 +339,7 @@ export function PassengerAccountScreen({
     label: string,
     onPress: () => void | Promise<void>,
     disabled = busy,
+    variant: "default" | "primary" | "danger" = "default",
   ) => (
     <Pressable
       testID={id}
@@ -342,15 +347,62 @@ export function PassengerAccountScreen({
       accessibilityLabel={label}
       disabled={disabled}
       onPress={onPress}
-      style={styles.button}
+      accessibilityState={{ disabled }}
+      style={[
+        styles.button,
+        variant === "primary" && styles.primary,
+        variant === "danger" && styles.danger,
+        disabled && styles.disabled,
+      ]}
     >
-      <Text>{label}</Text>
+      <Text
+        style={[
+          styles.buttonText,
+          variant === "primary" && styles.primaryText,
+          variant === "danger" && styles.dangerText,
+          disabled && styles.muted,
+        ]}
+      >
+        {label}
+      </Text>
     </Pressable>
   );
+  const verification = proof && (
+    <View style={styles.proof} testID="account-proof">
+      <Text>驗證目標：{proof.target}</Text>
+      {mode === "demo" && demoOtpHint && (
+        <Text testID="account-demo-code">示意驗證碼：{demoOtpHint}</Text>
+      )}
+      <Text style={styles.label}>驗證碼</Text>
+      <TextInput
+        testID="account-code"
+        style={styles.input}
+        placeholder="000000"
+        placeholderTextColor={p5.mut}
+        autoComplete="one-time-code"
+        accessibilityLabel="驗證碼"
+        keyboardType="number-pad"
+        value={code}
+        editable={!busy}
+        onChangeText={setCode}
+      />
+      {action(
+        "account-verify",
+        "送出驗證碼",
+        verifyProof,
+        busy || !code.trim(),
+        "primary",
+      )}
+    </View>
+  );
   return (
-    <ScrollView contentContainerStyle={styles.screen}>
+    <ScrollView
+      automaticallyAdjustKeyboardInsets
+      keyboardShouldPersistTaps="handled"
+      contentContainerStyle={styles.screen}
+    >
       <Text accessibilityRole="header" style={styles.title}>
-        我的帳戶
+        我的帳號
       </Text>
       {mode === "demo" && (
         <Text testID="account-demo-banner">
@@ -364,18 +416,38 @@ export function PassengerAccountScreen({
         />
       )}
       {!!error && (
-        <Text testID="account-error" accessibilityRole="alert">
+        <Text
+          style={styles.dangerText}
+          testID="account-error"
+          accessibilityRole="alert"
+        >
           {error}
         </Text>
       )}
-      {!!notice && <Text testID="account-notice">{notice}</Text>}
+      {!!notice && (
+        <Text
+          style={styles.info}
+          testID="account-notice"
+          accessibilityRole="alert"
+        >
+          {notice}
+        </Text>
+      )}
       {!terminal && (
         <>
           {accountActions}
-          {action("account-reload", "重新讀取資料", reload)}
-          {account && (
-            <View>
-              <Text testID="account-status">
+          {!policy && mode === "configured" && (
+            <Text
+              style={styles.info}
+              testID="account-policy-unavailable"
+              accessibilityRole="alert"
+            >
+              服務條款與隱私權政策尚未設定，目前無法顯示連結或記錄同意版本。
+            </Text>
+          )}
+          <View style={styles.row}>
+            {account ? (
+              <Text testID="account-status" style={styles.muted}>
                 帳號狀態：
                 {
                   { active: "使用中", suspended: "已停用", deleted: "已刪除" }[
@@ -383,169 +455,180 @@ export function PassengerAccountScreen({
                   ]
                 }
               </Text>
-              <Text>顯示名稱</Text>
-              <TextInput
-                testID="account-name"
-                accessibilityLabel="顯示名稱"
-                value={name}
-                editable={!busy}
-                onChangeText={setName}
-              />
-              <Text>聯絡手機</Text>
-              <TextInput
-                testID="account-phone"
-                accessibilityLabel="聯絡手機"
-                keyboardType="phone-pad"
-                value={phone}
-                editable={!busy}
-                onChangeText={(value) => {
-                  setPhone(value);
-                  setProof(null);
-                }}
-              />
-              <Text testID="account-phone-status">
-                {account.contactPhoneVerified
-                  ? "目前保存的聯絡手機已驗證"
-                  : "目前保存的聯絡手機未驗證"}
-              </Text>
-              <Text testID="account-email-status">
-                {account.verifiedEmail
-                  ? `已驗證 Email：${account.verifiedEmail}`
-                  : "尚未綁定已驗證 Email"}
-              </Text>
-              <Text>同意客服聯繫</Text>
-              <Switch
-                testID="account-contact-consent"
-                accessibilityLabel="同意客服聯繫"
-                value={consent}
-                disabled={busy}
-                onValueChange={setConsent}
-              />
-              {action("account-save", "儲存個人資料", save)}
-              {policy ? (
-                (() => {
-                  const policyNeedsConsent = needsLegalPolicyConsent(
-                    account,
-                    policy,
-                  );
-                  const policyUpdated =
-                    policyNeedsConsent &&
-                    (Boolean(account.termsVersion) ||
-                      Boolean(account.privacyVersion));
-                  return (
-                    <View>
-                      <Text
-                        testID="account-policy-status"
-                        accessibilityRole={policyUpdated ? "alert" : "text"}
-                      >
-                        {!policyNeedsConsent
-                          ? `已同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}）。`
-                          : policyUpdated
-                            ? `服務條款或隱私權政策已更新（服務條款 ${policy.termsVersion}／隱私權政策 ${policy.privacyVersion}），請重新閱讀並同意。`
-                            : `尚未同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}），請閱讀並勾選同意。`}
-                      </Text>
-                      {action("account-open-terms", "閱讀服務條款", () =>
-                        openPolicy("terms"),
-                      )}
-                      {action("account-open-privacy", "閱讀隱私權政策", () =>
-                        openPolicy("privacy"),
-                      )}
-                      {policyNeedsConsent && (
-                        <>
-                          <Text>我已閱讀並同意</Text>
-                          <Switch
-                            testID="account-policy-consent"
-                            accessibilityLabel="我已閱讀並同意條款與隱私權"
-                            value={policyAgreed}
-                            disabled={busy}
-                            onValueChange={setPolicyAgreed}
-                          />
-                          {action(
-                            "account-save-policy",
-                            "記錄條款與隱私權同意",
-                            acknowledgePolicy,
-                            busy || !policyAgreed,
-                          )}
-                        </>
-                      )}
-                    </View>
-                  );
-                })()
-              ) : mode === "configured" ? (
-                <Text
-                  testID="account-policy-unavailable"
-                  accessibilityRole="alert"
-                >
-                  服務條款與隱私權政策尚未設定完成，目前無法顯示連結或記錄同意版本，請聯絡服務提供者。
+            ) : null}
+            {action("account-reload", "重新讀取資料", reload)}
+          </View>
+          {account && (
+            <>
+              <View style={styles.card}>
+                <Text style={styles.label}>顯示名稱</Text>
+                <TextInput
+                  testID="account-name"
+                  style={styles.input}
+                  placeholder="請輸入顯示名稱"
+                  placeholderTextColor={p5.mut}
+                  accessibilityLabel="顯示名稱"
+                  value={name}
+                  editable={!busy}
+                  onChangeText={setName}
+                />
+                <Text style={styles.label}>聯絡手機</Text>
+                <TextInput
+                  testID="account-phone"
+                  style={styles.input}
+                  placeholder="0912345678"
+                  placeholderTextColor={p5.mut}
+                  autoComplete="tel"
+                  accessibilityLabel="聯絡手機"
+                  keyboardType="phone-pad"
+                  value={phone}
+                  editable={!busy}
+                  onChangeText={(value) => {
+                    setPhone(value);
+                    setProof(null);
+                  }}
+                />
+                <Text testID="account-phone-status" style={styles.muted}>
+                  {account.contactPhoneVerified
+                    ? "目前保存的聯絡手機已驗證"
+                    : "目前保存的聯絡手機未驗證"}
                 </Text>
-              ) : null}
-              {!!providerError && (
-                <Text testID="account-provider-error">{providerError}</Text>
-              )}
-              {!!providerError &&
-                action("account-retry-providers", "重新讀取驗證方式", () =>
-                  run(loadProviders),
+                <View style={styles.row}>
+                  <Text style={styles.label}>同意客服聯繫</Text>
+                  <Switch
+                    testID="account-contact-consent"
+                    accessibilityLabel="同意客服聯繫"
+                    value={consent}
+                    disabled={busy}
+                    onValueChange={setConsent}
+                  />
+                </View>
+                {action("account-save", "儲存個人資料", save, busy, "primary")}
+                {!!providerError && (
+                  <Text
+                    testID="account-provider-error"
+                    style={styles.dangerText}
+                    accessibilityRole="alert"
+                  >
+                    {providerError}
+                  </Text>
                 )}
-              {providers.includes("phone")
-                ? action(
-                    "account-request-phone",
-                    mode === "demo" ? "模擬驗證聯絡手機" : "驗證聯絡手機",
-                    () => requestProof("phone"),
-                  )
-                : !providerError && (
-                    <Text testID="account-sms-skipped">
-                      簡訊驗證服務尚未設定，已略過此外部步驟；可儲存未驗證聯絡手機。
-                    </Text>
+                {!!providerError &&
+                  action("account-retry-providers", "重新讀取驗證方式", () =>
+                    run(loadProviders),
                   )}
-              {providers.includes("email") && (
-                <View>
-                  <TextInput
-                    testID="account-email"
-                    accessibilityLabel="要綁定的 Email"
-                    keyboardType="email-address"
-                    autoCapitalize="none"
-                    value={email}
-                    editable={!busy}
-                    onChangeText={(value) => {
-                      setEmail(value);
-                      setProof(null);
-                    }}
-                  />
-                  {action(
-                    "account-request-email",
-                    mode === "demo" ? "模擬綁定 Email" : "綁定 Email",
-                    () => requestProof("email"),
-                  )}
-                </View>
-              )}
-              {proof && (
-                <View testID="account-proof">
-                  <Text>驗證目標：{proof.target}</Text>
-                  {mode === "demo" && demoOtpHint && (
-                    <Text testID="account-demo-code">
-                      示意驗證碼：{demoOtpHint}
-                    </Text>
-                  )}
-                  <TextInput
-                    testID="account-code"
-                    accessibilityLabel="驗證碼"
-                    keyboardType="number-pad"
-                    value={code}
-                    editable={!busy}
-                    onChangeText={setCode}
-                  />
-                  {action(
-                    "account-verify",
-                    "送出驗證碼",
-                    verifyProof,
-                    busy || !code.trim(),
-                  )}
-                </View>
-              )}
-              <View testID="account-identities">
-                <Text>登入身分</Text>
+                {providers.includes("phone")
+                  ? action(
+                      "account-request-phone",
+                      mode === "demo" ? "模擬驗證聯絡手機" : "驗證聯絡手機",
+                      () => requestProof("phone"),
+                    )
+                  : !providerError &&
+                    !busy && (
+                      <Text testID="account-sms-skipped">
+                        暫時無法使用簡訊驗證，仍可儲存聯絡手機。
+                      </Text>
+                    )}
+                {proof?.provider === "phone" && verification}
+              </View>
+              <View style={styles.card}>
+                <Text style={styles.label}>Email</Text>
+                <Text testID="account-email-status" style={styles.muted}>
+                  {account.verifiedEmail
+                    ? `已驗證 Email：${account.verifiedEmail}`
+                    : "尚未綁定已驗證 Email"}
+                </Text>
+                {providers.includes("email") && (
+                  <>
+                    <Text style={styles.label}>要綁定的 Email</Text>
+                    <TextInput
+                      testID="account-email"
+                      style={styles.input}
+                      placeholder="name@example.com"
+                      placeholderTextColor={p5.mut}
+                      autoComplete="email"
+                      autoCorrect={false}
+                      accessibilityLabel="要綁定的 Email"
+                      keyboardType="email-address"
+                      autoCapitalize="none"
+                      value={email}
+                      editable={!busy}
+                      onChangeText={(value) => {
+                        setEmail(value);
+                        setProof(null);
+                      }}
+                    />
+                    {action(
+                      "account-request-email",
+                      mode === "demo" ? "模擬綁定 Email" : "綁定 Email",
+                      () => requestProof("email"),
+                    )}
+                  </>
+                )}
+                {proof?.provider === "email" && verification}
+              </View>
+              {policy
+                ? (() => {
+                    const policyNeedsConsent = needsLegalPolicyConsent(
+                      account,
+                      policy,
+                    );
+                    const policyUpdated =
+                      policyNeedsConsent &&
+                      (Boolean(account.termsVersion) ||
+                        Boolean(account.privacyVersion));
+                    return (
+                      <View style={styles.card}>
+                        <Text
+                          testID="account-policy-status"
+                          accessibilityRole={policyUpdated ? "alert" : "text"}
+                        >
+                          {!policyNeedsConsent
+                            ? `已同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}）。`
+                            : policyUpdated
+                              ? `服務條款或隱私權政策已更新（服務條款 ${policy.termsVersion}／隱私權政策 ${policy.privacyVersion}），請重新閱讀並同意。`
+                              : `尚未同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}），請閱讀並勾選同意。`}
+                        </Text>
+                        {action("account-open-terms", "閱讀服務條款", () =>
+                          openPolicy("terms"),
+                        )}
+                        {action("account-open-privacy", "閱讀隱私權政策", () =>
+                          openPolicy("privacy"),
+                        )}
+                        {policyNeedsConsent && (
+                          <>
+                            <View style={styles.row}>
+                              <Text style={styles.label}>我已閱讀並同意</Text>
+                              <Switch
+                                testID="account-policy-consent"
+                                accessibilityLabel="我已閱讀並同意條款與隱私權"
+                                value={policyAgreed}
+                                disabled={busy}
+                                onValueChange={setPolicyAgreed}
+                              />
+                            </View>
+                            {action(
+                              "account-save-policy",
+                              "記錄條款與隱私權同意",
+                              acknowledgePolicy,
+                              busy || !policyAgreed,
+                            )}
+                          </>
+                        )}
+                      </View>
+                    );
+                  })()
+                : null}
+              <View testID="account-identities" style={styles.card}>
+                <Text style={styles.label}>登入身分</Text>
                 {!!identityError && (
-                  <Text accessibilityRole="alert">{identityError}</Text>
+                  <Text
+                    testID="account-identity-error"
+                    style={styles.dangerText}
+                    accessibilityRole="alert"
+                  >
+                    {identityError}
+                  </Text>
                 )}
                 {action("account-reload-identities", "重新讀取登入身分", () =>
                   run(async () => {
@@ -553,8 +636,8 @@ export function PassengerAccountScreen({
                   }),
                 )}
                 {identities.map((identity) => (
-                  <View key={identity.identityId}>
-                    <Text>{identity.provider}</Text>
+                  <View key={identity.identityId} style={styles.row}>
+                    <Text style={styles.muted}>{identity.provider}</Text>
                     {action(
                       `account-unlink-${identity.identityId}`,
                       `解除 ${identity.provider} 綁定`,
@@ -576,17 +659,21 @@ export function PassengerAccountScreen({
                       </View>
                     ) : (
                       <Text key={provider}>
-                        系統瀏覽器尚未提供，已略過 {provider} 綁定。
+                        目前無法開啟瀏覽器來綁定 {provider}。
                       </Text>
                     ),
                   )}
               </View>
               {action("account-logout", "登出", logout)}
-              {action("account-open-delete", "刪除帳號", () =>
-                setConfirmDelete(true),
+              {action(
+                "account-open-delete",
+                "刪除帳號",
+                () => setConfirmDelete(true),
+                busy,
+                "danger",
               )}
               {confirmDelete && (
-                <View testID="account-delete-confirmation">
+                <View testID="account-delete-confirmation" style={styles.card}>
                   <Text>
                     刪除帳號會移除個人資料；依法需保留的行程與交易紀錄將保留。
                   </Text>
@@ -597,10 +684,12 @@ export function PassengerAccountScreen({
                     "account-confirm-delete",
                     "確認刪除帳號",
                     removeAccount,
+                    busy,
+                    "danger",
                   )}
                 </View>
               )}
-            </View>
+            </>
           )}
         </>
       )}
@@ -608,7 +697,64 @@ export function PassengerAccountScreen({
   );
 }
 const styles = StyleSheet.create({
-  screen: { padding: 20, gap: 12 },
-  title: { fontSize: 24, fontWeight: "600" },
-  button: { paddingVertical: 12, minHeight: 44 },
+  screen: { padding: 18, gap: 14, paddingBottom: 36 },
+  title: { fontSize: 24, fontWeight: "800", color: p5.ink },
+  row: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  proof: { gap: 10, paddingTop: 6 },
+  card: {
+    backgroundColor: p5.surface,
+    borderWidth: 1,
+    borderColor: p5.line,
+    borderRadius: 14,
+    padding: 16,
+    gap: 10,
+  },
+  label: { fontSize: 15, fontWeight: "700", color: p5.ink },
+  muted: { color: p5.mut, fontSize: 14, lineHeight: 21 },
+  input: {
+    minHeight: 50,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: "#8794A3",
+    borderRadius: 10,
+    backgroundColor: p5.surface,
+    color: p5.ink,
+    fontSize: 17,
+  },
+  button: {
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    minHeight: 46,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: p5.surface,
+    borderWidth: 1,
+    borderColor: "#C9D2DC",
+    borderRadius: 10,
+  },
+  buttonText: {
+    color: p5.brand,
+    fontWeight: "700",
+    fontSize: 15,
+    textAlign: "center",
+  },
+  primary: { backgroundColor: p5.brand, borderColor: p5.brand },
+  primaryText: { color: p5.surface },
+  disabled: { backgroundColor: p5.line, borderColor: p5.line },
+  danger: { borderColor: p5.danger },
+  dangerText: { color: p5.danger },
+  info: {
+    backgroundColor: p5.brandBg,
+    color: p5.ink,
+    fontSize: 14,
+    lineHeight: 22,
+    borderRadius: 10,
+    padding: 12,
+  },
 });

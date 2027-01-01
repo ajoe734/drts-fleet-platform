@@ -480,4 +480,102 @@ describe("Native login rendered actions with real shared clients and injected ex
     expect(me).toBe(2);
     expect(present(r, "auth-error")).toBe(false);
   });
+
+  it("retries a 15-second account timeout with the saved login and ignores the late first response", async () => {
+    vi.useFakeTimers();
+    const started = deferred();
+    const release = deferred();
+    try {
+      let reads = 0;
+      const f = fixture(["phone"], async (url) => {
+        if (url.endsWith("/me") && ++reads === 1) {
+          started.resolve();
+          await release.promise;
+          return reply(200, {
+            data: { account: { ...account, display_name: "舊資料" } },
+          });
+        }
+        return undefined;
+      });
+      const r = await mount(f);
+      await press(r, "auth-channel-phone");
+      await enter(r, "auth-target", "+886900000000");
+      await press(r, "auth-request-otp");
+      await enter(r, "auth-code", "123456");
+      await act(async () => {
+        void r.root.findByProps({ testID: "auth-verify-otp" }).props.onPress();
+        await started.promise;
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(14_999);
+      });
+      expect(text(r, "auth-progress")).toBe("正在讀取帳號…");
+      expect(
+        r.root.findByProps({ testID: "auth-retry-account" }).props.disabled,
+      ).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(present(r, "auth-loading")).toBe(false);
+      expect(text(r, "auth-error")).toBe("暫時無法讀取帳號，請重試。");
+      expect(
+        r.root.findByProps({ testID: "auth-retry-account" }).props.disabled,
+      ).toBe(false);
+      expect(f.stored()).toEqual(tokens);
+      expect(f.onAuthenticated).not.toHaveBeenCalled();
+
+      await press(r, "auth-retry-account");
+      expect(f.onAuthenticated).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ displayName: account.display_name }),
+      );
+      expect(present(r, "auth-error")).toBe(false);
+      await act(async () => {
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(f.onAuthenticated).toHaveBeenCalledTimes(1);
+      expect(text(r, "auth-info")).toBe("登入成功。");
+      const callsTo = (path: string) =>
+        f.calls.filter(({ url }) => url.endsWith(path));
+      expect(callsTo("/auth/otp/request")).toHaveLength(1);
+      expect(callsTo("/auth/otp/verify")).toHaveLength(1);
+      expect(
+        callsTo("/me").map(({ options }) => options?.headers?.Authorization),
+      ).toEqual([
+        `Bearer ${tokens.accessToken}`,
+        `Bearer ${tokens.accessToken}`,
+      ]);
+      expect(f.store.write).toHaveBeenCalledTimes(1);
+      expect(f.store.clear).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns to login choices when refresh rejects the newly verified session", async () => {
+    const f = fixture(["phone", "email"], async (url) => {
+      if (url.endsWith("/me"))
+        return reply(401, { error: { code: "unauthorized" } });
+      if (url.endsWith("/auth/refresh"))
+        return reply(400, { error: { code: "invalid_grant" } });
+      return undefined;
+    });
+    const r = await mount(f);
+    await press(r, "auth-channel-email");
+    await enter(r, "auth-target", "demo@example.invalid");
+    await press(r, "auth-request-otp");
+    await enter(r, "auth-code", "123456");
+    await press(r, "auth-verify-otp");
+    expect(f.store.write).toHaveBeenCalledTimes(1);
+    expect(f.store.clear).toHaveBeenCalledTimes(1);
+    expect(f.stored()).toBeNull();
+    expect(f.onAuthenticated).not.toHaveBeenCalled();
+    expect(text(r, "auth-error")).toBe("登入已失效，請重新登入。");
+    expect(present(r, "auth-retry-account")).toBe(false);
+    expect(present(r, "auth-challenge")).toBe(false);
+    expect(present(r, "auth-channel-email")).toBe(true);
+    await press(r, "auth-channel-phone");
+    expect(r.root.findByProps({ testID: "auth-target" }).props.value).toBe("");
+  });
 });

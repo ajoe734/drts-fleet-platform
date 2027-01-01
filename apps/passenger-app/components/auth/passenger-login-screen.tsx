@@ -213,8 +213,24 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
 
   async function readAccount() {
     setBusy("account");
-    const account = await passenger.getAccount();
-    await onAuthenticated(account);
+    // A saved login only needs the account read, never a second OTP or browser flow.
+    setNeedsAccount(true);
+    chooseProvider(null);
+    try {
+      const account = await readWithTimeout(passenger.getAccount());
+      await onAuthenticated(account);
+    } catch (cause) {
+      if (
+        cause instanceof PassengerApiError &&
+        (cause.status === 401 || cause.code === "invalid_grant")
+      ) {
+        setNeedsAccount(false);
+        setError("登入已失效，請重新登入。");
+      } else {
+        setError("暫時無法讀取帳號，請重試。");
+      }
+      return;
+    }
     setNeedsAccount(false);
     setInfo(demo ? "示意登入完成。" : "登入成功。");
   }
@@ -269,7 +285,6 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
         return;
       }
       // Shared session already awaited token persistence; /me now gets that Bearer.
-      setNeedsAccount(true);
       await readAccount();
     } catch (cause) {
       setError(failureMessage(cause));
@@ -315,7 +330,6 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
         setError("尚未完成登入，請重新嘗試。");
         return;
       }
-      setNeedsAccount(true);
       await readAccount();
     } catch (cause) {
       setError(failureMessage(cause));
@@ -325,12 +339,8 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
   }
   async function retryAccount() {
     if (busy) return;
-    setError(null);
-    setInfo(null);
     try {
       await readAccount();
-    } catch (cause) {
-      setError(failureMessage(cause));
     } finally {
       setBusy(null);
     }
@@ -340,6 +350,7 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
     setTarget("");
     setTargetBlurred(false);
     setChallenge(null);
+    setResendSeconds(0);
     setCode("");
     setError(null);
     setInfo(null);
