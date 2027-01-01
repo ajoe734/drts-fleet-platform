@@ -23,7 +23,9 @@ import { CHILD_KILL_TIMEOUT_MS } from "./runtime.mjs";
 import {
   DEV5_POLICY,
   OBSERVED_STAGES,
+  assertTaipeiMidnightMargin,
   authorizeBudget,
+  authorizeCallBudget,
   overallJobLimitMs,
   profile,
   runMode,
@@ -50,6 +52,7 @@ import {
   dev5PinnedTimeoutRun35,
   dev5PinnedZeroSpendRun42,
   dev5PinnedZeroSpendRuns,
+  evaluatePaidGate,
   priorSpend as rawPriorSpend,
 } from "./prior-spend.mjs";
 
@@ -834,7 +837,7 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: null,
+    number: 61,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
     micros: 3_468_359,
   });
@@ -1820,10 +1823,10 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "budget_run_unauthorized",
   );
   reject(
-    "unapproved_next_61",
+    "unapproved_next_62",
     () =>
       priorSpend(
-        { ...env41, GITHUB_RUN_NUMBER: "61" },
+        { ...env41, GITHUB_RUN_NUMBER: "62" },
         prior40,
         () => assert.fail(),
         () => assert.fail(),
@@ -2019,9 +2022,114 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
       ),
     "budget_run_unauthorized",
   );
-  // Run #61 start-line check: 3_468_359 + 750_000 = 4_218_359 <= 4_500_000;
-  // 3_750_001 + 750_000 > 4_500_000 fails budget_exhausted in authorizeBudget.
+  // Default dev5Authorized (number: 61, micros: 3_468_359) positive & rejections.
+  assert.equal(
+    rawPriorSpend(env61, prior60, receipt60Lookup, () => skippedJob),
+    3_468_359,
+  );
+  reject(
+    "default_run61_wrong_branch_other",
+    () =>
+      rawPriorSpend(
+        { ...env61, GITHUB_HEAD_REF: "other/voice-e2e-live-provider-001-dev-5" },
+        prior60,
+        receipt60Lookup,
+        () => skippedJob,
+      ),
+    "budget_run_unauthorized",
+  );
+  reject(
+    "default_run61_wrong_branch_gemini",
+    () =>
+      rawPriorSpend(
+        { ...env61, GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5" },
+        prior60,
+        receipt60Lookup,
+        () => skippedJob,
+      ),
+    "budget_run_unauthorized",
+  );
+  reject(
+    "default_run61_wrong_number_60",
+    () =>
+      rawPriorSpend(
+        { ...env61, GITHUB_RUN_NUMBER: "60" },
+        prior60,
+        receipt60Lookup,
+        () => skippedJob,
+      ),
+    "budget_run_unauthorized",
+  );
+  reject(
+    "default_run61_wrong_number_62",
+    () =>
+      rawPriorSpend(
+        { ...env61, GITHUB_RUN_NUMBER: "62" },
+        prior60,
+        receipt60Lookup,
+        () => skippedJob,
+      ),
+    "budget_run_unauthorized",
+  );
+  reject(
+    "default_run61_second_attempt",
+    () =>
+      rawPriorSpend(
+        { ...env61, GITHUB_RUN_ATTEMPT: "2" },
+        prior60,
+        receipt60Lookup,
+        () => skippedJob,
+      ),
+    "budget_exhausted",
+  );
+  reject(
+    "default_run61_missing_run60_receipt",
+    () =>
+      rawPriorSpend(
+        env61,
+        prior60,
+        (r) => (r.number === 60 ? null : receipt60Lookup(r)),
+        () => skippedJob,
+        () => null,
+      ),
+    "budget_receipt_invalid",
+  );
+  reject(
+    "default_run61_taipei_midnight_too_close",
+    () =>
+      evaluatePaidGate(
+        {
+          NEEDS_RUN: "true",
+          PR_DRAFT: "true",
+          GITHUB_RUN_NUMBER: "61",
+          GITHUB_HEAD_REF: dev5Authorized.branch,
+        },
+        {
+          checkHistoryFn: () => 3_468_359,
+          assertMidnightFn: () =>
+            assertTaipeiMidnightMargin(Date.parse("2027-01-01T15:25:00Z")),
+        },
+      ),
+    "taipei_midnight_window_too_close",
+  );
+  // Run #61 per-call budget ceiling from 3_468_359 (spent + 750_000 <= 4_500_000).
   assert.equal(authorizeBudget(61, 1, 3_468_359, { policy: DEV5_POLICY }), 3_468_359);
+  assert.equal(
+    authorizeCallBudget(3_468_359, { policy: DEV5_POLICY }),
+    3_468_359,
+  );
+  assert.equal(
+    authorizeCallBudget(3_468_359 + 281_641, { policy: DEV5_POLICY }),
+    3_750_000,
+  );
+  assert.throws(
+    () => authorizeCallBudget(3_468_359 + 281_642, { policy: DEV5_POLICY }),
+    /budget_exhausted/,
+  );
+  assert.throws(
+    () => authorizeCallBudget(3_468_359 + 290_822, { policy: DEV5_POLICY }),
+    /budget_exhausted/,
+  );
   assert.throws(
     () => authorizeBudget(61, 1, 3_750_001, { policy: DEV5_POLICY }),
     /budget_exhausted/,

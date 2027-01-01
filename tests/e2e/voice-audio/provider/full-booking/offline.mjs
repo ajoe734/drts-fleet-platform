@@ -6385,7 +6385,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: null,
+    number: 61,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
     micros: 3_468_359,
   });
@@ -6740,7 +6740,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     /budget_spend_mismatch/,
   );
   // Explicit Run #41 auth accepts Run #41 at 2,530,528 micros, while default
-  // locked gate (number: null) rejects closed runs 35..42, 60 AND next runs 61/62
+  // single-run gate (number: 61) rejects closed runs 35..42, 60 AND next run 62
   // BEFORE cloud auth.
   assert.equal(
     priceHistory(
@@ -6754,7 +6754,6 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     2_530_528,
   );
   const env60 = { ...env35, GITHUB_RUN_NUMBER: "60" };
-  const env61 = { ...env35, GITHUB_RUN_NUMBER: "61" };
   const env62 = { ...env35, GITHUB_RUN_NUMBER: "62" };
   for (const [envRun, hist] of [
     [env35, archiveEntries],
@@ -6766,7 +6765,6 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     [env41, prior40],
     [env42, prior40],
     [env60, prior40],
-    [env61, prior40],
     [env62, prior40],
   ]) {
     assert.throws(
@@ -9059,7 +9057,7 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
   let midnight = 0;
   const noopCheck = () => {
     checked += 1;
-    return 2_980_813;
+    return 3_468_359;
   };
   const noopMidnight = () => {
     midnight += 1;
@@ -9090,10 +9088,10 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
   }
   assert.equal(checked, 0);
 
-  // 3. Default locked gate (number: null) rejects #60, #61, #62 on draft/non-draft.
-  for (const lockedNum of ["60", "61", "62"]) {
+  // 3. Default gate (number: 61) rejects closed #60 and next #62, #63 on draft/non-draft.
+  for (const rejectedNum of ["60", "62", "63"]) {
     const skipped = evaluatePaidGate(
-      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: lockedNum },
+      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: rejectedNum },
       { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
     );
     assert.equal(skipped.allowPaid, false);
@@ -9102,7 +9100,7 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
     assert.throws(
       () =>
         evaluatePaidGate(
-          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: lockedNum },
+          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: rejectedNum },
           { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
         ),
       /budget_run_unauthorized/,
@@ -9110,19 +9108,14 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
   }
   assert.equal(checked, 0);
 
-  // 4. With explicit #61 auth, spend mismatch and branch mismatch fail closed even on draft PR.
-  const explicit61 = {
-    number: 61,
-    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 3_468_359,
-  };
+  // 4. With default #61 auth, spend mismatch, branch mismatch, and Taipei midnight
+  // window too close fail closed even on draft PR.
   for (const draftVal of ["true", "false"]) {
     assert.throws(
       () =>
         evaluatePaidGate(
           { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "61" },
           {
-            dev5Auth: explicit61,
             checkHistoryFn: () => {
               throw Error("budget_spend_mismatch");
             },
@@ -9143,7 +9136,6 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
             GITHUB_HEAD_REF: "other/voice-e2e-live-provider-001-dev-5",
           },
           {
-            dev5Auth: explicit61,
             checkHistoryFn: noopCheck,
             assertMidnightFn: noopMidnight,
           },
@@ -9151,44 +9143,39 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
       /budget_run_unauthorized/,
     );
   }
-
-  // 5. Explicit #61 auth checks per-call ceiling (3_468_359 + 750_000 = 4_218_359 <= 4_500_000).
-  assert.equal(authorizeCallBudget(3_468_359), 3_468_359);
-  assert.throws(() => authorizeCallBudget(3_750_001), /budget_exhausted/);
-  // Explicit #61 auth rejects adjacent run numbers (60, 62).
-  for (const wrongNum of ["60", "62"]) {
-    const skipped = evaluatePaidGate(
-      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: wrongNum },
-      {
-        dev5Auth: explicit61,
-        checkHistoryFn: noopCheck,
-        assertMidnightFn: noopMidnight,
-      },
-    );
-    assert.equal(skipped.allowPaid, false);
+  for (const draftVal of ["true", "false"]) {
     assert.throws(
       () =>
         evaluatePaidGate(
-          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: wrongNum },
+          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "61" },
           {
-            dev5Auth: explicit61,
-            checkHistoryFn: noopCheck,
-            assertMidnightFn: noopMidnight,
+            checkHistoryFn: () => 3_468_359,
+            assertMidnightFn: () =>
+              assertTaipeiMidnightMargin(Date.parse("2027-01-01T15:25:00Z")),
           },
         ),
-      /budget_run_unauthorized/,
+      /taipei_midnight_window_too_close/,
     );
   }
 
-  // Positive: explicit #61 auth on exact branch passes checkHistory and midnight guard.
+  // 5. Default #61 auth checks per-call ceiling (3_468_359 + 750_000 = 4_218_359 <= 4_500_000).
+  assert.equal(authorizeCallBudget(3_468_359), 3_468_359);
+  assert.equal(authorizeCallBudget(3_468_359 + 281_641), 3_750_000);
+  assert.throws(
+    () => authorizeCallBudget(3_468_359 + 281_642),
+    /budget_exhausted/,
+  );
+  assert.throws(
+    () => authorizeCallBudget(3_468_359 + 290_822),
+    /budget_exhausted/,
+  );
+  assert.throws(() => authorizeCallBudget(3_750_001), /budget_exhausted/);
+
+  // Positive: default #61 auth on exact branch passes checkHistory and midnight guard.
   const ok = evaluatePaidGate(
     { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: "61" },
     {
-      dev5Auth: explicit61,
-      checkHistoryFn: () => {
-        checked += 1;
-        return 3_468_359;
-      },
+      checkHistoryFn: noopCheck,
       assertMidnightFn: noopMidnight,
     },
   );
