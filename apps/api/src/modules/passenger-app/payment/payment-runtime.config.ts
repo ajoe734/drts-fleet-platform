@@ -16,6 +16,8 @@ import { PaymentTokenCipher } from "./payment-token-cipher";
 export interface PaymentRuntime {
   provider: PaymentProviderPort;
   cipher: PaymentTokenCipher | null;
+  /** Dev rollback never consumes attempts for Stage orders. */
+  deferEcpay?: boolean;
   /** Only present on the dev review site with ECPay Stage active. */
   stageReview?: {
     /** Only for already-booked fake orders. Never used to bind or select a card. */
@@ -120,5 +122,7 @@ export function paymentRuntimeFromEnv(
   return {
     provider: new FakePaymentProvider(env),
     cipher: new PaymentTokenCipher(env.PSP_TOKEN_ENCRYPTION_KEY_NAME!),
+    ...(env.DRTS_ENV === "development" && env.PAX_REVIEW_DEMO_ENABLED === "true"
+      ? { deferEcpay: true } : {}),
   };
 }

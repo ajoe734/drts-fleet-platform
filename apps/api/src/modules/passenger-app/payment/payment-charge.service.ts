@@ -80,6 +80,10 @@ export class PaymentChargeService {
     return "unavailable";
   }
 
+  get deferEcpay(): boolean {
+    return this.runtime.provider.name === "fake" && this.runtime.deferEcpay === true;
+  }
+
   isCaptureConfigured(): boolean {
     return (
       this.policy !== null &&
@@ -153,6 +157,9 @@ export class PaymentChargeService {
     charge: StoredCharge,
     now: Date,
   ): Promise<void> {
+    // A Stage trip can finish as the last Stage revision drains. Preserve
+    // the original operation for that provider, including unknown readbacks.
+    if (charge.provider === "ecpay" && this.deferEcpay) return;
     const policy = this.policy;
     // load()/initialize() verify the original method against the booking owner,
     // billing row and journal. A retry must use that method's original PSP.

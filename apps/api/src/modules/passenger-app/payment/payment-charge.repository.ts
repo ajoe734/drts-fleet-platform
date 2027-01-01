@@ -541,14 +541,19 @@ export class PaymentChargeRepository {
     }
   }
 
-  async listDueOrders(limit: number): Promise<string[]> {
+  async listDueOrders(limit: number, deferEcpay = false): Promise<string[]> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new Error("payment_batch_invalid");
+    // Skip deferred orders before LIMIT so one batch cannot starve fake orders.
+    const providerFilter = deferEcpay
+      ? `AND NOT EXISTS (SELECT 1 FROM passenger.psp_tokens t
+          WHERE t.payment_method_id=c.payment_method_id AND t.provider='ecpay')`
+      : "";
     try {
       const result = await this.database.query(
-        `SELECT order_id FROM passenger.payment_charge_records
+        `SELECT order_id FROM passenger.payment_charge_records c
          WHERE status IN ('not_selected','failed') AND next_operation IS NOT NULL
-           AND (retry_at IS NULL OR retry_at<=now())
+           AND (retry_at IS NULL OR retry_at<=now()) ${providerFilter}
          ORDER BY retry_at NULLS FIRST,created_at,order_id LIMIT $1`,
         [limit],
       );
