@@ -22,6 +22,10 @@ import {
   saveLedgerFile,
   // @ts-expect-error -- untyped comparison harness
 } from "../../../tools/voice-provider-comparison/ledger-store.mjs";
+// @ts-expect-error -- untyped comparison harness
+import { runComparisonForProvider } from "../../../tools/voice-provider-comparison/runner.mjs";
+// @ts-expect-error -- untyped comparison harness
+import { buildSameConditionDescriptor } from "../../../tools/voice-provider-comparison/scenarios.mjs";
 import {
   inspectLedgerSource,
   writeCarryForwardAudit,
@@ -182,6 +186,78 @@ describe("persistent meter stop reasons", () => {
     meter.endCall("C", { interrupted: true });
     expectStop(`provider_error:${code}`, provider);
   });
+
+  it.each([
+    {
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+    },
+    {
+      provider: "gemini_live",
+      modelId: "gemini-live-2.5-flash-native-audio",
+      usage: {
+        promptTokenCount: 10,
+        responseTokenCount: 2,
+        totalTokenCount: 12,
+      },
+    },
+  ])(
+    "preserves the $provider hangup timeout after the response limit",
+    async ({ provider, modelId, usage }) => {
+      const initialDbStateSha256 = "2".repeat(64);
+      const maxResponsesPerCall = 1;
+      const costMeter = createPersistentLedgerHandle(
+        first,
+      ).createProviderCostMeter({
+        provider,
+        modelId,
+        maxResponsesPerCall,
+        openaiSecretVersion: "1",
+      });
+      await runComparisonForProvider({
+        provider,
+        modelId,
+        costMeter,
+        condition: buildSameConditionDescriptor({
+          candidateSha: "a".repeat(40),
+          audioPackSha256: "1".repeat(64),
+          initialDbStateSha256,
+          maxResponsesPerCall,
+        }),
+        // Synthetic gate inputs only. The driver and DB never leave this test.
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          openaiSecretVersion: "1",
+          openaiTrialVerified: true,
+          ledgerLoaded: true,
+          providers: [provider],
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+        },
+        resetDbState: async () => ({ initialDbStateSha256 }),
+        forceHangupGraceMs: 10,
+        callDriver: {
+          runCallGroup({
+            recordUsage,
+          }: {
+            recordUsage: (event: typeof usage) => void;
+          }) {
+            recordUsage(usage);
+            // Ignore the hangup so the runner must settle the call on timeout.
+            return new Promise<never>(() => {});
+          },
+        },
+      });
+      expectStop(
+        "hangup_grace_exceeded:max_responses_per_call_reached",
+        provider,
+      );
+    },
+  );
 
   it("preserves an unpriced transcription model on reservation", () => {
     const meter = openAi(first);
