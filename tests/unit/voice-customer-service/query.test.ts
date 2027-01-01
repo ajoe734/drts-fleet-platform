@@ -696,19 +696,33 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
         );
       });
 
-      it("requires fresh identity before reading a reservation with only an expired grant", async () => {
+      it("stops reading at grant expiry even if the repository still returns the grant", async () => {
         const orders = new Map([[nine.orderId, nine]]);
         const read = vi.spyOn(orders, "get");
-        const { run } = makePorts(
-          makeRepoStub({
-            boundOrders: [],
-            expiredGrantOrderRefs: [nine.orderId],
-          }),
-          orders,
+        const repo = makeRepoStub({
+          boundOrders: [],
+          grantedOrderRefs: [nine.orderId],
+        });
+        const grants = await repo.listActiveIdentityGrants(
+          SID,
+          "booking_access",
         );
-        expect(
-          await run("list_bookings", { hint: "明天早上九點" }, "expired"),
-        ).toMatchObject({
+        const expiry = Date.now() + 1_000;
+        vi.spyOn(repo, "listActiveIdentityGrants").mockResolvedValue(
+          grants.map((grant) => ({
+            ...grant,
+            purpose: "booking_access",
+            expiresAt: new Date(expiry).toISOString(),
+          })),
+        );
+        const { run } = makePorts(repo, orders);
+        const args = { hint: "明天早上九點" };
+        expect(await run("list_bookings", args, "active")).toMatchObject(
+          unique("morning"),
+        );
+        read.mockClear();
+        vi.mocked(Date.now).mockReturnValue(expiry);
+        expect(await run("list_bookings", args, "expired")).toMatchObject({
           outcome: "needs_identity",
           error_code: "IDENTITY_REQUIRED",
           data: { bookings: [] },
