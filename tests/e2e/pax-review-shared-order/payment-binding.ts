@@ -1,9 +1,10 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Page, type Request } from "@playwright/test";
 import {
   completeStageThreeD,
   fillStageCard,
 } from "../pax-psp-sandbox/ecpay-browser";
 import { Redactor, STAGE_TEST_CARD } from "../pax-psp-sandbox/evidence";
+import { decodePassengerPaymentMethod } from "../../../packages/passenger-client/src/payment/client";
 import { safeRequest } from "./safe-request";
 
 type Provider = "fake" | "ecpay";
@@ -51,15 +52,42 @@ export function paymentEvidence(page: Page) {
   };
 }
 
-async function cards(page: Page, origin: string) {
-  const response = await safeRequest(page).get(origin + methodsPath);
-  expect(response.status()).toBe(200);
-  const rows: { payment_method_id: string; last4: string }[] = (
-    await response.json()
-  ).data.methods;
-  expect(Array.isArray(rows)).toBe(true);
-  for (const card of rows) expect(card.payment_method_id).toBeTruthy();
-  return rows;
+// Match PaymentMethodsScreen.readOwnedMethods: the session must still own
+// the list after the GET, including after a Stage round trip. Never print IDs.
+async function ownedCards(page: Page, origin: string, owner?: string) {
+  const deadline = Date.now() + 15_000;
+  async function read(path: string) {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) throw new Error("Payment readback timeout");
+    const response = await safeRequest(page).get(origin + path, {
+      timeout,
+      maxRedirects: 0,
+    });
+    if (response.status() !== 200)
+      throw new Error("Payment readback unavailable");
+    return (await response.json()).data;
+  }
+  async function account(): Promise<string> {
+    const { account } = await read("/api/passenger-app/me");
+    const id: unknown = account?.drts_passenger_id;
+    if (account?.status !== "active" || typeof id !== "string" || !id.trim())
+      throw new Error("Active payment owner unavailable");
+    return id;
+  }
+  const id = await account();
+  if (owner !== undefined && id !== owner)
+    throw new Error("Payment account changed");
+  const rows: unknown = (await read(methodsPath)).methods;
+  if (!Array.isArray(rows)) throw new Error("Invalid payment list");
+  const methods = rows.map(decodePassengerPaymentMethod);
+  const ids = new Set(methods.map((card) => card.paymentMethodId));
+  if (
+    ids.size !== methods.length ||
+    methods.filter((card) => card.isDefault).length > 1
+  )
+    throw new Error("Ambiguous payment list");
+  if ((await account()) !== id) throw new Error("Payment account changed");
+  return { owner: id, methods, ids };
 }
 
 async function verifyStage(page: Page, origin: string, redactor: Redactor) {
@@ -97,13 +125,16 @@ export async function bindReviewCard(
   origin: string,
   scenario: "success" | "retry_once",
   trial = false,
+  bindTimeoutMs = 30_000,
 ) {
+  if (!Number.isSafeInteger(bindTimeoutMs) || bindTimeoutMs <= 0)
+    throw new Error("Invalid binding deadline");
   const provider = await reviewProvider(page, origin);
-  const before = await cards(page, origin);
+  const before = await ownedCards(page, origin);
   if (!trial) await page.goto(origin + "/account/payment-methods");
   else {
     expect(provider).toBe("ecpay");
-    expect(before).toHaveLength(0);
+    expect(before.methods.length).toBe(0);
     await expect(page).toHaveURL(origin + "/account/payment-methods");
   }
   const add = page.getByRole("button", { name: "新增信用卡", exact: true });
@@ -151,32 +182,112 @@ export async function bindReviewCard(
     provider === "ecpay" && scenario === "retry_once"
       ? "?review_capture=retry_once"
       : "";
-  const [bound] = await Promise.all([
-    page.waitForResponse(
-      (r) =>
-        r.url() === origin + methodsPath + suffix &&
-        r.request().method() === "POST",
-    ),
-    page.getByRole("button", { name: "綁定卡片", exact: true }).click(),
-  ]);
-  expect(bound.ok()).toBe(true);
-  const result = (await bound.json()).data;
-  if (provider === "ecpay" && result.status === "action_required") {
-    await verifyStage(page, origin, redactor);
-  } else {
-    expect(result.status).toBe("completed");
-    expect(result.method.payment_method_id).toBeTruthy();
+  // Observe the actual UI request before the single click. request.response()
+  // pairs headers with that request even if a previous attempt replies late.
+  let posts = 0;
+  let sent!: (request: Request) => void;
+  const dispatched = new Promise<Request>((resolve) => {
+    sent = resolve;
+  });
+  const observe = (request: Request) => {
+    if (request.method() !== "POST") return;
+    const url = new URL(request.url());
+    if (url.origin !== origin || url.pathname !== methodsPath) return;
+    posts++;
+    sent(request);
+  };
+  let phase = "dispatch";
+  let http: number | undefined;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout>;
+  // One deadline covers the click, PM-02 account checks, dispatch, headers
+  // and JSON body. No continuation can issue another POST after expiry.
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error("Binding timeout"));
+    }, bindTimeoutMs);
+  });
+  const within = <T>(operation: Promise<T>) =>
+    Promise.race([operation, expired]);
+  let readback = "not-read";
+  let confirmedId: string | undefined;
+  page.on("request", observe);
+  try {
+    try {
+      const [request] = await within(
+        Promise.all([
+          dispatched,
+          page
+            .getByRole("button", { name: "綁定卡片", exact: true })
+            .click({ timeout: Math.min(bindTimeoutMs, 15_000) }),
+        ]),
+      );
+      phase = "target";
+      if (request.url() !== origin + methodsPath + suffix || posts !== 1)
+        throw new Error("Unexpected binding request");
+      phase = "response";
+      const bound = await within(request.response());
+      if (!bound) throw new Error("Binding transport failed");
+      http = bound.status();
+      phase = "http";
+      if (!bound.ok()) throw new Error("Binding refused");
+      phase = "body";
+      const result = (await within(bound.json())).data;
+      clearTimeout(timer!);
+      if (provider === "ecpay" && result?.status === "action_required") {
+        phase = "challenge";
+        await verifyStage(page, origin, redactor);
+      } else {
+        phase = "unconfirmed";
+        if (result?.status !== "completed")
+          throw new Error("Binding incomplete");
+        confirmedId = decodePassengerPaymentMethod(
+          result.method,
+        ).paymentMethodId;
+      }
+      phase = "readback";
+    } catch {
+      // A browser dispatch is not proof of server receipt. A new list row
+      // without a confirmed response is diagnostic only, even after timeout.
+    } finally {
+      clearTimeout(timer!);
+    }
+
+    readback = "unavailable";
+    const after = await ownedCards(page, origin, before.owner);
+    const added = after.methods.filter(
+      (card) => !before.ids.has(card.paymentMethodId),
+    );
+    const created =
+      added.length === 1 && after.ids.size === before.ids.size + 1
+        ? added[0]
+        : undefined;
+    readback = created
+      ? "one-new"
+      : !added.length && before.ids.size === after.ids.size
+        ? "unchanged"
+        : "ambiguous";
+    if (
+      phase !== "readback" ||
+      !created ||
+      (confirmedId !== undefined && created.paymentMethodId !== confirmedId) ||
+      (provider === "ecpay" && created.last4 !== STAGE_TEST_CARD.last4)
+    )
+      throw new Error("Binding not verified");
+    phase = "list-ui";
+    await expect(
+      page.getByRole("button", { name: "刪除", exact: true }),
+    ).toHaveCount(after.methods.length, { timeout: 15_000 });
+    if (posts !== 1) throw new Error("Duplicate binding request");
+    console.log(`[PM-02] confirmed posts=1 http=${http} readback=${readback}`);
+    return created.paymentMethodId;
+  } catch {
+    // Never propagate a Playwright call log, response bytes or PSP identifiers.
+    throw new Error(
+      `[PM-02] failed phase=${phase} posts=${posts} http=${http ?? "none"} timeout=${timedOut} readback=${readback}`,
+    );
+  } finally {
+    page.off("request", observe);
   }
-  const after = await cards(page, origin);
-  expect(after).toHaveLength(before.length + 1);
-  const created = after.filter(
-    (card) =>
-      !before.some((old) => card.payment_method_id === old.payment_method_id),
-  );
-  expect(created).toHaveLength(1);
-  if (provider === "ecpay")
-    expect(created[0]!.last4).toBe(STAGE_TEST_CARD.last4);
-  if (result.status === "completed")
-    expect(created[0]!.payment_method_id).toBe(result.method.payment_method_id);
-  return created[0]!.payment_method_id;
 }
