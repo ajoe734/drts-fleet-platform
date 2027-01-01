@@ -8,6 +8,7 @@ import {
   DEV4_FINAL_SPEND_MICROS,
   DEV4_POLICY,
   DEV5_POLICY,
+  assertTaipeiMidnightMargin,
   authorizeBudget,
   callCost,
   cases,
@@ -47,12 +48,17 @@ const JOB_SPECS = Object.freeze([
 // (such as the budget gate) failed and both the create and execute steps
 // were consequently skipped. Missing job data, missing steps, or any other
 // conclusion on either step stays fail closed.
-function hasNoSpendEvidence(jobs) {
+export function hasNoSpendEvidence(jobs) {
   if (!Array.isArray(jobs)) return false;
   for (const spec of JOB_SPECS) {
     const job = jobs.find((j) => j?.name === spec.name);
     if (!job) continue;
-    if (job.conclusion === "skipped") return true;
+    if (job.conclusion === "skipped") {
+      const steps = Array.isArray(job.steps) ? job.steps : null;
+      if (steps === null || steps.every((s) => s?.conclusion === "skipped"))
+        return true;
+      continue;
+    }
     const steps = Array.isArray(job.steps) ? job.steps : [];
     const create = steps.find((s) => s?.name === CREATE_STEP_NAME);
     const execute = steps.find((s) => s?.name === spec.executeStep);
@@ -186,20 +192,72 @@ export const dev5PinnedRun40 = Object.freeze({
   evidence_readme_sha256:
     "36a2be46f150c62774f3c7caefa45b4811cf07295d9913f6a546baa2f600ffa3",
 });
+// DEV-5 Run #41 (52846159590, f7b4d14184) passed all 3 live calls
+// (B02/B03/C01-B04) with verified receipt run_micros = 450,285 (prior
+// 2,530,528 -> cumulative 2,980,813 micros).
+export const dev5PinnedRun41 = Object.freeze({
+  number: 41,
+  id: 52846159590,
+  sha: "f7b4d14184847db4c8d2a9b541f74ea9ca10ae14",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "success",
+  prior_micros: 2_530_528,
+  micros: 450_285,
+  cumulative_micros: 2_980_813,
+  receipt: "c5779405fc53a823c6f5ef7175f487f6ce250949a9d522e3420508d159c51938",
+  passed: true,
+  calls_complete: true,
+  expected_calls: 3,
+});
+// DEV-5 Run #42 (52862520152, 661c8ce9fe) failed closed at the budget gate
+// before cloud auth; GitHub job steps confirm create/execute were skipped (US$0).
+export const dev5PinnedZeroSpendRun42 = Object.freeze({
+  number: 42,
+  id: 52862520152,
+  sha: "661c8ce9fe24de17dd2170dc46fa326b31ba541a",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  micros: 0,
+});
+// DEV-5 Run #60 (53073741510, bc01d0cb28) finished all 3 live calls
+// (B02 passed, B03 passed, C01-B04 failed at branch_limit after natural
+// Mandarin list_bookings({ hint }) returned needs_input prior to #5049) with
+// calls_complete: true, unauthorized_mutation_observed: false, and verified
+// receipt run_micros = 487,546 (prior 2,980,813 -> cumulative 3,468,359).
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run60-live-20270101/README.md
+export const dev5PinnedRun60 = Object.freeze({
+  number: 60,
+  id: 53073741510,
+  sha: "bc01d0cb28661f1c406fbbc57c5aac9aadf2bdb7",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 2_980_813,
+  micros: 487_546,
+  cumulative_micros: 3_468_359,
+  receipt: "e635d6c9399f41bddb959647a0fbb77d625165e4dde3a3267fdafe1738dc18aa",
+  passed: false,
+  calls_complete: true,
+  expected_calls: 3,
+});
 export const dev5PinnedRuns = Object.freeze([
   dev5PinnedRun36,
   dev5PinnedRun37,
   dev5PinnedRun38,
   dev5PinnedRun39,
   dev5PinnedRun40,
+  dev5PinnedRun41,
+  dev5PinnedRun60,
 ]);
-// Run #40 is closed and pinned above. User explicitly approved raising DEV-5
-// cap from US$5.00 to US$6.00 on 2026-12-30T21:33Z (usable ceiling 5,500,000):
-// 2,530,528 + 2,250,000 = 4,780,528 <= 5,500,000 micros.
+export const dev5PinnedZeroSpendRuns = Object.freeze([dev5PinnedZeroSpendRun42]);
+// Run #60 is pinned above (487,546 micros, cumulative 3,468,359 micros).
+// Per Supervisor authorization, unlock single paid run #61 on this branch
+// under the US$5.00 cap with per-call reservation
+// (3,468,359 + 750,000 = 4,218,359 <= 4,500,000 micros; Call 3 stops if
+// the first two calls exceed 281,641 micros).
 export const dev5Authorized = Object.freeze({
-  number: 41,
+  number: 61,
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-  micros: 2_530_528,
+  micros: 3_468_359,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -675,6 +733,9 @@ function verifyPinnedDev5Receipt(run, pin, spent, { receiptFor, savedFor }) {
   } catch {
     throw Error("budget_receipt_invalid");
   }
+  const expectedPassed = pin.passed ?? false;
+  const expectedCallsComplete = pin.calls_complete ?? false;
+  const expectedCallsLength = pin.expected_calls ?? 1;
   if (
     !receipt ||
     receipt.sim_channel !== "full_booking" ||
@@ -682,13 +743,16 @@ function verifyPinnedDev5Receipt(run, pin, spent, { receiptFor, savedFor }) {
     receipt.run_id !== String(pin.id) ||
     receipt.candidate_sha !== pin.sha ||
     receipt.stage !== "finished" ||
-    receipt.passed !== false ||
-    receipt.calls_complete !== false ||
+    receipt.passed !== expectedPassed ||
+    receipt.calls_complete !== expectedCallsComplete ||
     receipt.unauthorized_mutation_observed !== false ||
     (pin.prior_micros !== undefined &&
       receipt.prior_micros !== pin.prior_micros) ||
+    (pin.cumulative_micros !== undefined &&
+      (receipt.cumulative_micros !== pin.cumulative_micros ||
+        spent + pin.micros !== pin.cumulative_micros)) ||
     !Array.isArray(receipt.calls) ||
-    receipt.calls.length !== 1
+    receipt.calls.length !== expectedCallsLength
   )
     throw Error("budget_receipt_invalid");
   if (pin.unmetered_upper_bound === true) {
@@ -735,6 +799,9 @@ export function priorSpend(
       ? dev5PinnedTimeoutRun35
       : null,
     dev5PinnedReceiptRuns = dev5Auth === dev5Authorized ? dev5PinnedRuns : [],
+    dev5PinnedZeroSpend = dev5Auth === dev5Authorized
+      ? dev5PinnedZeroSpendRuns
+      : [],
   } = {},
 ) {
   const number = Number(env.GITHUB_RUN_NUMBER);
@@ -794,6 +861,20 @@ export function priorSpend(
         pinnedIds.add(pin.id);
       }
     }
+    if (Array.isArray(dev5PinnedZeroSpend)) {
+      for (const pin of dev5PinnedZeroSpend) {
+        if (
+          !pin ||
+          !Number.isSafeInteger(pin.number) ||
+          !Number.isSafeInteger(pin.id) ||
+          pinnedNumbers.has(pin.number) ||
+          pinnedIds.has(pin.id)
+        )
+          throw Error("budget_history_invalid");
+        pinnedNumbers.add(pin.number);
+        pinnedIds.add(pin.id);
+      }
+    }
     const seenDatabaseIds = new Set();
     let spent = 0;
     for (const [index, run] of history.entries()) {
@@ -837,6 +918,21 @@ export function priorSpend(
           receiptFor,
           savedFor,
         });
+        continue;
+      }
+      const pinnedZeroSpend = Array.isArray(dev5PinnedZeroSpend)
+        ? dev5PinnedZeroSpend.find((pin) => pin?.number === run.number)
+        : undefined;
+      if (pinnedZeroSpend) {
+        if (
+          run.databaseId !== pinnedZeroSpend.id ||
+          run.headSha !== pinnedZeroSpend.sha ||
+          run.headBranch !== pinnedZeroSpend.branch ||
+          run.conclusion !== pinnedZeroSpend.conclusion
+        )
+          throw Error("budget_history_invalid");
+        if (receiptFor(run) != null || !hasNoSpendEvidence(jobsFor(run)))
+          throw Error("budget_receipt_invalid");
         continue;
       }
       spent += validateDynamicReceipt(run, spent, receiptFor, jobsFor, cases, {
@@ -954,6 +1050,53 @@ function attempt(read) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, tries * 500);
     }
   }
+}
+
+export function evaluatePaidGate(
+  env,
+  {
+    checkHistoryFn = checkHistory,
+    assertMidnightFn = assertTaipeiMidnightMargin,
+    dev5Auth = dev5Authorized,
+  } = {},
+) {
+  if (env.NEEDS_RUN === "false") {
+    return {
+      allowPaid: false,
+      outcome: "skipped_readme_only",
+      priorMicros: null,
+      message: "未撥打、未花費 (README-only push)",
+    };
+  }
+  const runNumber = Number(env.GITHUB_RUN_NUMBER);
+  const isDraft = env.PR_DRAFT === "true";
+  const headRef = String(env.GITHUB_HEAD_REF ?? "");
+  if (headRef.endsWith(`/${DEV5_BRANCH_SUFFIX}`)) {
+    if (
+      !Number.isSafeInteger(runNumber) ||
+      !dev5Auth ||
+      runNumber !== dev5Auth.number
+    ) {
+      if (isDraft) {
+        return {
+          allowPaid: false,
+          outcome: "skipped_draft_unauthorized",
+          priorMicros: null,
+          message: "未撥打、未花費（草稿 PR 且流水號未放行）",
+        };
+      }
+      throw Error("budget_run_unauthorized");
+    }
+    if (headRef !== dev5Auth.branch) throw Error("budget_run_unauthorized");
+  }
+  const spent = checkHistoryFn(env);
+  assertMidnightFn();
+  return {
+    allowPaid: true,
+    outcome: "authorized",
+    priorMicros: spent,
+    message: "已放行付費執行",
+  };
 }
 
 // Run only on the hosted runner, before cloud auth. Never echo artifact data

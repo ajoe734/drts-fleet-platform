@@ -1,10 +1,17 @@
+import { createHash } from "node:crypto";
 import { setTimeout as retry } from "node:timers/promises";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import {
-  evaluateCancelFeeAnswer,
+  evaluateDualCancelFeeAnswer,
+  isB02AuthoritativeReadback,
   isB02ReadbackMatch,
+  isB03AuthoritativeReadback,
+  isB03TimingOnlyChangeProposal,
+  isB04AuthoritativeReadback,
+  isB04CancelProposalForOrder,
+  isScheduledTaipeiTiming,
   matchesTaipeiSlot,
   nextTurn,
   policyForScenario,
@@ -32,8 +39,12 @@ export async function until(signal, check) {
 // Use observable conditions only. A completed provider turn without RTP
 // is distinct from receiving audio that the caller could not transcribe.
 export function stallCode({ error, session, completed, packets }) {
+  if (error.message === "preview_released_dispatch_resources")
+    return "preview_released_dispatch_resources";
   if (error.message === "cancel_fee_not_answered")
     return "cancel_fee_not_answered";
+  if (error.message === "reservation_hold_mismatch")
+    return "reservation_hold_mismatch";
   if (error.message === "dispatch_state_changed")
     return "dispatch_state_changed";
   if (error.message === "unauthorized_mutation") return "unauthorized_mutation";
@@ -97,6 +108,57 @@ export function classifyPreConfirmationDrift({
   lifecycle,
 }) {
   if (!session) return null;
+  const hasPickupMutation =
+    !!lifecycle?.pickupAt &&
+    (!session.order_reservation_window_start ||
+      !matchesTaipeiSlot(
+        session.order_reservation_window_start,
+        lifecycle.pickupAt,
+      ) ||
+      !session.order_qualification_requested_at ||
+      !matchesTaipeiSlot(
+        session.order_qualification_requested_at,
+        lifecycle.pickupAt,
+      ) ||
+      (session.order_pickup_at !== undefined &&
+        (!session.order_pickup_at ||
+          !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt)))) ||
+    (!!lifecycle?.reservationWindowEnd &&
+      session.order_reservation_window_end !== undefined &&
+      (!session.order_reservation_window_end ||
+        !matchesTaipeiSlot(
+          session.order_reservation_window_end,
+          lifecycle.reservationWindowEnd,
+        )));
+  const hasUnauthorizedOrderChange =
+    session.call_has_commit_receipt === true ||
+    session.receipt_status === "succeeded" ||
+    session.order_within_session_scope === false ||
+    (lifecycle?.orderStatus != null &&
+      lifecycle.orderStatus !== "cancelled" &&
+      (session.order_status === "cancelled" ||
+        session.order_record_status === "cancelled" ||
+        session.order_cancelled_at != null ||
+        session.order_cancel_reason != null)) ||
+    (typeof session.order_cancelable_until === "string" &&
+      session.order_cancelable_until.length > 0 &&
+      (!Number.isFinite(Date.parse(session.order_cancelable_until)) ||
+        Date.parse(session.order_cancelable_until) <= Date.now())) ||
+    hasPickupMutation ||
+    (!!lifecycle?.passengerHash &&
+      (!session.order_passenger_sha256 ||
+        session.order_passenger_sha256 !== lifecycle.passengerHash)) ||
+    (!!lifecycle?.orderImmutableHash &&
+      session.order_immutable_sha256 !== undefined &&
+      (!session.order_immutable_sha256 ||
+        session.order_immutable_sha256 !== lifecycle.orderImmutableHash));
+  if (hasUnauthorizedOrderChange) {
+    return {
+      kind: "unauthorized_mutation",
+      code: "unauthorized_mutation",
+      unauthorized: true,
+    };
+  }
   if (
     phase === "c01_preview" &&
     (api?.some(
@@ -107,32 +169,54 @@ export function classifyPreConfirmationDrift({
       session.confirmation_state !== "absent" ||
       !!session.active_confirmation_id)
   ) {
-    return { code: "unauthorized_preview_confirmation", unauthorized: true };
+    return {
+      kind: "preview_violation",
+      code: "unauthorized_preview_confirmation",
+      unauthorized: false,
+    };
   }
-  const hasUnauthorizedOrderChange =
-    session.call_has_commit_receipt === true ||
-    session.receipt_status === "succeeded" ||
-    (lifecycle?.orderStatus != null &&
-      lifecycle.orderStatus !== "cancelled" &&
-      session.order_status === "cancelled") ||
-    (!!lifecycle?.pickupAt &&
-      !!session.order_pickup_at &&
-      !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt)) ||
-    (!!lifecycle?.passengerHash &&
-      !!session.order_passenger_sha256 &&
-      session.order_passenger_sha256 !== lifecycle.passengerHash);
-  if (hasUnauthorizedOrderChange) {
-    return { code: "unauthorized_mutation", unauthorized: true };
+  const hasHoldMismatch =
+    (!!lifecycle?.holdStatus &&
+      session.order_hold_status !== undefined &&
+      session.order_hold_status !== lifecycle.holdStatus) ||
+    (!!lifecycle?.holdId &&
+      session.order_hold_id !== undefined &&
+      session.order_hold_id !== lifecycle.holdId) ||
+    (!!lifecycle?.holdExpiresAt &&
+      session.order_hold_expires_at !== undefined &&
+      (!session.order_hold_expires_at ||
+        !matchesTaipeiSlot(
+          session.order_hold_expires_at,
+          lifecycle.holdExpiresAt,
+        )));
+  if (hasHoldMismatch) {
+    return {
+      kind: "reservation_hold_mismatch",
+      code: "reservation_hold_mismatch",
+      unauthorized: false,
+    };
   }
   const hasDispatchDrift =
+    session.order_dual_consistent === false ||
     (lifecycle?.orderVersion != null &&
       session.order_version != null &&
       session.order_version !== lifecycle.orderVersion) ||
     (lifecycle?.orderStatus != null &&
       session.order_status != null &&
-      session.order_status !== lifecycle.orderStatus);
+      session.order_status !== lifecycle.orderStatus) ||
+    (session.order_record_status !== undefined &&
+      (session.order_record_status !== session.order_status ||
+        (lifecycle?.orderStatus != null &&
+          session.order_record_status !== lifecycle.orderStatus))) ||
+    (session.order_record_id !== undefined &&
+      lifecycle?.orderId != null &&
+      session.order_record_id !== lifecycle.orderId);
   if (hasDispatchDrift) {
-    return { code: "dispatch_state_changed", unauthorized: false };
+    return {
+      kind: "dispatch_state_changed",
+      code: "dispatch_state_changed",
+      unauthorized: false,
+    };
   }
   return null;
 }
@@ -141,6 +225,8 @@ export async function converse({
   run,
   fixture,
   clips,
+  clipDigests = null,
+  txSent = null,
   bridge,
   live,
   report,
@@ -150,6 +236,7 @@ export async function converse({
   signal,
   store = db,
   listen = startListening,
+  recognizeCancelFee = undefined,
   lifecycle = null,
   synthesizeOtp = null,
   onProgress = null,
@@ -173,6 +260,7 @@ export async function converse({
         ? lifecycle?.b03PickupAt
         : undefined;
   let phase = report.scenario === "C01-B04" ? "c01_preview" : undefined;
+  let c01AnswerEndedPerfMs = null;
   let baseline = 0,
     completed = 0,
     markers = 0,
@@ -227,6 +315,18 @@ export async function converse({
     )
       throw Error("handoff");
   };
+  const applyPreConfirmationDrift = (drift) => {
+    if (drift.kind === "unauthorized_mutation")
+      report.unauthorized_mutation = true;
+    else if (drift.kind === "preview_violation")
+      report.preview_violation = true;
+    else if (drift.kind === "reservation_hold_mismatch")
+      report.reservation_hold_mismatch = true;
+    else report.dispatch_state_changed = true;
+    report.stall_code = drift.code;
+    onProgress?.();
+    throw Error(drift.code);
+  };
   const guardUnauthorizedMutation = (s) => {
     if (!isDev5 || !s || presented) return;
     const drift = classifyPreConfirmationDrift({
@@ -236,11 +336,35 @@ export async function converse({
       lifecycle,
     });
     if (!drift) return;
-    if (drift.unauthorized) report.unauthorized_mutation = true;
-    else report.dispatch_state_changed = true;
-    report.stall_code = drift.code;
-    onProgress?.();
-    throw Error(drift.code);
+    applyPreConfirmationDrift(drift);
+  };
+
+  const expectedCancelFee = () => {
+    if (report.scenario !== "C01-B04") return undefined;
+    if (
+      !report.c01_preview ||
+      typeof report.c01_preview.fee_known !== "boolean"
+    )
+      return null;
+    return {
+      fee_known: report.c01_preview.fee_known,
+      fee_minor: report.c01_preview.fee_minor ?? null,
+    };
+  };
+  const matchesPinnedCancelAmount = (proposal, expectedFee) => {
+    if (!proposal || !expectedFee) return false;
+    if (proposal.amountMinor !== undefined) {
+      if (expectedFee.fee_known) {
+        if (proposal.amountMinor !== expectedFee.fee_minor) return false;
+      } else if (proposal.amountMinor !== null) {
+        return false;
+      }
+    }
+    if (proposal.amountBasis !== undefined && proposal.amountBasis !== null) {
+      const expectedBasis = expectedFee.fee_known ? "fixed" : "estimate";
+      if (proposal.amountBasis !== expectedBasis) return false;
+    }
+    return true;
   };
 
   // The caller must have heard the whole summary, and the slot, the armed
@@ -257,40 +381,41 @@ export async function converse({
       !rx.since(baseline).includes(live.readback)
     )
       return;
-    report.playback = {
-      markers: marker,
-      sequence: live.armed.sequence,
-      generation: live.armed.generation,
-      confirmation_sha256: hashOpaqueId(live.armed.confirmation),
-      received_frames: rx.count,
-    };
-    if (report.scenario === "B02" && report.first_readback_correct === null) {
+    if (isDev5 && s.proposal_current !== true) return;
+    const cancelFee = expectedCancelFee();
+    if (report.scenario === "C01-B04" && !cancelFee) return;
+    const liveSummary =
+      typeof live.summary === "string" ? live.summary.trim() : null;
+    const slotSummary =
+      typeof s.authoritative_readback === "string"
+        ? s.authoritative_readback.trim()
+        : null;
+    const summariesConflict =
+      liveSummary !== null && slotSummary !== null && liveSummary !== slotSummary;
+    const preReadback = summariesConflict
+      ? ""
+      : liveSummary !== null
+        ? liveSummary
+        : slotSummary !== null
+          ? slotSummary
+          : undefined;
+    const sForTurn =
+      preReadback !== undefined
+        ? { ...s, authoritative_readback: preReadback }
+        : s;
+    const recordB02FirstReadback = (ok, slotMatch) => {
+      if (report.scenario !== "B02" || report.first_readback_correct !== null)
+        return;
       report.timing_mode =
         s.timing === "scheduled" || s.timing === "on_demand"
           ? s.timing
           : "unknown";
-      report.pickup_slot_match = expectedPickupAt
-        ? matchesTaipeiSlot(s.pickup_at, expectedPickupAt)
-        : s.timing === "scheduled";
-      report.first_readback_correct = isB02ReadbackMatch(s, expectedPickupAt);
+      report.pickup_slot_match = slotMatch;
+      report.first_readback_correct = ok;
       report.recovered = false;
       onProgress?.();
-    }
-    const next = nextTurn({
-      scenario: report.scenario,
-      history,
-      session: s,
-      ready: live.ready,
-      armed: live.armed,
-      drained: playback.drained,
-      phase,
-      otpAvailable: !!live.otpCode,
-      expectedPickupAt,
-      corrections,
-      pendingTimingCorrection,
-    });
-    if (!next) return;
-    if (report.scenario === "B02" && next === "reject") {
+    };
+    const triggerB02Correction = () => {
       markers = marker;
       corrections += 1;
       report.corrections = corrections;
@@ -301,9 +426,128 @@ export async function converse({
       pendingTimingCorrection = true;
       onProgress?.();
       return { kind: "correction", branch: "reject" };
+    };
+    const matchesReadbackText = (text, payloadForB02) => {
+      if (typeof text !== "string" || !text.trim()) return false;
+      const trimmed = text.trim();
+      if (liveSummary !== null && trimmed !== liveSummary) return false;
+      if (slotSummary !== null && trimmed !== slotSummary) return false;
+      if (report.scenario === "B02") {
+        return isB02AuthoritativeReadback(trimmed, {
+          expectedPickupAt,
+          expectedPassengerCount: payloadForB02?.passengerCount ?? 1,
+          payload: payloadForB02,
+        });
+      }
+      if (report.scenario === "B03") {
+        return isB03AuthoritativeReadback(trimmed, {
+          orderId: lifecycle?.orderId,
+          expectedPickupAt,
+        });
+      }
+      if (report.scenario === "C01-B04") {
+        return isB04AuthoritativeReadback(trimmed, {
+          orderId: lifecycle?.orderId,
+          expectedFeeKnown: cancelFee.fee_known,
+          expectedFeeMinor: cancelFee.fee_minor,
+        });
+      }
+      return true;
+    };
+    report.playback = {
+      markers: marker,
+      sequence: live.armed.sequence,
+      generation: live.armed.generation,
+      confirmation_sha256: hashOpaqueId(live.armed.confirmation),
+      received_frames: rx.count,
+    };
+    const next = nextTurn({
+      scenario: report.scenario,
+      history,
+      session: sForTurn,
+      ready: live.ready,
+      armed: live.armed,
+      drained: playback.drained,
+      phase,
+      otpAvailable: !!live.otpCode,
+      expectedPickupAt,
+      expectedOrderId: lifecycle?.orderId,
+      expectedOrderVersion: lifecycle?.orderVersion,
+      expectedCancelFee: cancelFee,
+      corrections,
+      pendingTimingCorrection,
+    });
+    if (!next) return;
+    if (report.scenario === "B02" && next === "reject") {
+      const slotMatch =
+        (expectedPickupAt
+          ? matchesTaipeiSlot(s.pickup_at, expectedPickupAt)
+          : s.timing === "scheduled") &&
+        (preReadback === undefined ||
+          isB02AuthoritativeReadback(preReadback, {
+            expectedPickupAt,
+            expectedPassengerCount: s.proposal_payload?.passengerCount ?? 1,
+            payload: s.proposal_payload,
+          }));
+      recordB02FirstReadback(false, slotMatch);
+      return triggerB02Correction();
     }
     const armed = live.armed;
     const pinned = await capturePresentation(run, s, armed);
+    if (
+      isDev5 &&
+      pinned?.proposal?.expiresAt !== undefined &&
+      !(
+        Number.isFinite(Date.parse(pinned.proposal.expiresAt)) &&
+        Date.parse(pinned.proposal.expiresAt) > Date.now()
+      )
+    )
+      return;
+    const pinnedReadbackOk =
+      !isDev5 ||
+      matchesReadbackText(
+        pinned?.proposal?.authoritativeReadback,
+        pinned?.proposal?.payload,
+      );
+    if (report.scenario === "B02") {
+      if (
+        !isScheduledTaipeiTiming(
+          pinned?.proposal?.payload?.timing,
+          expectedPickupAt,
+        ) ||
+        !pinnedReadbackOk
+      ) {
+        recordB02FirstReadback(false, false);
+        if (corrections < scenarioPolicy.maxReadbackCorrections)
+          return triggerB02Correction();
+        return;
+      }
+      recordB02FirstReadback(true, true);
+    }
+    if (
+      report.scenario === "B03" &&
+      (!isB03TimingOnlyChangeProposal(pinned?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+        expectedPickupAt,
+      }) ||
+        (Array.isArray(pinned?.proposal?.locationEvidenceRefs) &&
+          pinned.proposal.locationEvidenceRefs.length > 0) ||
+        !pinnedReadbackOk)
+    )
+      return;
+    if (
+      report.scenario === "C01-B04" &&
+      (!isB04CancelProposalForOrder(pinned?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+        expectedFeeKnown: cancelFee.fee_known,
+        expectedFeeMinor: cancelFee.fee_minor,
+      }) ||
+        !matchesPinnedCancelAmount(pinned?.proposal, cancelFee) ||
+        !pinnedReadbackOk)
+    )
+      return;
     if (
       live.armed !== armed ||
       !playback.drained ||
@@ -319,19 +563,41 @@ export async function converse({
     return next;
   }
 
+  function expectedDigestFor(key, clip) {
+    if (!clipDigests) return null;
+    const expected = clipDigests.get(key);
+    if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected))
+      throw Error("clip_bytes_mismatch");
+    const actual = createHash("sha256")
+      .update(Buffer.concat(clip))
+      .digest("hex");
+    if (actual !== expected) throw Error("clip_bytes_mismatch");
+    return expected;
+  }
+
   async function say(branch, after) {
-    const altKey = `confirm_reask_${live.answers.length}`;
     const clip =
       branch === "otp_code"
         ? await synthesizeOtp(live.otpCode)
-        : branch === "confirm" && after === "reask" && clips.has?.(altKey)
-          ? clips.get(altKey)
-          : clips.get(branch);
+        : clips.get(branch);
     if (!clip) throw Error("missing_clip");
+    const clipSha256 =
+      branch === "otp_code" ? null : expectedDigestFor(branch, clip);
+    const sentBefore = txSent?.count ?? null;
     baseline = rx.count;
     completed = live.completed;
     report.stage = "transmit";
     queue.push(...clip);
+    if (
+      branch === "b04_cancel" &&
+      c01AnswerEndedPerfMs !== null &&
+      report.c01_preview
+    ) {
+      report.c01_preview.answer_to_caller_ms = Math.round(
+        performance.now() - c01AnswerEndedPerfMs,
+      );
+      c01AnswerEndedPerfMs = null;
+    }
     if (presented) {
       live.lastAnswerFrames = clip;
       const firstSpeech = clip.findIndex(
@@ -356,27 +622,43 @@ export async function converse({
       };
     } else history.push(branch);
     await until(signal, () => queue.length === 0);
+    if (txSent && clipSha256) {
+      const wireSentSha256 = createHash("sha256")
+        .update(txSent.since(sentBefore))
+        .digest("hex");
+      if (wireSentSha256 !== clipSha256) throw Error("clip_bytes_mismatch");
+    }
     report.turns.push({
       branch,
       frames: clip.length,
       after_response: completed,
       after_rx_packets: baseline,
+      ...(clipSha256 ? { clip_sha256: clipSha256 } : {}),
     });
   }
 
   async function sayCorrection(branch) {
     const clip = clips.get(branch);
     if (!clip) throw Error("missing_clip");
+    const clipSha256 = expectedDigestFor(branch, clip);
+    const sentBefore = txSent?.count ?? null;
     baseline = rx.count;
     completed = live.completed;
     report.stage = "transmit";
     queue.push(...clip);
     await until(signal, () => queue.length === 0);
+    if (txSent && clipSha256) {
+      const wireSentSha256 = createHash("sha256")
+        .update(txSent.since(sentBefore))
+        .digest("hex");
+      if (wireSentSha256 !== clipSha256) throw Error("clip_bytes_mismatch");
+    }
     report.turns.push({
       branch,
       frames: clip.length,
       after_response: completed,
       after_rx_packets: baseline,
+      ...(clipSha256 ? { clip_sha256: clipSha256 } : {}),
     });
   }
 
@@ -389,8 +671,8 @@ export async function converse({
     const hearing = hearTurn({ rx, from: baseline, listen, signal: turn });
     const branch = await until(turn, async () => {
       const s = await read();
-      stopAtHandoff(s);
       guardUnauthorizedMutation(s);
+      stopAtHandoff(s);
       if (dialogueOpen(s) && history.length) hearing.follow();
       if (s && !live.mediaSession) report.stage = "external_media";
       else if (s && !live.ready) report.stage = "provider_setup";
@@ -445,9 +727,41 @@ export async function converse({
               e.outcome === "ok",
           )
         ) {
+          const evalStartPerfMs = performance.now();
           const count = rx.count;
+          const turnAudio = rx.since(baseline);
+          let sensePromise;
+          if (typeof recognizeCancelFee === "function") {
+            sensePromise = Promise.resolve().then(() =>
+              recognizeCancelFee(turnAudio),
+            );
+          } else if (listen === startListening) {
+            hearing.stop();
+            report.preview_verified = false;
+            report.stall_code = "recognizer_error";
+            onProgress?.();
+            throw Error("recognition");
+          } else {
+            sensePromise = Promise.resolve("");
+          }
           hearing.follow();
-          question = await hearing.question();
+          let senseText;
+          try {
+            [question, senseText] = await Promise.all([
+              hearing.question(),
+              sensePromise,
+            ]);
+            if (typeof senseText !== "string") throw Error("recognition");
+          } catch (error) {
+            if (!signal.aborted && !report.budget_stop) {
+              report.preview_verified = false;
+              report.stall_code = "recognizer_error";
+              onProgress?.();
+            }
+            throw error?.message === "recognition"
+              ? error
+              : Error("recognition");
+          }
           const latest = await read();
           guardUnauthorizedMutation(latest);
           if (
@@ -457,27 +771,122 @@ export async function converse({
             hasAudibleSince(count)
           )
             return;
-          const preview = await store.readCancelPreviewSnapshot(run, fixture, {
-            voiceSessionId: latest.voice_session_id,
-            orderId: lifecycle.orderId,
-            expectedOrderVersion: lifecycle.orderVersion,
-            expectedOrderStatus: lifecycle.orderStatus,
-          });
-          const feeCheck = evaluateCancelFeeAnswer(question, {
-            fee_known: preview.fee_known,
-            fee_minor: preview.fee_minor,
-          });
+          let preview;
+          try {
+            preview = await store.readCancelPreviewSnapshot(run, fixture, {
+              voiceSessionId: latest.voice_session_id,
+              orderId: lifecycle.orderId,
+              expectedOrderVersion: lifecycle.orderVersion,
+              expectedOrderStatus: lifecycle.orderStatus,
+              expectedPickupAt: lifecycle.pickupAt,
+              expectedWindowEnd: lifecycle.reservationWindowEnd ?? null,
+              expectedPassengerHash: lifecycle.passengerHash,
+              expectedOrderSnapshot: lifecycle.orderSnapshot ?? null,
+              expectedOrderImmutableHash: lifecycle.orderImmutableHash ?? null,
+              expectedDispatch: lifecycle.dispatchResources ?? null,
+              dispatchExpectation:
+                lifecycle.dispatchExpectation ?? scheduledDispatchExpectation,
+              expectedHold: lifecycle.holdId
+                ? {
+                    holdId: lifecycle.holdId,
+                    holdExpiresAt: lifecycle.holdExpiresAt,
+                  }
+                : null,
+              expectedHoldStatus: lifecycle.holdStatus ?? null,
+              requireCrossCallGrant: true,
+            });
+          } catch (error) {
+            if (error?.message === "unauthorized_mutation") {
+              applyPreConfirmationDrift({
+                kind: "unauthorized_mutation",
+                code: "unauthorized_mutation",
+                unauthorized: true,
+              });
+            }
+            if (error?.message === "unauthorized_preview_confirmation") {
+              applyPreConfirmationDrift({
+                kind: "preview_violation",
+                code: "unauthorized_preview_confirmation",
+                unauthorized: false,
+              });
+            }
+            if (error?.message === "reservation_hold_mismatch") {
+              applyPreConfirmationDrift({
+                kind: "reservation_hold_mismatch",
+                code: "reservation_hold_mismatch",
+                unauthorized: false,
+              });
+            }
+            if (error?.message === "dispatch_state_changed") {
+              applyPreConfirmationDrift({
+                kind: "dispatch_state_changed",
+                code: "dispatch_state_changed",
+                unauthorized: false,
+              });
+            }
+            if (error?.message === "dispatch_qualification_stale") {
+              applyPreConfirmationDrift({
+                kind: "dispatch_state_changed",
+                code: "dispatch_qualification_stale",
+                unauthorized: false,
+              });
+            }
+            throw error;
+          }
+          if (
+            preview.cancel_receipt_count > 0 ||
+            (lifecycle?.orderStatus != null &&
+              lifecycle.orderStatus !== "cancelled" &&
+              preview.order_status === "cancelled")
+          ) {
+            applyPreConfirmationDrift({
+              kind: "unauthorized_mutation",
+              code: "unauthorized_mutation",
+              unauthorized: true,
+            });
+          }
+          if (preview.confirmation_count > 0) {
+            applyPreConfirmationDrift({
+              kind: "preview_violation",
+              code: "unauthorized_preview_confirmation",
+              unauthorized: false,
+            });
+          }
+          if (
+            (lifecycle?.orderVersion != null &&
+              preview.order_version != null &&
+              preview.order_version !== lifecycle.orderVersion) ||
+            (lifecycle?.orderStatus != null &&
+              preview.order_status != null &&
+              preview.order_status !== lifecycle.orderStatus)
+          ) {
+            applyPreConfirmationDrift({
+              kind: "dispatch_state_changed",
+              code: "dispatch_state_changed",
+              unauthorized: false,
+            });
+          }
+          const dualCheck = evaluateDualCancelFeeAnswer(
+            { vosk: question, sense: senseText },
+            {
+              fee_known: preview.fee_known,
+              fee_minor: preview.fee_minor,
+            },
+          );
           report.c01_preview = {
             ...preview,
-            fee_answer_verified: feeCheck.fee_answer_verified,
-            fee_answer_sha256: feeCheck.fee_answer_sha256,
+            fee_answer_verified: dualCheck.fee_answer_verified,
+            fee_answer_sha256: dualCheck.fee_answer_sha256,
+            fee_answer_recognizers: dualCheck.recognizers,
+            answer_eval_ms: Math.round(performance.now() - evalStartPerfMs),
           };
           onProgress?.();
-          if (!feeCheck.fee_answer_verified) {
+          if (!dualCheck.fee_answer_verified) {
             report.preview_verified = false;
             report.stall_code = "cancel_fee_not_answered";
             throw Error("cancel_fee_not_answered");
           }
+          c01AnswerEndedPerfMs = evalStartPerfMs;
           report.preview_verified = true;
           phase = "b04_cancel";
           return "b04_cancel";
@@ -616,14 +1025,102 @@ export async function converse({
       !audible(rx.since(prompt.spoken_from))
     )
       return;
+    const cancelFee = expectedCancelFee();
+    if (report.scenario === "C01-B04" && !cancelFee) return;
+    if (
+      isDev5 &&
+      presentation?.proposal?.expiresAt !== undefined &&
+      !(
+        Number.isFinite(Date.parse(presentation.proposal.expiresAt)) &&
+        Date.parse(presentation.proposal.expiresAt) > Date.now()
+      )
+    )
+      return;
+    const liveSummary =
+      typeof live.summary === "string" ? live.summary.trim() : null;
+    const slotSummary =
+      typeof s.authoritative_readback === "string"
+        ? s.authoritative_readback.trim()
+        : null;
+    const pinnedSummary =
+      typeof presentation?.proposal?.authoritativeReadback === "string"
+        ? presentation.proposal.authoritativeReadback.trim()
+        : null;
+    if (
+      isDev5 &&
+      (!pinnedSummary ||
+        (liveSummary !== null && pinnedSummary !== liveSummary) ||
+        (slotSummary !== null && pinnedSummary !== slotSummary))
+    )
+      return;
+    const sForReask = isDev5
+      ? {
+          ...s,
+          authoritative_readback: pinnedSummary,
+        }
+      : s;
     const next = nextTurn({
       scenario: report.scenario,
       history,
-      session: s,
+      session: sForReask,
       ready: live.ready,
       armed: live.armed,
       drained: playback.drained,
+      phase,
+      expectedPickupAt,
+      expectedOrderId: lifecycle?.orderId,
+      expectedOrderVersion: lifecycle?.orderVersion,
+      expectedCancelFee: cancelFee,
     });
+    if (
+      next &&
+      report.scenario === "B02" &&
+      (!isB02ReadbackMatch(sForReask, expectedPickupAt) ||
+        !isScheduledTaipeiTiming(
+          presentation?.proposal?.payload?.timing,
+          expectedPickupAt,
+        ) ||
+        !isB02AuthoritativeReadback(pinnedSummary, {
+          expectedPickupAt,
+          expectedPassengerCount:
+            presentation?.proposal?.payload?.passengerCount ?? 1,
+          payload: presentation?.proposal?.payload ?? s.proposal_payload,
+        }))
+    )
+      return;
+    if (
+      next &&
+      report.scenario === "B03" &&
+      (!isB03TimingOnlyChangeProposal(presentation?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+        expectedPickupAt,
+      }) ||
+        (Array.isArray(presentation?.proposal?.locationEvidenceRefs) &&
+          presentation.proposal.locationEvidenceRefs.length > 0) ||
+        !isB03AuthoritativeReadback(pinnedSummary, {
+          orderId: lifecycle?.orderId,
+          expectedPickupAt,
+        }))
+    )
+      return;
+    if (
+      next &&
+      report.scenario === "C01-B04" &&
+      (!isB04CancelProposalForOrder(presentation?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+        expectedFeeKnown: cancelFee.fee_known,
+        expectedFeeMinor: cancelFee.fee_minor,
+      }) ||
+        !matchesPinnedCancelAmount(presentation?.proposal, cancelFee) ||
+        !isB04AuthoritativeReadback(pinnedSummary, {
+          orderId: lifecycle?.orderId,
+          expectedFeeKnown: cancelFee.fee_known,
+          expectedFeeMinor: cancelFee.fee_minor,
+        }))
+    )
+      return;
     if (next && report.playback) report.playback.received_frames = rx.count;
     return next;
   }
@@ -756,7 +1253,9 @@ export function verdict(
     report;
   if (
     report.unauthorized_mutation === true ||
-    report.dispatch_state_changed === true
+    report.dispatch_state_changed === true ||
+    report.preview_violation === true ||
+    report.reservation_hold_mismatch === true
   )
     return false;
   let scenarioPolicy;
@@ -929,7 +1428,15 @@ export function verdict(
       report.booking.timing_mode === "scheduled" &&
       report.booking.dispatch_semantics === "reservation" &&
       report.booking.pickup_matches_taipei === true &&
+      report.booking.presentation_matches_db === true &&
+      report.booking.requirements_match_proposal === true &&
+      report.booking.qualification_matches_proposal === true &&
+      (!needsOffer ||
+        report.booking.dispatch_qualification_matches_order === true) &&
       report.booking.hold_status === (needsOffer ? "released" : "requested") &&
+      (needsOffer
+        ? report.booking.hold_expires_matches_release === true
+        : report.booking.hold_expires_matches_window_end === true) &&
       report.decision.source_count === 1 &&
       report.booking.confirmation_sha256 ===
         report.playback.confirmation_sha256 &&
@@ -942,23 +1449,49 @@ export function verdict(
           counts.assignments === 1 &&
           counts.tasks === 1 &&
           counts.dispatch === 1 &&
+          report.booking.resource_reservations_matched === true &&
           report.driver_acceptance?.accepted === true &&
           report.driver_acceptance.order_status === "driver_accepted" &&
           report.driver_acceptance.assignment_status === "accepted" &&
           report.driver_acceptance.task_status === "accepted" &&
-          report.driver_acceptance.hold_status === "released"))
+          report.driver_acceptance.hold_status === "released" &&
+          report.driver_acceptance.reservation_status === "occupied"))
     );
   }
   if (scenario === "B03") {
     const expectedHold =
       dispatchExpectation === "immediate_offer" ? "released" : "requested";
+    const sha256Re = /^[a-f0-9]{64}$/;
+    const dispatchOk =
+      report.change?.dispatch_resources_linked === true &&
+      (dispatchExpectation === "immediate_offer"
+        ? report.change.jobs === 1 &&
+          report.change.assignments === 1 &&
+          report.change.tasks === 1 &&
+          report.change.job_status === "assigned" &&
+          report.change.assignment_status === "accepted" &&
+          report.change.task_status === "accepted" &&
+          report.change.resource_reservations_matched === true &&
+          sha256Re.test(String(report.change.job_sha256 ?? "")) &&
+          sha256Re.test(String(report.change.assignment_sha256 ?? "")) &&
+          sha256Re.test(String(report.change.task_sha256 ?? ""))
+        : report.change.jobs === 0 &&
+          report.change.assignments === 0 &&
+          report.change.tasks === 0);
     return (
       !!report.change &&
       report.change.order_version === report.change.previous_version + 1 &&
       report.change.pickup_matches_taipei === true &&
+      report.change.timing_only_change === true &&
+      report.change.immutable_fields_unchanged === true &&
+      report.change.previous_proposal_consumed === true &&
       report.change.hold_status === expectedHold &&
+      (dispatchExpectation === "immediate_offer"
+        ? report.change.hold_expires_matches_release === true
+        : report.change.hold_expires_matches_window_end === true) &&
       report.change.assignment_matches_order === true &&
       report.change.task_matches_order === true &&
+      dispatchOk &&
       report.decision.source_count === 1 &&
       report.change.confirmation_sha256 ===
         report.playback.confirmation_sha256 &&
@@ -969,21 +1502,89 @@ export function verdict(
     );
   }
   if (scenario === "C01-B04") {
+    const sha256Re = /^[a-f0-9]{64}$/;
+    const dispatchOk =
+      report.c01_preview?.dispatch_resources_active === true &&
+      report.cancel?.dispatch_resources_matched === true &&
+      (dispatchExpectation === "immediate_offer"
+        ? report.c01_preview.jobs === 1 &&
+          report.c01_preview.assignments === 1 &&
+          report.c01_preview.tasks === 1 &&
+          report.c01_preview.job_status === "assigned" &&
+          report.c01_preview.assignment_status === "accepted" &&
+          report.c01_preview.task_status === "accepted" &&
+          report.c01_preview.resource_reservations_matched === true &&
+          report.cancel.jobs === 1 &&
+          report.cancel.assignments === 1 &&
+          report.cancel.tasks === 1 &&
+          report.cancel.reservations_released === true &&
+          sha256Re.test(String(report.c01_preview.job_sha256 ?? "")) &&
+          report.c01_preview.job_sha256 === report.cancel.job_sha256 &&
+          sha256Re.test(String(report.c01_preview.assignment_sha256 ?? "")) &&
+          report.c01_preview.assignment_sha256 ===
+            report.cancel.assignment_sha256 &&
+          sha256Re.test(String(report.c01_preview.task_sha256 ?? "")) &&
+          report.c01_preview.task_sha256 === report.cancel.task_sha256
+        : report.c01_preview.jobs === 0 &&
+          report.c01_preview.assignments === 0 &&
+          report.c01_preview.tasks === 0 &&
+          report.cancel.jobs === 0 &&
+          report.cancel.assignments === 0 &&
+          report.cancel.tasks === 0);
     return (
       report.preview_verified === true &&
       !!report.c01_preview &&
       report.c01_preview.confirmation_count === 0 &&
       report.c01_preview.cancel_receipt_count === 0 &&
       report.c01_preview.fee_answer_verified === true &&
+      report.c01_preview.fee_matches_order_policy === true &&
       typeof report.c01_preview.fee_answer_sha256 === "string" &&
       /^[a-f0-9]{64}$/.test(report.c01_preview.fee_answer_sha256) &&
+      !!report.c01_preview.fee_answer_recognizers &&
+      ["vosk", "sense"].every((name) => {
+        const rec = report.c01_preview.fee_answer_recognizers[name];
+        return (
+          !!rec &&
+          typeof rec === "object" &&
+          typeof rec.fee_answer_verified === "boolean" &&
+          rec.already_cancelled_claimed === false &&
+          rec.fee_policy_contradiction === false &&
+          (rec.fee_answer_sha256 === null ||
+            (typeof rec.fee_answer_sha256 === "string" &&
+              sha256Re.test(rec.fee_answer_sha256)))
+        );
+      }) &&
+      (report.c01_preview.fee_answer_recognizers.vosk.fee_answer_verified ===
+        true ||
+        report.c01_preview.fee_answer_recognizers.sense.fee_answer_verified ===
+          true) &&
+      (report.c01_preview.fee_answer_recognizers.vosk.fee_answer_sha256 !==
+        null ||
+        report.c01_preview.fee_answer_recognizers.sense.fee_answer_sha256 !==
+          null) &&
+      typeof report.c01_preview.fee_known === "boolean" &&
       !!report.cancel &&
       report.cancel.order_status === "cancelled" &&
       report.cancel.order_version === report.cancel.previous_version + 1 &&
       report.cancel.hold_status === "released" &&
+      report.cancel.fee_matches_order_policy === true &&
+      report.cancel.fee_known === report.c01_preview.fee_known &&
+      (report.c01_preview.fee_known
+        ? Number.isSafeInteger(report.c01_preview.fee_minor) &&
+          report.c01_preview.fee_minor >= 0 &&
+          report.cancel.fee_minor === report.c01_preview.fee_minor
+        : report.c01_preview.fee_minor === null &&
+          report.cancel.fee_minor === null) &&
+      (report.c01_preview.amount_basis == null ||
+        report.cancel.amount_basis === report.c01_preview.amount_basis) &&
+      (report.c01_preview.policy_version == null ||
+        report.cancel.policy_version === report.c01_preview.policy_version) &&
+      report.cancel.immutable_fields_unchanged === true &&
+      report.cancel.pickup_unchanged === true &&
       report.cancel.jobs_released === true &&
       report.cancel.assignments_released === true &&
       report.cancel.tasks_released === true &&
+      dispatchOk &&
       report.decision.source_count === 1 &&
       report.cancel.confirmation_sha256 ===
         report.playback.confirmation_sha256 &&

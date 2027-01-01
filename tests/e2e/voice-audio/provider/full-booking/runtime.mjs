@@ -690,11 +690,13 @@ export async function exercise({
   run,
   fixture,
   clips,
+  clipDigests = null,
   notice,
   report,
   principal,
   lifecycle = null,
   synthesizeOtp = null,
+  senseRecognizer = null,
   externalSignal = null,
   onProgress = null,
 }) {
@@ -776,35 +778,92 @@ export async function exercise({
       const baseline = await db.readOrderBaseline(run, lifecycle.orderId);
       const unauthorizedBaselineDrift =
         baseline.orderStatus === "cancelled" ||
+        baseline.orderRecordStatus === "cancelled" ||
+        baseline.orderCancelledAt != null ||
+        baseline.orderCancelReason != null ||
         (lifecycle.pickupAt &&
-          (!baseline.pickupAt ||
+          (!baseline.reservationWindowStart ||
+            !matchesTaipeiSlot(
+              baseline.reservationWindowStart,
+              lifecycle.pickupAt,
+            ) ||
+            !baseline.qualificationRequestedAt ||
+            !matchesTaipeiSlot(
+              baseline.qualificationRequestedAt,
+              lifecycle.pickupAt,
+            ) ||
+            !baseline.pickupAt ||
             !matchesTaipeiSlot(baseline.pickupAt, lifecycle.pickupAt))) ||
+        (lifecycle.reservationWindowEnd &&
+          (!baseline.reservationWindowEnd ||
+            !matchesTaipeiSlot(
+              baseline.reservationWindowEnd,
+              lifecycle.reservationWindowEnd,
+            ))) ||
         (lifecycle.passengerHash &&
-          baseline.passengerHash !== lifecycle.passengerHash);
+          baseline.passengerHash !== lifecycle.passengerHash) ||
+        (lifecycle.orderImmutableHash &&
+          baseline.orderImmutableHash !== lifecycle.orderImmutableHash);
       if (unauthorizedBaselineDrift) {
         report.unauthorized_mutation = true;
         report.stall_code = "unauthorized_mutation";
         onProgress?.();
         throw Error("unauthorized_mutation");
       }
+      const holdBaselineDrift =
+        (!!lifecycle.holdStatus && baseline.holdStatus !== lifecycle.holdStatus) ||
+        (!!lifecycle.holdId && baseline.holdId !== lifecycle.holdId) ||
+        (!!lifecycle.holdExpiresAt &&
+          (!baseline.holdExpiresAt ||
+            !matchesTaipeiSlot(
+              baseline.holdExpiresAt,
+              lifecycle.holdExpiresAt,
+            )));
+      if (holdBaselineDrift) {
+        report.reservation_hold_mismatch = true;
+        report.stall_code = "reservation_hold_mismatch";
+        onProgress?.();
+        throw Error("reservation_hold_mismatch");
+      }
+      const expectedResStatus =
+        lifecycle.orderStatus === "driver_accepted"
+          ? "occupied"
+          : lifecycle.orderStatus === "assigned"
+            ? "held"
+            : null;
+      const dispatchBaselineDrift =
+        baseline.orderStatusConsistent !== true ||
+        (lifecycle.orderStatus != null &&
+          baseline.orderRecordStatus !== lifecycle.orderStatus) ||
+        (!!lifecycle.dispatchResources &&
+          (baseline.dispatchLinked !== true ||
+            baseline.jobId !== lifecycle.dispatchResources.jobId ||
+            baseline.jobStatus !== "assigned" ||
+            baseline.assignmentId !==
+              lifecycle.dispatchResources.assignmentId ||
+            baseline.activeAssignmentStatus !== "accepted" ||
+            baseline.taskId !== lifecycle.dispatchResources.taskId ||
+            baseline.activeTaskStatus !== "accepted" ||
+            (!!lifecycle.dispatchResources.driverId &&
+              baseline.driverId !== lifecycle.dispatchResources.driverId) ||
+            (!!lifecycle.dispatchResources.vehicleId &&
+              baseline.vehicleId !== lifecycle.dispatchResources.vehicleId) ||
+            baseline.reservationsValid !== true ||
+            (!!expectedResStatus &&
+              baseline.reservationStatus !== expectedResStatus)));
       if (
         (lifecycle.orderVersion != null &&
           baseline.orderVersion !== lifecycle.orderVersion) ||
         (lifecycle.orderStatus != null &&
-          baseline.orderStatus !== lifecycle.orderStatus)
+          baseline.orderStatus !== lifecycle.orderStatus) ||
+        dispatchBaselineDrift
       ) {
         report.dispatch_state_changed = true;
         report.stall_code = "dispatch_state_changed";
         onProgress?.();
         throw Error("dispatch_state_changed");
       }
-      activeLifecycle = {
-        ...lifecycle,
-        orderVersion: baseline.orderVersion,
-        orderStatus: baseline.orderStatus,
-        pickupAt: baseline.pickupAt,
-        passengerHash: baseline.passengerHash,
-      };
+      activeLifecycle = { ...lifecycle };
     }
     report.stage = "driver_app";
     phone = await startDriverApp({
@@ -900,6 +959,16 @@ export async function exercise({
     await until(AbortSignal.any([signal, AbortSignal.timeout(10000)]), () =>
       bridge.isAriConnected(),
     );
+    if (report.scenario === "C01-B04") {
+      try {
+        if (!senseRecognizer) throw Error("recognition");
+        await senseRecognizer.warm();
+      } catch (error) {
+        report.stall_code = "recognizer_error";
+        onProgress?.();
+        throw error?.message === "recognition" ? error : Error("recognition");
+      }
+    }
     report.stage = "invite";
     onProgress?.();
     const callStart = Date.now();
@@ -915,7 +984,7 @@ export async function exercise({
         fromUser: isDev5
           ? SYNTHETIC_REVIEW_CALLER_NUMBER
           : SYNTHETIC_CALLER_NUMBER,
-        dialogue: async ({ rx, queue, playback }) => {
+        dialogue: async ({ rx, queue, playback, txSent }) => {
           await consentToRecording({
             rx,
             queue,
@@ -929,6 +998,8 @@ export async function exercise({
             run,
             fixture,
             clips,
+            clipDigests,
+            txSent,
             bridge,
             live,
             report,
@@ -938,6 +1009,10 @@ export async function exercise({
             signal,
             lifecycle: activeLifecycle,
             synthesizeOtp,
+            recognizeCancelFee:
+              report.scenario === "C01-B04"
+                ? (ulaw) => senseRecognizer.recognize(ulaw)
+                : undefined,
             onProgress,
           });
         },
@@ -977,15 +1052,58 @@ export async function exercise({
         AbortSignal.any([signal, AbortSignal.timeout(5000)]),
         async () => {
           const snap = await db.readOrderBaseline(run, lifecycleDelta.orderId);
-          return snap.orderStatus === "driver_accepted" ? snap : null;
+          return snap.orderStatus === "driver_accepted" &&
+            snap.orderRecordStatus === "driver_accepted" &&
+            snap.orderStatusConsistent === true
+            ? snap
+            : null;
         },
       );
       if (
+        !lifecycleDelta?.dispatchResources ||
+        acceptedBaseline.orderStatusConsistent !== true ||
+        acceptedBaseline.orderRecordStatus !== "driver_accepted" ||
+        acceptedBaseline.dispatchLinked !== true ||
+        acceptedBaseline.jobId !== lifecycleDelta.dispatchResources.jobId ||
+        acceptedBaseline.jobStatus !== "assigned" ||
+        acceptedBaseline.assignmentId !==
+          lifecycleDelta.dispatchResources.assignmentId ||
+        acceptedBaseline.taskId !== lifecycleDelta.dispatchResources.taskId ||
+        acceptedBaseline.driverId !== fixture.driverId ||
+        acceptedBaseline.vehicleId !== fixture.vehicleId ||
+        acceptedBaseline.reservationsValid !== true ||
+        acceptedBaseline.reservationStatus !== "occupied" ||
         acceptedBaseline.orderStatus !== "driver_accepted" ||
         acceptedBaseline.orderVersion !== lifecycleDelta.orderVersion + 1 ||
         acceptedBaseline.activeAssignmentStatus !== "accepted" ||
         acceptedBaseline.activeTaskStatus !== "accepted" ||
-        acceptedBaseline.holdStatus !== "released"
+        acceptedBaseline.holdStatus !== "released" ||
+        acceptedBaseline.holdId !== lifecycleDelta.holdId ||
+        !acceptedBaseline.holdExpiresAt ||
+        !matchesTaipeiSlot(
+          acceptedBaseline.holdExpiresAt,
+          lifecycleDelta.holdExpiresAt,
+        ) ||
+        !acceptedBaseline.reservationWindowStart ||
+        !acceptedBaseline.reservationWindowEnd ||
+        !acceptedBaseline.qualificationRequestedAt ||
+        !acceptedBaseline.pickupAt ||
+        !matchesTaipeiSlot(
+          acceptedBaseline.reservationWindowStart,
+          lifecycleDelta.pickupAt,
+        ) ||
+        (!!lifecycleDelta.reservationWindowEnd &&
+          !matchesTaipeiSlot(
+            acceptedBaseline.reservationWindowEnd,
+            lifecycleDelta.reservationWindowEnd,
+          )) ||
+        !matchesTaipeiSlot(
+          acceptedBaseline.qualificationRequestedAt,
+          lifecycleDelta.pickupAt,
+        ) ||
+        (!!lifecycleDelta.orderImmutableHash &&
+          acceptedBaseline.orderImmutableHash !==
+            lifecycleDelta.orderImmutableHash)
       )
         throw Error("driver_acceptance_mismatch");
       report.driver_acceptance = {
@@ -995,13 +1113,31 @@ export async function exercise({
         assignment_status: acceptedBaseline.activeAssignmentStatus,
         task_status: acceptedBaseline.activeTaskStatus,
         hold_status: acceptedBaseline.holdStatus,
+        reservation_status: acceptedBaseline.reservationStatus,
+        hold_id_sha256: createHash("sha256")
+          .update(String(acceptedBaseline.holdId))
+          .digest("hex"),
+        hold_expires_at_sha256: createHash("sha256")
+          .update(String(acceptedBaseline.holdExpiresAt))
+          .digest("hex"),
       };
       lifecycleDelta = {
         ...lifecycleDelta,
         orderVersion: acceptedBaseline.orderVersion,
         orderStatus: acceptedBaseline.orderStatus,
+        dispatchResources: {
+          ...lifecycleDelta.dispatchResources,
+          driverId: acceptedBaseline.driverId,
+          vehicleId: acceptedBaseline.vehicleId,
+        },
         pickupAt: acceptedBaseline.pickupAt,
+        reservationWindowEnd: acceptedBaseline.reservationWindowEnd,
         passengerHash: acceptedBaseline.passengerHash,
+        orderImmutableHash: acceptedBaseline.orderImmutableHash,
+        holdStatus: acceptedBaseline.holdStatus,
+        holdId: acceptedBaseline.holdId,
+        holdExpiresAt: acceptedBaseline.holdExpiresAt,
+        orderSnapshot: acceptedBaseline.orderSnapshot,
       };
     }
   } finally {

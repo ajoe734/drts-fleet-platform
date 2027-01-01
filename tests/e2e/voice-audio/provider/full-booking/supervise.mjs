@@ -116,6 +116,17 @@ function sanitizeSafeSubObject(raw) {
   }
 }
 
+const CALLER_DIAGNOSTIC_KEYS = Object.freeze([
+  "take",
+  "cut_bytes",
+  "vosk_ed",
+  "sense_ed",
+  "cut_vosk_ed",
+  "cut_sense_ed",
+  "main_vosk_ed",
+  "main_sense_ed",
+]);
+
 export function sanitizeCallerSummary(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   if (
@@ -130,6 +141,8 @@ export function sanitizeCallerSummary(raw) {
   };
   if (SHA256_RE.test(String(raw.voices_sha256 ?? "")))
     out.voices_sha256 = raw.voices_sha256;
+  if (SHA256_RE.test(String(raw.fixed_clips_manifest_sha256 ?? "")))
+    out.fixed_clips_manifest_sha256 = raw.fixed_clips_manifest_sha256;
   if (Array.isArray(raw.recognizers))
     out.recognizers = raw.recognizers
       .filter((r) => typeof r === "string" && r.length <= 64)
@@ -159,12 +172,37 @@ export function sanitizeCallerSummary(raw) {
           if (SAFE_CODE_RE.test(k) && isNonNegSafeInt(v)) takes[k] = v;
         }
       }
+      let diagnostics;
+      if (
+        voiceVal.diagnostics &&
+        typeof voiceVal.diagnostics === "object" &&
+        !Array.isArray(voiceVal.diagnostics)
+      ) {
+        diagnostics = {};
+        for (const [k, entries] of Object.entries(voiceVal.diagnostics)) {
+          if (!SAFE_CODE_RE.test(k) || !Array.isArray(entries)) continue;
+          const clean = [];
+          for (const item of entries.slice(0, 10)) {
+            if (!item || typeof item !== "object" || Array.isArray(item))
+              continue;
+            const row = {};
+            for (const field of CALLER_DIAGNOSTIC_KEYS) {
+              if (!Object.hasOwn(item, field)) continue;
+              const value = item[field];
+              if (value === null || isNonNegSafeInt(value)) row[field] = value;
+            }
+            if (Object.keys(row).length > 0) clean.push(row);
+          }
+          diagnostics[k] = clean;
+        }
+      }
       voices[voiceKey] = {
         ...(isNonNegSafeInt(voiceVal.speaker)
           ? { speaker: voiceVal.speaker }
           : {}),
         checks,
         takes,
+        ...(diagnostics ? { diagnostics } : {}),
       };
     }
     out.voices = voices;
@@ -226,6 +264,9 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
     out.usage_upper_micros = rawCall.usage_upper_micros;
   if (rawCall.budget_stop === true) out.budget_stop = true;
   if (rawCall.unauthorized_mutation === true) out.unauthorized_mutation = true;
+  if (rawCall.preview_violation === true) out.preview_violation = true;
+  if (rawCall.reservation_hold_mismatch === true)
+    out.reservation_hold_mismatch = true;
   if (rawCall.dispatch_state_changed === true)
     out.dispatch_state_changed = true;
   if (
@@ -358,6 +399,13 @@ function mergeCallSnapshot(prev, next) {
     next.unauthorized_mutation === true
   )
     merged.unauthorized_mutation = true;
+  if (prev.preview_violation === true || next.preview_violation === true)
+    merged.preview_violation = true;
+  if (
+    prev.reservation_hold_mismatch === true ||
+    next.reservation_hold_mismatch === true
+  )
+    merged.reservation_hold_mismatch = true;
   if (
     prev.dispatch_state_changed === true ||
     next.dispatch_state_changed === true
@@ -405,6 +453,8 @@ export function createReceiptWriter({
   let caller = null;
   const calls = [];
   let unauthorizedMutationObserved = false;
+  let previewViolationObserved = false;
+  let reservationHoldMismatchObserved = false;
   let dispatchStateChangedObserved = false;
 
   const isTerminal = () => terminal;
@@ -453,6 +503,9 @@ export function createReceiptWriter({
       if (cleanCaller) caller = cleanCaller;
     }
     if (msg.unauthorized_mutation === true) unauthorizedMutationObserved = true;
+    if (msg.preview_violation === true) previewViolationObserved = true;
+    if (msg.reservation_hold_mismatch === true)
+      reservationHoldMismatchObserved = true;
     if (msg.dispatch_state_changed === true)
       dispatchStateChangedObserved = true;
     if (
@@ -466,6 +519,9 @@ export function createReceiptWriter({
         calls[msg.call_index] = merged;
         if (merged.unauthorized_mutation === true)
           unauthorizedMutationObserved = true;
+        if (merged.preview_violation === true) previewViolationObserved = true;
+        if (merged.reservation_hold_mismatch === true)
+          reservationHoldMismatchObserved = true;
         if (merged.dispatch_state_changed === true)
           dispatchStateChangedObserved = true;
       }
@@ -503,6 +559,10 @@ export function createReceiptWriter({
       calls_complete: false,
       mutation_status: mutationStatus,
       unauthorized_mutation_observed: unauthorizedMutationObserved,
+      ...(previewViolationObserved ? { preview_violation_observed: true } : {}),
+      ...(reservationHoldMismatchObserved
+        ? { reservation_hold_mismatch_observed: true }
+        : {}),
       ...(dispatchStateChangedObserved
         ? { dispatch_state_changed_observed: true }
         : {}),
@@ -603,6 +663,9 @@ export function createReceiptWriter({
           (call, index) =>
             call?.scenario !== cases[index] ||
             call.passed !== true ||
+            call.preview_violation === true ||
+            call.reservation_hold_mismatch === true ||
+            call.dispatch_state_changed === true ||
             call.recovered === true ||
             call.first_readback_correct === false ||
             (Array.isArray(call.diagnostics?.unclosed) &&

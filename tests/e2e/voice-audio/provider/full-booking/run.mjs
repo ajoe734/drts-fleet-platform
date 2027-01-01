@@ -13,6 +13,7 @@ import {
   DEV5_POLICY,
   assertTaipeiMidnightMargin,
   authorizeBudget,
+  authorizeCallBudget,
   callCost,
   cases,
   coarseStageFor,
@@ -26,7 +27,11 @@ import {
   tomorrowTaipeiSlot,
 } from "./policy.mjs";
 import { resolveObservedUsageMicros } from "./supervise.mjs";
-import { corpus, createOtpSynthesizer } from "./caller.mjs";
+import {
+  corpus,
+  createOtpSynthesizer,
+  createSenseRecognizer,
+} from "./caller.mjs";
 import db from "./database.ts";
 import { exercise } from "./runtime.mjs";
 import { renderReadback, writeNotice } from "./media.mjs";
@@ -132,11 +137,19 @@ async function main() {
     return;
   }
   if (summary.caller) reportProgress({ caller: summary.caller });
-  const clips = new Map(
-    [...speech.clips.A].map(([branch, { frames }]) => [branch, frames]),
-  );
+  const clips = new Map();
+  const clipDigests = new Map();
+  for (const [branch, { frames, wireSha256 }] of speech.clips.A) {
+    if (typeof wireSha256 !== "string" || !/^[a-f0-9]{64}$/.test(wireSha256))
+      throw Error("clip_bytes_mismatch");
+    clips.set(branch, frames);
+    clipDigests.set(branch, wireSha256);
+  }
   const notice = await writeNotice(noticeFolder);
   const otpSpeaker = createOtpSynthesizer();
+  const senseRecognizer = createSenseRecognizer(undefined, {
+    signal: runAbort.signal,
+  });
   const rawInterCallDelayMs = Number(env.WALKTHROUGH_INTER_CALL_DELAY_MS ?? 0);
   const interCallDelayMs =
     Number.isSafeInteger(rawInterCallDelayMs) &&
@@ -167,6 +180,16 @@ async function main() {
         if (deadlineExceeded()) {
           triggerDeadline();
           break;
+        }
+        try {
+          authorizeCallBudget(summary.cumulative_micros, {
+            policy: DEV5_POLICY,
+          });
+        } catch {
+          summary.calls_complete = false;
+          summary.passed = false;
+          setStage("budget_stop");
+          return;
         }
         const report = {
           ...profile,
@@ -202,6 +225,9 @@ async function main() {
             call_index: callIndex,
             call: report,
             unauthorized_mutation: report.unauthorized_mutation === true,
+            preview_violation: report.preview_violation === true,
+            reservation_hold_mismatch:
+              report.reservation_hold_mismatch === true,
             dispatch_state_changed: report.dispatch_state_changed === true,
           });
         };
@@ -213,11 +239,13 @@ async function main() {
             run,
             fixture,
             clips,
+            clipDigests,
             notice,
             report,
             principal: env.RUNTIME_SA,
             lifecycle,
             synthesizeOtp: (code) => otpSpeaker.synthesize(code),
+            senseRecognizer: scenario === "C01-B04" ? senseRecognizer : null,
             externalSignal: runAbort.signal,
             onProgress: pushCallProgress,
           });
@@ -283,6 +311,7 @@ async function main() {
     });
   } finally {
     otpSpeaker.close();
+    senseRecognizer.close();
   }
   if (deadlineHit) return;
   summary.unauthorized_mutation_observed = summary.calls.some(
@@ -310,7 +339,10 @@ async function main() {
       (call) =>
         call.passed &&
         call.recovered !== true &&
-        call.unauthorized_mutation !== true,
+        call.unauthorized_mutation !== true &&
+        call.preview_violation !== true &&
+        call.reservation_hold_mismatch !== true &&
+        call.dispatch_state_changed !== true,
     );
   setStage("finished");
 }
@@ -324,7 +356,6 @@ async function clearSpeech(plan) {
     (frames, said) => cutAnswer(frames, said, wav),
     undefined,
     runAbort.signal,
-    { alternateConfirms: runMode === "full_booking" },
   );
   return { clips, wav };
 }

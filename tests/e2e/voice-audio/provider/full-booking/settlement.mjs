@@ -229,15 +229,9 @@ export async function settle({
   }
   if (scenario === "B02") {
     report.stage = "readScheduledBooking";
-    const slot = await store.readSlot(
-      run,
-      fixture,
-      live.channel,
-      live.booking.presented,
-      { purpose: "create_booking" },
-    );
     const result = await store.readScheduledBooking(run, fixture, {
-      slot,
+      channel: live.channel,
+      presented: live.booking.presented,
       presentation: live.booking.presentation,
       hangup: {
         voiceSessionId: live.mediaSession,
@@ -255,24 +249,35 @@ export async function settle({
       orderStatus: result.orderStatus,
       b02ProposalRef: result.proposalRef,
       taskId: result.taskId,
+      dispatchResources: result.dispatchResources ?? null,
+      dispatchExpectation,
       pickupAt: result.pickupAt,
+      reservationWindowEnd: result.reservationWindowEnd,
       passengerHash: result.passengerHash,
+      orderImmutableHash: result.orderImmutableHash,
+      holdStatus: result.holdStatus,
+      holdId: result.holdId,
+      holdExpiresAt: result.holdExpiresAt,
+      orderSnapshot: result.orderSnapshot,
     };
   }
   if (scenario === "B03") {
     report.stage = "readChangedBooking";
-    const slot = await store.readSlot(
-      run,
-      fixture,
-      live.channel,
-      live.booking.presented,
-      { purpose: "change_booking", orderId: lifecycle.orderId },
-    );
     const result = await store.readChangedBooking(run, fixture, {
-      slot,
+      channel: live.channel,
+      presented: live.booking.presented,
+      presentation: live.booking.presentation,
       previousOrderId: lifecycle.orderId,
       previousOrderVersion: lifecycle.orderVersion,
       previousProposalRef: lifecycle.b02ProposalRef,
+      previousHold: lifecycle.holdId
+        ? {
+            holdId: lifecycle.holdId,
+            holdExpiresAt: lifecycle.holdExpiresAt,
+          }
+        : undefined,
+      previousOrder: lifecycle.orderSnapshot,
+      previousDispatch: lifecycle.dispatchResources ?? null,
       expectedPickupAt: lifecycle.b03PickupAt,
       dispatchExpectation,
       requireCrossCallGrant: true,
@@ -281,23 +286,38 @@ export async function settle({
     return {
       orderVersion: result.orderVersion,
       orderStatus: result.orderStatus,
+      dispatchResources:
+        result.dispatchResources ?? lifecycle.dispatchResources ?? null,
+      dispatchExpectation,
       pickupAt: result.pickupAt,
+      reservationWindowEnd: result.reservationWindowEnd,
       passengerHash: result.passengerHash,
+      orderImmutableHash: result.orderImmutableHash,
+      holdStatus: result.holdStatus,
+      holdId: result.holdId,
+      holdExpiresAt: result.holdExpiresAt,
+      orderSnapshot: result.orderSnapshot,
     };
   }
   if (scenario === "C01-B04") {
     report.stage = "readCancelledBooking";
-    const slot = await store.readSlot(
-      run,
-      fixture,
-      live.channel,
-      live.booking.presented,
-      { purpose: "cancel_booking", orderId: lifecycle.orderId },
-    );
     const result = await store.readCancelledBooking(run, fixture, {
-      slot,
+      channel: live.channel,
+      presented: live.booking.presented,
+      presentation: live.booking.presentation,
       previousOrderId: lifecycle.orderId,
       previousOrderVersion: lifecycle.orderVersion,
+      previousOrder: lifecycle.orderSnapshot,
+      previousPickupAt: lifecycle.pickupAt,
+      previousWindowEnd: lifecycle.reservationWindowEnd ?? null,
+      previousHold: lifecycle.holdId
+        ? {
+            holdId: lifecycle.holdId,
+            holdExpiresAt: lifecycle.holdExpiresAt,
+          }
+        : undefined,
+      previousDispatch: lifecycle.dispatchResources ?? null,
+      dispatchExpectation,
       requireCrossCallGrant: true,
     });
     report.cancel = result.summary;

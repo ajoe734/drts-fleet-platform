@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "synthesizer": "sherpa-onnx-kokoro-multi-lang-v1_1",
+  "model_sha256": "99db0bc8fd0c5033d249fe922db16768b71b4a6b26cfd93d206fbf66c76efb5f",
+  "voices_sha256": "e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c",
+  "voice": "A",
+  "speaker": 93,
+  "clips": {
+    "confirm": {
+      "file": "A.confirm.ulaw",
+      "text": "好，照這樣",
+      "voice": "A",
+      "speaker": 93,
+      "speed": 1,
+      "edges": true,
+      "bytes": 17940,
+      "sha256": "f9759860ebb38fe57b2cd25e903d3d008ddb983bab846553103c2d5fd1b0d039"
+    },
+    "reject": {
+      "file": "A.reject.ulaw",
+      "text": "不要，先不用",
+      "voice": "A",
+      "speaker": 93,
+      "speed": 1,
+      "edges": true,
+      "bytes": 19197,
+      "sha256": "8d58d72444559b76df973f0dfcf02422f75a93f42327dd9248d92cc80988f99a"
+    },
+    "affirm": {
+      "file": "A.affirm.ulaw",
+      "text": "對，沒錯",
+      "voice": "A",
+      "speaker": 93,
+      "speed": 1,
+      "edges": true,
+      "bytes": 14947,
+      "sha256": "ed47042bc3b859f4bdec46654faa70ae07ee0e2458910183dbae3442b1a960f6"
+    },
+    "b02_timing": {
+      "file": "A.b02_timing.ulaw",
+      "text": "明天早上六點半出發，預約明天早上六點半。",
+      "voice": "A",
+      "speaker": 93,
+      "speed": 1,
+      "edges": false,
+      "bytes": 47699,
+      "sha256": "4b3189ff1bf1e2750ff606c33dbdaafaa437cb7fdd38a4ef6bd3f3d4a01d508b"
+    },
+    "b03_timing": {
+      "file": "A.b03_timing.ulaw",
+      "text": "我要改到明天早上九點上車，其他資料都不變。",
+      "voice": "A",
+      "speaker": 93,
+      "speed": 1,
+      "edges": false,
+      "bytes": 47727,
+      "sha256": "73128e4d8c1f848102b8a254e7400617783fa689818447d35202af45bfd73a29"
+    },
+    "b04_cancel": {
+      "file": "A.b04_cancel.ulaw",
+      "text": "請幫我取消剛剛那台計程車。",
+      "voice": "A",
+      "speaker": 93,
+      "speed": 1,
+      "edges": false,
+      "bytes": 30519,
+      "sha256": "a4c69eec02d79ece05bba7d4711d4adf744da4e9843afd294042b1465ed2862a"
+    }
+  }
+}

@@ -10,6 +10,10 @@ export const speech = {
     text: "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
     feeAnswer: true,
   },
+  c01_fee_answer_confirm: {
+    text: "目前無法確定取消費用金額，需要由客服確認，您確定要取消嗎？",
+    feeAnswer: true,
+  },
   unavailable: { text: "目前無法為您完成預約，請轉接專人協助。" },
   b02_timing: {
     text: "請問您要預約什麼時間上車？",
@@ -66,5 +70,6 @@ export const preciseTimesFile = "/tmp/walkthrough/precise-times";
 export const recordingFile = "/tmp/walkthrough/recording.jsonl";
 export const dispatchFile = "/tmp/walkthrough/dispatch.jsonl";
 export const b02OnDemandGuardFile = "/tmp/walkthrough/b02-on-demand-guard";
+export const c01ConfirmTailFile = "/tmp/walkthrough/c01-confirm-tail";
 export const identityPort = 18090;
 export const identityOrigin = `http://127.0.0.1:${identityPort}`;

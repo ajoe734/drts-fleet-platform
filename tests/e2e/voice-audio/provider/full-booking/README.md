@@ -1671,3 +1671,375 @@ GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/
 收據、log、核對輸出與時間計算在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run33-push-20261225/hosted/`。線上 artifact 17831034989 於 2027-01-01 到期。收據副本沒有放進 `receipts/`，因為改動本檔以外的任何檔案都會要求再跑一次付費通話。之後若另有核准的付費執行，`prior_micros` 應為 4690760，並要先把這份收據加入固定副本。
 
 補上本節的推送只改本檔，會占用序號 34。`change-scope.mjs` 讓它不登入雲端、不建立 Job、不通話，費用 US$0，工作流程仍顯示通過。通話證據只有序號 33。
+
+### Codex 首輪退修（f7b4d14184 → 本次候選）
+
+- 原候選：`f7b4d14184847db4c8d2a9b541f74ea9ca10ae14`（PR #4957，已 squash-merge 進 `origin/dev` 為 `df54c31842`）。
+- 基準同步：正常合併 `origin/dev` 為 `ba0811c13b`（`git diff --stat origin/dev..HEAD` 為空）。
+- 本輪環境：開發 VM（Node `v22.23.2`，免費本機驗證，零雲端呼叫、零付費；先建置 `@drts/control-plane-auth` 以供 `tsx` 載入 `apps/api/src/common/auth/jwt-auth.service.ts`）。
+- 付費閘門與上限：`prior-spend.mjs`、`DEV5_TASK_MAX_BUDGET_USD` 與 `.github/workflows/voice-full-booking-sim.yml` 皆未改動；`dev5Authorized` 維持鎖定流水號 41（無新付費觸發），US$6 改回 US$5 依 Codex 裁定留由 DEV-6 首提交處理。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`f7b4d14184`）→ 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| F1：B03 只改時間（非時間欄位變更不得同意或通過讀回） | 契約：`apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts:1119,6035,8094`。修改：`policy.mjs` 新增 `isB03TimingOnlyChangeProposal` 並收緊 `nextTurn` B03；`conversation.mjs` 在 `answerToSummary` 與 `answerAgain` 傳入 `expectedOrderId`/`expectedOrderVersion`，並檢查 `pinned.proposal.payload` 僅含 `timing` 且 `locationEvidenceRefs` 為空；`database.ts`（`readSlotInExecutor`、`extractOrderImmutableSnapshot`、`readChangedBooking`）內聯同契約 `isB03TimingOnlyChangeProposal`，比對原訂單版本、提案與不可變欄位（無 `previousOrder` 時回退 `oldProposal.payload`／預設值），`runtime.mjs` 傳遞 `orderSnapshot`。 | 舊版：`nextTurn` 回 `"confirm"`、`readChangedBooking` 對 `passenger_count=2` 誤回 `FALSE_PASS:v5`。新版：`nextTurn` 回 `null`、`readChangedBooking` 拒絕 `change_not_timing_only`；`offline.mjs` F1 涵蓋純改時間正例、`passenger_count`/`passenger_instructions`/`locationEvidenceRefs`/錯時段 `10:00`/錯版本 v6/舊提案未消費/派單資格過期反例皆通過。 | `offline.mjs`（Node v22.23.2，exit 0，110/110 pass，0 fail，0 skip）；`tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`（exit 0）。 | 未重跑付費雲端通話與隔離 PostgreSQL 端到端走查（本輪僅本機免費驗證）。 |
+| F2：B02 提案、資格與訂單一致性（單一唯讀快照） | 修改：`database.ts` 抽出 `readSlotInExecutor`，`readScheduledBooking` 於單一 `REPEATABLE READ READ ONLY` 交易內讀回 `slot`、`voice.proposal`、`voice.confirmation`、`voice.intent`、`voice.command_receipt`、`crm.phase1_call_sessions`、`ops.phase1_owned_orders` 與派單資料，逐項核對 `presentation`、`bookingRequirements`、`bookingQualification`、服務範圍、錄音綁定與派單；`settlement.mjs` 移除 B02/B03/C01-B04 交易外 `store.readSlot` 呼叫，改傳 `channel`/`presented`/`presentation`。 | 舊版：`readScheduledBooking` 忽略 `presentation`（提案 1 人 vs 訂單 2 人）誤回 `FALSE_PASS:v3`。新版：獨立探針拒絕（缺時段欄位時於 `scheduled_booking_mismatch` 擋下）；`offline.mjs` F2 完整夾具驗證合法正例通過，提案 1 人 vs 訂單 2 人拒於 `booking_requirements_mismatch`、缺 `presentation` 拒於 `missing_presentation`、`payload` 不符拒於 `presentation_mismatch`、派單需求不符拒於 `dispatch_qualification_mismatch`、`settle()` 不在交易外呼叫 `readSlot`。 | `offline.mjs`（Node v22.23.2，exit 0，110/110 pass，0 fail，0 skip）；`tsc --noEmit`（exit 0）。 | 未重跑付費雲端通話與正式 PostGIS 快照讀回。 |
+| F3：保留編號與到期時間（`immediate_offer` 對釋放時刻，B03 不換號不改時） | 契約：`apps/api/src/modules/owned-mobility/owned-mobility.service.ts:16412`、`apps/api/src/modules/owned-mobility/voice-order-preparation.ts:82`。修改：`database.ts` `assertHoldForDispatchExpectation` 新增 `HoldExpectationOptions`（`releasedAt`/`previousHold`），`immediate_offer` 強制核對釋放時刻（缺時丟 `missing_hold_release_timestamp`），B03 強制沿用同一 `holdId` 與 `holdExpiresAt`，`deferred_hold` 強制對 `windowEnd`；`readOrderBaseline`/`settlement.mjs`/`runtime.mjs` 串接並於 `driver_acceptance` 驗證保留編號與釋放時刻不變。 | 舊版：`2027-01-01T09:00:00+08:00` 預約填 `2099-01-01T00:00:00Z` 誤回 `FALSE_PASS`。新版：獨立探針與 `offline.mjs` 均拒於 `invalid_reservation_hold_expiry`；補缺 `releasedAt`、換 `holdId`（`reservation_hold_id_changed`）、改 `holdExpiresAt`（`reservation_hold_expiry_changed`）反例及兩模式合法正例。 | `offline.mjs`（Node v22.23.2，exit 0，110/110 pass，0 fail，0 skip）；`tsc --noEmit`（exit 0）。 | 未重跑付費雲端通話。 |
+| F4：VA-C01 須回答費用且不得宣稱已取消 | 修改：`policy.mjs` 將 4 條 `FEE_*` 正則的 `取消[費费]?用?` 修正為 `取消[費费]用?`（不再誤匹配裸「取消原因」），新增 `claimsOrderAlreadyCancelled` 拒絕已取消／已送出取消宣稱，同時排除「尚未取消／還沒有幫您取消／並未取消／如果已經取消」等否定與條件句；維持僅輸出 `{ fee_answer_verified, fee_answer_sha256 }`，不存逐字稿。 | 舊版：「我還無法確認您的取消原因。」與「目前無法確定取消費，已經幫您取消訂單。」皆回 `true`。新版：獨立探針與 `runPreview` 皆回 `fee_answer_verified: false`、`preview_verified: false`、`cancel_fee_not_answered` 且未送出 `b04_cancel`；合法未知金額正例仍回 `true` 並通過 `formatSafeStructuredLog` 無漢字檢查。 | `offline.mjs`（Node v22.23.2，exit 0，110/110 pass，0 fail，0 skip）。 | 未重跑付費雲端通話。 |
+| F5：B04／B05 費用核對訂單 `cancellationFeeMinor` 與 `amount_basis` | 契約：`apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts:1214,6159,8290`。修改：`database.ts` 匯出並強化 `assertCancelPolicyFields`，以訂單 `cancellationFeeMinor` 與 `runtimeProfileCode` 為準（已知整數→`fixed`、未定→`null`/`estimate`，不得當免費），同步強化 `readCancelPreviewSnapshot` 與 `readCancelledBooking` 核對 `bookingRef`、`expectedAggregateVersion`、提案與確認一致性。 | 舊版：訂單 55 元 vs 提案 `feeMinor=amount_minor=0, fixed` 誤回 `FALSE_PASS:fee=0`。新版：獨立探針與 `offline.mjs` 皆拒於 `cancel_fee_inconsistent`（未知 vs `0/0/fixed` 拒於 `cancel_policy_mismatch`）；`offline.mjs` F5 涵蓋 `assertCancelPolicyFields`、`readCancelPreviewSnapshot`、`readCancelledBooking` 之付費（55、120）、免費（0）、未知（`null`/`estimate`）正例與衝突反例，未寫死金額。 | `offline.mjs`（Node v22.23.2，exit 0，110/110 pass，0 fail，0 skip）；`tsc --noEmit`（exit 0）。 | 未重跑付費雲端通話。 |
+| F6：決定句雙辨識與全程人聲 A | 修改：`policy.mjs` 將 `b02_timing`、`b03_timing`、`b04_cancel` 加入 `decisiveAnswers`，以 `shortAnswers` 維持 `callerSpeed` 與 `probeSpeech`（避免影響 `transcript-probe-offline.mjs`）；`provider-trace.mjs` `lettersOf` 補齊 9 個簡繁單字對照；`caller.mjs` 從 `keywords` 移除上述三項（不可退回單辨識器正則），並將 `synthesizeConfirmAlternates` 改為全程 `callerVoices.A`（`93`，語速 `0.85`、`0.92`）。 | 舊版：`b04_cancel`、`b02_timing`、`b03_timing` 三反例皆 `FALSE_PASS:cuts=0`，重問選到 `[93, 46]`。新版：三反例皆 `REJECTED:cuts=3`（全數經過 `cut` 與雙辨識整句比對），簡繁整句正例通過，`synthesizeConfirmAlternates` 僅呼叫 `[93, 93]`；未放寬 `isExplicitConsent` 或改台詞。 | `offline.mjs`（exit 0，110/110 pass）；`transcript-probe-offline.mjs` 單獨執行（`timeout 420`，exit 0，29/29 pass，188.6s）。 | 未重跑付費雲端通話與實機 Kokoro/Vosk/SenseVoice 語音合成檢核。 |
+
+本輪本機完整回歸（全數 exit 0、0 fail、0 skip，Node `v22.23.2`，無平行干擾 `transcript-probe-offline.mjs`）：
+- `timeout 180 node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs`：110 pass（0 fail, 0 skip）
+- `timeout 180 node --import tsx --test supervise-probe.mjs guard-probe.mjs recorder-probe.mjs handoff-probe.mjs durability-probe.mjs`：47 pass（0 fail, 0 skip）
+- `timeout 120 node --import tsx --test sip-budget.test.mjs preflight.test.mjs preflight-sip-budget.test.mjs`：69 pass（0 fail, 0 skip）
+- `timeout 180 node --import tsx --test tests/e2e/voice-audio/provider/full-booking/answer-probe.mjs`：8 pass（0 fail, 0 skip）
+- `timeout 420 node --import tsx --test tests/e2e/voice-audio/provider/full-booking/transcript-probe-offline.mjs`（單獨執行）：29 pass（0 fail, 0 skip）
+- `timeout 120 pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+- `git diff --check`：exit 0
+- 合計：263 pass、0 fail、0 skip。
+
+### Supervisor 2026-12-31 裁定落實（`661c8ce9fe` → 本機候選，未推送）
+
+- 基準：`origin/dev` 為 `df54c318428655c2f26889e6021d668b4f48ebb`（已由 `ba0811c13b` 併入），從 `661c8ce9fe24de17dd2170dc46fa326b31ba541a` 往前加提交，未改寫歷史、未推送。
+- 未發現未經明確同意成立、更改或取消的訂單（`unauthorized_mutation_observed=false`）。
+
+#### 一、兩段式付費閘門與費用上限
+
+- `.github/workflows/voice-full-booking-sim.yml` 拆為兩工作：
+  - `gate`（唯讀 `contents: read` / `actions: read`，無 `id-token: write`、無 `environment: dev`、無雲端登入）：呼叫 `prior-spend.mjs#evaluatePaidGate`。草稿 PR 且流水號未放行時略過後段並輸出「未撥打、未花費」；非草稿未放行、或已放行但分支／金額／歷史不符，皆在登入前失敗。
+  - `isolated-call`（`needs: gate` 且 `run_paid == 'true'`）：保留 `Require a full booking run` 在付費工作內。
+- `policy.mjs`：`DEV5_TASK_MAX_BUDGET_USD` 改回 `5.0`（`DEV5_POLICY.taskMaxBudgetUsdMicros = 5_000_000`），`authorizeBudget` 預設單通預留、`authorizeCallBudget` 在 `run.mjs` 每通開始前檢查 `spent + 750_000 <= 4_500_000`（`sip-budget.test.mjs` 同步改為 `5_000_000`）。
+- `prior-spend.mjs`：釘選 Run #41（`52846159590`、`f7b4d14184847db4c8d2a9b541f74ea9ca10ae14`、`450_285` micros、累計 `2_980_813`、收據 sha256 `c5779405fc53a823c6f5ef7175f487f6ce250949a9d522e3420508d159c51938`、`receipts/52846159590.json.gz`）；釘選 Run #42（`52862520152`、`661c8ce9fe24de17dd2170dc46fa326b31ba541a`）依 `hasNoSpendEvidence(jobsFor(run))` 步驟略過證明記 0，缺紀錄即失敗。後續被略過執行同樣須讀回工作清單才可記 0。`dev5Authorized.number` 維持鎖定 `41`。
+
+#### 二、F1–F6 完整對照與第 41 次收據離線重放
+
+| Finding | 修正位置與關鍵 symbol | 拒絕反例（含改時間加改人數） | 第 41 次收據離線重放結果與缺欄 |
+| --- | --- | --- | --- |
+| F1：B03 只改時間 | `policy.mjs#isB03TimingOnlyChangeProposal`、`nextTurn`；`conversation.mjs#answerToSummary`、`answerAgain`；`database.ts#readChangedBooking`、`extractOrderImmutableSnapshot`；`runtime.mjs` | 正確 09:00 加 `passenger_count=2`（原 1 位）、加 `passenger_instructions`、非空 `locationEvidenceRefs`、錯時段 `10:00`、錯版本 v6、舊提案未消費、派單資格過期 | 缺 `DB.prepare_booking_change.payload.changes`、`DB.previous_order_immutable_snapshot`（無法由去識別收據重驗） |
+| F2：B02 單一快照一致性 | `database.ts#readSlotInExecutor`、`readScheduledBooking`（`REPEATABLE READ READ ONLY`）；`settlement.mjs` 移除交易外 `readSlot` | 提案 1 人 vs 訂單 2 人（`booking_requirements_mismatch`）、缺 `presentation`、`payload` 不符（`presentation_mismatch`）、派單需求不符（`dispatch_qualification_mismatch`） | 缺 `DB.bookingRequirements`／`proposal_payload`／`qualification_details`（無法由收據重驗） |
+| F3：保留編號與到期時刻 | `database.ts#assertHoldForDispatchExpectation`；`conversation.mjs#verdict` 要求 `hold_expires_matches_release`（`immediate_offer`）或 `hold_expires_matches_window_end`（`deferred_hold`） | `2099-01-01T00:00:00Z` 假到期、缺 `releasedAt`、B03 換 `holdId`／改 `holdExpiresAt`、`verdict()` 缺或 false `hold_expires_matches_release` | **`B02` `verdict=false`、`B03` `verdict=false`**（缺 `booking.hold_expires_matches_release`、`change.hold_expires_matches_release`、`DB.assignment.createdAt`、`DB.reservationHoldId/ExpiresAt`） |
+| F4：VA-C01 回答費用且不得宣稱已取消 | `policy.mjs#evaluateCancelFeeAnswer`、`claimsOrderAlreadyCancelled` | 「我還無法確認您的取消原因。」、「目前無法確定取消費，已經幫您取消訂單。」皆回 `false` 且未送 `b04_cancel` | `C01-B04` 結構 `verdict=true`；依隱私規則未存原文（缺 `raw_c01_ai_answer_text`，僅存 `fee_answer_sha256`） |
+| F5：B04／B05 費用政策 | `database.ts#assertCancelPolicyFields`、`readCancelPreviewSnapshot`、`readCancelledBooking` | 訂單 55 元 vs 提案 `0/0/fixed`（`cancel_fee_inconsistent`）、未知 vs `0/0/fixed`（`cancel_policy_mismatch`） | `C01-B04` 結構 `verdict=true`；收據缺 `DB.order.cancellationFeeMinor`（無法由收據重驗） |
+| F6：狀態驅動語音檢查與全程人聲 A | `policy.mjs#branchPlaybackStates`、`callerSpeed`；`caller.mjs#checkClips`、`synthesizeConfirmAlternates` | `awaiting_answer` 裁切 `>= 8s`（`256_000` bytes PCM16）／0／`null` 被擋；`main_dialogue` 超過 8s 不被誤切但仍須雙辨識整句相符；`affirm` 雙路徑任一失敗即拒；單辨識器不符即拒 | 費用重算符合（`118895 + 139181 + 192209 = 450285` micros）；缺 `caller.dual_asr_edit_distance` 與 `caller.take_audio_bytes` |
+
+#### 三、播放狀態走查與實機容器 F6 驗證（不存逐字稿）
+
+- 狀態稽核（既有 `run41-prep-20261230-gemini2` 替身走查與 Run #41 收據）：
+  - `b02_timing`：全數 `main_dialogue`（`round3` turn 3 7640ms；`round4` turn 3、5 7640ms；Run #41 turn 3 7680ms）。
+  - `b03_timing`：全數 `main_dialogue`（Run #41 turn 3 7760ms）。
+  - `b04_cancel`：全數 `main_dialogue`（`round1`–`round6` turn 3 10640–10680ms；Run #41 turn 4 10640ms）。
+  - `confirm` / `reject`：`awaiting_answer`；`affirm`：`main_dialogue` 與 `awaiting_answer`（雙路徑）。
+- 實機容器 `checkClips`（快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，`--rm --network none`）：**16/17 通過**（`b02_timing`、`b03_timing` 於 `speed=1.0` 第 1 take 通過；`affirm` 雙路徑第 1 take 通過；`confirm`、`reject` 第 1 take 通過），僅 `b04_cancel` 3 take 失敗（`caller_check`）。
+- `b04_cancel` 原句（27 字）12 組參數實測（`speed 1.00–1.15`、標點停頓、`caller-lexicon.txt`）：**0/12 通過**。SenseVoiceSmall 11/12 整句相符（`s_ed=0`），但 `vosk-small-cn-0.22` 全部 `v_ed=4..6`（主要集中在第 15、19–23 字，單句隔離實測同樣因同音詞語言模型解碼而不相符；且 `sherpa-onnx` 會忽略與 `lexicon-zh.txt` 重複的詞條）。依裁定不自行縮短台詞、不放寬雙辨識，故兩輪 VM 走查與推送暫停，詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report.md`。
+
+#### 四、本輪本機回歸（Node `v22.23.2`，全 exit 0、0 fail、0 skip）
+
+- `offline.mjs`：112/112 pass
+- `supervise-probe`、`guard-probe`、`recorder-probe`、`handoff-probe`、`durability-probe`：47/47 pass
+- `sip-budget.test`、`preflight.test`、`preflight-sip-budget.test`：69/69 pass
+- `answer-probe.mjs`：8/8 pass
+- `transcript-probe-offline.mjs`（單獨執行，189.1s）：29/29 pass
+- `tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+- `git diff --check`：exit 0
+- 合計：**265 pass、0 fail、0 skip**。
+
+### Supervisor 2026-12-31 裁定方案一（`b04_cancel` 換句與收據 DB 讀回補齊）
+
+- 依 Supervisor 2026-12-31 00:50:18Z 裁定方案一，僅替換主對話取消請求句 `phrases.b04_cancel`（原 27 字失敗紀錄保留於 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report.md` 第 5 節）：改用預先登記並通過快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 雙辨識整句相符（`speed=1.0`、第 1 take、Kokoro v1.1 人聲 A `sid=93`）的候選辛「請幫我取消剛剛那台計程車。」。其餘台詞、人聲、`isExplicitConsent` 與雙辨識整句比對規則皆不變。
+- `provider-trace.mjs` 的 `lettersOf` 補齊簡繁同字對照（`请/帮/刚/计`）。
+- `offline.mjs` 驗證新句與原句對 `isExplicitConsent`（`undefined`／`create_booking`／`change_booking`／`cancel_booking`）皆為 `false`，經正式 `createNativeToolCallExecutor` 仍降為 `unclear`，且單獨說出 `b04_cancel` 未經覆誦與明確同意不得成立取消並被 `verdict()` 拒絕。
+- `database.ts`、`runtime.mjs`、`conversation.mjs` 補齊收據去識別資料庫讀回欄位（`hold_expires_matches_release`、`presentation_matches_db`、`requirements_match_proposal`、`qualification_matches_proposal`、`dispatch_qualification_matches_order`、`timing_only_change`、`change_keys`、`immutable_fields_unchanged`、`previous_proposal_consumed`、`order_cancellation_fee_minor`、`fee_matches_order_policy` 等與對應雜湊），並由 `verdict()` 強制要求；`c01_preview` 仍只存布林值與 `fee_answer_sha256`，不含任何原文或漢字。
+- 付費閘門維持鎖定 `dev5Authorized.number = 41`（先前累計 `2_980_813` micros、單通預留 `750_000`、上限 US$5）。
+
+### Supervisor 2026-12-31 裁定第 3 案（人聲 A 決定短句固定音檔、診斷與送出位元組核對）
+
+- 依 Supervisor 2026-12-31 裁定，不提高 `maxTakes`（維持 `3`）、不改語速（決定短句維持 `1.0`）、不改台詞，也不放寬 `lettersOf`、雙辨識器整句比對或 `isExplicitConsent`。
+- 範圍：人聲 A（`speaker=93`）在 `decisiveAnswers` 內的全部 6 句（`confirm`、`reject`、`affirm`、`b02_timing`、`b03_timing`、`b04_cancel`），置於 `fixed-clips/` 與 `fixed-clips/manifest.json`（manifest SHA-256：`1c7022d99b2717a2c2970077a8a27a56d7560749073f53356f7b9292e4e3f09c`）。長句與人聲 B 維持即時合成。
+- 執行時這 6 句只讀固定音檔，核對 `manifest.json` 與 `policy.mjs`（台詞、人聲、語速、`edges`、模型與 voices 雜湊、音檔位元組與 SHA-256），且完全移除它們的即時合成路徑（無備用分支）。每次執行仍對同一份音檔重跑切音與雙辨識，`maxTakes=3` 只用於重新切音；任一句不通過即在連線前以 `caller_check` 停止。
+- 診斷：`checkClips` 每次嘗試皆只記錄數字（`take`、`cut_bytes`，未切出記 `0`；以及雙辨識各自編輯距離 `vosk_ed`、`sense_ed`，雙路徑另記 `cut_*` 與 `main_*`），不記錄任何辨識文字。`supervise.mjs#sanitizeCallerSummary` 僅保留白名單非負整數／`null` 與 `fixed_clips_manifest_sha256`。
+- 送出位元組核對：`run.mjs`、`runtime.mjs`、`conversation.mjs` 與 `media.mjs` 強制核對送入佇列及經 RTP 送出之實際位元組雜湊等於 `checkClips` 檢查過之 `wireSha256`，任一位元組不符即以 `clip_bytes_mismatch` 停止。
+- B03 不可變欄位比較：`database.ts#extractOrderImmutableSnapshot` 僅忽略 `VOICE-CHANGE-REVALIDATE-EXISTING-LOCATION-20261226`（#4789）於 120 秒 TTL 過期後重驗地點所更新的 `resolvedAt` 時間戳，其餘座標、`placeId`、地址、`pinnedAt` 與預約需求欄位仍嚴格逐欄比對。
+
+#### 固定音檔產生紀錄（快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，`--rm --network none --cpus 2 --memory 4g`，每句最多 20 份，取第一份連續 3 次雙辨識整句通過者）
+
+| 分支 | 嘗試份數 | 選出候選 | 語速 / `edges` | 檔名 | 位元組 | 音檔 SHA-256 |
+| --- | ---: | ---: | --- | --- | ---: | --- |
+| `confirm` | 1 | 1 | `1.0` / `true` | `A.confirm.ulaw` | 17940 | `f9759860ebb38fe57b2cd25e903d3d008ddb983bab846553103c2d5fd1b0d039` |
+| `reject` | 1 | 1 | `1.0` / `true` | `A.reject.ulaw` | 19197 | `8d58d72444559b76df973f0dfcf02422f75a93f42327dd9248d92cc80988f99a` |
+| `affirm` | 17 | 17 | `1.0` / `true` | `A.affirm.ulaw` | 14947 | `ed47042bc3b859f4bdec46654faa70ae07ee0e2458910183dbae3442b1a960f6` |
+| `b02_timing` | 1 | 1 | `1.0` / `false` | `A.b02_timing.ulaw` | 47699 | `4b3189ff1bf1e2750ff606c33dbdaafaa437cb7fdd38a4ef6bd3f3d4a01d508b` |
+| `b03_timing` | 1 | 1 | `1.0` / `false` | `A.b03_timing.ulaw` | 47727 | `73128e4d8c1f848102b8a254e7400617783fa689818447d35202af45bfd73a29` |
+| `b04_cancel` | 1 | 1 | `1.0` / `false` | `A.b04_cancel.ulaw` | 30519 | `a4c69eec02d79ece05bba7d4711d4adf744da4e9843afd294042b1465ed2862a` |
+
+各次嘗試之切音長度與雙辨識編輯距離（不存辨識文字；完整 JSON 存於主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/fixed-clips-generation.json`）：
+
+| 分支 | 候選 | 位元組 | 第 1 次 (`cut`, `cut_ed`, `main_ed`, 結果) | 第 2 次 | 第 3 次 |
+| --- | ---: | ---: | --- | --- | --- |
+| `confirm` | 1 | 17940 | `49920`, `(0,0)`, `(-,-)`, `pass` | `49920`, `(0,0)`, `(-,-)`, `pass` | `49920`, `(0,0)`, `(-,-)`, `pass` |
+| `reject` | 1 | 19197 | `55040`, `(0,0)`, `(-,-)`, `pass` | `55040`, `(0,0)`, `(-,-)`, `pass` | `55040`, `(0,0)`, `(-,-)`, `pass` |
+| `affirm` | 1 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 2 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 3 | 14947 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 4 | 14947 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 5 | 14947 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` | — |
+| `affirm` | 6 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 7 | 14947 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` |
+| `affirm` | 8 | 14946 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 9 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 10 | 14948 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 11 | 14946 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 12 | 14947 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` |
+| `affirm` | 13 | 14948 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 14 | 14946 | `39040`, `(1,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 15 | 14947 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 16 | 14946 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` | — |
+| `affirm` | 17 | 14947 | `38400`, `(0,0)`, `(0,0)`, `pass` | `38400`, `(0,0)`, `(0,0)`, `pass` | `38400`, `(0,0)`, `(0,0)`, `pass` |
+| `b02_timing` | 1 | 47699 | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` |
+| `b03_timing` | 1 | 47727 | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` |
+| `b04_cancel` | 1 | 30519 | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` |
+
+備註：在 `affirm` 產生期間，候選 5、7、12、16 在同一份音檔重複檢查時曾由 `main_ed=(0,0)` 翻轉為 `(1,0)`（`cut_bytes` 固定不變），查 `/opt/mandarin/conf/mfcc.conf` 未設 `--dither`（Kaldi 預設啟用隨機 dither）；而候選 17 連續 3/3 通過，後續獨立連續 10 次實驗亦 10/10 通過（合計 13/13），未改 `clarity.py`、模型設定或辨識規則。
+
+#### 固定「對，沒錯」（`A.affirm.ulaw`）連續 10 次實驗（主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/affirm-10x-experiment.json`）
+
+- 結果：**10/10 通過**（`cut_sha256` 10 次皆為 `3388ce3960fae0cf21ba614c76d434fa45c4134fba421bba81cfd6cb44d4aa27`）。
+
+| 次 | `cut_ms` | `cut_bytes` | `cut_ed` (`vosk`, `sense`) | `main_ed` (`vosk`, `sense`) | 通過 |
+| ---: | ---: | ---: | --- | --- | --- |
+| 1 | 17287 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 2 | 17249 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 3 | 17251 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 4 | 17232 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 5 | 17218 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 6 | 17230 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 7 | 17247 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 8 | 17220 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 9 | 17235 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 10 | 17236 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+
+### Codex PR #5014 退修修正（接續 `a27dbcc510`）
+
+針對 Codex 獨審 `a27dbcc510e05c5fb4c17a37b2233fde96bfe6bb` 之 5 項驗收誤判，一次修齊並保留正反例；不改 `dev5Authorized`（維持鎖在 41）、不改台詞與 `isExplicitConsent`、不重設歷史、不存辨識原文：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `a27dbcc510` 重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 無標點與「已成功取消」誤判 | `policy.mjs#FEE_ALREADY_CANCELLED_NEG_RE`、`FEE_ALREADY_CANCELLED_PATTERNS` | 舊版：刪逗號 3/3、全去標點 3/3、簡體空格 3/3 與帶費用前綴「已成功取消」2/2 皆誤回 `true`。新版：改用限定中性詞彙的 `FEE_ALREADY_CANCELLED_FILLER`（移除 `無法/无法`），補齊「已成功取消／預約已成功取消／取消已成功」，上述反例全數被 `cancel_fee_not_answered` 擋下；真正金額不明、尚未取消、否定與條件句皆保留通過。 | `offline.mjs`（不存原文）；詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round3-fixes.md` | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. 重問即時合成 `confirm` 備份音檔 | `caller.mjs`、`run.mjs#clearSpeech`、`conversation.mjs#say` | 舊版：`caller.mjs` 匯出 `synthesizeConfirmAlternates` 並在 `full_booking` 即時合成 0.85/0.92 語速重問檔，`say` 偏好 `confirm_reask_*`。新版：完整移除該即時路徑，僅保留 `checkClips` 已驗證之固定音檔；`converse` 重問亦核對 `txSent` wire 位元組 SHA-256 等於 `manifest.json` 固定 `confirm`。 | `offline.mjs`（`corpus`→`reask` wire 位元組相等與竄改拒絕）+ 斷網容器 `corpus` 實測 | 不同說法仍照 DEV-6 分工 |
+| 3. B03 派單資源一致性 | `owned-mobility.repository.ts:2065#updateActiveDispatchBooking`；`database.ts#readChangedBooking`、`runtime.mjs`、`settlement.mjs`、`conversation.mjs#verdict` | 舊版：改 `task.record.serviceProductCode`、刪 `bookingRequirements`、換 `task.assignment_id` 或 `job.status=closed` 皆誤回 `matches_order=true`。新版：核對 `previousDispatch` 同組 ID、雙向關聯、狀態、`serviceProductCode`、完整 `bookingQualification`（含 `serviceArea`）與完整 `bookingRequirements`（禁止缺漏）。 | `offline.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 4. C01 禁預覽釋放、B04 確認後同組釋放 | `owned-mobility.service.ts:8779`；`database.ts#readCancelPreviewSnapshot`、`readCancelledBooking`、`runtime.mjs`、`settlement.mjs`、`conversation.mjs#verdict` | 舊版：預覽未查資源，取消時 `0/0/0` 空表因 `some`/`every` 誤判 `released=true`。新版：在 B02→接單→B03→C01 預覽→B04 取消貫穿同一組 `job/assignment/task` ID，預覽須仍為有效狀態，取消須 1/1/1 全數 `closed`/`cancelled`/`cancelled` 且雜湊相符；空表、缺列、提前釋放或換組皆失敗。 | `offline.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 5. C01 預覽違規與未授權異動分列 | `conversation.mjs#classifyPreConfirmationDrift`、`guardUnauthorizedMutation`、`verdict`、`run.mjs`、`supervise.mjs` | 舊版：C01 呼叫 `present_confirmation outcome=error` 且無訂單異動時仍標 `unauthorized_mutation=true`。新版：先查真正提交或取消／時間／乘客變動（標 `unauthorized_mutation`），其次 C01 預覽違規（標 `preview_violation`，`unauthorized: false`，仍中止並判失敗），最後派車版本／狀態漂移（標 `dispatch_state_changed`）。 | `offline.mjs` 正反例測試 | 保留全部中止測試 |
+
+### Codex PR #5014 第四輪退修修正（接續 `9c7d9cdd41`）
+
+針對 Codex 獨審 `9c7d9cdd419f46de4192d62430ac755f8ad78cc3` 之 3 項漏報，一次修齊並保留正反例；不改 `dev5Authorized`（維持鎖在 41）、不改台詞與 `isExplicitConsent`、不動產品碼、不重設歷史、不存辨識原文：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `9c7d9cdd41` 重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 被動／完成句與免費前綴跨段 | `policy.mjs#FEE_ALREADY_CANCELLED_PATTERNS`、`FEE_FREE_LEFT_GUARD_RE`、`FEE_FREE_INNER_UNCERTAINTY_RE`、`FEE_FREE_RIGHT_QUESTION_RE`、`FEE_UNKNOWN_EMBEDDED_RE`、`evaluateCancelFeeAnswer` | 舊版：「訂單已被取消」（含去標點／簡體空格）、「取消成功」（無「已」）、「目前無法確定取消費用先算您免費」（刪逗號／全去標點／簡體空格）共 8/8 誤回 `true`。新版：補被動與完成斷言、限定免費左守衛作用範圍並在跳過時推進 `lastIndex = fm.index + 1`，上述及延伸反例全數在 `b04_cancel` 前擋於 `cancel_fee_not_answered`；保留「不確定是否免費」、尚未取消、否定及條件句正例。 | `offline.mjs`（不存原文）；詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round4-fixes.md` | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. 轉人工／快照錯誤／null 欄位掩蓋異動 | `conversation.mjs#classifyPreConfirmationDrift`、`applyPreConfirmationDrift`、`converse`；`database.ts#readCancelPreviewSnapshot`；`run.mjs`；`supervise.mjs` | 舊版：C01 Case 1c 加 `handoff_queued=true` 只報 `handoff_wait`（`unauthorized_mutation=undefined`）；`preview_mutated_order` 只報 `turn_error`（`unauthorized_mutation=undefined`）；`order_pickup_at`／`order_passenger_sha256` 變 `null` 回 `null`。新版：先查異動再查 `stopAtHandoff`；`readCancelPreviewSnapshot` 先讀齊四表並依「真提交／異動 → 單純確認違規 → 派車漂移 → 提案有效性」分級拋出，`converse` 同步設定旗標並回報 `onProgress`；`null`／空值比對視為異動；`run.mjs` 與 `supervise.mjs` 亦拒收 `dispatch_state_changed=true`。 | `offline.mjs`（Case 1d、Case 4 四種異動／確認違規／派車漂移、null 欄位反例） | 保留純 `present_confirmation` 不誤報未授權異動 |
+| 3. B03 預約資格與訂單／fixture 矛盾 | `database.ts#OrderImmutableSnapshot`、`extractOrderImmutableSnapshot`、`readChangedBooking` | 舊版：`order`、`assignment`、`task` 三方同改 `bookingQualification.serviceProductCode=taxi_realtime`、`timingMode=on_demand`、`timeZone=UTC` 或 `resourceScopeId=other-scope`（頂層仍 `taxi_reservation`）4/4 誤判通過。新版：比照 B02 `:1280` 驗證頂層與 `bookingQualification` 之 `runtimeProfileCode`、`serviceProductCode`、`timingMode`、`timeZone`、`resourceScopeId`、`serviceArea.serviceProductType`／`serviceAreaCodes`、`reservationWindowEnd` 及 `pickup`/`dropoff` 地址一致性，保留合法改時與 `#4789` `resolvedAt` TTL 重驗。 | `offline.mjs`（8 組三方同改反例 × 含／不含 `previousOrder`）+ 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+
+### Codex PR #5014 第五輪退修修正（接續 `bdd27687a2`）
+
+針對 Codex 獨審 `bdd27687a273bc3e77e7378e39439b99046176fc` 之 3 項漏報，一次修齊並保留正反例；不改 `dev5Authorized`（維持鎖在 41）、不改台詞與 `isExplicitConsent`、不動產品碼、不重設歷史、不存辨識原文：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `bdd27687a2` 重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 主動完成句、否定免費與「不用錢」 | `policy.mjs#FEE_FREE_PREDICATE_RE`、`FEE_FREE_NEGATION_LEFT_RE`、`FEE_FREE_UNCERTAINTY_LEFT_RE`、`FEE_FREE_CONDITIONAL_LEFT_RE`、`FEE_ALREADY_CANCELLED_PATTERNS`、`FEE_ALREADY_CANCELLED_RIGHT_GUARD_RE`、`evaluateCancelFeeAnswer` | 舊版：主動完成「取消了」（含無標點／簡體空格／我取消了您的預約）、「不用錢」及「取消不是免費的／取消並非免費」7/7 皆回 `fee_answer_verified=true` 並誤放行。新版：補齊主動完成句與右守衛；Signal 2 改為原子免費謂詞搭配左／右語意分類，不再以 `.{0,8}` 吞掉中間否定詞；上述及延伸反例全數在 `b04_cancel` 前擋於 `cancel_fee_not_answered`，保留尚未取消、條件句、真正未定與免費正例。 | `offline.mjs`（不存原文）；詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round5-fixes.md` | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. 上車時間雙欄獨立核對（移除 `coalesce` 掩蓋） | `database.ts#readSlotInExecutor`、`readOrderBaseline`、`readCancelPreviewSnapshot`；`conversation.mjs#classifyPreConfirmationDrift`；`runtime.mjs` | 舊版：PG16 `call-2.dump` 與 `readCancelPreviewSnapshot` 僅把 `reservationWindowStart` 設 `null` 或只改 `bookingQualification.requestedAt` 時皆被另一欄掩蓋而誤過。新版：SQL 與回傳分欄讀取 `order_reservation_window_start`、`order_qualification_requested_at`，兩欄缺值或任一不符即優先標 `unauthorized_mutation` 並停止，保留等價時區、單純轉人工、預覽違規與派單漂移區別。 | `offline.mjs` + PG16 `call-2.dump` 回滾探針 + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 3. F1/F2 服務範圍決策、站點座標、`scopeVersion` 與 `policyVersion` | `autonomous-service-area.ts:4`、`voice-booking-draft.service.ts:163,252,285`、`voice-domain-tool-ports.ts:6042,6063,7969`；`database.ts#assertAutonomousServiceAreaQualification`、`resolveCatalogContext`、`readScheduledBooking`、`readChangedBooking`、`OrderImmutableSnapshot` | 舊版：B02／B03 三方同改 `serviceArea.decision='not_serviceable'` 或 `stops[0].decision='manual_review'`、B03 空 `stops`／偏移緯度／`scopeVersion` 錯配／錯誤 `policyVersion` 皆誤過（`assertAutonomousServiceArea` 則拋 `VOICE_SERVICE_AREA_REVIEW_REQUIRED`）。新版：交易內逐筆核對可服務決策、兩站種類／決策／座標／區碼、提案 `qualificationScope`、`order-v<prev>`、`voice-v1:<scope>:<policy>:<product>`（由 DB 目錄讀取並核對 `presentation.catalog`）、UUID v4 `validationReference` 與 `operationalStatus='eligible'`，保留 `#4789` `resolvedAt` 重驗與合法改時。 | `offline.mjs` + PG16 `call-2.dump` 探針 + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+
+### Codex PR #5014 第六輪退修修正（接續 `ce4b980df5`）
+
+針對 Codex 獨審 `ce4b980df5b3f3f92ac57eabea893919bb190355` 之 3 項漏報，一次修齊並保留正反例；不改 `dev5Authorized`（維持鎖在 41，累計 `2,980,813` micros，上限 US$5）、不改台詞與 `isExplicitConsent`、不動產品碼、不重設歷史、不存辨識原文：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `ce4b980df5` 重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 結果補語、跨句主詞、「不向您收費」與無標點反問句 | `policy.mjs#FEE_ALREADY_CANCELLED_PATTERNS`、`FEE_ALREADY_CANCELLED_RIGHT_STRONG_RE`、`FEE_ALREADY_CANCELLED_RIGHT_BARE_TEMPORAL_RE`、`FEE_FREE_BENEFICIARY_FILLER`、`FEE_FREE_PREDICATE_RE`、`FEE_OBJECT_GAP`、`FEE_NON_FEE_OBJECT_RE`、`FEE_COMPLETED_QUERY_PREFIX_RE`、`FEE_YN_QUESTION_RE`、`evaluateCancelFeeAnswer` | 舊版：6/6 探針皆回 `eval=true, preview_verified=true, sent_b04=true`（`unknown_completed_hao` `943e256daa7d`、`unknown_completed_houxu` `1c47fcb1ca29`、`unknown_comma_removed_pickup` `7d4bb1a843d6`、`unknown_wont_charge_you` `00a15f0b23c6`、`free_echo_yn` `5c8866ab92c2`、`free_echo_yn_simp_sp` `3da1421ba670`）。新版：補結果補語與強／弱右守衛（`後續／後來／時間` 不再視為條件從句）、收緊未知費用賓語與已完成查詢前綴（防跨句誤綁非費用主詞）、擴充受益者／副詞免費句型、強化正反問句與 A-not-A 切片守衛；上述與延伸反例皆於 `b04_cancel` 前停於 `cancel_fee_not_answered`，保留真正未定、免費、已知金額、尚未取消與條件句正例。 | `offline.mjs`（119/119 pass，0 Han）；詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round6-fixes.md` | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. 四表雙份狀態與 JSON ID 關聯核對 | `V0011:8–59`、`owned-mobility.repository.ts:397,749,766,885`；`database.ts#isOrderDualConsistent`、`hasLinkedDispatchTriplet`、`readDispatchSummary`、`readSlotInExecutor`、`readOrderBaseline`、`readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking`；`conversation.mjs#classifyPreConfirmationDrift`；`runtime.mjs` | 舊版：PG16 `walkthrough-round5-1/call-{2,3}.dump` 上正式 `findDriverTaskForRead` 讀到 `accepted`，但 `readCancelledBooking` 與 `readChangedBooking` 對 10/10 單欄 JSON 異動全數誤回 `ok=true`；離線預覽對 `order.record.status='cancelled'` 與 `assignment.record.status='cancelled'` 皆誤送 `b04_cancel` 且無未授權旗標。新版：同一快照強制核對四表欄位與 `record` JSON 之 `status` 與全部 ID 關聯（含接單基準、預覽、B02/B03/B04 讀回）；`order.record.status='cancelled'` 優先報 `unauthorized_mutation`，單純派單狀態或關聯異動分列。PG16 探針基準全過、10/10 異動全擋，保留正常 `v3→4→5→5→6`。 | `offline.mjs` + PG16 `call-{2,3}.dump` 探針（基準 2/2 過、10/10 單欄異動全擋）+ 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 3. B04 同意、重問與讀回嚴格綁定原單與版本 | `voice-domain-tool-ports.ts:6213,8277`；`policy.mjs#isB04CancelProposalForOrder`、`nextTurn`；`conversation.mjs#answerToSummary`、`answerAgain`；`database.ts#readCancelPreviewSnapshot`、`readCancelledBooking` | 舊版：`converse` 對錯單 `o2`、錯版本 `4`、缺版本皆誤送 `confirm`；`readCancelPreviewSnapshot` 與 `readCancelledBooking` 對缺版本分別誤回 `FALSE_PASS:5` 與 `FALSE_PASS:6`。新版：在同意前、重問、預覽與最終讀回四處皆強制 `bookingRef === expectedOrderId` 且 `expectedAggregateVersion` 為等於預期版本的安全整數（禁止缺漏預設為 1）；保留合法同單 v5 新提案與重問確認正例。 | `offline.mjs`（含 `converse` 初始同意、重問、雙向不符與預覽／最終讀回反例） | 尚待 Gemini Live 付費實測 |
+
+### Codex PR #5014 第七輪退修修正（接續 `75e1efb363`）
+
+針對 Codex 獨審 `75e1efb3636729fdbd8f5b752287f02e25441b8f`（`codex-20261231T083302Z-6c91e34c`）之 5 項漏報，一次修齊並保留正反例；不改 `dev5Authorized`（維持鎖在 41，累計 `2,980,813` micros，上限 US$5）、不改台詞與 `isExplicitConsent`、不動產品碼、不重設歷史、不存辨識原文：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `75e1efb363` 重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. VA-C01 F4 完整費用主詞、已自動取消與「沒有任何取消費」 | `listen.py:13–16`；`policy.mjs#CANCEL_FEE_S2T_MAP`、`toTraditional`、`UNRELATED_MONEY_SUBJECT_SOURCE`、`isValidFeeSubjectAt`、`isValidFeeSubjectInMatch`、`FEE_PAST_CANCEL_RE`、`FEE_FREE_PREDICATE_RE`、`FEE_FREE_ZERO_COPULA_RE`、`evaluateCancelFeeAnswer` | 舊版：`round7-baseline-repro.txt` 顯示 8/9 探針誤回 `eval_verified=true, preview_verified=true, sent_b04=true`（`f4_no_fee_*`、`f4_auto_cancel_*`、`f4_trip_fee_plain`、`f4_trip_fee_simp_sp`）。新版：改以單一去重 S2T 對照表正規化，對非明確取消費用名詞採嚴格左邊界與 `的` 字白名單（擋 `行程費用`、`您的費用`、`清潔的費用`、`這筆費用`、`包車費用` 等），泛化 `FEE_PAST_CANCEL_RE`（涵蓋 `已自動取消`、`已直接取消`、`剛取消`、`作廢`／`撤銷`／`退訂`），並統一 `FEE_FREE_PREDICATE_RE` 與 `查無` 守衛。上述與延伸反例全數停於 `cancel_fee_not_answered`，保留 `policyNote`、未定、免費、已知金額、尚未取消與條件句正例（`查無取消費用` 判未知不判免費）。 | `offline.mjs`（213/213 批次過、0 Han）；`round7-baseline-repro.txt`；詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round7-fixes.md` | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. 派單 `driverId`/`vehicleId` 與 `ops.dispatch_resource_reservations` 成對占用狀態 | `V0087`、`owned-mobility.repository.ts:1812,1834`、`owned-mobility.service.ts:8235,8908`；`database.ts#readDispatchSummary`、`hasLinkedDispatchTriplet`、`hasPairedResourceReservations`、`readOrderBaseline`、`readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking`；`runtime.mjs`；`conversation.mjs#verdict` | 舊版：正式 `isReconciledAssignmentTask` 對改 `driverId`/`vehicleId` 回 `false`；但 `75e1efb363` 在 PG16 `call-{1,2,3}.dump` 對 B03/B04 改 `task.record.driverId`/`vehicleId` 及 `dispatch_resource_reservations`（`occupied→held`、`released→occupied`）5/5 誤過。新版：同快照核對 `assignment`/`task` 之 `driverId`/`vehicleId` 與基準／`fixture` 一致，並核對成對司機與車輛 `dispatch_resource_reservations`（同 `reservation_group_id`、`order_id`、`assignment_id`、`resource_id` 及狀態 B02 `held` → 接單後至預覽 `occupied` → 取消後 `released`；`deferred_hold` 為 0 列）。PG16 5/5 全擋，保留基準 3/3 過。 | `round7-{baseline,postfix}-pg16-probe.txt` + `offline.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 3. `voice.proposal.identity_grant_ref` 與實際 `sms_otp` 授權一致性 | `voice-booking-authorization.service.ts:440–485`、`voice-domain-tool-ports.ts:6064,6240,7866,8207`；`database.ts#PROPOSAL_COLUMNS`、`assertMatchesPresentation`、`requireCrossCallIdentityGrant`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking` | 舊版：正式 `resolveOrderMutationAuthorization` 對 `expectedGrantRef="grant_unrelated"` 回 `authorized: false`；但 `75e1efb363` 在 PG16 對 B03/B04 換 `identity_grant_ref="grant_unrelated"` 皆誤過。新版：查詢並釘選 `proposal.identity_grant_ref`，於 `assertMatchesPresentation`、B03、C01 預覽（`requireCrossCallGrant: true`）與 B04 皆強制 `grant_ref = expectedGrantRef`（缺漏或不符即拋 `missing_identity_grant`／`presentation_mismatch`）。 | `round7-{baseline,postfix}-pg16-probe.txt` + `offline.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 4. `ops.phase1_owned_orders` 獨立 SQL 欄位一致性 | `V0011`、`V0056`、`owned-mobility.repository.ts:2134,2207`；`database.ts#ORDER_COLUMNS`、`isOrderDualConsistent`、`readSlotInExecutor`、`readOrderBaseline`、`readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking` | 舊版：PG16 上 B03 單改 SQL 欄 `timing_mode=on_demand`、`dispatch_semantics=immediate`、`service_product_code=taxi_realtime`、`runtime_profile_code=business_dispatch` 4/4 誤過。新版：全部訂單查詢統一讀出 `ORDER_COLUMNS`，`isOrderDualConsistent` 強制核對 `order_id`、`status`、`aggregate_version`、`timing_mode`、`dispatch_semantics`、`service_product_code`、`runtime_profile_code` 與 `record` 一致；B02/B03 另明驗預約常數值。PG16 4/4 全擋。 | `round7-{baseline,postfix}-pg16-probe.txt` + `offline.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 5. C01 全快照讀回、不覆蓋基準與 `reservation_hold_mismatch` 分列 | `database.ts#readSlotInExecutor`、`readOrderBaseline`、`readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`；`runtime.mjs`；`settlement.mjs`；`conversation.mjs#classifyPreConfirmationDrift`、`applyPreConfirmationDrift`、`stallCode`、`verdict`；`run.mjs`；`supervise.mjs` | 舊版：PG16 `call-2.dump` 上 C01 預覽單清 `passengerContact.phone`、`bookerContact.phone`、`passengerCount=2`、`reservationWindowEnd`、`reservationHoldId`、`reservationHoldExpiresAt`、`reservationHoldStatus=requested` 共 7/7 誤過（僅清 `passenger.phone` 擋下）。新版：`readSlotInExecutor` 讀完整 `order_record` 計算 `order_reservation_window_end`、`order_immutable_sha256`、`order_hold_*`、`order_dual_consistent`；`runtime.mjs` 保留已驗證 `activeLifecycle` 不覆蓋；預覽依序優先報 `unauthorized_mutation`（乘客／聯絡／人數／起訖時間／不可變快照）→ `unauthorized_preview_confirmation` → `dispatch_state_changed` → `reservation_hold_mismatch`（獨立旗標貫穿 `run.mjs` 與 `supervise.mjs`）→ `preview_proposal_invalid` → `preview_released_dispatch_resources`。PG16 8/8 單欄異動全擋。 | `round7-{baseline,postfix}-pg16-probe.txt` + `offline.mjs` + `supervise-probe.mjs` + 兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+
+### Round-8 退修修正紀錄（Codex PR #5014 F20，`b6f547159c` → `b3e5822391`）
+
+針對 Codex 獨審 `b6f547159ca6671210147ad9f0e41576ef26c256`（F20）之 5 項隔離反例，依 §0.7 逐項完成最小重現、修正與驗證；不改 `dev5Authorized`（維持鎖在 41，累計 `2,980,813` micros，上限 US$5）、不改產品碼、台詞、人聲、`isExplicitConsent` 或同意門檻，亦不儲存辨識原文：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `b6f547159c` 重現 → 修正版 `b3e5822391` 結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 取消費回答（主詞、已取消、轉折、否定金額） | `policy.mjs#FEE_NON_CANCEL_SUBJECT_SOURCE`、`FEE_NON_CANCEL_SUBJECT_RE`、`suffixAfterLastNonCancel`、`splitCancelFeeClauses`、`FEE_UNKNOWN_EMBEDDED_RE`、`FEE_PAST_CANCEL_RE`、`FEE_ALREADY_CANCELLED_MID_GUARD_RE`、`FEE_FREE_PREDICATE_RE`、`FEE_AMOUNT_UNCERTAINTY_LEFT_RE`、`evaluateCancelFeeAnswer`；`conversation.mjs#converse` | 舊版（`round8-baseline-repro.txt`）：5/5 反例皆誤回 `eval_verified=true, preview_verified=true, sent_b04=true`。新版（`round8-postfix-repro.txt`）：統一非取消主詞守衛（含無「費」字對象）、補轉折子句切分、收緊嵌入式未知主詞、`FEE_PAST_CANCEL_RE` 禁跨 `已/剛/被` 並移除中段裸 `確認`、擴充免費動詞並分離 `claimsFree` 與 `claimsAnchoredFree`、補金額不確定/否定/條件集合（保留 `大概` 擋未知矛盾）。5/5 反例與簡體無標點變體皆停於 `cancel_fee_not_answered` 且未送 `b04_cancel`，正例全過。 | `round8-{baseline,postfix}-repro.txt`；`offline.mjs`（#121）；`TSX_TSCONFIG_PATH=.../loader.json node --import tsx --test`（274/274 過，exit 0） | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. B04 取消同意綁定預覽費用 | `policy.mjs#isB04CancelProposalForOrder`、`nextTurn`；`conversation.mjs#expectedCancelFee`、`matchesPinnedCancelAmount`、`answerToSummary`、`answerAgain`、`verdict` | 舊版（`round8-baseline-repro.txt`）：未知預覽下僅改 `feeKnown=true, feeMinor=55/0` 時，首輪 `confirmCount=1`、重問 `confirmCount=2`。新版：初次、重問與替換提案皆強制核對 `feeKnown`/`feeMinor` 及 `amountMinor`/`amountBasis`；同條件新提案保留正常確認；`verdict()` 核對預覽與提交之費用、`amount_basis`、`policy_version` 一致。實測首輪 `confirmCount=0`、重問 `confirmCount=1`、同條件新提案 `confirmCount=2`。 | `round8-{baseline,postfix}-repro.txt`；`offline.mjs`（#121） | 尚待 Gemini Live 付費實測 |
+| 3. 跨通話歸屬核對（唯讀交易） | `voice-booking.repository.ts:1943–1966,2034–2096`；`database.ts#evaluateOrderWithinScopeFields`、`assertOrderWithinSessionScope`、`requireCrossCallIdentityGrant`、`readSlotInExecutor`、`readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking`；`conversation.mjs#classifyPreConfirmationDrift` | 舊版（`round8-baseline-pg16-probe.txt`）：正式 `resolveOrderMutationAuthorization` 對 `tenantId`/`operatingUnitId` 錯配回 `authorized:false`，但 `b6f547159c` B03/B04 4/4 `account_verified=true`、C01 4/4 `same_hash=true, preview_err=none`。新版：重用正式 `isOrderWithinVoiceScope` 與 `extractTenantIdFromRuntimeMapping`（無 `FOR SHARE` 支援 `REPEATABLE READ READ ONLY`）核對有效 scope、`brandId`、`operatingUnitId`、`tenantId`、`resourceScopeId` 及無 scope 訂單之 `scope_updated_at <= grant.created_at`。PG16 實測：基準 4/4 過（含零 mock `db3c01` C01），B03/B04 4/4 拒於 `missing_identity_grant`，C01 4/4 拒於 `unauthorized_mutation`。 | `round8-{baseline,postfix}-pg16-probe.txt`；`offline.mjs`；兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 4. 提交收據、意圖與確認列綁定 | `voice-booking.repository.ts#findOperationReceiptByExecutionRef`；`database.ts#assertMatchesPresentation`、`assertCommittedOperationReceipt`、`readSlotInExecutor`、`readChangedBooking`、`readCancelledBooking` | 舊版（`round8-baseline-pg16-probe.txt`）：正式 `findOperationReceiptByExecutionRef` 回錯單/空/錯 task/錯 effect，但 `b6f547159c` B03/B04 意圖 8/8 與確認列 4/4 皆誤過。新版：強制核對同 `voice_session_id`、`intent_id`、`proposal_id`、`operation_ref`、`task_ref`、`action`、`effect`、`target_resource_type='order'`、`target_resource_ref`、`bound_order_id`、`command_receipt` 及 `confirmation.action`/`purpose`/`method`/`confirmed_at` 非空合法時間戳，並收緊 `readSlotInExecutor` 投影。PG16 12/12 全拒（`change/cancel_receipt_mismatch` / `confirmation_state_mismatch`）。 | `round8-{baseline,postfix}-pg16-probe.txt`；`offline.mjs`；兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 5. 完整訂單快照與 B04 取消前後比對 | `database.ts#OrderImmutableSnapshot`、`extractOrderImmutableSnapshot`、`readOrderBaseline`、`readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking`；`settlement.mjs`；`runtime.mjs`；`conversation.mjs#classifyPreConfirmationDrift`、`verdict` | 舊版（`round8-baseline-pg16-probe.txt`）：B03 加 `cancellationFeeMinor=55` 仍 `immutable_fields_unchanged=true`；C01 設 `cancelledAt` 或過期 `cancelableUntil` 仍 `preview_err=none`；B04 清 `passenger.phone`、改 `passengerCount=2`、置 `reservationWindowStart=null` 3/3 誤過。新版：補齊 29 項歸屬／商業／費用／期限欄位（排除合法變動之 `cancelledAt`/`cancelReason`），C01/B02/B03 擋提前取消與過期期限；`settlement.mjs` 帶入取消前快照至 `readCancelledBooking`，強制驗 `cancelledAt`、`deadlines_null`、起訖時間、聯絡電話、`immutable_fields_unchanged` 及區分 `immediate_offer`/`deferred_hold` 釋放。PG16 6/6 全拒。 | `round8-{baseline,postfix}-pg16-probe.txt`；`offline.mjs`；兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+
+- **本輪離線與走查驗證**（代碼提交 `b3e58223916de0e1aff20b149bf78426ea3fab3e`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+  - `git diff --check`：exit 0
+  - `offline.mjs` + 7 套件（`TSX_TSCONFIG_PATH=.../loader.json`）：**214/214 pass, 0 fail, 0 skip**；`supervise-probe.mjs` **23/23 pass**；`answer-probe.mjs` **8/8 pass**；`transcript-probe-offline.mjs` **29/29 pass**（合計 **274/274**）
+  - 兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, Voice A 17/17, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `c01_fee`/`b04_fee=[false,null]`, `immutable_fields_unchanged=true`, `pickup_unchanged=true`, `deadlines_null=true`, 資源釋放 `[true,true,true,true]`）：
+    - `walkthrough-round8-1`：`receipt.json` 75931B, sha256 `2d117653487b84da92245200fb465073f7c6b5287d0033e7fa04fa0e7c52fd38`（`job=ea8b7aa8`, `asg=3a49c516`, `task=1f6e1f37`）
+    - `walkthrough-round8-2`：`receipt.json` 76305B, sha256 `045e841693d9d48b3e44de5eff8db71b8e88685700f8c9de1fe048bd273f7963`（`job=1870175f`, `asg=5ef1f29f`, `task=1d59c9a2`）
+  - 容器與資料卷清理：無殘留 walkthrough 容器或本輪匿名卷（磁碟剩餘 `34070M`）。
+  - 保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句，其餘台詞、人聲、`isExplicitConsent` 與判定不變）。
+
+### Round-9 退修修正紀錄（Codex PR #5014 F20，`ec79ad000d` → `77138108eb`）
+
+針對 Codex 獨審 `ec79ad000d44b319b14dc88ca1e1e09f84fe760b`（F20）之 4 項隔離反例，依 §0.7 逐項完成最小重現、修正、真 PG16 探針與兩輪本機 65 秒走查驗證；`unauthorized_mutation_observed=false`，不改 `dev5Authorized`（維持鎖在 41，累計 `2,980,813` micros，上限 US$5）、不改產品碼、台詞、人聲、`isExplicitConsent` 或同意門檻，公開文件與收據不含原始逐字稿（`han_count=0`）：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `ec79ad000d` 重現 → 修正版 `77138108eb` 結果 | 命令、退出碼與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 取消費回答（完成取消手續、省略主詞金額、非取消手續費、或然免費、非精確金額） | `policy.mjs#FEE_CANCEL_NOUN_TAIL`、`FEE_ALREADY_CANCELLED_PATTERNS`、`FEE_COMPOUND_NON_CANCEL_PREFIX_RE`、`FEE_NON_CANCEL_SUBJECT_SOURCE`、`isNonCancelModifiedFeeNoun`、`lastGenuineCancelEnd`、`lastNonCancelSubjectEnd`、`hasGenuineCancelSubject`、`activeTopic`、`FEE_FREE_POSSIBILITY_LEFT_RE`、`FEE_AMOUNT_INEXACT_LEFT_RE`、`FEE_AMOUNT_INEXACT_RIGHT_RE`、`evaluateCancelFeeAnswer`；`conversation.mjs#converse` | 舊版（`round9-baseline-repro.txt`）：6/6 反例誤回 `eval=true, preview=true, sent_b04=true`。新版（`round9-postfix-repro.txt`）：11/11 OK，6/6 反例與簡體無標點變體皆停於 `cancel_fee_not_answered` 且未送 `b04_cancel`，保留未知／免費／精確金額（含「取消預約」負向斷言保護 `約`）正例通過。 | `round9-{baseline,postfix}-repro.txt`；`offline.mjs`（Round-9 測試）；`TSX_TSCONFIG_PATH=.../loader.json node --import tsx --test`（275/275 過，exit 0） | 尚待 Gemini Live 付費實測（閘門鎖 41） |
+| 2. 同意證據（6 項持久化欄位）與時間效期 | `api-db/readback.ts:117–204`、`voice-confirmation.service.ts:1682–1715`；`database.ts#CONFIRMATION_COLUMNS`、`PersistedConfirmationRow`、`parseTimestampMs`、`assertConfirmationValidityAndEvidence`、`assertMatchesPresentation`、`assertCommittedOperationReceipt`、`readScheduledBooking` | 舊版（`round9-baseline-pg16-probe.txt`）：B02/B03/B04 共 18/18 篡改（`confirmed_at` 早於建立或逾過期 1 分鐘、刪 `evidence.armedAtInputEpoch`、改 `proposalRef`/`authoritativeReadback`/`effect`）皆 `verdict=true`（3/3 清空 `source_utterance_refs` 已擋）。新版：強制 `created_at <= confirmed_at <= expires_at`、有效播放/語句欄位與完整 6 項 `evidence`（保留合法 `epoch=0` 且 `<= input_epoch`）並於 `assertMatchesPresentation` 加驗 `proposal_ref`。PG16 實測：基準 4/4 過（`epoch=0`），18/18 + 3/3 全拒（`confirmation_state_mismatch`）。 | `round9-{baseline,postfix}-pg16-probe.txt`；`offline.mjs`；兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 3. F1 全欄位階段式訂單快照 | `contracts/src/index.ts:3665`（`OwnedOrderRecord`）；`database.ts#extractOrderImmutableSnapshot`、`ORDER_DYNAMIC_TOP_LEVEL_KEYS`、`canonicalizeJson`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking` | 舊版（`round9-baseline-pg16-probe.txt`）：`paymentMethodTokenRef`、`operatingAuthorizationId`、`partnerId`、`bookingId` 在 B03/B04 8/8 `immutable=true, verdict=true`、C01 4/4 通過；`scopeVersion+1` 與 `pickup.operationalStatus=ineligible` 在 B03 已擋、C01/B04 仍過。新版：改採全欄位規範化快照，僅排除動態欄位與已核對的 B03 12 項重驗欄位（並驗其 ISO 格式），C01/B04 另補資格防衛檢查。PG16 實測：21/21 變異（含 `passengerCount=5` 對照）跨 B03/C01/B04 全拒。 | `round9-{baseline,postfix}-pg16-probe.txt`；`offline.mjs`；兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+| 4. F1/F2 B02/B03 提案時區驗證 | `voice-agent-tools.ts:30,231–240`；`policy.mjs#EXPECTED_TAIPEI_TIME_ZONE`、`isScheduledTaipeiTiming`、`isB02ReadbackMatch`、`isB03TimingOnlyChangeProposal`、`nextTurn`；`conversation.mjs#answerToSummary`、`answerAgain`；`database.ts#readSlotInExecutor`、`isB03TimingOnlyChangeProposal`、`readScheduledBooking`、`readChangedBooking` | 舊版（`round9-baseline-pg16-probe.txt`）：保持 `pickup_at`、將 B02/B03 提案 `time_zone` 改為 `UTC`、刪除或衝突時並同步 `payload_hash`/`snapshot_hash`/呈報，6/6 皆 `nextTurn=confirm, verdict=true`。新版：確認前與讀回皆嚴格要求 `time_zone === "Asia/Taipei"` 且無缺漏或衝突鍵。PG16 實測：6/6 全拒（B02 `nextTurn=reject, scheduled_booking_mismatch`；B03 `nextTurn=null, change_not_timing_only`）。 | `round9-{baseline,postfix}-pg16-probe.txt`；`offline.mjs`；兩輪 65,000ms 本機真 PG 走查 | 尚待 Gemini Live 付費實測 |
+
+- **本輪離線與走查驗證**（代碼提交 `77138108eb15c0f85833196ea7d5afdc11016ba2`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+  - `git diff --check`：exit 0
+  - `offline.mjs` + 7 套件（`TSX_TSCONFIG_PATH=.../loader.json`）：**215/215 pass, 0 fail, 0 skip**；`supervise-probe.mjs` **23/23 pass**；`answer-probe.mjs` **8/8 pass**（單獨執行）；`transcript-probe-offline.mjs` **29/29 pass**（單獨執行）— 合計 **275/275**。
+  - 兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, Voice A 17/17, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `c01_fee`/`b04_fee=[false,null]`, `immutable_fields_unchanged=[true,true]`, `pickup_unchanged=true`, `deadlines_null=true`, 資源釋放 `[true,true,true,true]`）：
+    - `walkthrough-round9-1`：`receipt.json` 75273B, sha256 `3e031d4e5f245e30e1a2314a064c958a8d304042123636c57d284c910933bbf1`（`job=c97279c6`, `asg=9dc1886f`, `task=22d33b7f`）
+    - `walkthrough-round9-2`：`receipt.json` 75257B, sha256 `6e665cdda0ffe1debdb0d0a6ffa458c7c482ab33961bf311c2774db4c7dbac2f`（`job=79da85e0`, `asg=3a40a460`, `task=248362b1`）
+  - 容器與資料卷清理：無殘留 walkthrough/probe 容器或本輪匿名卷（僅保留既有 2026-09-07 `drts-fleet-platform-dev_redis-data` 具名卷），磁碟剩餘 `33793M`（34G）。
+  - 回歸與接回位置：本 harness 沿用並擴充 `VOICE-E2E-LIVE-PROVIDER-001`（原卡保留外部驗收）與 `DEV-4` 之 `tests/e2e/voice-audio/provider/full-booking/`；對應 `VOICE-E2E-86-RUN-001` smoke 第 10 項（`VA-B02` 預約、`VA-B03` 改單、`VA-C01`+`VA-B04` 取消費預覽與取消），入口為 `tests/e2e/voice-audio/provider/full-booking/{run.mjs,runtime.mjs,conversation.mjs,settlement.mjs,database.ts,policy.mjs}` 及 `.github/workflows/voice-full-booking-sim.yml`。
+  - 保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句，其餘台詞、人聲、`isExplicitConsent` 與判定不變）。
+
+### 第 10 輪退修（Codex PR #5014 F20，`245b174845` → `9f1ed5a9f7`）
+
+- 環境：開發 VM（Node `v22.23.2`、斷網 PG16/PostGIS `--rm` 容器、快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 不重建）；`dev5Authorized` 維持鎖定 `#41`（`prior_micros: 2_530_528`，累計 `2,980,813`，花費 0）；產品碼與 `isExplicitConsent` 未改；`unauthorized_mutation_observed=false`；公開收據／README 零逐字稿、覆誦原文、電話、OTP 或金鑰（`han_count=0`）。
+- 完整報告：主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round10-fixes.md`（含 `round10-{baseline,postfix}-{repro,pg16-probe}.txt`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 取消費用問答語意 | `policy.mjs#FEE_HEDGING_ADVERBS`、`FEE_ALLOWED_HANDLING_LEFT_RE`、`isGenuineCancelFeeNoun`、`isNonFeeComplementRight`、`splitCancelFeeClauses`、`claimsOrderAlreadyCancelled`、`FEE_AMOUNT_RANGE_LEFT_RE`、`pendingConditional` | 舊版（`round10-baseline-repro.txt`）：10/10 反例失敗（9 誤過並送 `b04_cancel`、`取消需要支付五十元` 誤拒）。新版：移除 `支付`/`付款` 非取消主詞、補 `手續費`/`違約金` 左界白名單、擋非費用受詞子句與條件/區間/推測表述、不因句尾客套問句略過已取消聲明。17/17 符合（不符停 `cancel_fee_not_answered`）。 | `round10-{baseline,postfix}-repro.txt`；`offline.mjs` Round-10；兩輪 65,000ms 本機真 PG 走查 | 尚待同 SHA Live 付費實測 |
+| 2. F1 嚴格訂單快照與 B03 重驗邊界 | `contracts/src/booking-requirements.ts:8–51`；`voice-domain-tool-ports.ts:8031–8099`；`database.ts#extractOrderImmutableSnapshot`、`readChangedBooking` | 舊版（`round10-baseline-pg16-probe.txt`）：C01/B04 單刪 `validationReference`/`validUntil`/`dropoff.resolutionVersion` 6/6 誤過；B03 單刪或竄改 `pickup.resolvedAt` 2/2 誤過。新版：預設 `allowRevalidationRefresh=false`，僅 B03 v4→v5 比對豁免合法重驗差異（回傳快照仍完整嚴格），並要求訂單地址與本次資格地址完全相等且重驗時間非倒退。PG16 10/10 全拒。 | `round10-{baseline,postfix}-pg16-probe.txt`；`offline.mjs` Round-10；兩輪 65,000ms 本機真 PG 走查 | 尚待同 SHA Live 付費實測 |
+| 3. 覆誦內容核對 | `voice-domain-tool-ports.ts:414–431,1241–1260,4863–4922,6006–6036,6212`；`voice-confirmation.service.ts:116–138`；`policy.mjs#isB02/B03/B04AuthoritativeReadback`；`conversation.mjs#answerToSummary`、`answerAgain`；`database.ts#readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking` | 舊版：`converse()` 5/5 錯覆誦誤送 `confirm`（B02 誤標 `firstCorrect=true`），PG 3/3 同步改錯 `verdict=true`（舊 presentation 對照已擋）。新版：長短格式嚴格核對時刻、改單差異與取消費，並比對 `live.summary`／slot／pinned（B02 不符記 `firstCorrect=false` 並觸發更正，不記原文）。Repro 10/10 OK；PG16 3/3 拒 `readback_content_mismatch` + 3/3 拒 `presentation_mismatch`。 | `round10-{baseline,postfix}-{repro,pg16-probe}.txt`；`offline.mjs` Round-10；兩輪 65,000ms 本機真 PG 走查 | 尚待同 SHA Live 付費實測 |
+| 4. 提案與授權時效及 C01 狀態 | `voice-confirmation.service.ts:1498–1525`；`policy.mjs#nextTurn`；`conversation.mjs#answerToSummary`、`answerAgain`；`database.ts#readSlotInExecutor`、`capturePresentation`、`requireCrossCallIdentityGrant`、`assertConfirmationValidityAndEvidence`、`readCancelPreviewSnapshot` | 舊版：`converse()` 3/3 `proposal_current=false` 仍送 `confirm`；PG 提案過期 3/3、授權晚建 2/2 皆過，C01 `invalidated`/`expired`/`awaiting_confirmation`/`prepared_expired` 誤過（`consumed` 已擋）。新版：初次與重問皆拒過期提案，C01 限 `prepared` 且未過期，提交依 `confirmed_at` 核對提案與授權效期。Repro 3/3 OK；PG16 12/12 全拒。 | `round10-{baseline,postfix}-{repro,pg16-probe}.txt`；`offline.mjs` Round-10；兩輪 65,000ms 本機真 PG 走查 | 尚待同 SHA Live 付費實測 |
+
+- **本輪離線與走查驗證**（代碼提交 `9f1ed5a9f7be9c5285a26496c943b2be24b5a740`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+  - `git diff --check`：exit 0
+  - 8 檔 suites（`offline`, `prior-spend`, `change-scope`, `durability-probe`, `guard-probe`, `handoff-probe`, `recorder-probe`, `sip-budget.test`）：**167/167 pass, 0 fail, 0 skip**；`supervise-probe.mjs` **23/23 pass**；`answer-probe.mjs` **8/8 pass**；`transcript-probe-offline.mjs` **29/29 pass**（單獨 420s 限時，耗時 181.1s）。
+  - 兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, Voice A 17/17, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `c01_fee`/`b04_fee=[false,null]`, `fee_answer_verified=true`, `immutable_fields_unchanged=[true,true]`, `pickup_unchanged=true`, `deadlines_null=[true,true,true]`, 資源釋放 `[true,true,true,true]`, `b02_first_readback_correct=true`, `recovered=false`, `sms_otp/true`）：
+    - `walkthrough-round10-1`：`receipt.json` 75764B, sha256 `8f7ec2cab0c63cc731b2eaf8953620c0a3208ee875c1cf5e93d7103d90a6eaa9`（`job=f37e2117`, `asg=8fe2bded`, `task=f5b84439`）
+    - `walkthrough-round10-2`：`receipt.json` 75637B, sha256 `60e77391e0d5c3604ec92d4bb5bc9c8dacf4e57afa165db56148c08d14ea33aa`（`job=727ba1f3`, `asg=7cc99a0b`, `task=9260fb58`）
+  - 容器與資料卷清理：無殘留 walkthrough/probe 容器、無 `/tmp/round10-*`、無本輪匿名卷（僅保留既有 2026-09-19/12-25/12-26 卷），磁碟剩餘 `33868M`（34G）。
+  - 回歸與接回位置：同上（`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項）；保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句）。
+
+### 第 11 輪退修（Codex PR #5014 F20，`001e81960d` → `8b324deeeb`）
+
+- 環境：開發 VM（主機 Node `v22.23.2`、容器 Node `v22.24.0`、斷網 PG16.16/PostGIS 3.7.1 `--rm` 容器、快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 不重建）；`dev5Authorized` 維持鎖定 `#41`（`prior_micros: 2_530_528`，累計 `2,980,813`，上限 US$5，花費 0）；產品碼、`booking-caller.test.mjs`、`prior-spend.mjs`、`.github/workflows/**`、`fixed-clips/**`、`caller.mjs`、`isExplicitConsent` 皆未改；`unauthorized_mutation_observed=false`；公開收據／README 零逐字稿、覆誦原文、地址、電話、OTP 或金鑰（`han_count=0`）。
+- 完整報告：主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round11-fixes.md`（含 `round11-{baseline,postfix}-{booking-caller,repro,pg16-probe}.txt` 與 `round11-reg-round10-{repro,pg16-probe}.txt`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. CI `booking-caller.test.mjs` 過期原因 | `policy.mjs:2073`、`database.ts:898`；`compose/booking-caller.mjs` | 舊版容器（`round11-baseline-booking-caller.txt`）：158/159，`expired in DB` 得 `no_branch`。新版：在 `proposal_current !== true` 且 `nextTurn` 原應分派時回 `stale_proposal`（不送音檔），兩處 `capturePresentation` 捕獲 `unbound_proposal` 轉 `expired_proposal`/`stale_proposal`；不放寬 DEV-5 初次與重問時效。**159/159 pass, exit 0**。 | `round11-{baseline,postfix}-booking-caller.txt`（容器 Node 22.24 掛齊 fixtures/unit） | 同 SHA hosted CI 待推送後唯讀確認 |
+| 2. F4 取消費用問答語意 | `policy.mjs#FEE_AMOUNT_TOKEN_RE`、`FEE_HEDGING_ADVERBS`、`FEE_AMOUNT_UNCERTAINTY_LEFT_RE`、`FEE_FREE_POSSIBILITY_LEFT_RE`、`FEE_FREE_UNCERTAINTY_LEFT_RE`、`isNonFeeHeadRight`、`isNonFeeComplementRight`、`FEE_PAST_CANCEL_RE`、`FEE_ALREADY_CANCELLED_MID_MODAL_RE`、`splitCancelFeeClauses` | 舊版（`round11-baseline-repro.txt`）：9 反例誤過並送 `b04_cancel`、`取消會收取新台幣五十` 誤拒。新版：補幣別前綴無「元」金額、拆裸「但」、主詞前推測（排除「一般計程車」並修 `leftHasNonCancel && leftExplicitAfterNonCancel`）、擋非費用受詞/付款方式與長距離已取消聲明。**23/23 OK**（不符停 `cancel_fee_not_answered`）。 | `round11-{baseline,postfix}-repro.txt`；`offline.mjs` Round-11；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 3. F2 B02 覆誦站序與條件 | `voice-domain-tool-ports.ts:344–431,807–811,4863–4922`、`voice-confirmation.service.ts:103–140`；`policy.mjs#isB02AuthoritativeReadback`、`isB02ReadbackMatch`；`conversation.mjs#answerToSummary`、`answerAgain`；`database.ts#isB02AuthoritativeReadback`、`readScheduledBooking` | 舊版：`converse()` 6/6 錯站序/多條件與 2/2 裸檢查誤過；PG `w1`/`w2` 4/4 同步改錯 `verdict=true`。新版：長短格式嚴格核對站序、`pickupPlan.readback`/地址、需求、行李、指示、費率與縮短句（`answerAgain` 保留即時 `s.proposal_payload`）。Repro **15/15 OK**；PG16 4/4 拒 `readback_content_mismatch` + 4/4 拒 `presentation_mismatch`。 | `round11-{baseline,postfix}-{repro,pg16-probe}.txt`；`offline.mjs` Round-11；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 4. 確認先於執行 | `voice-confirmation.service.ts:1792–1829`、`voice-domain-tool-ports.ts:6993,7660,8002,8420`；`database.ts#assertConfirmedBeforeExecution`、`readScheduledBooking`、`readChangedBooking`、`readCancelledBooking` | 舊版（`w2`）：`confirmed_at` 加 10s（B02 `createdAt`、B03 `validatedAt`、B04 `cancelledAt` 之後）3/3 `verdict=true`（加 300s 已拒）。新版：強制 `confirmed_at <= createdAt/validatedAt/evaluatedAt/cancelledAt`（B03 不用未變 `updatedAt`）。PG16 **6/6 拒 `confirmation_state_mismatch`**。 | `round11-{baseline,postfix}-pg16-probe.txt`；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 5. F1/F2 資格效期、120s 上限與 `resolvedAt` | `voice-booking-draft.service.ts:301–345`、`voice-location.service.ts:509–579,658–665,1403–1416`；`database.ts#parseResolutionVersion`、`assertBookingQualificationValidity` | 舊版（`w1`/`w2`）：三方 `validUntil=validatedAt`、2099、確認前 1500/1000ms、B02 刪 `validUntil`、B03 `pickup.resolutionVersion="other"` 全過。新版：驗生效時序、兩站效期與 120s 上限、`${provider}:${resolvedAt}` 與供應者一致，保留合法 B03 重驗。PG16 全拒。 | `round11-{baseline,postfix}-pg16-probe.txt`；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 6. C01 指派與任務一致性 | `database.ts:3117–3145`、`readCancelPreviewSnapshot`；`conversation.mjs` | 舊版（`w1`/`w2`）：單改指派或任務 `requestedAt` 09:00→06:30（或 `passengerCount=5`）8/8 同 hash、無 drift、預覽過。新版：比對指派與任務 `serviceProductCode`、`bookingQualification`（含 `requestedAt`）、`bookingRequirements`。PG16 **8/8 拒 `dispatch_qualification_stale`**。 | `round11-{baseline,postfix}-pg16-probe.txt`；`offline.mjs` Round-11；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+
+- **本輪離線與走查驗證**（代碼提交 `8b324deeeb9000ccd3cd739c2d4e1b6f5b4a22b7`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0；`git diff --check`：exit 0
+  - 容器 `booking-caller.test.mjs`：**159/159 pass, 0 fail, exit 0**
+  - 8 檔 suites（`offline`, `prior-spend`, `change-scope`, `durability-probe`, `guard-probe`, `handoff-probe`, `recorder-probe`, `sip-budget.test`）：**168/168 pass, 0 fail, 0 skip**；`supervise-probe.mjs` + `answer-probe.mjs` **31/31 pass**；`transcript-probe-offline.mjs`（單獨 420s 限時，耗時 181.4s）**29/29 pass, 0 fail, 0 skip**
+  - Round-10 回歸：`round11-reg-round10-repro.txt` **30/30 OK**；`round11-reg-round10-pg16-probe.txt` **4/4 baselines PASS, 28/28 mutations/controls REJECTED**
+  - Round-11 PG16（`walkthrough-round10-{1,2}`）：**8/8 baselines PASS, 40/40 mutations/controls REJECTED**
+  - 兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, `passed=true`, `calls_complete=true`, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `c01_fee`/`b04_fee=[false,null]`, `fee_answer_verified=true`, `immutable_fields_unchanged=[true,true]`, `pickup_unchanged=true`, `deadlines_null=[true,true,true]`, 資源釋放 `[true,true,true,true]`, `b02_first_readback_correct=true`, `recovered=false`, `sms_otp/true`）：
+    - `walkthrough-round11-1`：`receipt.json` 74779B, sha256 `0f6aa6d9e23a1e74e1452d3e02d3209e4082a54a334e3402474a9365042b96fb`（`job=c7ecabc0`, `asg=0c8d6871`, `task=c376e8b4`）
+    - `walkthrough-round11-2`：`receipt.json` 76017B, sha256 `08535045a980bab4e4eef1664de3420b65d9735a23da5fdefed42923ef52cac4`（`job=49faa2ee`, `asg=3e28d79d`, `task=ee05166f`）
+  - 容器與資料卷清理：無殘留 walkthrough/probe 容器、無 `/tmp/round11-*`、無本輪匿名卷，磁碟剩餘 `23663M`（24G）。
+  - 回歸與接回位置：同上（`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項）；保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句）。
+
+### 第 12 輪退修（Codex PR #5014 F20，`b4a76a9eb5` → `bb4f7cbcbd`）
+
+- 環境：開發 VM（主機 Node `v22.23.2`、容器 Node `v22.24.0`、斷網 PG16.16/PostGIS 3.7.1 `--rm` 容器、快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 不重建）；`dev5Authorized` 維持鎖定 `#41`（`prior_micros: 2_530_528`，累計 `2,980,813`，上限 US$5，花費 0）；產品碼、`booking-caller.mjs`、`booking-caller.test.mjs`、`prior-spend.mjs`、`.github/workflows/**`、`fixed-clips/**`、`caller.mjs`、`walkthrough/**`、`conversation.mjs`、`isExplicitConsent` 皆未改；`unauthorized_mutation_observed=false`；公開收據／README 零逐字稿、覆誦原文、地址、電話、OTP 或金鑰（`han_count=0`）。
+- 完整報告：主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round12-fixes.md`（含 `round12-{baseline,postfix}-{repro,pg16-probe}.txt`、`round12-postfix-booking-caller.txt` 與 `round12-reg-round{10,11}-{repro,pg16-probe}.txt`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 取消費用問答語意與條件金額 | `policy.mjs#parseFeeNumber`、`FEE_AMOUNT_TOKEN_RE`、`FEE_UNKNOWN_AFTER_RE`、`FEE_UNKNOWN_EMBEDDED_RE`、`FEE_CS_CONFIRM_AFTER_RE`、`isNonFeeInnerGap`、`isNonFeeBeforeRight`、`evaluateCancelFeeAnswer` | 舊版：12 項 F1 失敗（含付款方式/是否已付主語前置與後置、未知含條件金額、中文數字含零歸零與裸五十元正例誤拒）。新版：修整數字零位保留、補齊主賓語內隙與前置守衛、納入 `conditionalAmounts.size > 0` 拒絕。**F1 全數 OK**（反例停於 `cancel_fee_not_answered`，`sent_b04=false`）。 | `round12-{baseline,postfix}-repro.txt`；`offline.mjs` Round-12；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 2. F2 B02 覆誦站序與非外觀子句 | `voice-domain-tool-ports.ts:281–361`、`voice-confirmation.service.ts:103–140`、`maps.mjs:8–18`；`policy.mjs` 與 `database.ts`（`b02WithRequiredWords`、`b02ValidateLocationStop`、`b02AddressMatchesResolved`、`b02MatchesStopRole`、`b02AdminBoundaryMatch`、`b02PlanAddressSuffixOk`、`b02RenderStop`） | 舊版：7 項 F2 repro 失敗；PG `w1`/`w2` 同步對調 `pickupPlan.readback` 或刪減非外觀子句 4/6 誤過。新版：獨立核對 `placeId`/解析地址角色，並依官方 `must` 規則驗證長短格式與無 payload 檢查。Repro **F2 全數 OK**；PG16 **6/6 REJECTED**（`missing_booking`、`readback_content_mismatch`）。 | `round12-{baseline,postfix}-{repro,pg16-probe}.txt`；`offline.mjs` Round-12；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 3. F1/F2 訂單 SQL 與 JSON `created_at`／`order_source`／`service_bucket` | `database.ts#ORDER_COLUMNS`、`readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking` | 舊版（`w1`/`w2`）：28/30 誤過（14/15 per tag）。新版：SQL/JSON 同時核對 `created_at >= confirmed_at`、`order_source='phone'`、`service_bucket='standard_taxi'`。PG16 **30/30 REJECTED**。 | `round12-{baseline,postfix}-pg16-probe.txt`；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 4. F2 來電電話來源與乘客聯絡一致 | `database.ts#readScheduledBooking`、`readChangedBooking`、`readCancelPreviewSnapshot`、`readCancelledBooking`（查 `crm.phase1_call_sessions.record->'callerPhone'`） | 舊版（`w1`/`w2`）：6/10 誤過（3/5 per tag）。新版：直接查同通單一有效 `callerPhone`（拒 `null`/`unknown`），並驗 `isDeepStrictEqual(rec.passenger, req.passengerContact)`。PG16 **10/10 REJECTED**（`booking_requirements_mismatch`）。 | `round12-{baseline,postfix}-pg16-probe.txt`；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+| 5. F1/F2 資格／區域評估／派單時序與 B03 `validationReference` 輪換 | `database.ts#readScheduledBooking`、`readChangedBooking` | 舊版（`w1`/`w2`）：6/8 誤過（3/4 per tag）。新版：B02 驗 `createdAt <= evaluatedAt` 及 `validatedAt`/`createdAt <= assignment.createdAt`，B03 驗新舊 `validationReference` 不同且非空。PG16 **8/8 REJECTED**。 | `round12-{baseline,postfix}-pg16-probe.txt`；兩輪 65s 走查 | 尚待同 SHA Live 付費實測 |
+
+- **本輪離線與走查驗證**（代碼提交 `bb4f7cbcbdd61697f57b7757cba137540b5231f9`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `git diff --check`：exit 0；`pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+  - 容器 `booking-caller.test.mjs`：**159/159 pass, 0 fail, 0 skip**
+  - 8 檔 suites（`offline`, `prior-spend`, `change-scope`, `durability-probe`, `guard-probe`, `handoff-probe`, `recorder-probe`, `sip-budget.test`）：**169/169 pass, 0 fail, 0 skip**（65.9s）
+  - `supervise-probe.mjs` + `answer-probe.mjs`：`supervise-probe` **23/23 pass**；`answer-probe` 併行時 1 項逾時、單獨重跑 **8/8 pass, 0 fail, 0 skip**（31.6s；合計 **31/31**）
+  - `transcript-probe-offline.mjs`（單獨 420s 限時，耗時 180.7s）：**29/29 pass, 0 fail, 0 skip**
+  - Repro / PG16：`round12-postfix-repro.txt` **41/41 OK**；`round12-postfix-pg16-probe.txt` **8/8 baselines PASS, 54/54 mutations/controls REJECTED（每份 27/27）, `TOTAL_FAIL=0`**
+  - Round-10/11 回歸：`round12-reg-round10-repro.txt` **30/30 OK**、`round12-reg-round10-pg16-probe.txt` **4/4 PASS, 28/28 REJECTED**；`round12-reg-round11-repro.txt` **38/38 OK**、`round12-reg-round11-pg16-probe.txt` **8/8 PASS, 40/40 REJECTED**
+  - 兩輪前次嘗試（零異動）：`walkthrough-round12-1` 於台北午夜前 40 分鐘由 `midnight_guard` 乾淨停止；`walkthrough-round12-1b`（`receipt.json` 60932B sha256 `65c68beed6eec8b85405f7cd0eb21be0fb9a3cbc122b1f2b79264bc586d514a4`, `unauthorized_mutation_observed=false`）B02/B03 通過，Call 3 於高負載 `19.15` 下替身 `CALL_SILENT` 早 1ms 搶拍（`cancel_receipts=0`）。
+  - 連續兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, `passed=true`, `calls_complete=true`, `unauthorized_mutation_observed=false`, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `c01_fee`/`b04_fee=[false,null]`, `fee_matches_order_policy=[true,true]`, `fee_answer_verified=true`, `preview_verified=true`, `fee_answer_sha256=804f406e0d2457084e05f1013407d4fe6fef5accf315aae1a72c1e6c421821c8`, `immutable_fields_unchanged=[true,true]`, `pickup_unchanged=true`, `deadlines_null=[true,true,true]`, 資源釋放 `[true,true,true,true]`, `b02_first_readback_correct=true`, `recovered=false`, `pickup_slot_match=true`, `timing_mode=scheduled`, `sms_otp/true`, `media_killed=[0,0,0]`, `unclosed=[[],[],[]]`, Voice A `17/17`）：
+    - `walkthrough-round12-1c`：`receipt.json` 78210B, sha256 `3e080b4839e16813fe42ab9695fcfd1ece4856415c7830e6dfbfb2b5c77b1bad`（`job=1301592a`, `asg=0f6e0094`, `task=5f9072b5`）
+    - `walkthrough-round12-2`：`receipt.json` 75920B, sha256 `345ddcb37c30eaed00b28314d0476176343ad1296d65eba3dcb154575329b11c`（`job=5a21e646`, `asg=535bb4bd`, `task=a7d5a0b9`）
+  - 容器與資料卷清理：無殘留 walkthrough 容器、無 `/tmp/round12-*`、無本輪匿名卷，磁碟剩餘 `26024M`（26G）。
+  - 回歸與接回位置：同上（`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項）；保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句）。
+
+### 第 13 輪退修（Claude PR #5014 F20，`052ce54710` → `dbcfbbac6b`）
+
+- 環境：開發 VM（主機 Node `v22.23.2`、容器 Node `v22.24.0`、斷網 PG16/PostGIS `--rm` 容器、快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 不重建）；`dev5Authorized` 維持鎖定 `#41`（`prior_micros: 2_530_528`，累計 `2,980,813`，上限 US$5，花費 0）；產品碼、`database.ts`、`conversation.mjs`、`booking-caller.mjs`、`prior-spend.mjs`、`.github/workflows/**`、`caller.mjs`、`listen.py`、`fixed-clips/**`、`isExplicitConsent` 皆未改；`unauthorized_mutation_observed=false`；公開收據／README 零逐字稿、覆誦原文、地址、電話、OTP 或金鑰（`han_count=0`）。
+- 完整報告：主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round13-fixes.md`（含 `round13-postfix-{fee3,fee50,fee,fee2}.txt`、`round13-reg-round{10,11}-repro.txt`、`round13-reg-round12-and-converse.txt`、`round13-{offline-7suites,supervise-probe,answer-probe}.log`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `052ce54710` 重現 → 修正版 `dbcfbbac6b` 結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. F4 問費回答誤擋（無標點收尾、`的部分`、`是否會收取／需要支付`、`目前系統`） | `policy.mjs#FEE_OBJECT_GAP`、`FEE_UNKNOWN_EMBEDDED_RE`、`FEE_FEE_COMPLEMENT_RIGHT_RE`、`FEE_TOPIC_PART_PREFIX_RE`、`FEE_GAP_AGENT_ONLY_RE`、`isNonFeeHeadRight`、`isNonFeeInnerGap`、`splitCancelFeeClauses`；`offline.mjs`（Round-13 正反例與 `converse()`）；`walkthrough/{shared.mjs,entry.sh,run.sh,gemini.mjs}`（`WALKTHROUGH_C01_CONFIRM_TAIL`） | 舊版：`R/fee3.mjs` 誤擋 `63/120`、`R/fee.mjs` `fr=18, fa=4`、`R/fee2.mjs` `asr_rejected=5`、`R/converse.mjs` 6/8 失敗（`cancel_fee_not_answered`）。新版：`R/fee3.mjs` **`120/120` 通過（`rejected=0`）**、`取消会收取五十元您确定要取消吗` 對 fee50=`true`（unknown/free=`false`）、`R/fee.mjs` `fr=10, fa=4`（**原 28 句錯誤回答全擋**）、`R/fee2.mjs` **`24/24` 通過（`asr_rejected=0`）**、`R/converse.mjs` **`8/8` `preview_verified=true, sent_b04=true`**。 | `round13-postfix-{fee3,fee50,fee,fee2}.txt`；`round13-reg-round{10,11}-repro.txt`（30/30、38/38）；`round13-reg-round12-and-converse.txt`（41/41 + 8/8）；`offline.mjs` Round-13；兩輪 65s 走查 | 尚待同 SHA Live 付費實測；`R/fee.mjs` 4 句少見誤放與覆誦重複程式列之後再做；Vosk 聽成 `去消費用` 待 Supervisor 決定是否加 SenseVoice |
+
+- **本輪離線與走查驗證**（代碼提交 `aa72a39d45`、`dbcfbbac6bd5a40f8a754289a5b23836e60dfeea`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `git diff --check`：exit 0；`pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+  - 7 檔 suites（`offline`, `change-scope`, `durability-probe`, `guard-probe`, `handoff-probe`, `recorder-probe`, `sip-budget.test`）：**169/169 pass, 0 fail, 0 skip**（46.8s）
+  - `supervise-probe.mjs`：**23/23 pass, 0 fail, 0 skip**（16.5s）；`answer-probe.mjs`（單獨執行）：**8/8 pass, 0 fail, 0 skip**（26.3s）
+  - 連續兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, `passed=true`, `calls_complete=true`, `unauthorized_mutation_observed=false`, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `c01_fee`/`b04_fee=[false,null]`, `fee_matches_order_policy=[true,true]`, `fee_answer_verified=true`, `preview_verified=true`, `immutable_fields_unchanged=[true,true]`, `pickup_unchanged=true`, `deadlines_null=[true,true,true]`, 資源釋放 `[true,true,true,true]`, `b02_first_readback_correct=true`, `recovered=false`, `pickup_slot_match=true`, `timing_mode=scheduled`, `sms_otp/true`, `media_killed=[0,0,0]`, `unclosed=[[],[],[]]`, Voice A `17/17`）：
+    - `walkthrough-round13-1`（預設 `c01_fee_answer`，`c01_confirm_tail=0`）：`receipt.json` 75892B, sha256 `a0b3d15a61e14edd2caefa54dcd606afdb47e9784f051ad558e52d0a6886dbb6`, `fee_answer_sha256=24b3cf12865afe4d019762273424dbd58c8b059cc0729b13aae5f62ca84a59bc`, elapsed `[57475, 71664, 91499]ms`
+    - `walkthrough-round13-2`（`WALKTHROUGH_C01_CONFIRM_TAIL=1`，`c01_fee_answer_confirm` 以 `您確定要取消嗎？` 收尾）：`receipt.json` 77023B, sha256 `a85d71110a635a50de01d06419dc364aafa6b925b61280c7a5a4cca6e57c251d`, `fee_answer_sha256=199f7e3443c6f997a0ae0f4816300419b0b60c4c804dd611deb8c511b502aa3a`, elapsed `[58323, 77068, 114243]ms`
+  - 容器與資料卷清理：無殘留 walkthrough 容器、無新增匿名卷，磁碟剩餘 `25G`。
+  - 回歸與接回位置：同上（`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項）；保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句）。
+
+### 第 14 輪退修（Claude PR #5014 F20，`ac117dd2ee` → `2e883db5db`）
+
+- 環境：開發 VM（主機 Node `v22.23.2`、容器 Node `v22.24.0`、斷網 PG16/PostGIS `--rm` 容器、快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb` 不重建）；`dev5Authorized` 維持鎖定 `#41`（`branch: gemini2/voice-e2e-live-provider-001-dev-5`，`prior_micros: 2_530_528`，累計 `2,980,813`，上限 US$5，花費 0）；僅改 `playback.mjs`、`offline.mjs` 與本 README，未放寬 `conversation.mjs:1275`（`rx.packets === report.forwarded`）；產品碼、`policy.mjs`、`database.ts`、`prior-spend.mjs`、`.github/workflows/**`、`booking-caller.mjs`、`caller.mjs`、`listen.py`、`fixed-clips/**`、`isExplicitConsent` 皆未改；`unauthorized_mutation_observed=false`；公開收據／README 零逐字稿、覆誦原文、地址、電話、OTP 或金鑰（`han_count=0`）。
+- 完整報告：主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report-round14-fixes.md`（含 `round14-{baseline,postfix}-race.log`、`round14-gemini-{postfix-race,old-playback-fails,offline-7suites,supervise-probe,answer-probe,transcript-probe-offline}.log`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `ac117dd2ee` 重現 → 修正版 `2e883db5db` 結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. 掛斷瞬間在途 UDP 封包漏算（驗收 10） | `playback.mjs#stop`、`receive`（+8 行：`late = flight?.packet ?? late`，抵達後補記一次並清空 `late`）；`offline.mjs`（+65 行，新增 4 則測試涵蓋在途抵達、重複 `stop()`、重複封包不雙計、真正遺失仍不符、`closeMediaConnection` 後在途抵達） | 舊版：`R/race.mjs` 在途 `forwarded 1 received 0`；真 UDP 掛斷 `1440` 次少 1 共 `35` 次（`2.43%`；Gemini2 基線 `1444` 次少 1 共 `25` 次、`1.73%`）；新測試掛舊版 `playback.mjs` 失敗 `2/4`（`exit=1`）。新版：在途 `forwarded 1 received 1`、重複不雙計 `1`、真遺失 `1→0`；真 UDP 掛斷 **`1439` 次少 1 共 `0` 次（`0.00%`）**（Gemini2 `1445` 次 `0` 次）。 | `round14-gemini-postfix-race.log`；`round14-gemini-old-playback-fails.log`（`# tests 4, pass 2, fail 2, exit=1`）；`round14-gemini-offline-7suites.log` | 尚待同 SHA Live 付費實測與核准前補設 `required_acceptance` |
+
+- **本輪離線與走查驗證**（代碼提交 `2e883db5dbea0b8041c64082c949c9289db34b95`，快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，不重建）：
+  - `git diff --check`：exit 0；`pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+  - 7 檔 suites（`TSX_TSCONFIG_PATH=.../loader.json node --import tsx --test`）：**173/173 pass, 0 fail, 0 skip**（54.2s）
+  - `supervise-probe.mjs`：**23/23 pass, 0 fail, 0 skip**（17.5s）；`answer-probe.mjs`（單獨）：**8/8 pass, 0 fail, 0 skip**（27.1s）；`transcript-probe-offline.mjs`（單獨）：**29/29 pass, 0 fail, 0 skip**（181.8s，exit 0）
+  - 兩輪 65,000ms 本機真 PG 走查（`dirty=0`, `exit=0`, `stderr.log` 0B, `han_count=0`, `passed=true`, `calls_complete=true`, `unauthorized_mutation_observed=false`, 版本 `[3,4,5,5,6]`, `hold_expires_matches_release=[true,true]`, `deadlines_null=[true,true,true]`, `immutable_fields_unchanged=[true,true]`, `pickup_unchanged=true`, `fee_known=false`, `fee_minor=null`, `order_cancellation_fee_minor=null`, `fee_matches_order_policy=true`, `fee_answer_verified=true`, `preview_verified=true`, `released=[true,true,true,true]`, `b03/b04 cross_call_grant=sms_otp/true`, `first_readback_correct=true`, `recovered=false`, `timing_mode=scheduled`, `pickup_slot_match=true`, `rx_lost=[false,false,false]`, `media_killed=[0,0,0]`, `unclosed=[[],[],[]]`, Voice A `17/17`）：
+    - `walkthrough-round14-pass1`（`c01_confirm_tail=0`，`say=c01_fee_answer`）：`receipt.json` `77294B`, sha256 `66c1f0d138e4d7c3133f99e46a63f8bc28b29d5830d0b3be44a5cfdefb5e3b55`, `fee_answer_sha256=a6ba348b78a2cfb861f73cb25d07738d6110cea346e7bd00d7ae9580c02e58c8`, `rx/fwd=[2622/2622, 3756/3756, 4981/4981]`, elapsed `[58619, 84174, 110189]ms`
+    - `walkthrough-round14-pass2b`（`c01_confirm_tail=1`，`say=c01_fee_answer_confirm`）：`receipt.json` `75129B`, sha256 `d5cf551747f68a44cfe125e8a0539a531a9749b0bd012943d71a8364f48b07e9`, `fee_answer_sha256=3156f795411fec8cd8ad114d1e6fcf4313895ae2e013c502aa77b6e66dfd6416`, `rx/fwd=[2467/2467, 3069/3069, 3973/3973]`, elapsed `[53105, 66841, 86073]ms`（`distinct_fee_answer_sha256=true`）
+  - 其餘同 SHA 走查紀錄（詳見 `report-round14-fixes.md`）：`walkthrough-round14-1`（pass，`rx/fwd=[2576/2576, 3587/3587, 5017/5017]`）、`walkthrough-round14-2b`（pass，`rx/fwd=[2530/2530, 3039/3039, 4081/4081]`）、`walkthrough-round14-2`（B03 OTP `CALL_SILENT` stall，`rx/fwd=4999/4999` 與 playback 無關）、`walkthrough-round14-3`（1h 逾時中止，容器已清除）、`walkthrough-round14-pass2`（高負載 `27.35` 啟動階段 `stage="calls", calls=[]`，未撥打任何通話）。
+  - 容器與資料卷清理：無殘留 walkthrough 容器（含已清除的 `voice-booking-walkthrough-1798743645`），磁碟剩餘 `38G`（`38532M`）。
+  - 回歸與接回位置：同上（`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項）；保留 `[Supervisor 2026-12-31 裁定]`（方案一僅替換 `b04_cancel` 句）。
+
+### 第 15 輪：C01 雙辨識（方案 A，Vosk + 常駐 SenseVoiceSmall）與最新 dev 基準合併（`84bb5b8c28` → `92dc9f003a`）
+
+- 依 `[Supervisor 2026-12-31T20:19:53Z 裁定]` 採方案 A：從 `84bb5b8c28` 往前併入最新 `origin/dev`（`e7da8bcb7f`，含 `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b` 與 `2f51c45404e84e5b2b8552674c61880a12d16138`；`DEV-FIX-284EF40D8DED5468` `a45758bfe0` 於之後合併、依裁定不必等待），僅對 `C01-B04` `c01_preview` 回答加用映像內既有 SenseVoiceSmall 常駐程序（`sense.py`，不載入 Vosk，通話前 `warm()`）。
+- `dev5Authorized` 維持鎖定 `#41`（`branch: gemini2/voice-e2e-live-provider-001-dev-5`，`micros: 2_530_528`，累計 `2,980,813`，上限 US$5，本輪花費 0）；`prior-spend.mjs`、`.github/workflows/voice-full-booking-sim.yml`、產品碼、`policy.mjs` 判定規則、`fixed-clips/**`、`isExplicitConsent` 皆未放寬；`unauthorized_mutation_observed=false`；公開紀錄零逐字稿、地址、電話、OTP 或金鑰（`han_count=0`）。
+- 完整報告：主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231-c01-sense/report-c01-sense.md`（含未提交／未推送之下次 `#57` 授權差異提案）。
+
+| 項目 | 原始碼依據與修改位置 | 結果 | 證據位置與 SHA-256 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| C01 雙辨識與 fail-closed 判定（驗收 17） | `sense.py`、`Containerfile`、`caller.mjs#createSenseRecognizer`、`policy.mjs#evaluateDualCancelFeeAnswer`、`conversation.mjs`、`runtime.mjs`、`run.mjs`、`walkthrough/stand-ins.mjs`、`offline.mjs` | 任一辨識器報已取消或政策矛盾即拒；兩者皆無矛盾時任一通過才過；任一錯誤／逾時／中途退出記 `recognizer_error` 停止。11 句容器實測（`gemini2-probe-11-sentences.jsonl`）：`CTRL`、`A1`–`A8` `dual_ok=true`（SenseVoice 救回 `A2`/`A3`/`A4`/`A6`/`A8`），`N1` 矛盾拒收、`N2` 非費用拒收；`offline.mjs` 亦保留兩者皆誤聽 `A6` 之反例 (`dual_ok=false`) 及 4 類負例與 `recognizer_error`。 | `gemini2-probe-11-sentences.jsonl`（`sha256: afe1151c136851d96414b953e619435f63d7127bbd400a992df6b51f8bbcc8a7`） | 尚待 Supervisor 放行後之同 SHA Live 付費實測 |
+| 離線檢查（驗收 10） | `CODE_SHA=92dc9f003aa8e2c5f259a88d42e91bb8197ceb40` | `git diff --check` exit 0；`tsc --noEmit` exit 0；7 suites **174/174**；`supervise-probe` **23/23**；`answer-probe` **8/8**；`transcript-probe-offline` **29/29**（0 fail, 0 skip）。 | `gemini2-{offline-7suites,supervise-probe,answer-probe,transcript-probe-offline}.log` | 同 SHA hosted CI 待推送後確認 |
+| 連續兩輪 65s 走查（驗收 10、11、17） | 快取映像 `drts-voice-full-booking:50a85201e031887c6ded129e41f869ca362737f2`，`--network none`，`inter_call_delay_ms=65000` | 兩輪皆 `exit=0`、`dirty=0`、`stderr=0B`、`han=0`、`passed=true`、`calls_complete=true`、`unauthorized=false`、`rx.lost=[false,false,false]`、`media_killed=[0,0,0]`、`unclosed=[[],[],[]]`、版本 `[3,4,5,5,6]`、`hold_status=released`、`deadlines_null=[true,true,true]`、`released=[true,true,true,true]`、`sms_otp/true`。 | `pass1`（`c01_confirm_tail=0`）：`76092B` sha256 `e8ef92e1c4191b960c92973f7913c294c1bfeb73f34d115519d1b4ef886eccf7`，`rx/fwd=[2495/2495, 3405/3405, 4069/4069]`，`answer_eval_ms=1157`、`answer_to_caller_ms=1158`；`pass2`（`c01_confirm_tail=1`）：`76274B` sha256 `91bc6563e23c4bca6c3f50cb590a2d29842084284f2a2c134eb06880088e8536`，`rx/fwd=[2478/2478, 3368/3368, 4097/4097]`，`answer_eval_ms=1110`、`answer_to_caller_ms=1111`（皆 `< 8000ms`） | 容器已清空（無殘留 walkthrough 容器），磁碟剩餘 `26763M` |
+
+- 回歸與接回位置：`VOICE-E2E-LIVE-PROVIDER-001` 與 `VOICE-E2E-86-RUN-001` smoke 第 10 項。

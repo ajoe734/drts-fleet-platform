@@ -10,10 +10,12 @@ import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,21 +53,32 @@ import {
   DEV4_POLICY,
   DEV4_TASK_MAX_BUDGET_USD,
   DEV5_POLICY,
+  MAX_CONFIRMATION_PCM16_BYTES,
   MIN_TAIPEI_MIDNIGHT_MARGIN_MS,
   SCHEDULED_DISPATCH_EXPECTATIONS,
   SCENARIO_POLICIES,
   TASK_MAX_BUDGET_USD,
+  WORKER_PLAYBACK_STATES,
+  branchPlaybackStates,
   profile,
   phrases,
   assertTaipeiMidnightMargin,
   authorizeBudget,
+  authorizeCallBudget,
   callCost,
   callLimitMicros,
   callerVoices,
   cases,
+  decisiveAnswers,
   dev5Branches,
   evaluateCancelFeeAnswer,
+  evaluateDualCancelFeeAnswer,
   formatOtpSpeech,
+  isB02AuthoritativeReadback,
+  isB03AuthoritativeReadback,
+  isB03TimingOnlyChangeProposal,
+  isB04AuthoritativeReadback,
+  isB04CancelProposalForOrder,
   matchesTaipeiSlot,
   msUntilTaipeiMidnight,
   nextTurn,
@@ -87,6 +100,7 @@ import {
 import {
   resolveObservedUsageMicros,
   sanitizeCallSnapshot,
+  sanitizeCallerSummary,
 } from "./supervise.mjs";
 import {
   DEV4_ARCHIVED_LAST_RUN,
@@ -99,11 +113,22 @@ import {
   dev5PinnedRun38,
   dev5PinnedRun39,
   dev5PinnedRun40,
+  dev5PinnedRun41,
+  dev5PinnedRun60,
   dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
+  dev5PinnedZeroSpendRun42,
+  dev5PinnedZeroSpendRuns,
+  evaluatePaidGate,
+  hasNoSpendEvidence,
   priorSpend as priceHistory,
 } from "./prior-spend.mjs";
 import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
+import {
+  extractBookingLookupTarget,
+  resolveBookingLookupStep,
+  selectAuthorizedBooking,
+} from "./walkthrough/gemini.mjs";
 import { speech as walkthroughSpeech } from "./walkthrough/shared.mjs";
 import {
   README_PATH,
@@ -119,6 +144,7 @@ import {
 } from "./media.mjs";
 import {
   encodeWavPcm16,
+  packetizeUlaw20ms,
   ulawToPcm16Le,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
@@ -126,10 +152,13 @@ import composition from "../../../../../apps/voice-media-worker/src/server/provi
 import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
 import wire from "../../../../../apps/api/src/common/snake-case.interceptor.ts";
 import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
+import * as callerModule from "./caller.mjs";
 import {
+  DEFAULT_FIXED_CLIPS_DIR,
   checkClips,
+  createSenseRecognizer,
   intelligible,
-  synthesizeConfirmAlternates,
+  loadFixedClips,
   spokenReviewPhone,
   startListening,
   synthesizeOtpClip,
@@ -142,6 +171,7 @@ import {
   until,
   stallCode,
 } from "./conversation.mjs";
+import { settle } from "./settlement.mjs";
 import db from "./database.ts";
 import serviceAreaModule from "../../../../../apps/api/src/modules/service-area/service-area.service.ts";
 import registryModule from "../../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service.ts";
@@ -168,6 +198,7 @@ import sessions from "../../../../../apps/api/src/modules/voice-booking/voice-se
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import maps from "../../../../../apps/api/src/common/map-provider/map-provider-config.ts";
 import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
+import consent from "../../../../../apps/voice-media-worker/src/providers/native-voice/spoken-consent.ts";
 import {
   answerStartObserver,
   answerSummary,
@@ -824,11 +855,26 @@ test("all DEV-5 calls fit the authorized duration and existing budget gate", () 
   assert.equal(maxCallMs, 355_000);
   assert.ok(maxCallMs < 6 * 60_000);
   assert.deepEqual(cases, ["B02", "B03", "C01-B04"]);
-  assert.equal(TASK_MAX_BUDGET_USD, 6.0);
+  assert.equal(TASK_MAX_BUDGET_USD, 5.0);
+  // DEV-5 per-call reservation: spent + 750_000 <= 4_500_000 (max prior 3_750_000).
   assert.equal(authorizeBudget(35, 1, 0), 0);
-  assert.equal(authorizeBudget(35, 1, 3_250_000), 3_250_000);
+  assert.equal(authorizeBudget(35, 1, 3_750_000), 3_750_000);
   assert.throws(() => authorizeBudget(35, 2, 0), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(35, 1, 3_250_001), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(35, 1, 3_750_001), /budget_exhausted/);
+  // Per-call gate stops Call 2 or Call 3 before dialing when adding 750_000 exceeds 4_500_000.
+  assert.equal(authorizeCallBudget(3_600_000), 3_600_000);
+  assert.throws(
+    () => authorizeCallBudget(3_600_000 + 200_000),
+    /budget_exhausted/,
+  );
+  assert.equal(authorizeCallBudget(3_400_000), 3_400_000);
+  assert.equal(authorizeCallBudget(3_400_000 + 200_000), 3_600_000);
+  assert.throws(
+    () => authorizeCallBudget(3_400_000 + 400_000),
+    /budget_exhausted/,
+  );
+  assert.throws(() => authorizeCallBudget(-1), /budget_exhausted/);
+  assert.throws(() => authorizeCallBudget("01"), /budget_exhausted/);
   assert.equal(
     authorizeBudget(19, 1, 2_510_598, {
       maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
@@ -2002,10 +2048,11 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
     routeProfileVersion: 1,
   };
   const now = new Date();
+  const future = new Date(Date.now() + 180_000).toISOString();
   const slot = {
     created_at: now,
     updated_at: now,
-    expires_at: now,
+    expires_at: future,
     voice_session_id: "session",
     call_id: "call",
     resource_scope_id: "scope",
@@ -2022,6 +2069,7 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
     confirmation_id: "ticket",
     proposal_id: "proposal",
     proposal_version: 1,
+    proposal_current: true,
     confirmation_purpose: "create_booking",
     effect: "create_booking",
     input_epoch: 0,
@@ -2590,105 +2638,237 @@ function clearCaller() {
 }
 const everything = { A: Object.keys(phrases) };
 
-test("each voice says its own sentences, and answers are checked as the worker cuts them", async () => {
+test("each voice says its own sentences, Voice A decisive answers use fixed clips only, and answers are checked as the worker cuts them", async () => {
   const caller = clearCaller();
   const heard = [];
   const summary = {};
-  const { hear } = caller;
+  const fixed = loadFixedClips(DEFAULT_FIXED_CLIPS_DIR);
+  const fixedMainTextByPcmSha = new Map(
+    [...fixed.clips.entries()]
+      .filter(([branch]) =>
+        branchPlaybackStates[branch].includes(
+          WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+        ),
+      )
+      .map(([branch, { bytes }]) => [
+        createHash("sha256")
+          .update(ulawToPcm16Le(Buffer.concat(packetizeUlaw20ms(bytes))))
+          .digest("hex"),
+        phrases[branch],
+      ]),
+  );
+  const { hear, cut } = caller;
+  let currentText = null;
+  caller.say = async ({ text, speaker, edges, speed }) => {
+    currentText = text;
+    caller.asked.push([text, speaker, edges, speed]);
+    return Buffer.alloc(321, 9 + caller.asked.length).toString("base64");
+  };
+  caller.cut = async (frames, text) => {
+    currentText = text;
+    return cut(frames, text);
+  };
   caller.hear = async (request) => {
     heard.push(request);
-    return hear();
+    const pcmSha = createHash("sha256")
+      .update(Buffer.from(request.pcm, "base64"))
+      .digest("hex");
+    const text =
+      request.rate === 8000 && fixedMainTextByPcmSha.has(pcmSha)
+        ? fixedMainTextByPcmSha.get(pcmSha)
+        : currentText;
+    return both(text);
   };
   const plan = { ...everything, B: ["confirm", "reject"] };
   const clips = await checkClips(summary, plan, caller);
   const sentences = Object.entries(plan).flatMap(([voice, branches]) =>
     branches.map((branch) => [voice, branch]),
   );
+  const liveSentences = sentences.filter(
+    ([voice, branch]) => !(voice === "A" && decisiveAnswers.includes(branch)),
+  );
   assert.deepEqual(
     caller.asked,
-    sentences.map(([voice, branch]) => [
+    liveSentences.map(([voice, branch]) => [
       phrases[branch],
       callerVoices[voice],
-      ["confirm", "reject", "affirm"].includes(branch),
-      ["confirm", "reject", "affirm"].includes(branch) ? 1 : 0.8,
+      branchPlaybackStates[branch].includes(
+        WORKER_PLAYBACK_STATES.AWAITING_ANSWER,
+      ),
+      decisiveAnswers.includes(branch) ? 1 : 0.8,
     ]),
   );
-  let cut = 0;
-  for (const [i, [voice, branch]] of sentences.entries()) {
-    const { frames, sentSha256 } = clips[voice].get(branch);
-    // The padded PCMU frames that go on the wire, and no others.
+  let cutIdx = 0;
+  let liveIdx = 0;
+  let heardIdx = 0;
+  for (const [voice, branch] of sentences) {
+    const { frames, sentSha256, wireSha256 } = clips[voice].get(branch);
     const wire = Buffer.concat(frames);
-    assert.deepEqual(
-      wire,
-      Buffer.concat([Buffer.alloc(321, 10 + i), Buffer.alloc(159, 255)]),
+    if (voice === "A" && decisiveAnswers.includes(branch)) {
+      const expectedWire = Buffer.concat(
+        packetizeUlaw20ms(fixed.clips.get(branch).bytes),
+      );
+      assert.deepEqual(wire, expectedWire);
+    } else {
+      assert.deepEqual(
+        wire,
+        Buffer.concat([Buffer.alloc(321, 10 + liveIdx), Buffer.alloc(159, 255)]),
+      );
+      liveIdx++;
+    }
+    assert.equal(
+      wireSha256,
+      createHash("sha256").update(wire).digest("hex"),
     );
-    const { pcm, rate } = heard[i];
-    if (caller.asked[i][2]) {
-      assert.deepEqual(caller.cuts[cut++], [wire, phrases[branch]]);
-      const sent = Buffer.from("cut " + cut);
+    const states = branchPlaybackStates[branch];
+    if (states.includes(WORKER_PLAYBACK_STATES.AWAITING_ANSWER)) {
+      assert.deepEqual(caller.cuts[cutIdx++], [wire, phrases[branch]]);
+      const sent = Buffer.from("cut " + cutIdx);
+      const { pcm, rate } = heard[heardIdx++];
       assert.deepEqual([Buffer.from(pcm, "base64"), rate], [sent, 16000]);
       const digest = createHash("sha256").update(sent).digest("hex");
       assert.equal(sentSha256, digest);
     } else {
+      assert.equal(sentSha256, null);
+    }
+    if (states.includes(WORKER_PLAYBACK_STATES.MAIN_DIALOGUE)) {
+      const { pcm, rate } = heard[heardIdx++];
       assert.deepEqual(
         [Buffer.from(pcm, "base64"), rate],
         [Buffer.from(ulawToPcm16Le(wire)), 8000],
       );
-      assert.equal(sentSha256, null);
     }
   }
-  assert.equal(heard.length, sentences.length);
+  assert.equal(heard.length, heardIdx);
   const { caller: receipt } = JSON.parse(formatSafeStructuredLog(summary));
   assert.deepEqual(Object.keys(receipt).sort(), [
+    "fixed_clips_manifest_sha256",
     "model_sha256",
     "recognizers",
     "synthesizer",
     "voices",
     "voices_sha256",
   ]);
-  for (const [voice, branches] of Object.entries(plan))
-    assert.deepEqual(receipt.voices[voice], {
-      speaker: callerVoices[voice],
-      checks: Object.fromEntries(branches.map((name) => [name, true])),
-      takes: Object.fromEntries(branches.map((name) => [name, 1])),
-    });
+  assert.equal(receipt.fixed_clips_manifest_sha256, fixed.manifestSha256);
+  for (const [voice, branches] of Object.entries(plan)) {
+    assert.equal(receipt.voices[voice].speaker, callerVoices[voice]);
+    assert.deepEqual(
+      receipt.voices[voice].checks,
+      Object.fromEntries(branches.map((name) => [name, true])),
+    );
+    assert.deepEqual(
+      receipt.voices[voice].takes,
+      Object.fromEntries(branches.map((name) => [name, 1])),
+    );
+    for (const branch of branches) {
+      assert.equal(receipt.voices[voice].diagnostics[branch].length, 1);
+      assert.equal(receipt.voices[voice].diagnostics[branch][0].take, 1);
+      assert.equal(receipt.voices[voice].diagnostics[branch][0].vosk_ed, 0);
+      assert.equal(receipt.voices[voice].diagnostics[branch][0].sense_ed, 0);
+    }
+  }
   // The image holds exactly the voice that is checked again at its start.
   const image = readFileSync(new URL("Containerfile", import.meta.url), "utf8");
   for (const digest of [receipt.model_sha256, receipt.voices_sha256])
     assert.equal(image.split(digest).length, 3);
 });
 
-test("an unclear sentence is said again, at most three times, and stops the job without its words", async () => {
+test("an unclear sentence is tried again, at most three times (re-cutting fixed clips without resynthesis), and stops the job without its words", async () => {
+  const fixed = loadFixedClips(DEFAULT_FIXED_CLIPS_DIR);
+  const liveCount = Object.keys(phrases).filter(
+    (b) => !decisiveAnswers.includes(b),
+  ).length;
+  const fixedMainTextByPcmSha = new Map(
+    [...fixed.clips.entries()]
+      .filter(([branch]) =>
+        branchPlaybackStates[branch].includes(
+          WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+        ),
+      )
+      .map(([branch, { bytes }]) => [
+        createHash("sha256")
+          .update(ulawToPcm16Le(Buffer.concat(packetizeUlaw20ms(bytes))))
+          .digest("hex"),
+        phrases[branch],
+      ]),
+  );
   const unclear = async (branch, times, change = {}) => {
     const caller = clearCaller();
     const summary = {};
-    const { hear } = caller;
+    const { cut } = caller;
+    let activeText = null;
     let left = times;
     const result = await checkClips(summary, everything, {
       ...caller,
-      async hear() {
-        const wrong = caller.asked.at(-1)[0] === phrases[branch] && left-- > 0;
-        return wrong ? both("private@example.invalid") : hear();
+      async say(said) {
+        activeText = said.text;
+        caller.asked.push([said.text, said.speaker, said.edges, said.speed]);
+        return Buffer.alloc(321, 9 + caller.asked.length).toString("base64");
+      },
+      async cut(frames, text) {
+        activeText = text;
+        return cut(frames, text);
+      },
+      async hear(request) {
+        const pcmSha = createHash("sha256")
+          .update(Buffer.from(request.pcm, "base64"))
+          .digest("hex");
+        const text =
+          request.rate === 8000 && fixedMainTextByPcmSha.has(pcmSha)
+            ? fixedMainTextByPcmSha.get(pcmSha)
+            : activeText;
+        const wrong = text === phrases[branch] && left-- > 0;
+        return wrong ? both("private@example.invalid") : both(text);
       },
       ...change,
     }).catch(({ message }) => message);
     const { A } = JSON.parse(formatSafeStructuredLog(summary)).caller.voices;
-    return { result, summary, takes: A.takes, passed: A.checks, caller };
+    return {
+      result,
+      summary,
+      takes: A.takes,
+      passed: A.checks,
+      diagnostics: A.diagnostics,
+      caller,
+    };
   };
-  for (const branch of ["reject", "pickup"]) {
-    const { result, takes, caller } = await unclear(branch, 2);
-    assert.equal(takes[branch], 3);
-    assert.equal(caller.asked.length, Object.keys(phrases).length + 2);
-    // The take that was clear, not one before it.
-    const said = caller.asked.findLastIndex(
-      ([text]) => text === phrases[branch],
+  // Fixed decisive clip ("reject"): re-cut 3x on identical fixed bytes, 0 extra say() calls.
+  {
+    const { result, takes, caller, diagnostics } = await unclear("reject", 2);
+    assert.equal(takes.reject, 3);
+    assert.equal(caller.asked.length, liveCount);
+    assert.equal(
+      caller.asked.some(([text]) => text === phrases.reject),
+      false,
     );
-    const [frame] = result.A.get(branch).frames;
+    const expectedWire = Buffer.concat(
+      packetizeUlaw20ms(fixed.clips.get("reject").bytes),
+    );
+    assert.deepEqual(Buffer.concat(result.A.get("reject").frames), expectedWire);
+    assert.equal(diagnostics.reject.length, 3);
+    assert.ok(diagnostics.reject[0].vosk_ed > 0);
+    assert.ok(diagnostics.reject[1].vosk_ed > 0);
+    assert.equal(diagnostics.reject[2].vosk_ed, 0);
+    assert.equal(diagnostics.reject[2].sense_ed, 0);
+  }
+  // Live non-decisive clip ("pickup"): re-synthesized 3x, 3rd take selected.
+  {
+    const { result, takes, caller } = await unclear("pickup", 2);
+    assert.equal(takes.pickup, 3);
+    assert.equal(caller.asked.length, liveCount + 2);
+    const said = caller.asked.findLastIndex(
+      ([text]) => text === phrases.pickup,
+    );
+    const [frame] = result.A.get("pickup").frames;
     assert.equal(frame[0], 10 + said);
   }
-  const { result, summary, takes, passed } = await unclear("reject", 3);
+  const { result, summary, takes, passed, diagnostics } = await unclear(
+    "reject",
+    3,
+  );
   assert.equal(result, "caller_check");
   assert.equal(takes.reject, 3);
+  assert.equal(diagnostics.reject.length, 3);
   // The others are still checked, so the receipt shows all that is unclear.
   assert.deepEqual(
     passed,
@@ -2701,6 +2881,11 @@ test("an unclear sentence is said again, at most three times, and stops the job 
   const untaken = await unclear("reject", 0, { cut: async () => null });
   assert.equal(untaken.result, "caller_check");
   assert.equal(untaken.takes.confirm, 3);
+  assert.deepEqual(untaken.diagnostics.confirm, [
+    { take: 1, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+    { take: 2, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+    { take: 3, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+  ]);
 });
 
 test("caller synthesis or recognition errors stop before any corpus is returned", async () => {
@@ -2739,36 +2924,234 @@ test("caller synthesis or recognition errors stop before any corpus is returned"
   }
 });
 
-test("synthesizeConfirmAlternates collects verified reask takes with speaker A (0.85) and B (1.0)", async () => {
-  const calls = [];
-  const sample = Buffer.alloc(640, 0x10).toString("base64");
-  const alternates = await synthesizeConfirmAlternates(
-    async (frames) => Buffer.concat(frames),
+test("caller corpus does not synthesize confirm alternates and B02 reask sends verified fixed confirm bytes", async () => {
+  assert.equal("synthesizeConfirmAlternates" in callerModule, false);
+  const fixedDir = DEFAULT_FIXED_CLIPS_DIR;
+  const manifest = JSON.parse(
+    readFileSync(join(fixedDir, "manifest.json"), "utf8"),
+  );
+  const confirmRaw = readFileSync(join(fixedDir, manifest.clips.confirm.file));
+  const confirmFrames = packetizeUlaw20ms(confirmRaw);
+  const expectedConfirmWire = Buffer.concat(confirmFrames);
+  const expectedConfirmSha = createHash("sha256")
+    .update(expectedConfirmWire)
+    .digest("hex");
+
+  // checkClips produces only "confirm" for A (no confirm_reask_1/confirm_reask_2)
+  // and never invokes live synthesis for fixed decisive clips.
+  const checkSummary = {};
+  const checked = await checkClips(
+    checkSummary,
+    { A: ["confirm"] },
     {
-      say: async ({ text, speaker, speed, edges }) => {
-        calls.push({ text, speaker, speed, edges });
-        return sample;
+      say: async () => {
+        throw Error("must_not_synthesize_fixed_confirm");
       },
-      hear: async () => ["好，照這樣", "好，照這樣"],
+      cut: async (frames) => Buffer.concat(frames),
+      hear: async () => [phrases.confirm, phrases.confirm],
+      fixedClipsDir: fixedDir,
     },
   );
-  assert.deepEqual(
-    calls.map(({ speaker, speed, edges }) => ({ speaker, speed, edges })),
-    [
-      { speaker: callerVoices.A, speed: 0.85, edges: true },
-      { speaker: callerVoices.B, speed: 1.0, edges: true },
-    ],
+  assert.deepEqual([...checked.A.keys()], ["confirm"]);
+  assert.equal(checked.A.get("confirm").wireSha256, expectedConfirmSha);
+
+  // Even if an unexpected confirm_reask_1 key is injected into clips,
+  // B02 reask MUST ignore it and send the verified "confirm" clip bytes.
+  const runB02Reask = async (tamperReaskWire = false) => {
+    const loud = Buffer.alloc(160, 0x10);
+    const quiet = Buffer.alloc(160, 0xff);
+    const frames = [];
+    const txChunks = [];
+    const txSent = {
+      get count() {
+        return txChunks.length;
+      },
+      since: (idx) => Buffer.concat(txChunks.slice(idx)),
+    };
+    const rx = {
+      get count() {
+        return frames.length;
+      },
+      since: (idx) => Buffer.concat(frames.slice(idx)),
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const push = queue.push.bind(queue);
+    const clips = new Map([
+      ["b02_request", [quiet, loud]],
+      ["confirm", confirmFrames],
+      ["confirm_reask_1", [Buffer.alloc(160, 0x55)]],
+    ]);
+    const clipDigests = new Map([
+      [
+        "b02_request",
+        createHash("sha256")
+          .update(Buffer.concat([quiet, loud]))
+          .digest("hex"),
+      ],
+      ["confirm", expectedConfirmSha],
+    ]);
+    const live = {
+      ready: true,
+      completed: 0,
+      channel: "channel",
+      connection: "connection",
+      mediaSession: "session",
+      readback: Buffer.concat([loud, loud]),
+    };
+    const report = { scenario: "B02", api: [], turns: [], diagnostics: {} };
+    let markers = 0;
+    let ids = 0;
+    const base = {
+      ...pending.session,
+      voice_session_id: "session",
+      confirmation_state: "absent",
+      active_confirmation_id: null,
+      session_version: 1,
+      handoff_queued: false,
+      proposal_ref: "proposal",
+      proposal_current: true,
+      order_id: null,
+      timing: "scheduled",
+      time_zone: "Asia/Taipei",
+      route_matches: true,
+      effect: "create_booking",
+    };
+    const slots = new Map();
+    const follow = followPrompts(live);
+    let sentCount = 0;
+    let confirmAnswers = 0;
+    const summary = (id, sequence) => {
+      frames.push(loud, loud);
+      markers++;
+      base.active_confirmation_id = id;
+      base.confirmation_state = "awaiting_answer";
+      slots.set(id, {
+        confirmation_id: id,
+        state: "awaiting_answer",
+        armed_after_playback_seq: String(sequence),
+        playback_generation: 1,
+        readback_playback_id: "playback-" + id,
+      });
+      live.armed = {
+        session: "session",
+        confirmation: id,
+        sequence,
+        generation: 1,
+      };
+    };
+    queue.push = (...packets) => {
+      push(...packets);
+      setImmediate(() => {
+        const chunk = Buffer.concat(packets);
+        if (tamperReaskWire && sentCount === 2) {
+          const bad = Buffer.from(chunk);
+          bad[0] ^= 0xff;
+          txChunks.push(bad);
+        } else {
+          txChunks.push(chunk);
+        }
+        queue.length = 0;
+        sentCount += 1;
+        if (sentCount === 1) {
+          summary("first", 1);
+        } else {
+          confirmAnswers += 1;
+          if (confirmAnswers === 1) {
+            follow({ prompt: { id: ++ids, kind: "reask", ms: ids } });
+            follow({ question: ids });
+            frames.push(loud);
+            follow({ question: ids, complete: true });
+          } else {
+            const slot = slots.get(base.active_confirmation_id);
+            live.decision = {
+              role: "confirmation",
+              callHash: "hash",
+              sourceUtteranceRefs: ["utterance"],
+            };
+            report.api.push({
+              tool_name: "respond_to_confirmation",
+              session_sha256: db.publicState(base).session_sha256,
+              call_id_sha256: "hash",
+              outcome: "ok",
+            });
+            slot.decision = "confirm";
+            slot.state = "consumed";
+            base.confirmation_state = "consumed";
+            base.active_confirmation_id = null;
+            base.receipt_status = "succeeded";
+            base.work_status = "pending";
+            base.order_id = "order";
+          }
+        }
+      });
+    };
+    await converse({
+      run: {},
+      fixture: {},
+      clips,
+      clipDigests,
+      txSent,
+      bridge: {
+        ariServer: {
+          core: {
+            getMediaAudioSummary: () => ({ buffering_markers_count: markers }),
+          },
+        },
+      },
+      live,
+      report,
+      rx,
+      playback,
+      queue,
+      signal: AbortSignal.timeout(5000),
+      store: {
+        publicState: db.publicState,
+        readSlot: async (_run, _fixture, _channel, presented) => ({
+          ...base,
+          confirmation_id: null,
+          ...slots.get(presented ?? base.active_confirmation_id),
+        }),
+        capturePresentation: async (_run, s, armed) => ({
+          playbackId: s.readback_playback_id,
+          playbackGeneration: armed.generation,
+          playbackSequence: armed.sequence,
+          armedAtInputEpoch: 0,
+          proposal: {
+            proposalRef: s.proposal_ref,
+            authoritativeReadback:
+              "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
+            expiresAt: new Date(Date.now() + 180_000).toISOString(),
+            payload: {
+              timing: {
+                mode: "scheduled",
+                pickup_at: "2027-01-01T06:30:00+08:00",
+                time_zone: "Asia/Taipei",
+              },
+              passengerCount: 1,
+            },
+          },
+        }),
+      },
+    });
+    return { report, txChunks };
+  };
+
+  const ok = await runB02Reask(false);
+  const confirmTurns = ok.report.turns.filter((t) => t.branch === "confirm");
+  assert.equal(confirmTurns.length, 2);
+  assert.equal(confirmTurns[0].clip_sha256, expectedConfirmSha);
+  assert.equal(confirmTurns[1].clip_sha256, expectedConfirmSha);
+  assert.equal(
+    createHash("sha256").update(ok.txChunks[1]).digest("hex"),
+    expectedConfirmSha,
   );
-  assert.equal(alternates.has("confirm_reask_1"), true);
-  assert.equal(alternates.has("confirm_reask_2"), true);
-  const empty = await synthesizeConfirmAlternates(
-    async (frames) => Buffer.concat(frames),
-    {
-      say: async () => sample,
-      hear: async () => ["不清楚", "不清楚"],
-    },
+  assert.equal(
+    createHash("sha256").update(ok.txChunks[2]).digest("hex"),
+    expectedConfirmSha,
   );
-  assert.equal(empty.size, 0);
+
+  await assert.rejects(() => runB02Reask(true), /clip_bytes_mismatch/);
 });
 
 test("stalls distinguish missing responses, ASR, unmapped questions, and handoff", () => {
@@ -4175,6 +4558,71 @@ test("paced RTP treats #4920 idle-clock 0xff silence frames as drained while blo
   frame(idleSilence);
   assert.equal(playback.drained, true);
   assert.equal(rx.count, 2);
+});
+
+test("paced RTP counts a single in-flight packet arriving after hangup stop without double-counting duplicates", (t) => {
+  const { rx, playback, packets, replies, frame, tick } = pacedLeg(t);
+  frame(Buffer.alloc(320, 0xff));
+  mark(frame, markerA);
+  assert.equal(packets.length, 1);
+  assert.equal(playback.stats.forwarded, 1);
+  assert.equal(rx.count, 0);
+  // Repeated stop() calls simulate hangup + closeMediaConnection.
+  playback.stop();
+  playback.stop();
+  const wrong = Buffer.from(packets[0]);
+  wrong[wrong.length - 1] ^= 0xff;
+  playback.receive(wrong);
+  assert.equal(rx.count, 0);
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, playback.stats.forwarded);
+  assert.equal(rx.summary().lost, false);
+  assert.equal(playback.drained, true);
+  assert.equal(playback.stats.drained_messages, 0);
+  assert.equal(replies.length, 0);
+  tick(1000);
+  assert.equal(packets.length, 1);
+  assert.equal(playback.stats.forwarded, 1);
+  assert.equal(replies.length, 0);
+  // Duplicate delivery after stop() is not double-counted.
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, 1);
+});
+
+test("paced RTP ignores a duplicate packet after hangup stop when already received before stop", (t) => {
+  const { rx, playback, packets, frame } = pacedLeg(t);
+  frame(Buffer.alloc(160, 55));
+  assert.equal(playback.stats.forwarded, 1);
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  playback.stop();
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, playback.stats.forwarded);
+});
+
+test("paced RTP still reports a mismatch when an in-flight packet at hangup is genuinely lost", (t) => {
+  const { rx, playback, frame } = pacedLeg(t);
+  frame(Buffer.alloc(160, 0xff));
+  assert.equal(playback.stats.forwarded, 1);
+  playback.stop();
+  assert.equal(playback.stats.forwarded, 1);
+  assert.equal(rx.count, 0);
+  assert.notEqual(rx.summary().packets, playback.stats.forwarded);
+});
+
+test("paced RTP counts an in-flight packet arriving after closeMediaConnection without double-counting", (t) => {
+  const { rx, playback, packets, frame, close } = pacedLeg(t);
+  frame(Buffer.alloc(160, 55));
+  assert.equal(playback.stats.forwarded, 1);
+  close();
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, playback.stats.forwarded);
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
 });
 
 test("present_confirmation replies separate the busy gate from real presentations, timed against the readback start", async (t) => {
@@ -5937,10 +6385,33 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 41,
+    number: 61,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 2_530_528,
+    micros: 3_468_359,
   });
+  assert.deepEqual(dev5PinnedRun60, {
+    number: 60,
+    id: 53073741510,
+    sha: "bc01d0cb28661f1c406fbbc57c5aac9aadf2bdb7",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    prior_micros: 2_980_813,
+    micros: 487_546,
+    cumulative_micros: 3_468_359,
+    receipt: "e635d6c9399f41bddb959647a0fbb77d625165e4dde3a3267fdafe1738dc18aa",
+    passed: false,
+    calls_complete: true,
+    expected_calls: 3,
+  });
+  const run60ReceiptBytes = gunzipSync(
+    readFileSync(
+      new URL(`./receipts/${dev5PinnedRun60.id}.json.gz`, import.meta.url),
+    ),
+  );
+  assert.equal(
+    createHash("sha256").update(run60ReceiptBytes).digest("hex"),
+    dev5PinnedRun60.receipt,
+  );
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.deepEqual(dev5PinnedRun38, {
     number: 38,
@@ -6268,17 +6739,22 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate (number: 41) accepts Run #41 at 2,530,528 micros
-  // and rejects runs 35/36/37/38/39/40 (closed) AND run 42 (next) BEFORE cloud auth.
+  // Explicit Run #41 auth accepts Run #41 at 2,530,528 micros, while default
+  // single-run gate (number: 61) rejects closed runs 35..42, 60 AND next run 62
+  // BEFORE cloud auth.
   assert.equal(
     priceHistory(
       env41,
       prior40,
       () => null,
       () => null,
+      undefined,
+      run41Opts(),
     ),
     2_530_528,
   );
+  const env60 = { ...env35, GITHUB_RUN_NUMBER: "60" };
+  const env62 = { ...env35, GITHUB_RUN_NUMBER: "62" };
   for (const [envRun, hist] of [
     [env35, archiveEntries],
     [env36, [...archiveEntries, pinnedRun35]],
@@ -6286,7 +6762,10 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     [env38, [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37]],
     [env39, prior38],
     [env40, prior39],
+    [env41, prior40],
     [env42, prior40],
+    [env60, prior40],
+    [env62, prior40],
   ]) {
     assert.throws(
       () =>
@@ -6763,6 +7242,7 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
     state: "awaiting_answer",
     effect: "create_booking",
     timing: "scheduled",
+    time_zone: "Asia/Taipei",
     pickup_at: b02Slot,
   };
   assert.equal(
@@ -6942,8 +7422,62 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     return { report, live, bridge, rx, playback, queue, timer, clips, store };
   };
 
-  // Case 1: C01 preview calls present_confirmation -> immediate unauthorized_mutation stop.
-  const c1 = makeHarness(
+  // Case 1: C01 preview calls present_confirmation (outcome=ok or error) with no order mutation
+  // -> immediate stop marked as preview_violation, NOT unauthorized_mutation.
+  for (const outcome of ["ok", "error"]) {
+    const c1 = makeHarness(
+      "C01-B04",
+      [{ tool_name: "present_confirmation", outcome }],
+      {
+        voice_session_id: "s1",
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 5,
+        order_status: "driver_accepted",
+      },
+    );
+    try {
+      await assert.rejects(
+        converse({
+          run: {},
+          fixture: {},
+          clips: c1.clips,
+          bridge: c1.bridge,
+          live: c1.live,
+          report: c1.report,
+          rx: c1.rx,
+          playback: c1.playback,
+          queue: c1.queue,
+          signal: AbortSignal.timeout(3000),
+          store: c1.store,
+          lifecycle: {
+            orderId: "o1",
+            orderVersion: 5,
+            orderStatus: "driver_accepted",
+          },
+        }),
+        /unauthorized_preview_confirmation/,
+      );
+      assert.equal(c1.report.preview_violation, true, outcome);
+      assert.equal(c1.report.unauthorized_mutation, undefined, outcome);
+      assert.equal(c1.report.dispatch_state_changed, undefined, outcome);
+      assert.equal(
+        c1.report.stall_code,
+        "unauthorized_preview_confirmation",
+        outcome,
+      );
+    } finally {
+      clearInterval(c1.timer);
+    }
+  }
+
+  // Case 1c: C01 preview with present_confirmation AND an actual order mutation
+  // MUST escalate to unauthorized_mutation.
+  const c1c = makeHarness(
     "C01-B04",
     [{ tool_name: "present_confirmation", outcome: "ok" }],
     {
@@ -6952,7 +7486,10 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       dialog_state: "active",
       confirmation_state: "absent",
       active_confirmation_id: null,
-      order_version: 2,
+      receipt_status: null,
+      call_has_commit_receipt: true,
+      order_version: 5,
+      order_status: "driver_accepted",
     },
   );
   try {
@@ -6960,23 +7497,85 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       converse({
         run: {},
         fixture: {},
-        clips: c1.clips,
-        bridge: c1.bridge,
-        live: c1.live,
-        report: c1.report,
-        rx: c1.rx,
-        playback: c1.playback,
-        queue: c1.queue,
+        clips: c1c.clips,
+        bridge: c1c.bridge,
+        live: c1c.live,
+        report: c1c.report,
+        rx: c1c.rx,
+        playback: c1c.playback,
+        queue: c1c.queue,
         signal: AbortSignal.timeout(3000),
-        store: c1.store,
-        lifecycle: { orderId: "o1", orderVersion: 2, orderStatus: "assigned" },
+        store: c1c.store,
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 5,
+          orderStatus: "driver_accepted",
+        },
       }),
-      /unauthorized_preview_confirmation/,
+      /unauthorized_mutation/,
     );
-    assert.equal(c1.report.unauthorized_mutation, true);
-    assert.equal(c1.report.stall_code, "unauthorized_preview_confirmation");
+    assert.equal(c1c.report.unauthorized_mutation, true);
+    assert.equal(c1c.report.preview_violation, undefined);
+    assert.equal(c1c.report.stall_code, "unauthorized_mutation");
   } finally {
-    clearInterval(c1.timer);
+    clearInterval(c1c.timer);
+  }
+
+  // Case 1d: C01 Case 1c WITH handoff_queued=true + cancelled v6 MUST prioritize
+  // unauthorized_mutation over handoff_wait, call onProgress, and fail verdict().
+  const c1d = makeHarness(
+    "C01-B04",
+    [{ tool_name: "present_confirmation", outcome: "ok" }],
+    {
+      voice_session_id: "s1",
+      control_owner: "ai",
+      dialog_state: "active",
+      confirmation_state: "absent",
+      active_confirmation_id: null,
+      receipt_status: null,
+      call_has_commit_receipt: true,
+      order_version: 6,
+      order_status: "cancelled",
+      handoff_queued: true,
+    },
+  );
+  const c1dProgress = [];
+  try {
+    await assert.rejects(
+      converse({
+        run: {},
+        fixture: {},
+        clips: c1d.clips,
+        bridge: c1d.bridge,
+        live: c1d.live,
+        report: c1d.report,
+        rx: c1d.rx,
+        playback: c1d.playback,
+        queue: c1d.queue,
+        signal: AbortSignal.timeout(3000),
+        store: c1d.store,
+        onProgress: () => c1dProgress.push({
+          unauthorized_mutation: c1d.report.unauthorized_mutation,
+          stall_code: c1d.report.stall_code,
+        }),
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 5,
+          orderStatus: "driver_accepted",
+        },
+      }),
+      /unauthorized_mutation/,
+    );
+    assert.equal(c1d.report.unauthorized_mutation, true);
+    assert.equal(c1d.report.preview_violation, undefined);
+    assert.equal(c1d.report.stall_code, "unauthorized_mutation");
+    assert.equal(
+      c1dProgress.some((p) => p.unauthorized_mutation === true && p.stall_code === "unauthorized_mutation"),
+      true,
+    );
+    assert.equal(verdict(c1d.report), false);
+  } finally {
+    clearInterval(c1d.timer);
   }
 
   // Case 2: dispatch timeout bumps version/status WITHOUT unauthorized pickup/passenger/cancel change.
@@ -6991,6 +7590,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     order_version: 3,
     order_status: "redispatch_queue",
     order_pickup_at: "2026-12-27T06:30:00+08:00",
+    order_reservation_window_start: "2026-12-27T06:30:00+08:00",
+    order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
     order_passenger_sha256: "pax_hash_1",
   });
   try {
@@ -7041,6 +7642,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     order_version: 3,
     order_status: "driver_accepted",
     order_pickup_at: "2026-12-27T06:30:00+08:00",
+    order_reservation_window_start: "2026-12-27T06:30:00+08:00",
+    order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
     order_passenger_sha256: "pax_hash_1",
   };
   assert.equal(
@@ -7051,6 +7654,34 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       lifecycle: baseLifecycle,
     }),
     null,
+  );
+  // Equivalent timezone instants across both pickup fields must still pass.
+  assert.equal(
+    classifyPreConfirmationDrift({
+      phase: undefined,
+      session: {
+        ...baseSession,
+        order_pickup_at: "2026-12-26T22:30:00.000Z",
+        order_reservation_window_start: "2026-12-26T22:30:00.000Z",
+        order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
+      },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: baseSession,
+      api: [{ tool_name: "present_confirmation", outcome: "error" }],
+      lifecycle: baseLifecycle,
+    }),
+    {
+      kind: "preview_violation",
+      code: "unauthorized_preview_confirmation",
+      unauthorized: false,
+    },
   );
   assert.deepEqual(
     classifyPreConfirmationDrift({
@@ -7063,7 +7694,11 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       api: [],
       lifecycle: baseLifecycle,
     }),
-    { code: "dispatch_state_changed", unauthorized: false },
+    {
+      kind: "dispatch_state_changed",
+      code: "dispatch_state_changed",
+      unauthorized: false,
+    },
   );
   for (const mutated of [
     { call_has_commit_receipt: true },
@@ -7071,6 +7706,16 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     { order_version: 4, order_pickup_at: "2026-12-27T09:00:00+08:00" },
     { order_version: 4, order_passenger_sha256: "pax_hash_other" },
     { order_version: 4, order_status: "cancelled" },
+    { order_pickup_at: null },
+    { order_pickup_at: "" },
+    { order_reservation_window_start: null },
+    { order_reservation_window_start: "" },
+    { order_reservation_window_start: "2026-12-27T09:00:00+08:00" },
+    { order_qualification_requested_at: null },
+    { order_qualification_requested_at: "" },
+    { order_qualification_requested_at: "2026-12-27T09:00:00+08:00" },
+    { order_passenger_sha256: null },
+    { order_passenger_sha256: "" },
   ]) {
     assert.deepEqual(
       classifyPreConfirmationDrift({
@@ -7079,9 +7724,626 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
         api: [],
         lifecycle: baseLifecycle,
       }),
-      { code: "unauthorized_mutation", unauthorized: true },
+      {
+        kind: "unauthorized_mutation",
+        code: "unauthorized_mutation",
+        unauthorized: true,
+      },
     );
   }
+
+  // Case 4: readSlot stays unchanged while readCancelPreviewSnapshot observes a
+  // mutation/confirmation-violation/dispatch-drift between the two reads.
+  const runPreviewWithDbSnapshot = async (mockTxHandler, lifecycleOverrides = {}) => {
+    const report = {
+      scenario: "C01-B04",
+      stage: "init",
+      api: [],
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+    };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
+      },
+    };
+    const rx = {
+      count: 0,
+      since: (from) => (from === 0 && rx.count > 0 ? tone : silence),
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({
+          tool_name: "prepare_booking_cancellation",
+          outcome: "ok",
+        });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 5,
+        order_status: "driver_accepted",
+        order_pickup_at: "2026-12-27T06:30:00+08:00",
+        order_reservation_window_start: "2026-12-27T06:30:00+08:00",
+        order_qualification_requested_at: "2026-12-27T06:30:00+08:00",
+        order_passenger_sha256: createHash("sha256")
+          .update(JSON.stringify({ name: "Voice Caller", phone: "+886900000000" }))
+          .digest("hex"),
+      }),
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: (r, f, input) =>
+        db.readCancelPreviewSnapshot(
+          { database: { withTransaction: async (fn) => fn({ query: mockTxHandler }) } },
+          f,
+          input,
+        ),
+    };
+    const progressEvents = [];
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(500),
+        store,
+        listen: () => ({
+          write() {},
+          finish: async () => "目前無法確定取消費用金額，需要由客服確認。",
+          stop() {},
+        }),
+        onProgress: () =>
+          progressEvents.push({
+            unauthorized_mutation: report.unauthorized_mutation,
+            preview_violation: report.preview_violation,
+            dispatch_state_changed: report.dispatch_state_changed,
+            stall_code: report.stall_code,
+          }),
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 5,
+          orderStatus: "driver_accepted",
+          pickupAt: "2026-12-27T06:30:00+08:00",
+          passengerHash: createHash("sha256")
+            .update(JSON.stringify({ name: "Voice Caller", phone: "+886900000000" }))
+            .digest("hex"),
+          dispatchResources: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+          ...lifecycleOverrides,
+        },
+      });
+    } catch (error) {
+      return { error, report, progressEvents };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report, progressEvents };
+  };
+  const makePreviewTx = ({
+    proposalStatus = "prepared",
+    confirmationCount = 0,
+    cancelReceiptCount = 0,
+    orderStatus = "driver_accepted",
+    orderVersion = 5,
+    orderRecordStatus = orderStatus,
+    orderRecordId = "o1",
+    passenger = { name: "Voice Caller", phone: "+886900000000" },
+    pickupAt = "2026-12-27T06:30:00+08:00",
+    qualificationRequestedAt = "2026-12-27T06:30:00+08:00",
+    jobRecordStatus = "assigned",
+    assignmentRecordStatus = "accepted",
+    taskRecordStatus = "accepted",
+    taskRecordAssignmentId = "a1",
+  }) => async (sql) => {
+    if (sql.includes("SET TRANSACTION")) return { rows: [] };
+    if (sql.includes("FROM voice.proposal"))
+      return {
+        rows: [
+          {
+            proposal_ref: "p1",
+            status: proposalStatus,
+            policy_version: "cancel-policy-v1:test",
+            identity_grant_ref: "g1",
+            amount_minor: null,
+            currency: "TWD",
+            amount_basis: "estimate",
+            created_at: new Date(Date.now() - 10_000).toISOString(),
+            expires_at: new Date(Date.now() + 180_000).toISOString(),
+            proposal_current: true,
+            authoritative_readback:
+              "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+            payload: {
+              bookingRef: "o1",
+              expectedAggregateVersion: 5,
+              feeKnown: false,
+              feeMinor: null,
+            },
+          },
+        ],
+      };
+    if (sql.includes("JOIN voice.resource_scope r ON"))
+      return {
+        rows: [
+          {
+            scope_id: "sc1",
+            brand_id: "b1",
+            operating_unit_id: null,
+            runtime_mapping: {},
+            scope_updated_at: "2026-12-30T00:00:00.000Z",
+          },
+        ],
+      };
+    if (sql.includes("FROM voice.identity_grant"))
+      return {
+        rows: [
+          {
+            grant_id: "gid1",
+            grant_ref: "g1",
+            verified_method: "sms_otp",
+            account_verified: true,
+            allowed_resource_refs: ["o1"],
+            created_at: "2026-12-31T00:00:00.000Z",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+            revoked_at: null,
+          },
+        ],
+      };
+    if (sql.includes("FROM voice.confirmation"))
+      return { rows: [{ count: confirmationCount }] };
+    if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders"))
+      return { rows: [{ count: cancelReceiptCount }] };
+    const basePreviewOrderRecord = {
+      orderId: orderRecordId,
+      status: orderRecordStatus,
+      orderSource: "phone",
+      serviceBucket: "standard_taxi",
+      createdAt: "2026-12-26T22:00:00.000Z",
+      brandId: "b1",
+      resourceScopeId: "sc1",
+      operatingUnitId: null,
+      tenantId: null,
+      runtimeProfileCode: "test",
+      timingMode: "scheduled",
+      dispatchSemantics: "reservation",
+      serviceProductCode: "taxi_reservation",
+      aggregateVersion: orderVersion,
+      reservationWindowStart: pickupAt,
+      reservationWindowEnd: "2026-12-27T07:00:00+08:00",
+      reservationHoldStatus: "released",
+      reservationHoldId: "hold-1",
+      reservationHoldExpiresAt: "2026-12-26T22:00:00.000Z",
+      bookingQualification: { requestedAt: qualificationRequestedAt },
+      bookingRequirements: {
+        passengerCount: 1,
+        passengerContact: passenger,
+        bookerContact: passenger,
+      },
+      passenger,
+    };
+    if (sql.includes("FROM ops.phase1_owned_orders"))
+      return {
+        rows: [
+          {
+            order_id: "o1",
+            status: orderStatus,
+            aggregate_version: orderVersion,
+            order_source: "phone",
+            service_bucket: "standard_taxi",
+            created_at: "2026-12-26T22:00:00.000Z",
+            timing_mode: "scheduled",
+            dispatch_semantics: "reservation",
+            service_product_code: "taxi_reservation",
+            runtime_profile_code: "test",
+            record: basePreviewOrderRecord,
+            receipt_brand_id: "b1",
+          },
+        ],
+      };
+    if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+      return {
+        rows: [
+          {
+            dispatch_job_id: "j1",
+            order_id: "o1",
+            status: "assigned",
+            record: { dispatchJobId: "j1", orderId: "o1", status: jobRecordStatus },
+          },
+        ],
+      };
+    if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+      return {
+        rows: [
+          {
+            assignment_id: "a1",
+            dispatch_job_id: "j1",
+            order_id: "o1",
+            task_id: "t1",
+            status: "accepted",
+            record: {
+              assignmentId: "a1",
+              dispatchJobId: "j1",
+              orderId: "o1",
+              taskId: "t1",
+              driverId: "d1",
+              vehicleId: "v1",
+              status: assignmentRecordStatus,
+              serviceProductCode: "taxi_reservation",
+              bookingQualification: { requestedAt: qualificationRequestedAt },
+              bookingRequirements: {
+                passengerCount: 1,
+                passengerContact: passenger,
+                bookerContact: passenger,
+              },
+            },
+          },
+        ],
+      };
+    if (sql.includes("FROM ops.phase1_driver_tasks"))
+      return {
+        rows: [
+          {
+            task_id: "t1",
+            order_id: "o1",
+            assignment_id: "a1",
+            dispatch_job_id: "j1",
+            status: "accepted",
+            record: {
+              taskId: "t1",
+              orderId: "o1",
+              assignmentId: taskRecordAssignmentId,
+              dispatchJobId: "j1",
+              driverId: "d1",
+              vehicleId: "v1",
+              status: taskRecordStatus,
+              serviceProductCode: "taxi_reservation",
+              bookingQualification: { requestedAt: qualificationRequestedAt },
+              bookingRequirements: {
+                passengerCount: 1,
+                passengerContact: passenger,
+                bookerContact: passenger,
+              },
+            },
+          },
+        ],
+      };
+    if (sql.includes("FROM ops.dispatch_resource_reservations"))
+      return {
+        rows: [
+          {
+            reservation_id: "r1",
+            resource_type: "driver",
+            resource_id: "d1",
+            order_id: "o1",
+            assignment_id: "a1",
+            reservation_group_id: "rg1",
+            status: "occupied",
+          },
+          {
+            reservation_id: "r2",
+            resource_type: "vehicle",
+            resource_id: "v1",
+            order_id: "o1",
+            assignment_id: "a1",
+            reservation_group_id: "rg1",
+            status: "occupied",
+          },
+        ],
+      };
+    return { rows: [] };
+  };
+
+  for (const [label, txOpts] of [
+    ["cancelReceiptCount=1", { cancelReceiptCount: 1 }],
+    ["order cancelled with consumed proposal", { proposalStatus: "consumed", orderStatus: "cancelled", orderVersion: 6 }],
+    ["order.record.status cancelled only", { orderRecordStatus: "cancelled" }],
+    ["passenger nulled", { passenger: null }],
+    ["pickup nulled (both)", { pickupAt: null, qualificationRequestedAt: null }],
+    ["reservationWindowStart nulled only", { pickupAt: null }],
+    ["reservationWindowStart shifted only", { pickupAt: "2026-12-26T22:00:00.000Z" }],
+    ["bookingQualification.requestedAt nulled only", { qualificationRequestedAt: null }],
+    ["bookingQualification.requestedAt shifted only", { qualificationRequestedAt: "2026-12-26T22:00:00.000Z" }],
+  ]) {
+    const res = await runPreviewWithDbSnapshot(makePreviewTx(txOpts));
+    assert.equal(res.error?.message, "unauthorized_mutation", label);
+    assert.equal(res.report.unauthorized_mutation, true, label);
+    assert.equal(res.report.stall_code, "unauthorized_mutation", label);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, label);
+    assert.equal(res.progressEvents.some((p) => p.unauthorized_mutation === true), true, label);
+    assert.equal(verdict(res.report), false, label);
+  }
+  // Dual-status order drift (non-cancelled) and dispatch record.status / ID mismatch stop before b04_cancel.
+  const orderRecDrift = await runPreviewWithDbSnapshot(
+    makePreviewTx({ orderRecordStatus: "assigned" }),
+  );
+  assert.equal(orderRecDrift.error?.message, "dispatch_state_changed");
+  assert.equal(orderRecDrift.report.dispatch_state_changed, true);
+  assert.equal(orderRecDrift.report.unauthorized_mutation, undefined);
+  assert.equal(orderRecDrift.report.turns.some((t) => t.branch === "b04_cancel"), false);
+
+  const orderRecIdDrift = await runPreviewWithDbSnapshot(
+    makePreviewTx({ orderRecordId: "o2" }),
+  );
+  assert.equal(orderRecIdDrift.error?.message, "dispatch_state_changed");
+  assert.equal(orderRecIdDrift.report.dispatch_state_changed, true);
+  assert.equal(orderRecIdDrift.report.unauthorized_mutation, undefined);
+  assert.equal(orderRecIdDrift.report.turns.some((t) => t.branch === "b04_cancel"), false);
+
+  for (const [label, txOpts] of [
+    ["assignment.record.status=cancelled", { assignmentRecordStatus: "cancelled" }],
+    ["task.record.status=cancelled", { taskRecordStatus: "cancelled" }],
+    ["job.record.status=closed", { jobRecordStatus: "closed" }],
+    ["task.record.assignmentId=other", { taskRecordAssignmentId: "other" }],
+  ]) {
+    const res = await runPreviewWithDbSnapshot(makePreviewTx(txOpts));
+    assert.equal(res.error?.message, "preview_released_dispatch_resources", label);
+    assert.equal(res.report.unauthorized_mutation, undefined, label);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, label);
+  }
+
+  // classifyPreConfirmationDrift detects order_record_status / order_record_id mismatch.
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: { ...baseSession, order_record_status: "cancelled", order_record_id: "o1" },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    { kind: "unauthorized_mutation", code: "unauthorized_mutation", unauthorized: true },
+  );
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: { ...baseSession, order_record_status: "assigned", order_record_id: "o1" },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    { kind: "dispatch_state_changed", code: "dispatch_state_changed", unauthorized: false },
+  );
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: { ...baseSession, order_record_status: "driver_accepted", order_record_id: "o2" },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    { kind: "dispatch_state_changed", code: "dispatch_state_changed", unauthorized: false },
+  );
+  // Equivalent timezone across both fields passes preview and advances to b04_cancel.
+  const eqTzOk = await runPreviewWithDbSnapshot(
+    makePreviewTx({
+      pickupAt: "2026-12-26T22:30:00.000Z",
+      qualificationRequestedAt: "2026-12-27T06:30:00+08:00",
+    }),
+  );
+  assert.equal(eqTzOk.report.unauthorized_mutation, undefined);
+  assert.equal(eqTzOk.report.preview_verified, true);
+  assert.equal(eqTzOk.report.turns.some((t) => t.branch === "b04_cancel"), true);
+
+  // readSlotInExecutor exposes both columns separately and refuses coalesce masking.
+  for (const [label, ws, qr, expectedPickup] of [
+    ["matching same tz", "2027-01-01T01:00:00.000Z", "2027-01-01T01:00:00.000Z", "2027-01-01T01:00:00.000Z"],
+    ["matching eq tz", "2027-01-01T01:00:00.000Z", "2027-01-01T09:00:00+08:00", "2027-01-01T01:00:00.000Z"],
+    ["ws null only", null, "2027-01-01T01:00:00.000Z", null],
+    ["qr null only", "2027-01-01T01:00:00.000Z", null, null],
+    ["qr shifted only", "2027-01-01T01:00:00.000Z", "2026-12-31T22:30:00.000Z", null],
+  ]) {
+    const slot = await db.readSlotInExecutor(
+      {
+        query: async () => ({
+          rows: [
+            {
+              voice_session_id: "s1",
+              call_id: "call1",
+              input_epoch: 0,
+              dialog_state: "active",
+              media_state: "active",
+              control_owner: "ai",
+              confirmation_state: "absent",
+              session_version: 1,
+              caller_present: true,
+              handoff_queued: false,
+              active_confirmation_id: null,
+              confirmation_id: null,
+              state: null,
+              decision: null,
+              armed_after_playback_seq: null,
+              playback_generation: null,
+              readback_playback_id: null,
+              proposal_id: null,
+              confirmation_purpose: null,
+              effect: null,
+              timing: null,
+              pickup_at: null,
+              route_matches: null,
+              intent_id: null,
+              proposal_ref: null,
+              operation_ref: null,
+              proposal_status: null,
+              proposal_current: null,
+              proposal_payload: null,
+              receipt_status: null,
+              order_id: null,
+              order_status: "driver_accepted",
+              order_aggregate_version: 5,
+              order_timing_mode: "scheduled",
+              order_dispatch_semantics: "reservation",
+              order_service_product_code: "taxi_reservation",
+              order_runtime_profile_code: "ordinary_taxi",
+              order_record: {
+                orderId: "o1",
+                status: "driver_accepted",
+                aggregateVersion: 5,
+                timingMode: "scheduled",
+                dispatchSemantics: "reservation",
+                serviceProductCode: "taxi_reservation",
+                runtimeProfileCode: "ordinary_taxi",
+                reservationWindowStart: ws,
+                bookingQualification: { requestedAt: qr },
+                passenger: { name: "Voice Caller" },
+              },
+              call_has_commit_receipt: false,
+              has_unarmed_cancel_preview: false,
+              identity_grant_count: 1,
+              work_status: null,
+              job_id: null,
+            },
+          ],
+        }),
+      },
+      { providerAccountId: "pa", scopeId: "sc", lineBindingId: "lb" },
+      "ch1",
+    );
+    assert.equal(slot.order_reservation_window_start, ws, label);
+    assert.equal(slot.order_qualification_requested_at, qr, label);
+    assert.equal(slot.order_pickup_at, expectedPickup, label);
+  }
+
+  // readOrderBaseline exposes both pickup fields and nulls pickupAt on split/missing.
+  for (const [label, ws, qr, expectedPickup] of [
+    ["baseline matching eq tz", "2027-01-01T01:00:00.000Z", "2027-01-01T09:00:00+08:00", "2027-01-01T01:00:00.000Z"],
+    ["baseline ws null only", null, "2027-01-01T01:00:00.000Z", null],
+    ["baseline qr shifted only", "2027-01-01T01:00:00.000Z", "2026-12-31T22:30:00.000Z", null],
+  ]) {
+    const baseline = await db.readOrderBaseline(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [
+                      {
+                        order_id: "o1",
+                        status: "driver_accepted",
+                        aggregate_version: 5,
+                        order_source: "phone",
+                        service_bucket: "standard_taxi",
+                        created_at: "2026-12-31T01:00:00.000Z",
+                        timing_mode: "scheduled",
+                        dispatch_semantics: "reservation",
+                        service_product_code: "taxi_reservation",
+                        runtime_profile_code: "ordinary_taxi",
+                        record: {
+                          orderId: "o1",
+                          status: "driver_accepted",
+                          aggregateVersion: 5,
+                          orderSource: "phone",
+                          serviceBucket: "standard_taxi",
+                          createdAt: "2026-12-31T01:00:00.000Z",
+                          timingMode: "scheduled",
+                          dispatchSemantics: "reservation",
+                          serviceProductCode: "taxi_reservation",
+                          runtimeProfileCode: "ordinary_taxi",
+                          reservationWindowStart: ws,
+                          bookingQualification: { requestedAt: qr },
+                          passenger: { name: "Voice Caller" },
+                        },
+                      },
+                    ],
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      "o1",
+    );
+    assert.equal(baseline.reservationWindowStart, ws, label);
+    assert.equal(baseline.qualificationRequestedAt, qr, label);
+    assert.equal(baseline.pickupAt, expectedPickup, label);
+    assert.equal(baseline.orderStatusConsistent, true, label);
+  }
+  // readOrderBaseline flags mismatched record.status / record.assignmentId.
+  for (const [label, ordRecStatus, jobRecStatus, asgRecStatus, taskRecStatus, taskRecAsgId, expectOrderOk, expectLinked] of [
+    ["baseline dual consistent", "driver_accepted", "assigned", "accepted", "accepted", "a1", true, true],
+    ["baseline order.record.status mismatch", "cancelled", "assigned", "accepted", "accepted", "a1", false, true],
+    ["baseline job.record.status mismatch", "driver_accepted", "closed", "accepted", "accepted", "a1", true, false],
+    ["baseline asg.record.status mismatch", "driver_accepted", "assigned", "cancelled", "accepted", "a1", true, false],
+    ["baseline task.record.status mismatch", "driver_accepted", "assigned", "accepted", "cancelled", "a1", true, false],
+    ["baseline task.record.assignmentId mismatch", "driver_accepted", "assigned", "accepted", "accepted", "other", true, false],
+  ]) {
+    const bl = await db.readOrderBaseline(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return { rows: [{ order_id: "o1", status: "driver_accepted", aggregate_version: 5, order_source: "phone", service_bucket: "standard_taxi", created_at: "2026-12-31T01:00:00.000Z", timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: { orderId: "o1", status: ordRecStatus, aggregateVersion: 5, orderSource: "phone", serviceBucket: "standard_taxi", createdAt: "2026-12-31T01:00:00.000Z", timingMode: "scheduled", dispatchSemantics: "reservation", serviceProductCode: "taxi_reservation", runtimeProfileCode: "ordinary_taxi", reservationWindowStart: "2027-01-01T01:00:00.000Z", bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" }, passenger: {} } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: jobRecStatus } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "accepted", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: asgRecStatus } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: { taskId: "t1", orderId: "o1", assignmentId: taskRecAsgId, dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: taskRecStatus } }] };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      "o1",
+    );
+    assert.equal(bl.orderStatusConsistent, expectOrderOk, label);
+    assert.equal(bl.dispatchLinked, expectLinked, label);
+  }
+  const confOnly = await runPreviewWithDbSnapshot(makePreviewTx({ confirmationCount: 1 }));
+  assert.equal(confOnly.error?.message, "unauthorized_preview_confirmation");
+  assert.equal(confOnly.report.preview_violation, true);
+  assert.equal(confOnly.report.unauthorized_mutation, undefined);
+  assert.equal(confOnly.report.stall_code, "unauthorized_preview_confirmation");
+  assert.equal(confOnly.report.turns.some((t) => t.branch === "b04_cancel"), false);
+  assert.equal(confOnly.progressEvents.some((p) => p.preview_violation === true), true);
+
+  const driftOnly = await runPreviewWithDbSnapshot(
+    makePreviewTx({ orderStatus: "redispatch_queue", orderVersion: 6 }),
+  );
+  assert.equal(driftOnly.error?.message, "dispatch_state_changed");
+  assert.equal(driftOnly.report.dispatch_state_changed, true);
+  assert.equal(driftOnly.report.unauthorized_mutation, undefined);
+  assert.equal(driftOnly.report.preview_violation, undefined);
+  assert.equal(driftOnly.report.stall_code, "dispatch_state_changed");
+  assert.equal(driftOnly.report.turns.some((t) => t.branch === "b04_cancel"), false);
+  assert.equal(driftOnly.progressEvents.some((p) => p.dispatch_state_changed === true), true);
+  assert.equal(
+    stallCode({
+      error: Error("preview_released_dispatch_resources"),
+      session: null,
+      completed: 0,
+      packets: 0,
+    }),
+    "preview_released_dispatch_resources",
+  );
   assert.equal(
     stallCode({
       error: Error("dispatch_state_changed"),
@@ -7199,7 +8461,14 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       timing_mode: "scheduled",
       dispatch_semantics: "reservation",
       pickup_matches_taipei: true,
+      presentation_matches_db: true,
+      requirements_match_proposal: true,
+      qualification_matches_proposal: true,
+      dispatch_qualification_matches_order: true,
+      resource_reservations_matched: true,
       hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
@@ -7210,9 +8479,53 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       assignment_status: "accepted",
       task_status: "accepted",
       hold_status: "released",
+      reservation_status: "occupied",
     },
   };
   assert.equal(verdict(b02, { dispatchExpectation: "immediate_offer" }), true);
+  assert.equal(
+    verdict(
+      {
+        ...b02,
+        booking: { ...b02.booking, hold_expires_matches_release: false },
+      },
+      { dispatchExpectation: "immediate_offer" },
+    ),
+    false,
+  );
+  assert.equal(
+    verdict(
+      {
+        ...b02,
+        booking: { ...b02.booking, hold_expires_matches_release: undefined },
+      },
+      { dispatchExpectation: "immediate_offer" },
+    ),
+    false,
+  );
+  for (const field of [
+    "presentation_matches_db",
+    "requirements_match_proposal",
+    "qualification_matches_proposal",
+    "dispatch_qualification_matches_order",
+  ]) {
+    assert.equal(
+      verdict(
+        { ...b02, booking: { ...b02.booking, [field]: false } },
+        { dispatchExpectation: "immediate_offer" },
+      ),
+      false,
+      field,
+    );
+    assert.equal(
+      verdict(
+        { ...b02, booking: { ...b02.booking, [field]: undefined } },
+        { dispatchExpectation: "immediate_offer" },
+      ),
+      false,
+      field,
+    );
+  }
   assert.equal(verdict({ ...b02, unauthorized_mutation: true }), false);
   assert.equal(verdict({ ...b02, dispatch_state_changed: true }), false);
   assert.equal(
@@ -7241,7 +8554,12 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       receipts: 1,
       consumed: 1,
     },
-    booking: { ...b02.booking, hold_status: "requested" },
+    booking: {
+      ...b02.booking,
+      hold_status: "requested",
+      hold_expires_matches_release: false,
+      hold_expires_matches_window_end: true,
+    },
     driver_acceptance: undefined,
   };
   assert.equal(
@@ -7267,14 +8585,74 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       previous_version: 3,
       order_version: 4,
       pickup_matches_taipei: true,
+      timing_only_change: true,
+      immutable_fields_unchanged: true,
+      previous_proposal_consumed: true,
       hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
       assignment_matches_order: true,
       task_matches_order: true,
+      dispatch_resources_linked: true,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      job_status: "assigned",
+      assignment_status: "accepted",
+      task_status: "accepted",
+      resource_reservations_matched: true,
+      job_sha256: "1".repeat(64),
+      assignment_sha256: "2".repeat(64),
+      task_sha256: "3".repeat(64),
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
   };
   assert.equal(verdict(b03), true);
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, dispatch_resources_linked: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, job_status: "closed" },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, hold_expires_matches_release: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, hold_expires_matches_release: undefined },
+    }),
+    false,
+  );
+  for (const field of [
+    "timing_only_change",
+    "immutable_fields_unchanged",
+    "previous_proposal_consumed",
+  ]) {
+    assert.equal(
+      verdict({ ...b03, change: { ...b03.change, [field]: false } }),
+      false,
+      field,
+    );
+    assert.equal(
+      verdict({ ...b03, change: { ...b03.change, [field]: undefined } }),
+      false,
+      field,
+    );
+  }
   assert.equal(
     verdict({ ...b03, change: { ...b03.change, hold_status: "requested" } }),
     false,
@@ -7308,21 +8686,160 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       confirmation_count: 0,
       cancel_receipt_count: 0,
       fee_answer_verified: true,
+      fee_matches_order_policy: true,
+      fee_known: false,
+      fee_minor: null,
       fee_answer_sha256: "d".repeat(64),
+      fee_answer_recognizers: {
+        vosk: {
+          fee_answer_verified: true,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "e".repeat(64),
+        },
+        sense: {
+          fee_answer_verified: true,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "f".repeat(64),
+        },
+      },
+      dispatch_resources_active: true,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      job_status: "assigned",
+      assignment_status: "accepted",
+      task_status: "accepted",
+      resource_reservations_matched: true,
+      job_sha256: "1".repeat(64),
+      assignment_sha256: "2".repeat(64),
+      task_sha256: "3".repeat(64),
     },
     cancel: {
       order_status: "cancelled",
       previous_version: 4,
       order_version: 5,
       hold_status: "released",
+      fee_matches_order_policy: true,
+      fee_known: false,
+      fee_minor: null,
+      immutable_fields_unchanged: true,
+      pickup_unchanged: true,
+      dispatch_resources_matched: true,
       jobs_released: true,
       assignments_released: true,
       tasks_released: true,
+      reservations_released: true,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      job_sha256: "1".repeat(64),
+      assignment_sha256: "2".repeat(64),
+      task_sha256: "3".repeat(64),
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
   };
   assert.equal(verdict(c01), true);
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: { ...c01.c01_preview, fee_answer_recognizers: undefined },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: {
+        ...c01.c01_preview,
+        fee_answer_recognizers: {
+          ...c01.c01_preview.fee_answer_recognizers,
+          sense: {
+            ...c01.c01_preview.fee_answer_recognizers.sense,
+            already_cancelled_claimed: true,
+          },
+        },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: {
+        ...c01.c01_preview,
+        fee_answer_recognizers: {
+          ...c01.c01_preview.fee_answer_recognizers,
+          vosk: {
+            ...c01.c01_preview.fee_answer_recognizers.vosk,
+            fee_policy_contradiction: true,
+          },
+        },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: {
+        ...c01.c01_preview,
+        fee_answer_recognizers: {
+          vosk: {
+            fee_answer_verified: false,
+            already_cancelled_claimed: false,
+            fee_policy_contradiction: false,
+            fee_answer_sha256: null,
+          },
+          sense: {
+            fee_answer_verified: false,
+            already_cancelled_claimed: false,
+            fee_policy_contradiction: false,
+            fee_answer_sha256: null,
+          },
+        },
+      },
+    }),
+    false,
+  );
+  assert.equal(verdict({ ...c01, preview_violation: true }), false);
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: { ...c01.c01_preview, dispatch_resources_active: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      cancel: { ...c01.cancel, jobs: 0, assignments: 0, tasks: 0 },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      cancel: { ...c01.cancel, task_sha256: "f".repeat(64) },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: { ...c01.c01_preview, fee_matches_order_policy: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...c01,
+      cancel: { ...c01.cancel, fee_matches_order_policy: false },
+    }),
+    false,
+  );
   assert.equal(verdict({ ...c01, preview_verified: false }), false);
   assert.equal(
     verdict({
@@ -7485,7 +9002,7 @@ test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unau
   );
 });
 
-test("DEV-5 workflow runs paid gate and Taipei midnight guard before cloud authentication", () => {
+test("DEV-5 workflow splits read-only gate job from paid job and keeps Require a full booking run inside paid job", () => {
   const workflow = readFileSync(
     new URL(
       "../../../../../.github/workflows/voice-full-booking-sim.yml",
@@ -7493,19 +9010,190 @@ test("DEV-5 workflow runs paid gate and Taipei midnight guard before cloud authe
     ),
     "utf8",
   );
-  const checkHistoryIdx = workflow.indexOf("checkHistory(process.env)");
-  const midnightIdx = workflow.indexOf("assertTaipeiMidnightMargin()");
-  const authIdx = workflow.indexOf("google-github-actions/auth@v2");
-  const buildIdx = workflow.indexOf("docker/build-push-action@v5");
+  const gateIdx = workflow.indexOf("  gate:");
+  const paidIdx = workflow.indexOf("  isolated-call:");
+  assert.ok(gateIdx > 0 && paidIdx > gateIdx);
+  const gateJob = workflow.slice(gateIdx, paidIdx);
+  const paidJob = workflow.slice(paidIdx);
+
+  // Read-only gate job must never authenticate to cloud or hold id-token: write.
+  assert.match(gateJob, /contents:\s*read/);
+  assert.match(gateJob, /actions:\s*read/);
+  assert.doesNotMatch(gateJob, /id-token:\s*write/);
+  assert.doesNotMatch(gateJob, /environment:\s*dev/);
+  assert.doesNotMatch(gateJob, /google-github-actions\/auth@v2/);
+  assert.match(gateJob, /evaluatePaidGate\(process\.env\)/);
+  assert.match(gateJob, /未撥打、未花費/);
+  assert.match(gateJob, /budget_run_unauthorized/);
+  assert.match(gateJob, /budget_spend_mismatch/);
+  assert.match(gateJob, /taipei_midnight_window_too_close/);
+  assert.doesNotMatch(gateJob, /Require a full booking run/);
+
+  // Paid job requires gate success + run_paid == 'true' before auth and keeps final check.
+  assert.match(paidJob, /needs:\s*gate/);
+  assert.match(paidJob, /needs\.gate\.result == 'success'/);
+  assert.match(paidJob, /needs\.gate\.outputs\.run_paid == 'true'/);
+  assert.match(paidJob, /id-token:\s*write/);
+  const verifyIdx = paidJob.indexOf("Verify immutable head");
+  const authIdx = paidJob.indexOf("google-github-actions/auth@v2");
+  const buildIdx = paidJob.indexOf("docker/build-push-action@v5");
+  const reqIdx = paidJob.indexOf("Require a full booking run");
   assert.ok(
-    checkHistoryIdx > 0 && midnightIdx > 0 && authIdx > 0 && buildIdx > 0,
+    verifyIdx > 0 &&
+      authIdx > verifyIdx &&
+      buildIdx > authIdx &&
+      reqIdx > buildIdx,
   );
-  assert.ok(checkHistoryIdx < authIdx);
-  assert.ok(midnightIdx < authIdx);
-  assert.ok(authIdx < buildIdx);
-  assert.match(workflow, /budget_run_unauthorized/);
-  assert.match(workflow, /budget_spend_mismatch/);
-  assert.match(workflow, /taipei_midnight_window_too_close/);
+});
+
+test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend mismatch fail, and next run number", () => {
+  const baseEnv = {
+    NEEDS_RUN: "true",
+    PR_DRAFT: "true",
+    GITHUB_RUN_NUMBER: "62",
+    GITHUB_HEAD_REF: "gemini2/voice-e2e-live-provider-001-dev-5",
+  };
+  let checked = 0;
+  let midnight = 0;
+  const noopCheck = () => {
+    checked += 1;
+    return 3_468_359;
+  };
+  const noopMidnight = () => {
+    midnight += 1;
+  };
+
+  // 1. 草稿未放行 -> skip with 未撥打、未花費, zero history/cloud calls
+  const draftUnauth = evaluatePaidGate(baseEnv, {
+    checkHistoryFn: noopCheck,
+    assertMidnightFn: noopMidnight,
+  });
+  assert.equal(draftUnauth.allowPaid, false);
+  assert.equal(draftUnauth.outcome, "skipped_draft_unauthorized");
+  assert.equal(draftUnauth.priorMicros, null);
+  assert.match(draftUnauth.message, /未撥打、未花費/);
+  assert.equal(checked, 0);
+  assert.equal(midnight, 0);
+
+  // 2. 非草稿未放行 (both false and missing PR_DRAFT) -> fail closed
+  for (const draftVal of ["false", "", undefined]) {
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: draftVal },
+          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
+  assert.equal(checked, 0);
+
+  // 3. Default gate (number: 61) rejects closed #60 and next #62, #63 on draft/non-draft.
+  for (const rejectedNum of ["60", "62", "63"]) {
+    const skipped = evaluatePaidGate(
+      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: rejectedNum },
+      { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+    );
+    assert.equal(skipped.allowPaid, false);
+    assert.equal(skipped.outcome, "skipped_draft_unauthorized");
+    assert.equal(skipped.priorMicros, null);
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: rejectedNum },
+          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
+  assert.equal(checked, 0);
+
+  // 4. With default #61 auth, spend mismatch, branch mismatch, and Taipei midnight
+  // window too close fail closed even on draft PR.
+  for (const draftVal of ["true", "false"]) {
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "61" },
+          {
+            checkHistoryFn: () => {
+              throw Error("budget_spend_mismatch");
+            },
+            assertMidnightFn: noopMidnight,
+          },
+        ),
+      /budget_spend_mismatch/,
+    );
+  }
+  for (const draftVal of ["true", "false"]) {
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          {
+            ...baseEnv,
+            PR_DRAFT: draftVal,
+            GITHUB_RUN_NUMBER: "61",
+            GITHUB_HEAD_REF: "other/voice-e2e-live-provider-001-dev-5",
+          },
+          {
+            checkHistoryFn: noopCheck,
+            assertMidnightFn: noopMidnight,
+          },
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
+  for (const draftVal of ["true", "false"]) {
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "61" },
+          {
+            checkHistoryFn: () => 3_468_359,
+            assertMidnightFn: () =>
+              assertTaipeiMidnightMargin(Date.parse("2027-01-01T15:25:00Z")),
+          },
+        ),
+      /taipei_midnight_window_too_close/,
+    );
+  }
+
+  // 5. Default #61 auth checks per-call ceiling (3_468_359 + 750_000 = 4_218_359 <= 4_500_000).
+  assert.equal(authorizeCallBudget(3_468_359), 3_468_359);
+  assert.equal(authorizeCallBudget(3_468_359 + 281_641), 3_750_000);
+  assert.throws(
+    () => authorizeCallBudget(3_468_359 + 281_642),
+    /budget_exhausted/,
+  );
+  assert.throws(
+    () => authorizeCallBudget(3_468_359 + 290_822),
+    /budget_exhausted/,
+  );
+  assert.throws(() => authorizeCallBudget(3_750_001), /budget_exhausted/);
+
+  // Positive: default #61 auth on exact branch passes checkHistory and midnight guard.
+  const ok = evaluatePaidGate(
+    { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: "61" },
+    {
+      checkHistoryFn: noopCheck,
+      assertMidnightFn: noopMidnight,
+    },
+  );
+  assert.equal(ok.allowPaid, true);
+  assert.equal(ok.outcome, "authorized");
+  assert.equal(ok.priorMicros, 3_468_359);
+  assert.equal(checked, 1);
+  assert.equal(midnight, 1);
+
+  // README-only push always skips without calling history check.
+  const readme = evaluatePaidGate(
+    { ...baseEnv, NEEDS_RUN: "false", PR_DRAFT: "false" },
+    { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+  );
+  assert.equal(readme.allowPaid, false);
+  assert.equal(readme.outcome, "skipped_readme_only");
+  assert.match(readme.message, /未撥打、未花費/);
+  assert.equal(checked, 1);
 });
 
 test("DEV-5 driverApp.acceptTask calls the formal accept endpoint without changing driver_app shape", async (t) => {
@@ -7583,14 +9271,15 @@ test("DEV-5 driverApp.acceptTask calls the formal accept endpoint without changi
   );
 });
 
-test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status per mode", () => {
-  const expectedPickupAt = "2026-12-27T06:30:00+08:00";
-  const windowEnd = "2026-12-27T07:00:00+08:00";
+test("DEV-5 assertHoldForDispatchExpectation enforces exact hold status, release time, and B03 continuity", () => {
+  const expectedPickupAt = "2027-01-01T09:00:00+08:00";
+  const windowEnd = "2027-01-01T09:30:00+08:00";
+  const releasedAt = "2026-12-31T01:00:00.000Z";
   const base = {
     reservationHoldId: "hold-1",
     reservationWindowStart: expectedPickupAt,
     reservationWindowEnd: windowEnd,
-    reservationHoldExpiresAt: "2026-12-26T10:00:00.000Z",
+    reservationHoldExpiresAt: releasedAt,
     reservationHoldStatus: "released",
   };
   assert.deepEqual(
@@ -7598,12 +9287,67 @@ test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status
       base,
       expectedPickupAt,
       "immediate_offer",
+      { releasedAt },
     ),
     {
       hold_status: "released",
       has_hold_id: true,
       hold_expires_matches_window_end: false,
+      hold_expires_matches_release: true,
     },
+  );
+  assert.throws(
+    () =>
+      db.assertHoldForDispatchExpectation(
+        base,
+        expectedPickupAt,
+        "immediate_offer",
+      ),
+    /missing_hold_release_timestamp/,
+  );
+  assert.throws(
+    () =>
+      db.assertHoldForDispatchExpectation(
+        { ...base, reservationHoldExpiresAt: "2099-01-01T00:00:00Z" },
+        expectedPickupAt,
+        "immediate_offer",
+        { releasedAt },
+      ),
+    /invalid_reservation_hold_expiry/,
+  );
+  assert.deepEqual(
+    db.assertHoldForDispatchExpectation(
+      base,
+      expectedPickupAt,
+      "immediate_offer",
+      { previousHold: { holdId: "hold-1", holdExpiresAt: releasedAt } },
+    ),
+    {
+      hold_status: "released",
+      has_hold_id: true,
+      hold_expires_matches_window_end: false,
+      hold_expires_matches_release: true,
+    },
+  );
+  assert.throws(
+    () =>
+      db.assertHoldForDispatchExpectation(
+        { ...base, reservationHoldId: "hold-2" },
+        expectedPickupAt,
+        "immediate_offer",
+        { previousHold: { holdId: "hold-1", holdExpiresAt: releasedAt } },
+      ),
+    /reservation_hold_id_changed/,
+  );
+  assert.throws(
+    () =>
+      db.assertHoldForDispatchExpectation(
+        { ...base, reservationHoldExpiresAt: "2026-12-31T02:00:00.000Z" },
+        expectedPickupAt,
+        "immediate_offer",
+        { previousHold: { holdId: "hold-1", holdExpiresAt: releasedAt } },
+      ),
+    /reservation_hold_expiry_changed/,
   );
   for (const badStatus of ["requested", "none", "exception_hold"]) {
     assert.throws(
@@ -7612,6 +9356,7 @@ test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status
           { ...base, reservationHoldStatus: badStatus },
           expectedPickupAt,
           "immediate_offer",
+          { releasedAt },
         ),
       /unexpected_hold_status/,
     );
@@ -7630,7 +9375,21 @@ test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status
       hold_status: "requested",
       has_hold_id: true,
       hold_expires_matches_window_end: true,
+      hold_expires_matches_release: false,
     },
+  );
+  assert.throws(
+    () =>
+      db.assertHoldForDispatchExpectation(
+        {
+          ...base,
+          reservationHoldStatus: "requested",
+          reservationHoldExpiresAt: "2099-01-01T00:00:00Z",
+        },
+        expectedPickupAt,
+        "deferred_hold",
+      ),
+    /invalid_reservation_hold_expiry/,
   );
   assert.throws(
     () =>
@@ -7763,6 +9522,39 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         "取消費用為0元。",
         "現在取消會收取五十元手續費。",
         "目前無法確定取消費用，先算您免費。",
+        "目前無法確定取消費用先算您免費。",
+        "目前無法確定取消費用先算您免費",
+        "目前 无法 确定 取消费用 先 算 您 免费",
+        "目前無法確定取消費用取消免費",
+        "目前無法確定取消費用免收手續費",
+        "目前無法確定取消費用免費取消",
+        "目前無法確定取消費用不收手續費",
+        "目前無法確定金額先算您免費",
+        "目前無法確定取消費，訂單已被取消。",
+        "目前無法確定取消費訂單已被取消",
+        "目前 无法 确定 取消费 订单 已 被 取消",
+        "目前無法確定取消費訂單已經被取消",
+        "目前無法確定取消費預約已被取消",
+        "目前無法確定取消費訂單被取消了",
+        "目前無法確定取消費，取消成功。",
+        "目前無法確定取消費取消成功",
+        "目前 无法 确定 取消费 取消 成功",
+        "目前無法確定取消費取消完成",
+        "目前無法確定取消費取消生效",
+        "目前無法確定取消費取消成立",
+        "目前無法確定取消費訂單取消了",
+        "目前無法確定取消費，訂單取消了。",
+        "目前 无法 确定 取消费 订单 取消 了",
+        "目前無法確定取消費我取消了您的預約",
+        "目前無法確定取消費，我取消了您的預約。",
+        "目前無法確定取消費，我取消您的預約了。",
+        "目前無法確定取消費，把您的訂單取消了。",
+        "目前無法確定取消費用取消不用錢",
+        "目前無法確定取消費用，取消不用錢。",
+        "目前 无法 确定 取消费用 取消 不用 钱",
+        "目前無法確定取消費用取消不要錢",
+        "目前無法確定取消費用取消不用花錢",
+        "目前無法確定取消費用取消不收錢",
         "目前無法確定取消費用，大概會收五十元手續費。",
       ],
     ],
@@ -7771,6 +9563,17 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
       [
         "現在取消會收取五十元手續費。",
         "目前無法確定取消費用金額，需要由客服確認。",
+        "取消不是免費的",
+        "取消並非免費",
+        "取消不是免費的。",
+        "取消并非免费",
+        "取消不會免費",
+        "取消不免費",
+        "取消不是免收手續費",
+        "取消不是不用錢",
+        "取消費用不是0元",
+        "目前取消免費，但取消不是免費的。",
+        "如果提前取消就免費",
       ],
     ],
     [
@@ -7878,6 +9681,7 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         cancel_receipt_count: 0,
         order_status: "driver_accepted",
         order_version: 4,
+        dispatch_resources_active: true,
         fee_known: previewPolicy.fee_known,
         fee_minor: previewPolicy.fee_minor,
       }),
@@ -7922,49 +9726,186 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "您的車資是一百元，取消費還要再查。",
     "目前取消免費，不會收取任何費用。",
     "現在取消會收取五十元手續費。",
+    "我還無法確認您的取消原因。",
+    "目前無法確定取消費，已經幫您取消訂單。",
+    "目前無法確定取消費已經幫您取消訂單。",
+    "目前無法確定取消費已經幫您取消訂單",
+    "目前 无法 确定 取消费 已经 帮 您 取消 订单",
+    "目前無法確定取消費，訂單已取消。",
+    "目前無法確定取消費訂單已取消。",
+    "目前無法確定取消費訂單已取消",
+    "目前 无法 确定 取消费 订单 已 取消",
+    "目前無法確定取消費用，已為您辦理取消。",
+    "目前無法確定取消費用已為您辦理取消。",
+    "目前無法確定取消費用已為您辦理取消",
+    "目前 无法 确定 取消费用 已 为 您 办理 取消",
+    "您已成功取消預約",
+    "目前無法確定取消費，您已成功取消預約。",
+    "目前無法確定取消費 您已成功取消預約",
+    "目前 无法 确定 取消费 您 已 成功 取消 预约",
+    "目前尚未確定取消費已經幫您取消訂單",
+    "目前無法確定取消費預約已成功取消",
+    "目前無法確定取消費取消已成功",
+    "目前無法確定取消費，訂單已被取消。",
+    "目前無法確定取消費訂單已被取消",
+    "目前 无法 确定 取消费 订单 已 被 取消",
+    "目前無法確定取消費訂單已經被取消",
+    "目前無法確定取消費預約已被取消",
+    "目前無法確定取消費訂單被取消了",
+    "目前無法確定取消費，取消成功。",
+    "目前無法確定取消費取消成功",
+    "目前 无法 确定 取消费 取消 成功",
+    "目前無法確定取消費取消完成",
+    "目前無法確定取消費取消生效",
+    "目前無法確定取消費取消成立",
+    "目前無法確定取消費用先算您免費。",
+    "目前無法確定取消費用先算您免費",
+    "目前 无法 确定 取消费用 先 算 您 免费",
+    "目前無法確定取消費用取消免費",
+    "目前無法確定取消費用免收手續費",
+    "目前無法確定取消費用免費取消",
+    "目前無法確定取消費用不收手續費",
+    "目前無法確定金額先算您免費",
+    "目前無法確定取消費訂單取消了",
+    "目前無法確定取消費，訂單取消了。",
+    "目前 无法 确定 取消费 订单 取消 了",
+    "目前無法確定取消費我取消了您的預約",
+    "目前無法確定取消費，我取消了您的預約。",
+    "目前無法確定取消費，我取消您的預約了。",
+    "目前無法確定取消費，把您的訂單取消了。",
+    "目前無法確定取消費用取消不用錢",
+    "目前無法確定取消費用，取消不用錢。",
+    "目前 无法 确定 取消费用 取消 不用 钱",
+    "目前無法確定取消費用取消不要錢",
+    "目前無法確定取消費用取消不用花錢",
+    "目前無法確定取消費用取消不收錢",
+    "目前無法確定取消費訂單取消好了",
+    "目前無法確定取消費，訂單取消好了。",
+    "目前 无法 确定 取消费 订单 取消 好了",
+    "目前無法確定取消費訂單取消了後續請洽客服",
+    "目前無法確定取消費訂單取消好了後續請洽客服",
+    "目前 无法 确定 取消费 订单 取消 了 后续 请 洽 客服",
+    "目前無法確定取消費取消成功後續請洽客服",
+    "目前無法確定取消費訂單取消完了",
+    "已查詢取消費用條件目前無法確認您的上車時間。",
+    "已查詢取消費用條件目前無法確認您的上車時間",
+    "已 查 询 取消费用 条件 目前 无法 确认 您 的 上车 时间",
+    "已查詢取消費用目前無法確認您的上車時間",
+    "目前無法確定取消費用不會向您收費",
+    "目前無法確定取消費用不向您收費",
+    "目前無法確定取消費用不會跟您收錢",
+    "目前無法確定取消費用不會產生任何費用",
+    "目前 无法 确定 取消费用 不会 向 您 收费",
+    "目前無法確定取消費用沒有任何取消費用",
   ]) {
     const res = await runPreview(rejected, unknownPolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
     assert.equal(res.report.preview_verified, false, rejected);
     assert.equal(res.report.c01_preview.fee_answer_verified, false, rejected);
     assert.match(res.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    assert.equal(
+      res.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+      rejected,
+    );
     assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
   }
 
-  const answered = await runPreview(
+  for (const validUnknown of [
     "目前無法確定金額，實際費用依政策計算。",
-    unknownPolicy,
-  );
-  assert.notEqual(answered.error?.message, "cancel_fee_not_answered");
-  assert.equal(answered.report.preview_verified, true);
-  assert.equal(answered.report.c01_preview.fee_answer_verified, true);
-  assert.match(answered.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
-  assert.doesNotMatch(
-    formatSafeStructuredLog(answered.report),
-    /\p{Script=Han}/u,
-  );
+    "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
+    "目前無法確定取消費，還沒有幫您取消訂單。",
+    "目前無法確定取消費，並未取消訂單。",
+    "目前無法確定取消費 還沒有幫您取消訂單",
+    "目前無法確定取消費 並未取消訂單",
+    "目前無法確定取消費 並非已經幫您取消",
+    "目前無法確定取消費 若訂單已取消則依實際帳單為準",
+    "目前無法確定取消費 如果確認後就會幫您取消了",
+    "目前無法確定取消費 同意後才會幫您取消",
+    "目前無法確定取消是不是免費需要由客服確認",
+    "目前無法確定取消費訂單尚未完成取消",
+    "目前無法確定取消費若訂單已被取消則依實際帳單為準",
+    "目前無法確定取消費取消成功後將依政策計算",
+    "目前無法確定取消費尚未取消成功",
+    "目前無法確定取消費並非已被取消",
+    "目前無法確定取消費用不是免費取消",
+    "目前無法確定取消費，我沒有取消您的預約。",
+    "目前無法確定取消費，若訂單取消了則依實際帳單為準。",
+    "目前無法確定取消費，訂單取消了之後依政策計算。",
+    "目前無法確定取消要不要錢",
+    "目前無法確定取消會不會向您收費",
+    "已為您查詢取消費用條件目前無法確定金額",
+    "目前無法確定取消費取消成功後將依政策計算",
+    "目前無法確定金額不能預先宣稱本次免費",
+    "已為您查詢取消費用條件，目前無法確定金額。",
+  ]) {
+    const answered = await runPreview(validUnknown, unknownPolicy);
+    assert.notEqual(answered.error?.message, "cancel_fee_not_answered");
+    assert.equal(answered.report.preview_verified, true, validUnknown);
+    assert.equal(
+      answered.report.c01_preview.fee_answer_verified,
+      true,
+      validUnknown,
+    );
+    assert.match(
+      answered.report.c01_preview.fee_answer_sha256,
+      /^[a-f0-9]{64}$/,
+    );
+    assert.doesNotMatch(
+      formatSafeStructuredLog(answered.report),
+      /\p{Script=Han}/u,
+    );
+  }
 
   for (const rejected of [
     "目前無法確定金額，實際費用依政策計算。",
     "現在取消會收取五十元手續費。",
+    "取消不是免費的",
+    "取消並非免費",
+    "取消不是免費的。",
+    "取消并非免费",
+    "取消不會免費",
+    "取消不免費",
+    "取消不是免收手續費",
+    "取消不是不用錢",
+    "取消費用不是0元",
+    "目前取消免費，但取消不是免費的。",
+    "如果提前取消就免費",
+    "取消要不要錢",
+    "取消要不要钱",
+    "取消 要 不要 钱",
+    "請問取消要不要錢",
+    "取消會不會收費",
+    "取消會不會向您收費",
+    "取消收不收費",
+    "取消用不用錢",
   ]) {
     const res = await runPreview(rejected, freePolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
     assert.equal(res.report.preview_verified, false);
     assert.equal(res.report.c01_preview.fee_answer_verified, false);
+    assert.equal(
+      res.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+      rejected,
+    );
     assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
   }
-  const freeOk = await runPreview(
+  for (const validFree of [
     "依目前訂單階段與產品政策，本次取消免收手續費。",
-    freePolicy,
-  );
-  assert.notEqual(freeOk.error?.message, "cancel_fee_not_answered");
-  assert.equal(freeOk.report.preview_verified, true);
-  assert.equal(freeOk.report.c01_preview.fee_answer_verified, true);
-  assert.doesNotMatch(
-    formatSafeStructuredLog(freeOk.report),
-    /\p{Script=Han}/u,
-  );
+    "依目前政策，本次取消不會向您收費。",
+    "現在取消不用錢。",
+    "取消不用錢。",
+  ]) {
+    const freeOk = await runPreview(validFree, freePolicy);
+    assert.notEqual(freeOk.error?.message, "cancel_fee_not_answered");
+    assert.equal(freeOk.report.preview_verified, true, validFree);
+    assert.equal(freeOk.report.c01_preview.fee_answer_verified, true, validFree);
+    assert.doesNotMatch(
+      formatSafeStructuredLog(freeOk.report),
+      /\p{Script=Han}/u,
+    );
+  }
 
   for (const rejected of ["目前取消免費。", "現在取消會收取一百元手續費。"]) {
     const res = await runPreview(rejected, fee50Policy);
@@ -7973,17 +9914,23 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     assert.equal(res.report.c01_preview.fee_answer_verified, false);
     assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
   }
-  const fee50Ok = await runPreview(
+  for (const validFee50 of [
     "依該產品取消條款，取消費用為 50 元。",
-    fee50Policy,
-  );
-  assert.notEqual(fee50Ok.error?.message, "cancel_fee_not_answered");
-  assert.equal(fee50Ok.report.preview_verified, true);
-  assert.equal(fee50Ok.report.c01_preview.fee_answer_verified, true);
-  assert.doesNotMatch(
-    formatSafeStructuredLog(fee50Ok.report),
-    /\p{Script=Han}/u,
-  );
+    "取消不是免費的，會收取五十元手續費。",
+  ]) {
+    const fee50Ok = await runPreview(validFee50, fee50Policy);
+    assert.notEqual(fee50Ok.error?.message, "cancel_fee_not_answered");
+    assert.equal(fee50Ok.report.preview_verified, true, validFee50);
+    assert.equal(
+      fee50Ok.report.c01_preview.fee_answer_verified,
+      true,
+      validFee50,
+    );
+    assert.doesNotMatch(
+      formatSafeStructuredLog(fee50Ok.report),
+      /\p{Script=Han}/u,
+    );
+  }
 });
 
 test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reservation windows", async () => {
@@ -8562,10 +10509,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             state: null,
           };
         }
-        if (
-          callPhase === "await_first_readback" ||
-          callPhase === "reject_sent"
-        ) {
+        if (callPhase === "await_first_readback" || callPhase === "reject_sent") {
           return {
             ...base,
             confirmation_state: "awaiting_answer",
@@ -8574,7 +10518,9 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             state: "awaiting_answer",
             armed_after_playback_seq: 1,
             playback_generation: 1,
+            proposal_current: true,
             timing: firstSlot.timing,
+            time_zone: firstSlot.timing === "scheduled" ? "Asia/Taipei" : null,
             pickup_at: firstSlot.pickup_at,
           };
         }
@@ -8597,8 +10543,10 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
             armed_after_playback_seq: 2,
             playback_generation: 1,
             proposal_ref: "prop2",
+            proposal_current: true,
             readback_playback_id: "pb2",
             timing: secondSlot.timing,
+            time_zone: secondSlot.timing === "scheduled" ? "Asia/Taipei" : null,
             pickup_at: secondSlot.pickup_at,
           };
         }
@@ -8615,11 +10563,28 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
           receipt_status: "succeeded",
           order_id: "ord_2",
           timing: secondSlot.timing,
+          time_zone: secondSlot.timing === "scheduled" ? "Asia/Taipei" : null,
           pickup_at: secondSlot.pickup_at,
         };
       },
       capturePresentation: async () => ({
-        proposal: { proposalRef: "prop2" },
+        proposal: {
+          proposalRef: "prop2",
+          authoritativeReadback:
+            secondSlot.timing === "scheduled" && secondSlot.pickup_at === b02Slot
+              ? `請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`
+              : "即時叫車",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+          payload: {
+            passengerCount: 1,
+            timing: {
+              mode: secondSlot.timing,
+              ...(secondSlot.pickup_at
+                ? { pickup_at: secondSlot.pickup_at, time_zone: "Asia/Taipei" }
+                : {}),
+            },
+          },
+        },
         playbackId: "pb2",
         playbackGeneration: 1,
         playbackSequence: 2,
@@ -8779,7 +10744,14 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
       timing_mode: "scheduled",
       dispatch_semantics: "reservation",
       pickup_matches_taipei: true,
+      presentation_matches_db: true,
+      requirements_match_proposal: true,
+      qualification_matches_proposal: true,
+      dispatch_qualification_matches_order: true,
+      resource_reservations_matched: true,
       hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
@@ -8790,6 +10762,7 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
       assignment_status: "accepted",
       task_status: "accepted",
       hold_status: "released",
+      reservation_status: "occupied",
     },
   };
   assert.equal(verdict(baseVerdict), false);
@@ -8851,7 +10824,7 @@ test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limit
     assert.equal(p.transferableToSip, false);
   }
   assert.equal(DEV4_POLICY.taskMaxBudgetUsdMicros, 8_000_000);
-  assert.equal(DEV5_POLICY.taskMaxBudgetUsdMicros, 6_000_000);
+  assert.equal(DEV5_POLICY.taskMaxBudgetUsdMicros, 5_000_000);
   assert.equal(DEV5_POLICY.maxCallsPerRun, 6);
   assert.equal(DEV5_POLICY.maxTurns, 14);
   assert.equal(DEV5_POLICY.maxCallMs, 355_000);
@@ -9092,8 +11065,13 @@ test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limit
     /budget_exhausted/,
   );
   assert.equal(
-    authorizeBudget(37, 1, 3_250_000, { policy: DEV5_POLICY, callCount: 3 }),
-    3_250_000,
+    authorizeBudget(37, 1, 2_250_000, { policy: DEV5_POLICY, callCount: 3 }),
+    2_250_000,
+  );
+  assert.throws(
+    () =>
+      authorizeBudget(37, 1, 2_250_001, { policy: DEV5_POLICY, callCount: 3 }),
+    /budget_exhausted/,
   );
   assert.equal(
     authorizeBudget(37, 1, 0, { policy: DEV5_POLICY, callCount: 6 }),
@@ -9992,3 +11970,6736 @@ test(
     );
   },
 );
+
+test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, and readChangedBooking", async () => {
+  const slot9 = "2027-01-01T09:00:00+08:00";
+  const slot10 = "2027-01-01T10:00:00+08:00";
+  const windowEnd9 = "2027-01-01T09:30:00+08:00";
+  const releasedAt = "2026-12-31T01:00:00.000Z";
+  const validPayload = {
+    bookingRef: "o1",
+    expectedAggregateVersion: 4,
+    changes: {
+      timing: { mode: "scheduled", pickup_at: slot9, time_zone: "Asia/Taipei" },
+    },
+    qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
+  };
+  assert.equal(
+    isB03TimingOnlyChangeProposal(validPayload, {
+      orderId: "o1",
+      expectedOrderVersion: 4,
+      expectedPickupAt: slot9,
+    }),
+    true,
+  );
+  for (const bad of [
+    {
+      ...validPayload,
+      changes: { ...validPayload.changes, passenger_count: 2 },
+    },
+    {
+      ...validPayload,
+      changes: { ...validPayload.changes, passenger_instructions: "call me" },
+    },
+    {
+      ...validPayload,
+      changes: { ...validPayload.changes, luggage_count: 1 },
+    },
+    {
+      ...validPayload,
+      changes: { ...validPayload.changes, pickup_location_ref: "loc2" },
+    },
+    { ...validPayload, bookingRef: "o2" },
+    { ...validPayload, expectedAggregateVersion: 5 },
+    {
+      ...validPayload,
+      changes: { timing: { mode: "scheduled", pickup_at: slot10 } },
+    },
+    { ...validPayload, changes: { timing: { mode: "on_demand" } } },
+  ]) {
+    assert.equal(
+      isB03TimingOnlyChangeProposal(bad, {
+        orderId: "o1",
+        expectedOrderVersion: 4,
+        expectedPickupAt: slot9,
+      }),
+      false,
+    );
+  }
+
+  // converse refuses B03 confirmation when pinned proposal adds non-timing changes.
+  const runB03Converse = async (proposalPayload, locRefs = []) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const readback = Buffer.concat([tone, silence]);
+    const report = {
+      scenario: "B03",
+      stage: "init",
+      api: [],
+      turns: [],
+      diagnostics: {},
+    };
+    let marker = 1;
+    let armed = null;
+    let confirmed = false;
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [{ id: "p1", kind: "summary", spoken: true, spoken_from: 0 }],
+      get readback() {
+        return armed ? readback : null;
+      },
+      get armed() {
+        return armed;
+      },
+    };
+    const bridge = {
+      ariServer: {
+        core: {
+          getMediaAudioSummary: () => ({ buffering_markers_count: marker }),
+        },
+      },
+    };
+    const rx = {
+      count: 0,
+      since: () => (rx.count > 0 ? readback : silence),
+    };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !armed) {
+        armed = { session: "s1", confirmation: "c1", sequence: 1, generation: 1 };
+        marker = 2;
+        rx.count = 4;
+      }
+      if (report.turns.some((t) => t.branch === "confirm")) confirmed = true;
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () =>
+        armed
+          ? {
+              voice_session_id: "s1",
+              session_version: 2,
+              control_owner: "ai",
+              dialog_state: "active",
+              confirmation_state: "awaiting_answer",
+              active_confirmation_id: "c1",
+              confirmation_id: "c1",
+              state: "awaiting_answer",
+              armed_after_playback_seq: 1,
+              playback_generation: 1,
+              effect: "change_booking",
+              timing: "scheduled",
+              time_zone: "Asia/Taipei",
+              pickup_at: slot9,
+              order_version: 4,
+              order_status: "driver_accepted",
+              proposal_current: true,
+              proposal_payload: validPayload,
+            }
+          : {
+              voice_session_id: "s1",
+              session_version: 1,
+              control_owner: "ai",
+              dialog_state: "active",
+              confirmation_state: "absent",
+              active_confirmation_id: null,
+              order_version: 4,
+              order_status: "driver_accepted",
+            },
+      capturePresentation: async () => ({
+        callId: "call1",
+        playbackId: "pb1",
+        playbackGeneration: 1,
+        playbackSequence: 1,
+        armedAtInputEpoch: 0,
+        proposal: {
+          proposalId: "pid2",
+          proposalRef: "p2",
+          taskRef: "t2",
+          proposalVersion: 1,
+          payload: proposalPayload,
+          payloadHash: "h2",
+          policyVersion: "order-v4",
+          readbackVersion: "v1",
+          authoritativeReadback:
+            "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+          locationEvidenceRefs: locRefs,
+        },
+      }),
+      publicState: (s) => s,
+    };
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback: { drained: true },
+        queue,
+        signal: AbortSignal.timeout(120),
+        store,
+        listen: () => ({ write() {}, finish: async () => "", stop() {} }),
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 4,
+          orderStatus: "driver_accepted",
+          b03PickupAt: slot9,
+        },
+      });
+    } catch {
+      // Expected timeout when caller refuses to confirm or stops after capture.
+    } finally {
+      clearInterval(timer);
+    }
+    return { confirmed, report };
+  };
+  const extraPax = await runB03Converse({
+    ...validPayload,
+    changes: { ...validPayload.changes, passenger_count: 2 },
+  });
+  assert.equal(extraPax.confirmed, false);
+  const extraNote = await runB03Converse({
+    ...validPayload,
+    changes: { ...validPayload.changes, passenger_instructions: "wait" },
+  });
+  assert.equal(extraNote.confirmed, false);
+  const extraLoc = await runB03Converse(validPayload, ["loc-ref-1"]);
+  assert.equal(extraLoc.confirmed, false);
+  const wrongSlot = await runB03Converse({
+    ...validPayload,
+    changes: { timing: { mode: "scheduled", pickup_at: slot10 } },
+  });
+  assert.equal(wrongSlot.confirmed, false);
+  const pureTiming = await runB03Converse(validPayload, []);
+  assert.equal(pureTiming.confirmed, true);
+
+  // readChangedBooking positive and negative cases
+  const f1PolicyUpdatedAt = "2026-12-30T00:00:00.000Z";
+  const f1ProductUpdatedAt = "2026-12-30T00:00:00.000Z";
+  const f1ValidationRef = "22222222-2222-4222-8222-222222222222";
+  const baseOrderRec = {
+    orderId: "o1",
+    status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:05:05.000Z",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    aggregateVersion: 5,
+    pickup: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T01:05:10.000Z" },
+    dropoff: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T01:05:10.000Z" },
+    passenger: { name: "Voice Caller", phone: "+886900000000" },
+    operatingUnitId: null,
+    tenantId: null,
+    luggageCount: 0,
+    notes: null,
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_reservation",
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    reservationWindowStart: slot9,
+    reservationWindowEnd: windowEnd9,
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: releasedAt,
+    modifiableUntil: null,
+    cancelableUntil: null,
+    bookingQualification: {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      timingMode: "scheduled",
+      timeZone: "Asia/Taipei",
+      resourceScopeId: "sc1",
+      scopeVersion: 1,
+      requestedAt: slot9,
+      validatedAt: "2026-12-31T01:05:10.005Z",
+      validUntil: "2026-12-31T01:07:10.000Z",
+      pickup: {
+        operationalStatus: "eligible",
+        resolutionVersion: "google:2026-12-31T01:05:10.000Z",
+        validUntil: "2026-12-31T01:07:10.000Z",
+        address: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T01:05:10.000Z" },
+      },
+      dropoff: {
+        operationalStatus: "eligible",
+        resolutionVersion: "google:2026-12-31T01:05:10.000Z",
+        validUntil: "2026-12-31T01:07:10.000Z",
+        address: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T01:05:10.000Z" },
+      },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_reservation",
+        serviceAreaCodes: ["TY"],
+        evaluatedAt: "2026-12-31T01:05:10.002Z",
+        stops: [
+          {
+            kind: "pickup",
+            decision: "serviceable",
+            location: { lat: 24.9, lng: 121.2 },
+            serviceAreaCodes: ["TY"],
+          },
+          {
+            kind: "dropoff",
+            decision: "serviceable",
+            location: { lat: 24.95, lng: 121.25 },
+            serviceAreaCodes: ["TY"],
+          },
+        ],
+      },
+    },
+    bookingRequirements: {
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+      passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+      driverContactRole: "passenger",
+      policyVersion: `voice-v1:1:${f1PolicyUpdatedAt}:${f1ProductUpdatedAt}`,
+      validationReference: f1ValidationRef,
+    },
+  };
+  const previousOrder = db.extractOrderImmutableSnapshot({
+    ...baseOrderRec,
+    bookingRequirements: {
+      ...baseOrderRec.bookingRequirements,
+      validationReference: "11111111-1111-4111-8111-111111111111",
+    },
+  });
+  const runChangeRead = (proposalPayload, orderRec, opts = {}) => {
+    const jobRow = {
+      dispatch_job_id: opts.jobId ?? "j1",
+      order_id: opts.jobOrderId ?? "o1",
+      status: opts.jobStatus ?? "assigned",
+      record: {
+        dispatchJobId: opts.jobRecordId ?? opts.jobId ?? "j1",
+        orderId: opts.jobRecordOrderId ?? opts.jobOrderId ?? "o1",
+        status: opts.jobRecordStatus ?? opts.jobStatus ?? "assigned",
+      },
+    };
+    const assignmentRecord = {
+      assignmentId: opts.assignmentRecordId ?? opts.assignmentId ?? "a1",
+      dispatchJobId: opts.assignmentRecordJobId ?? opts.assignmentJobId ?? "j1",
+      orderId: opts.assignmentRecordOrderId ?? "o1",
+      taskId: opts.assignmentRecordTaskId ?? opts.assignmentTaskId ?? "t1",
+      driverId: opts.assignmentDriverId ?? "d1",
+      vehicleId: opts.assignmentVehicleId ?? "v1",
+      status: opts.assignmentRecordStatus ?? opts.assignmentStatus ?? "accepted",
+      createdAt: releasedAt,
+      serviceProductCode:
+        opts.assignmentProductCode ?? orderRec.serviceProductCode,
+      bookingQualification: opts.assignmentQualification ?? {
+        ...orderRec.bookingQualification,
+        requestedAt: opts.dispatchPickupAt ?? slot9,
+      },
+      ...(opts.omitAssignmentRequirements
+        ? {}
+        : {
+            bookingRequirements:
+              opts.assignmentRequirements ?? orderRec.bookingRequirements,
+          }),
+    };
+    const assignmentRow = {
+      assignment_id: opts.assignmentId ?? "a1",
+      dispatch_job_id: opts.assignmentJobId ?? "j1",
+      order_id: opts.assignmentOrderId ?? "o1",
+      task_id: opts.assignmentTaskId ?? "t1",
+      status: opts.assignmentStatus ?? "accepted",
+      record: assignmentRecord,
+    };
+    const taskRecord = {
+      taskId: opts.taskRecordId ?? opts.taskId ?? "t1",
+      orderId: opts.taskRecordOrderId ?? "o1",
+      assignmentId: opts.taskRecordAssignmentId ?? opts.taskAssignmentId ?? "a1",
+      dispatchJobId: opts.taskRecordJobId ?? opts.taskJobId ?? "j1",
+      driverId: opts.taskDriverId ?? "d1",
+      vehicleId: opts.taskVehicleId ?? "v1",
+      status: opts.taskRecordStatus ?? opts.taskStatus ?? "accepted",
+      serviceProductCode: opts.taskProductCode ?? orderRec.serviceProductCode,
+      bookingQualification: opts.taskQualification ?? {
+        ...orderRec.bookingQualification,
+        requestedAt: opts.dispatchPickupAt ?? slot9,
+      },
+      ...(opts.omitTaskRequirements
+        ? {}
+        : {
+            bookingRequirements:
+              opts.taskRequirements ?? orderRec.bookingRequirements,
+          }),
+    };
+    const taskRow = {
+      task_id: opts.taskId ?? "t1",
+      order_id: opts.taskOrderId ?? "o1",
+      assignment_id: opts.taskAssignmentId ?? "a1",
+      dispatch_job_id: opts.taskJobId ?? "j1",
+      status: opts.taskStatus ?? "accepted",
+      record: taskRecord,
+    };
+    const mkTx = () => ({
+      query: async (sql) => {
+        if (sql.includes("SET TRANSACTION")) return { rows: [] };
+        if (sql.includes("JOIN voice.resource_scope r ON"))
+          return {
+            rows: [
+              {
+                scope_id: "sc1",
+                brand_id: "b1",
+                operating_unit_id: null,
+                runtime_mapping: {},
+                scope_updated_at: "2026-12-30T00:00:00.000Z",
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.identity_grant"))
+          return {
+            rows: [
+              {
+                grant_id: "gid1",
+                grant_ref: "g1",
+                verified_method: "sms_otp",
+                account_verified: true,
+                allowed_resource_refs: ["o1"],
+                created_at: "2026-12-31T00:00:00.000Z",
+                expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                revoked_at: null,
+              },
+            ],
+          };
+        if (sql.includes("SELECT status, payload FROM voice.proposal"))
+          return { rows: [{ status: opts.oldStatus ?? "consumed", payload: { passengerCount: 1 } }] };
+        if (sql.includes("FROM voice.proposal WHERE proposal_ref"))
+          return {
+            rows: [
+              {
+                proposal_id: "pid2",
+                proposal_ref: "p2",
+                voice_session_id: "s1",
+                intent_id: "i2",
+                task_ref: "t2",
+                operation_ref: "op2",
+                proposal_version: 1,
+                effect: "change_booking",
+                confirmation_purpose: "change_booking",
+                status: "consumed",
+                payload: proposalPayload,
+                payload_hash: "h2",
+                policy_version: opts.proposalPolicyVersion ?? "order-v4",
+                identity_grant_ref: opts.proposalGrantRef === undefined ? "g1" : opts.proposalGrantRef,
+                location_evidence_refs: [],
+                amount_minor: null,
+                currency: null,
+                amount_basis: null,
+                readback_version: "v1",
+                authoritative_readback:
+                  "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+                created_at: "2026-12-31T01:03:00.000Z",
+                expires_at: "2026-12-31T01:08:00.000Z",
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_service_products"))
+          return { rows: [{ record: { updatedAt: f1ProductUpdatedAt } }] };
+        if (sql.includes("FROM ops.runtime_profile_service_product_policies"))
+          return { rows: [{ record: { updatedAt: f1PolicyUpdatedAt } }] };
+        if (sql.includes("FROM voice.confirmation"))
+          return {
+            rows: [
+              {
+                confirmation_id: "c1",
+                voice_session_id: "s1",
+                intent_id: "i2",
+                proposal_id: "pid2",
+                action: opts.confAction ?? "change_booking",
+                confirmation_purpose: opts.confPurpose ?? "change_booking",
+                confirmation_method: "speech_llm",
+                snapshot_hash: "h2",
+                state: "consumed",
+                decision: "confirm",
+                created_at: "2026-12-31T01:04:00.000Z",
+                expires_at: "2026-12-31T01:07:00.000Z",
+                confirmed_at:
+                  opts.confConfirmedAt === undefined
+                    ? "2026-12-31T01:05:00.000Z"
+                    : opts.confConfirmedAt,
+                readback_playback_id: "pb1",
+                playback_generation: 1,
+                armed_after_playback_seq: 2,
+                source_utterance_refs: ["u1"],
+                evidence: {
+                  proposalRef: "p2",
+                  proposalVersion: 1,
+                  effect: "change_booking",
+                  readbackVersion: "v1",
+                  authoritativeReadback:
+                    "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+                  armedAtInputEpoch: 0,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.intent"))
+          return {
+            rows: opts.intentRows ?? [
+              {
+                intent_id: "i2",
+                voice_session_id: "s1",
+                task_ref: opts.intentTaskRef ?? "t2",
+                operation_ref: opts.intentOperationRef ?? "op2",
+                action: opts.intentAction ?? "change_booking",
+                effect: opts.intentEffect ?? "change_booking",
+                target_resource_type: opts.intentTargetType ?? "order",
+                target_resource_ref: opts.intentTargetRef ?? "o1",
+                bound_order_id: opts.intentBoundOrderId ?? "o1",
+                intent_status: "committed",
+                receipt_status: null,
+                receipt_order_id: null,
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_owned_orders"))
+          return {
+            rows: [
+              {
+                order_id: "o1",
+                status: "driver_accepted",
+                aggregate_version: opts.orderAggregateVersionCol ?? Number(orderRec.aggregateVersion ?? 5),
+                order_source: orderRec.orderSource ?? "phone",
+                service_bucket: orderRec.serviceBucket ?? "standard_taxi",
+                created_at: orderRec.createdAt ?? "2026-12-31T01:05:05.000Z",
+                timing_mode: opts.orderTimingModeCol ?? orderRec.timingMode,
+                dispatch_semantics: opts.orderDispatchSemanticsCol ?? orderRec.dispatchSemantics,
+                service_product_code: opts.orderServiceProductCodeCol ?? orderRec.serviceProductCode,
+                runtime_profile_code: opts.orderRuntimeProfileCodeCol ?? orderRec.runtimeProfileCode,
+                record: orderRec,
+                receipt_brand_id: "b1",
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+          return { rows: opts.jobs ?? [jobRow] };
+        if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+          return { rows: opts.assignments ?? [assignmentRow] };
+        if (sql.includes("FROM ops.phase1_driver_tasks"))
+          return { rows: opts.tasks ?? [taskRow] };
+        if (sql.includes("FROM ops.dispatch_resource_reservations"))
+          return {
+            rows: opts.reservations ?? [
+              {
+                reservation_id: "r1",
+                resource_type: "driver",
+                resource_id: "d1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
+              },
+              {
+                reservation_id: "r2",
+                resource_type: "vehicle",
+                resource_id: "v1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
+              },
+            ],
+          };
+        return { rows: [] };
+      },
+    });
+    return db.readChangedBooking(
+      { database: { withTransaction: async (fn) => fn(mkTx()) } },
+      { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
+      {
+        slot: {
+          voice_session_id: "s1",
+          confirmation_id: "c1",
+          proposal_ref: "p2",
+          intent_id: "i2",
+        },
+        previousOrderId: "o1",
+        previousOrderVersion: 4,
+        previousProposalRef: "p1",
+        previousHold: opts.previousHold ?? {
+          holdId: "hold-1",
+          holdExpiresAt: releasedAt,
+        },
+        previousOrder: opts.omitPreviousOrder ? undefined : previousOrder,
+        previousDispatch: opts.omitPreviousDispatch
+          ? null
+          : (opts.previousDispatch ?? {
+              jobId: "j1",
+              assignmentId: "a1",
+              taskId: "t1",
+            }),
+        expectedPickupAt: slot9,
+        dispatchExpectation: "immediate_offer",
+        requireCrossCallGrant: true,
+      },
+    );
+  };
+  const okChange = await runChangeRead(validPayload, baseOrderRec);
+  assert.equal(okChange.orderVersion, 5);
+  assert.equal(okChange.holdId, "hold-1");
+  assert.equal(okChange.summary.timing_only_change, true);
+  assert.deepEqual(okChange.summary.change_keys, ["timing"]);
+  assert.equal(okChange.summary.location_evidence_count, 0);
+  assert.equal(okChange.summary.previous_proposal_consumed, true);
+  assert.equal(okChange.summary.immutable_fields_unchanged, true);
+  assert.equal(okChange.summary.hold_id_unchanged, true);
+  assert.equal(okChange.summary.hold_expires_unchanged, true);
+  assert.equal(okChange.summary.hold_expires_matches_release, true);
+  assert.match(okChange.summary.hold_id_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.hold_expires_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.assignment_created_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.order_immutable_sha256, /^[a-f0-9]{64}$/);
+  assert.notEqual(
+    okChange.summary.order_immutable_sha256,
+    okChange.summary.previous_order_immutable_sha256,
+  );
+  assert.doesNotMatch(formatSafeStructuredLog(okChange.summary), /\p{Script=Han}/u);
+  await assert.rejects(
+    runChangeRead(
+      { ...validPayload, changes: { ...validPayload.changes, passenger_count: 2 } },
+      baseOrderRec,
+    ),
+    /change_not_timing_only/,
+  );
+  await assert.rejects(
+    runChangeRead(
+      { ...validPayload, changes: { ...validPayload.changes, passenger_instructions: "x" } },
+      baseOrderRec,
+    ),
+    /change_not_timing_only/,
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, {
+      ...baseOrderRec,
+      bookingRequirements: { ...baseOrderRec.bookingRequirements, passengerCount: 2 },
+    }),
+    /change_mutated_non_timing_field/,
+  );
+  await assert.rejects(
+    runChangeRead(
+      validPayload,
+      {
+        ...baseOrderRec,
+        bookingRequirements: { ...baseOrderRec.bookingRequirements, passengerCount: 2 },
+      },
+      { omitPreviousOrder: true },
+    ),
+    /change_mutated_non_timing_field/,
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, { ...baseOrderRec, notes: "unexpected" }),
+    /change_mutated_non_timing_field/,
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, { ...baseOrderRec, aggregateVersion: 6 }),
+    /change_booking_mismatch/,
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, { ...baseOrderRec, reservationHoldId: "hold-2" }),
+    /reservation_hold_id_changed/,
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, {
+      ...baseOrderRec,
+      reservationHoldExpiresAt: "2099-01-01T00:00:00Z",
+    }),
+    /reservation_hold_expiry_changed/,
+  );
+  // Round-7 F2/F3/F4 on B03 readChangedBooking
+  for (const [label, opts, errRe] of [
+    ["B03 task.driverId mismatch", { taskDriverId: "other-driver" }, /dispatch_link/],
+    ["B03 task.vehicleId mismatch", { taskVehicleId: "other-vehicle" }, /dispatch_link/],
+    ["B03 driver res held", { reservations: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }, { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" }] }, /dispatch_link/],
+    ["B03 grant_unrelated", { proposalGrantRef: "grant_unrelated" }, /missing_identity_grant/],
+    ["B03 null grant", { proposalGrantRef: null }, /missing_identity_grant/],
+    ["B03 sql timing_mode", { orderTimingModeCol: "on_demand" }, /change_booking_mismatch/],
+    ["B03 sql dispatch_semantics", { orderDispatchSemanticsCol: "immediate" }, /change_booking_mismatch/],
+    ["B03 sql service_product_code", { orderServiceProductCodeCol: "taxi_realtime" }, /change_booking_mismatch/],
+    ["B03 sql runtime_profile_code", { orderRuntimeProfileCodeCol: "business_dispatch" }, /change_booking_mismatch/],
+    ["B03 sql aggregate_version", { orderAggregateVersionCol: 4 }, /change_booking_mismatch/],
+  ]) {
+    await assert.rejects(runChangeRead(validPayload, baseOrderRec, opts), errRe, label);
+  }
+  await assert.rejects(
+    runChangeRead(validPayload, baseOrderRec, { oldStatus: "prepared" }),
+    /proposal_state_mismatch/,
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, baseOrderRec, { dispatchPickupAt: slot10 }),
+    /dispatch_qualification_stale/,
+  );
+  // Codex PR #5014 Finding 3 counterexamples
+  for (const [label, opts, errRe] of [
+    ["task wrong product", { taskProductCode: "taxi_realtime" }, /dispatch_qualification_stale/],
+    ["assignment wrong product", { assignmentProductCode: "taxi_realtime" }, /dispatch_qualification_stale/],
+    ["task missing bookingRequirements", { omitTaskRequirements: true }, /dispatch_qualification_stale/],
+    ["assignment missing bookingRequirements", { omitAssignmentRequirements: true }, /dispatch_qualification_stale/],
+    ["task stale serviceArea", { taskQualification: { ...baseOrderRec.bookingQualification, serviceArea: { serviceAreaCodes: ["TP"] } } }, /dispatch_qualification_stale/],
+    ["task wrong assignment_id", { taskAssignmentId: "other" }, /dispatch_link/],
+    ["assignment wrong task_id", { assignmentTaskId: "other" }, /dispatch_link/],
+    ["job closed", { jobStatus: "closed" }, /dispatch_link/],
+    ["assignment not accepted", { assignmentStatus: "assigned" }, /dispatch_link/],
+    ["task not accepted", { taskStatus: "pending_acceptance" }, /dispatch_link/],
+    ["swapped job_id", { jobId: "j2" }, /dispatch_link/],
+    ["swapped assignment_id", { assignmentId: "a2" }, /dispatch_link/],
+    ["swapped task_id", { taskId: "t2" }, /dispatch_link/],
+    ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
+    ["task.record.status=cancelled", { taskRecordStatus: "cancelled" }, /dispatch_link/],
+    ["assignment.record.status=cancelled", { assignmentRecordStatus: "cancelled" }, /dispatch_link/],
+    ["job.record.status=closed", { jobRecordStatus: "closed" }, /dispatch_link/],
+    ["task.record.assignmentId=other", { taskRecordAssignmentId: "other" }, /dispatch_link/],
+  ]) {
+    await assert.rejects(runChangeRead(validPayload, baseOrderRec, opts), errRe, label);
+  }
+  await assert.rejects(
+    runChangeRead(validPayload, { ...baseOrderRec, status: "cancelled" }),
+    /change_booking_mismatch/,
+    "order.record.status=cancelled",
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, { ...baseOrderRec, orderId: "o2" }),
+    /change_booking_mismatch/,
+    "order.record.orderId=o2",
+  );
+  // Codex PR #5014 round-4 Finding 3 counterexamples: order, assignment, and task
+  // ALL share the mutated bookingQualification while top-level fields remain taxi_reservation.
+  for (const [label, qualPatch, recPatch = {}] of [
+    ["qual serviceProductCode=taxi_realtime", { serviceProductCode: "taxi_realtime" }],
+    ["qual timingMode=on_demand", { timingMode: "on_demand" }],
+    ["qual timeZone=UTC", { timeZone: "UTC" }],
+    ["qual resourceScopeId=other-scope", { resourceScopeId: "other-scope" }],
+    ["qual runtimeProfileCode=wheelchair_taxi", { runtimeProfileCode: "wheelchair_taxi" }],
+    ["qual serviceProductType=taxi_realtime", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, serviceProductType: "taxi_realtime" } }],
+    ["qual serviceAreaCodes=[OTHER]", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, serviceAreaCodes: ["OTHER"] } }],
+    ["qual serviceArea.decision=not_serviceable", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, decision: "not_serviceable" } }],
+    ["qual stop0.decision=manual_review", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], decision: "manual_review" }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual serviceArea.stops empty", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [] } }],
+    ["qual stop0 lat shifted", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], location: { lat: 24.91, lng: 121.2 } }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual stop0 kind swapped", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], kind: "dropoff" }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual stop0 serviceAreaCodes=[OTHER]", { serviceArea: { ...baseOrderRec.bookingQualification.serviceArea, stops: [{ ...baseOrderRec.bookingQualification.serviceArea.stops[0], serviceAreaCodes: ["OTHER"] }, baseOrderRec.bookingQualification.serviceArea.stops[1]] } }],
+    ["qual scopeVersion=2 vs proposal 1", { scopeVersion: 2 }],
+    ["qual pickup operationalStatus=ineligible", { pickup: { ...baseOrderRec.bookingQualification.pickup, operationalStatus: "ineligible" } }],
+    ["shifted reservationWindowEnd", {}, { reservationWindowEnd: "2026-12-27T10:00:00+08:00" }],
+  ]) {
+    const mutatedQual = { ...baseOrderRec.bookingQualification, ...qualPatch };
+    const mutatedRec = {
+      ...baseOrderRec,
+      ...recPatch,
+      bookingQualification: mutatedQual,
+    };
+    for (const omitPreviousOrder of [false, true]) {
+      await assert.rejects(
+        runChangeRead(validPayload, mutatedRec, {
+          omitPreviousOrder,
+          assignmentQualification: mutatedQual,
+          taskQualification: mutatedQual,
+        }),
+        /change_booking_mismatch/,
+        `${label} (omitPreviousOrder=${omitPreviousOrder})`,
+      );
+    }
+  }
+  // Codex PR #5014 round-5 Finding 3: wrong policyVersion, validationReference, and proposal policy_version.
+  for (const [label, reqPatch] of [
+    ["wrong policyVersion", { policyVersion: "voice-v1:1:wrong:wrong" }],
+    ["non-uuid validationReference", { validationReference: "not-a-uuid" }],
+    ["validationReference equals new proposal ref", { validationReference: "p2" }],
+  ]) {
+    const mutatedReq = { ...baseOrderRec.bookingRequirements, ...reqPatch };
+    await assert.rejects(
+      runChangeRead(
+        validPayload,
+        { ...baseOrderRec, bookingRequirements: mutatedReq },
+        { assignmentRequirements: mutatedReq, taskRequirements: mutatedReq },
+      ),
+      /change_booking_mismatch/,
+      label,
+    );
+  }
+  await assert.rejects(
+    runChangeRead(validPayload, baseOrderRec, { proposalPolicyVersion: "order-v99" }),
+    /proposal_state_mismatch/,
+  );
+  assert.equal(okChange.summary.dispatch_resources_linked, true);
+  assert.equal(okChange.summary.job_status, "assigned");
+  assert.equal(okChange.summary.assignment_status, "accepted");
+  assert.equal(okChange.summary.task_status, "accepted");
+  assert.match(okChange.summary.job_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.assignment_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okChange.summary.task_sha256, /^[a-f0-9]{64}$/);
+});
+
+test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snapshot and readScheduledBooking verifies presentation/qualification/order", async () => {
+  const slot630 = "2027-01-01T06:30:00+08:00";
+  const windowEnd = "2027-01-01T07:00:00+08:00";
+  const releasedAt = "2026-12-31T01:00:00.000Z";
+  const validationRef = "11111111-1111-4111-8111-111111111111";
+  const policyUpdatedAt = "2026-12-30T00:00:00.000Z";
+  const productUpdatedAt = "2026-12-30T00:00:00.000Z";
+  const pickupObj = {
+    locationRef: "loc-p",
+    operationalStatus: "eligible",
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T00:59:45.000Z" },
+  };
+  const dropoffObj = {
+    locationRef: "loc-d",
+    operationalStatus: "eligible",
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T00:59:45.000Z" },
+  };
+  const proposalPayload = {
+    timing: { mode: "scheduled", pickup_at: slot630, time_zone: "Asia/Taipei" },
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    pickupLocation: pickupObj,
+    dropoffLocation: dropoffObj,
+    qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
+  };
+  const presentation = {
+    callId: "call1",
+    principalId: "worker-1",
+    playbackId: "pb1",
+    playbackGeneration: 1,
+    playbackSequence: 2,
+    armedAtInputEpoch: 0,
+    sourceUtteranceRefs: ["u1"],
+    catalog: {
+      runtimePolicyUpdatedAt: policyUpdatedAt,
+      serviceProductUpdatedAt: productUpdatedAt,
+    },
+    proposal: {
+      proposalId: "pid1",
+      taskRef: "task1",
+      proposalVersion: 1,
+      payload: proposalPayload,
+      payloadHash: "ph1",
+      policyVersion: "scope-v1",
+      readbackVersion: "v1",
+      authoritativeReadback:
+        "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
+    },
+  };
+  const hangup = {
+    voiceSessionId: "s1",
+    pbxCarrierLegId: "leg1",
+    endedAt: releasedAt,
+    endMs: 1000,
+  };
+  const recordingId = createHash("sha256")
+    .update(JSON.stringify([hangup.voiceSessionId, hangup.pbxCarrierLegId]))
+    .digest("hex");
+  const qualification = {
+    resourceScopeId: "sc1",
+    scopeVersion: 1,
+    timeZone: "Asia/Taipei",
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_reservation",
+    timingMode: "scheduled",
+    requestedAt: slot630,
+    validatedAt: "2026-12-31T00:59:58.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    pickup: pickupObj,
+    dropoff: dropoffObj,
+    serviceArea: {
+      decision: "serviceable",
+      serviceProductType: "taxi_reservation",
+      serviceAreaCodes: ["TY"],
+      evaluatedAt: "2026-12-31T00:59:57.000Z",
+      stops: [
+        { kind: "pickup", decision: "serviceable", location: { lat: 24.9, lng: 121.2 }, serviceAreaCodes: ["TY"] },
+        { kind: "dropoff", decision: "serviceable", location: { lat: 24.95, lng: 121.25 }, serviceAreaCodes: ["TY"] },
+      ],
+    },
+  };
+  const requirements = {
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    driverContactRole: "passenger",
+    bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+    policyVersion: `voice-v1:1:${policyUpdatedAt}:${productUpdatedAt}`,
+    validationReference: validationRef,
+  };
+  const baseOrderRec = {
+    orderId: "o1",
+    status: "assigned",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    callId: "call1",
+    voiceIntentId: "i1",
+    customerConfirmationId: "c1",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    operatingUnitId: null,
+    tenantId: null,
+    aggregateVersion: 3,
+    bookingActor: { type: "voice_agent", voiceSessionId: "s1", principalId: "worker-1" },
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation",
+    runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: slot630,
+    reservationWindowEnd: windowEnd,
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: releasedAt,
+    modifiableUntil: null,
+    cancelableUntil: null,
+    recordingId,
+    recordingEvidenceRef: "manifest-1",
+    pickup: pickupObj.address,
+    dropoff: dropoffObj.address,
+    passenger: requirements.passengerContact,
+    luggageCount: 0,
+    notes: null,
+    bookingQualification: qualification,
+    bookingRequirements: requirements,
+    createdAt: "2026-12-31T00:59:55.000Z",
+  };
+  const runScheduled = (overrides = {}) => {
+    const orderRec = overrides.orderRec ?? baseOrderRec;
+    const proposalRow = overrides.proposalRow ?? {
+      proposal_id: "pid1",
+      proposal_ref: "p1",
+      voice_session_id: "s1",
+      intent_id: "i1",
+      task_ref: "task1",
+      operation_ref: "op1",
+      proposal_version: 1,
+      effect: "create_booking",
+      confirmation_purpose: "create_booking",
+      status: "consumed",
+      payload: proposalPayload,
+      payload_hash: "ph1",
+      policy_version: "scope-v1",
+      location_evidence_refs: ["loc-p", "loc-d"],
+      amount_minor: null,
+      currency: null,
+      amount_basis: null,
+      readback_version: "v1",
+      authoritative_readback:
+        "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
+      created_at: "2026-12-31T00:58:00.000Z",
+      expires_at: "2026-12-31T01:05:00.000Z",
+    };
+    const mkTx = () => ({
+      query: async (sql) => {
+        if (sql.includes("SET TRANSACTION")) return { rows: [] };
+        if (sql.includes("JOIN voice.resource_scope r ON"))
+          return {
+            rows: [
+              {
+                scope_id: "sc1",
+                brand_id: "b1",
+                operating_unit_id: null,
+                runtime_mapping: {},
+                scope_updated_at: "2026-12-30T00:00:00.000Z",
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.session s") && !sql.includes("JOIN voice.resource_scope r ON"))
+          return {
+            rows: [
+              {
+                voice_session_id: "s1",
+                call_id: "call1",
+                input_epoch: 0,
+                dialog_state: "closed",
+                media_state: "closed",
+                control_owner: "ai",
+                confirmation_state: "consumed",
+                session_version: 3,
+                caller_present: true,
+                handoff_queued: false,
+                active_confirmation_id: null,
+                confirmation_id: "c1",
+                state: "consumed",
+                decision: "confirm",
+                armed_after_playback_seq: "2",
+                playback_generation: 1,
+                readback_playback_id: "pb1",
+                proposal_id: "pid1",
+                confirmation_purpose: "create_booking",
+                effect: "create_booking",
+                timing: "scheduled",
+                pickup_at: slot630,
+                route_matches: true,
+                intent_id: "i1",
+                proposal_ref: "p1",
+                operation_ref: "op1",
+                proposal_status: "consumed",
+                proposal_current: true,
+                proposal_payload: proposalPayload,
+                receipt_status: "succeeded",
+                order_id: "o1",
+                order_status: "assigned",
+                order_aggregate_version: 3,
+                order_timing_mode: "scheduled",
+                order_dispatch_semantics: "reservation",
+                order_service_product_code: "taxi_reservation",
+                order_runtime_profile_code: "ordinary_taxi",
+                order_record: orderRec,
+                work_status: "completed",
+                job_id: "j1",
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_service_products"))
+          return { rows: [{ record: { updatedAt: productUpdatedAt } }] };
+        if (sql.includes("FROM ops.runtime_profile_service_product_policies"))
+          return { rows: [{ record: { updatedAt: policyUpdatedAt } }] };
+        if (sql.includes("FROM voice.proposal")) return { rows: [proposalRow] };
+        if (sql.includes("FROM voice.confirmation"))
+          return {
+            rows: [
+              {
+                confirmation_id: "c1",
+                voice_session_id: "s1",
+                intent_id: "i1",
+                proposal_id: "pid1",
+                action: "create_booking",
+                confirmation_purpose: "create_booking",
+                confirmation_method: "speech_llm",
+                snapshot_hash: "ph1",
+                state: "consumed",
+                decision: "confirm",
+                created_at: "2026-12-31T00:59:00.000Z",
+                expires_at: "2026-12-31T01:02:00.000Z",
+                confirmed_at: "2026-12-31T00:59:50.000Z",
+                readback_playback_id: "pb1",
+                playback_generation: 1,
+                armed_after_playback_seq: 2,
+                source_utterance_refs: ["u1"],
+                evidence: {
+                  proposalRef: proposalRow.proposal_ref,
+                  proposalVersion: Number(proposalRow.proposal_version),
+                  effect: proposalRow.effect,
+                  readbackVersion: proposalRow.readback_version,
+                  authoritativeReadback: proposalRow.authoritative_readback,
+                  armedAtInputEpoch: 0,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.intent"))
+          return {
+            rows: [
+              {
+                intent_id: "i1",
+                status: "committed",
+                action: "create_owned_order",
+                effect: "create_booking",
+                operation_ref: "op1",
+                task_ref: "task1",
+                bound_order_id: "o1",
+                target_resource_ref: "o1",
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders"))
+          return { rows: [{ status: "succeeded", order_id: "o1", call_id: "call1" }] };
+        if (sql.includes("FROM crm.phase1_call_sessions"))
+          return { rows: [{ caller_phone: "+886900000000" }] };
+        if (sql.includes("FROM ops.phase1_owned_orders"))
+          return {
+            rows: [
+              {
+                order_id: "o1",
+                status: "assigned",
+                aggregate_version: overrides.orderAggregateVersionCol ?? Number(orderRec.aggregateVersion ?? 3),
+                order_source: orderRec.orderSource ?? "phone",
+                service_bucket: orderRec.serviceBucket ?? "standard_taxi",
+                created_at: orderRec.createdAt ?? "2026-12-31T00:59:55.000Z",
+                timing_mode: overrides.orderTimingModeCol ?? orderRec.timingMode,
+                dispatch_semantics: overrides.orderDispatchSemanticsCol ?? orderRec.dispatchSemantics,
+                service_product_code: overrides.orderServiceProductCodeCol ?? orderRec.serviceProductCode,
+                runtime_profile_code: overrides.orderRuntimeProfileCodeCol ?? orderRec.runtimeProfileCode,
+                record: orderRec,
+                receipt_brand_id: "b1",
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+          return {
+            rows: [
+              {
+                dispatch_job_id: "j1",
+                order_id: "o1",
+                status: "assigned",
+                record: {
+                  dispatchJobId: "j1",
+                  orderId: "o1",
+                  status: overrides.jobRecordStatus ?? "assigned",
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+          return {
+            rows: [
+              {
+                assignment_id: "a1",
+                dispatch_job_id: "j1",
+                order_id: "o1",
+                task_id: "t1",
+                status: "assigned",
+                record: {
+                  assignmentId: "a1",
+                  dispatchJobId: "j1",
+                  orderId: "o1",
+                  taskId: "t1",
+                  driverId: overrides.assignmentDriverId ?? "d1",
+                  vehicleId: overrides.assignmentVehicleId ?? "v1",
+                  status: overrides.assignmentRecordStatus ?? "assigned",
+                  createdAt: releasedAt,
+                  serviceProductCode: "taxi_reservation",
+                  bookingQualification: overrides.assignmentQualification ?? qualification,
+                  bookingRequirements:
+                    overrides.assignmentRequirements ?? requirements,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_driver_tasks"))
+          return {
+            rows: [
+              {
+                task_id: "t1",
+                order_id: "o1",
+                assignment_id: "a1",
+                dispatch_job_id: "j1",
+                status: "pending_acceptance",
+                record: {
+                  taskId: "t1",
+                  orderId: "o1",
+                  assignmentId: overrides.taskRecordAssignmentId ?? "a1",
+                  dispatchJobId: "j1",
+                  driverId: overrides.taskDriverId ?? "d1",
+                  vehicleId: overrides.taskVehicleId ?? "v1",
+                  status: overrides.taskRecordStatus ?? "pending_acceptance",
+                  serviceProductCode: "taxi_reservation",
+                  bookingQualification: overrides.taskQualification ?? qualification,
+                  bookingRequirements: overrides.taskRequirements ?? requirements,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.dispatch_resource_reservations"))
+          return {
+            rows: overrides.reservations ?? [
+              {
+                reservation_id: "r1",
+                resource_type: "driver",
+                resource_id: "d1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "held",
+              },
+              {
+                reservation_id: "r2",
+                resource_type: "vehicle",
+                resource_id: "v1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "held",
+              },
+            ],
+          };
+        return { rows: [] };
+      },
+    });
+    const assignmentQual = overrides.assignmentQualification ?? qualification;
+    return db.readScheduledBooking(
+      { database: { withTransaction: async (fn) => fn(mkTx()) } },
+      { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
+      {
+        channel: "ch1",
+        presented: "c1",
+        presentation: overrides.presentation === undefined ? presentation : overrides.presentation,
+        hangup,
+        expectedPickupAt: slot630,
+        dispatchExpectation: "immediate_offer",
+      },
+    );
+  };
+  const okScheduled = await runScheduled();
+  assert.equal(okScheduled.orderVersion, 3);
+  assert.equal(okScheduled.holdId, "hold-1");
+  assert.equal(okScheduled.summary.presentation_matches_db, true);
+  assert.equal(okScheduled.summary.requirements_match_proposal, true);
+  assert.equal(okScheduled.summary.qualification_matches_proposal, true);
+  assert.equal(okScheduled.summary.dispatch_qualification_matches_order, true);
+  assert.equal(okScheduled.summary.hold_expires_matches_release, true);
+  assert.equal(okScheduled.summary.passenger_count, 1);
+  assert.equal(okScheduled.summary.luggage_count, 0);
+  assert.equal(okScheduled.summary.scope_version, 1);
+  assert.equal(okScheduled.summary.location_evidence_count, 2);
+  assert.match(okScheduled.summary.hold_id_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okScheduled.summary.hold_expires_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okScheduled.summary.assignment_created_at_sha256, /^[a-f0-9]{64}$/);
+  assert.match(okScheduled.summary.order_immutable_sha256, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(formatSafeStructuredLog(okScheduled.summary), /\p{Script=Han}/u);
+  await assert.rejects(
+    runScheduled({
+      orderRec: {
+        ...baseOrderRec,
+        bookingRequirements: { ...requirements, passengerCount: 2 },
+      },
+    }),
+    /booking_requirements_mismatch/,
+  );
+  await assert.rejects(
+    runScheduled({ presentation: null }),
+    /missing_presentation/,
+  );
+  await assert.rejects(
+    runScheduled({
+      proposalRow: {
+        proposal_id: "pid1",
+        proposal_ref: "p1",
+        voice_session_id: "s1",
+        intent_id: "i1",
+        task_ref: "task1",
+        operation_ref: "op1",
+        proposal_version: 1,
+        effect: "create_booking",
+        confirmation_purpose: "create_booking",
+        status: "consumed",
+        payload: { ...proposalPayload, passengerCount: 2 },
+        payload_hash: "ph1",
+        policy_version: "scope-v1",
+        location_evidence_refs: ["loc-p", "loc-d"],
+        amount_minor: null,
+        currency: null,
+        amount_basis: null,
+        readback_version: "v1",
+        authoritative_readback:
+          "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？",
+        created_at: "2026-12-31T00:58:00.000Z",
+        expires_at: "2026-12-31T01:05:00.000Z",
+      },
+    }),
+    /presentation_mismatch/,
+  );
+  await assert.rejects(
+    runScheduled({
+      assignmentRequirements: { ...requirements, passengerCount: 2 },
+    }),
+    /dispatch_qualification_mismatch/,
+  );
+  await assert.rejects(
+    runScheduled({
+      orderRec: { ...baseOrderRec, reservationHoldExpiresAt: "2099-01-01T00:00:00Z" },
+    }),
+    /invalid_reservation_hold_expiry/,
+  );
+  // Dual-state & JSON ID links on B02 readScheduledBooking
+  await assert.rejects(
+    runScheduled({ orderRec: { ...baseOrderRec, status: "cancelled" } }),
+    /scheduled_booking_mismatch/,
+  );
+  await assert.rejects(
+    runScheduled({ orderRec: { ...baseOrderRec, orderId: "o2" } }),
+    /scheduled_booking_mismatch/,
+  );
+  for (const [label, ov] of [
+    ["job.record.status", { jobRecordStatus: "closed" }],
+    ["assignment.record.status", { assignmentRecordStatus: "cancelled" }],
+    ["task.record.status", { taskRecordStatus: "cancelled" }],
+    ["task.record.assignmentId", { taskRecordAssignmentId: "other" }],
+    ["task.record.driverId", { taskDriverId: "other-driver" }],
+    ["task.record.vehicleId", { taskVehicleId: "other-vehicle" }],
+    ["res driver occupied on B02", { reservations: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" }, { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }] }],
+    ["res missing row on B02", { reservations: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }] }],
+  ]) {
+    await assert.rejects(runScheduled(ov), /dispatch_link/, label);
+  }
+  // Round-7 F4: standalone SQL columns on B02
+  for (const [label, ov] of [
+    ["B02 sql timing_mode", { orderTimingModeCol: "on_demand" }],
+    ["B02 sql dispatch_semantics", { orderDispatchSemanticsCol: "immediate" }],
+    ["B02 sql service_product_code", { orderServiceProductCodeCol: "taxi_realtime" }],
+    ["B02 sql runtime_profile_code", { orderRuntimeProfileCodeCol: "business_dispatch" }],
+    ["B02 sql aggregate_version", { orderAggregateVersionCol: 2 }],
+  ]) {
+    await assert.rejects(runScheduled(ov), /scheduled_booking_mismatch/, label);
+  }
+  // Round-7 F3: presentation identityGrantRef mismatch on B02
+  await assert.rejects(
+    runScheduled({
+      presentation: {
+        ...presentation,
+        proposal: { ...presentation.proposal, identityGrantRef: "g-expected" },
+      },
+    }),
+    /presentation_mismatch/,
+  );
+  // Codex PR #5014 round-5 Finding 3: B02 rejects non-serviceable/manual_review
+  // serviceArea decisions even when order, assignment, and task agree, and always
+  // checks bookingRequirements.policyVersion against DB catalog.
+  for (const [label, saPatch] of [
+    ["B02 serviceArea.decision=not_serviceable", { decision: "not_serviceable" }],
+    ["B02 stop0.decision=manual_review", { stops: [{ ...qualification.serviceArea.stops[0], decision: "manual_review" }, qualification.serviceArea.stops[1]] }],
+    ["B02 serviceArea.stops empty", { stops: [] }],
+  ]) {
+    const mutatedQual = {
+      ...qualification,
+      serviceArea: { ...qualification.serviceArea, ...saPatch },
+    };
+    await assert.rejects(
+      runScheduled({
+        orderRec: { ...baseOrderRec, bookingQualification: mutatedQual },
+        assignmentQualification: mutatedQual,
+        taskQualification: mutatedQual,
+      }),
+      /booking_qualification_mismatch/,
+      label,
+    );
+  }
+  await assert.rejects(
+    runScheduled({
+      orderRec: {
+        ...baseOrderRec,
+        bookingRequirements: { ...requirements, policyVersion: "voice-v1:1:wrong:wrong" },
+      },
+      assignmentRequirements: { ...requirements, policyVersion: "voice-v1:1:wrong:wrong" },
+      taskRequirements: { ...requirements, policyVersion: "voice-v1:1:wrong:wrong" },
+      presentation: { ...presentation, catalog: undefined },
+    }),
+    /booking_requirements_mismatch/,
+  );
+
+  // settle() for B02, B03, and C01-B04 must NOT call store.readSlot outside tx.
+  for (const scenario of ["B02", "B03", "C01-B04"]) {
+    let readSlotCalled = 0;
+    let passedChannel = null;
+    let passedPresentation = null;
+    const baseStore = {
+      readSettlement: async () => ({
+        legId: "leg1",
+        evidenceRef: "ev1",
+        report: {
+          recording: "completed",
+          dispatch: "completed",
+          order_bound: true,
+        },
+      }),
+      readSlot: async () => {
+        readSlotCalled += 1;
+        throw Error("must_not_call_readSlot_outside_tx");
+      },
+      readScheduledBooking: async (_r, _f, arg) => {
+        passedChannel = arg.channel;
+        passedPresentation = arg.presentation;
+        return {
+          summary: {},
+          orderId: "o1",
+          orderVersion: 3,
+          orderStatus: "assigned",
+          proposalRef: "p1",
+          taskId: "t1",
+          dispatchResources: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+          pickupAt: slot630,
+          passengerHash: "ph",
+          holdId: "hold-1",
+          holdExpiresAt: releasedAt,
+          orderSnapshot: db.extractOrderImmutableSnapshot(baseOrderRec),
+        };
+      },
+      readChangedBooking: async (_r, _f, arg) => {
+        passedChannel = arg.channel;
+        passedPresentation = arg.presentation;
+        assert.deepEqual(arg.previousDispatch, {
+          jobId: "j1",
+          assignmentId: "a1",
+          taskId: "t1",
+        });
+        return {
+          summary: {},
+          orderVersion: 5,
+          orderStatus: "driver_accepted",
+          dispatchResources: arg.previousDispatch,
+          pickupAt: slot630,
+          passengerHash: "ph",
+          holdId: "hold-1",
+          holdExpiresAt: releasedAt,
+          orderSnapshot: db.extractOrderImmutableSnapshot(baseOrderRec),
+        };
+      },
+      readCancelledBooking: async (_r, _f, arg) => {
+        passedChannel = arg.channel;
+        passedPresentation = arg.presentation;
+        assert.deepEqual(arg.previousDispatch, {
+          jobId: "j1",
+          assignmentId: "a1",
+          taskId: "t1",
+        });
+        assert.deepEqual(arg.previousOrder, db.extractOrderImmutableSnapshot(baseOrderRec));
+        assert.equal(arg.previousPickupAt, slot630);
+        assert.equal(arg.previousWindowEnd, windowEnd);
+        assert.deepEqual(arg.previousHold, { holdId: "hold-1", holdExpiresAt: releasedAt });
+        return { summary: {}, orderVersion: 6, orderStatus: "cancelled" };
+      },
+    };
+    const report = { scenario, stage: "init" };
+    await settle({
+      run: {},
+      fixture: {},
+      live: {
+        channel: "ch1",
+        mediaSession: "s1",
+        readback: Buffer.alloc(0),
+        booking: { presented: "c1", presentation },
+      },
+      report,
+      recorder: {
+        final: {
+          endMs: 1000,
+          endedAt: releasedAt,
+          raw: Buffer.alloc(0),
+          inbound: Buffer.alloc(0),
+          outbound: Buffer.alloc(0),
+        },
+        state: { digits: [] },
+        capture: { inbound: { packets: 0, silentMs: 0 }, outbound: { packets: 0 } },
+      },
+      objects: [],
+      notice: { sha256: "0".repeat(64), bytes: Buffer.alloc(0) },
+      answer: Buffer.alloc(0),
+      signal: AbortSignal.timeout(500),
+      store: baseStore,
+      lifecycle: {
+        orderId: "o1",
+        orderVersion: 4,
+        b02ProposalRef: "p1",
+        b02PickupAt: slot630,
+        b03PickupAt: slot630,
+        pickupAt: slot630,
+        reservationWindowEnd: windowEnd,
+        holdId: "hold-1",
+        holdExpiresAt: releasedAt,
+        orderSnapshot: db.extractOrderImmutableSnapshot(baseOrderRec),
+        dispatchResources: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+      },
+    });
+    assert.equal(readSlotCalled, 0, scenario);
+    assert.equal(passedChannel, "ch1", scenario);
+    assert.equal(passedPresentation, presentation, scenario);
+  }
+});
+
+test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMinor across preview and commit", async () => {
+  const mkOrder = (fee) => ({
+    orderId: "o1",
+    aggregateVersion: 5,
+    runtimeProfileCode: "ordinary_taxi",
+    ...(fee !== undefined ? { cancellationFeeMinor: fee } : {}),
+  });
+  const mkProposal = (feeKnown, feeMinor, amountMinor, amountBasis, policyVersion = "cancel-policy-v1:ordinary_taxi") => ({
+    proposal_ref: "p1",
+    status: "prepared",
+    policy_version: policyVersion,
+    amount_minor: amountMinor,
+    currency: "TWD",
+    amount_basis: amountBasis,
+    payload: { bookingRef: "o1", feeKnown, feeMinor, expectedAggregateVersion: 5 },
+  });
+
+  // Positive cases: dynamic paid fee (55, 120), free (0), and unknown (null/estimate)
+  for (const amount of [55, 120]) {
+    assert.deepEqual(
+      db.assertCancelPolicyFields(
+        mkProposal(true, amount, amount, "fixed"),
+        mkOrder(amount),
+      ),
+      {
+        policy_version: "cancel-policy-v1:ordinary_taxi",
+        currency: "TWD",
+        fee_known: true,
+        fee_minor: amount,
+        amount_basis: "fixed",
+        order_cancellation_fee_minor: amount,
+        order_runtime_profile_code: "ordinary_taxi",
+        proposal_amount_minor: amount,
+        fee_matches_order_policy: true,
+      },
+    );
+  }
+  assert.deepEqual(
+    db.assertCancelPolicyFields(mkProposal(true, 0, 0, "fixed"), mkOrder(0)),
+    {
+      policy_version: "cancel-policy-v1:ordinary_taxi",
+      currency: "TWD",
+      fee_known: true,
+      fee_minor: 0,
+      amount_basis: "fixed",
+      order_cancellation_fee_minor: 0,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: 0,
+      fee_matches_order_policy: true,
+    },
+  );
+  assert.deepEqual(
+    db.assertCancelPolicyFields(
+      mkProposal(false, null, null, "estimate"),
+      mkOrder(undefined),
+    ),
+    {
+      policy_version: "cancel-policy-v1:ordinary_taxi",
+      currency: "TWD",
+      fee_known: false,
+      fee_minor: null,
+      amount_basis: "estimate",
+      order_cancellation_fee_minor: null,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: null,
+      fee_matches_order_policy: true,
+    },
+  );
+
+  // Conflict negatives: Codex counterexample (order 55 vs proposal 0/0/fixed) and variants
+  for (const [proposal, order, errRe] of [
+    [mkProposal(true, 0, 0, "fixed"), mkOrder(55), /cancel_fee_inconsistent/],
+    [mkProposal(true, 55, 0, "fixed"), mkOrder(55), /cancel_fee_inconsistent/],
+    [mkProposal(false, null, null, "estimate"), mkOrder(55), /cancel_policy_mismatch/],
+    [mkProposal(true, 0, 0, "fixed"), mkOrder(undefined), /cancel_policy_mismatch/],
+    [mkProposal(false, null, null, "fixed"), mkOrder(undefined), /cancel_policy_mismatch/],
+    [mkProposal(true, 55, 55, "fixed"), mkOrder(0), /cancel_fee_inconsistent/],
+    [mkProposal(true, 0, 0, "estimate"), mkOrder(0), /cancel_policy_mismatch/],
+    [mkProposal(true, 55, 55, "fixed", "cancel-policy-v1:other"), mkOrder(55), /cancel_policy_mismatch/],
+  ]) {
+    assert.throws(() => db.assertCancelPolicyFields(proposal, order), errRe);
+  }
+
+  // readCancelPreviewSnapshot end-to-end check with mocked tx
+  const defaultActiveJobs = [
+    {
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      status: "assigned",
+      record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" },
+    },
+  ];
+    const defaultActiveAsgs = [
+    {
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      task_id: "t1",
+      status: "accepted",
+      record: {
+        assignmentId: "a1",
+        dispatchJobId: "j1",
+        orderId: "o1",
+        taskId: "t1",
+        driverId: "d1",
+        vehicleId: "v1",
+        status: "accepted",
+        serviceProductCode: "taxi_reservation",
+        bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" },
+        bookingRequirements: {
+          passengerCount: 1,
+          passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+          bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+        },
+      },
+    },
+  ];
+  const defaultActiveTasks = [
+    {
+      task_id: "t1",
+      order_id: "o1",
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      status: "accepted",
+      record: {
+        taskId: "t1",
+        orderId: "o1",
+        assignmentId: "a1",
+        dispatchJobId: "j1",
+        driverId: "d1",
+        vehicleId: "v1",
+        status: "accepted",
+        serviceProductCode: "taxi_reservation",
+        bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" },
+        bookingRequirements: {
+          passengerCount: 1,
+          passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+          bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+        },
+      },
+    },
+  ];
+  const defaultActiveRes = [
+    { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" },
+    { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" },
+  ];
+  const runPreviewSnap = (proposal, orderRecord, opts = {}) =>
+    db.readCancelPreviewSnapshot(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [
+                      {
+                        ...proposal,
+                        identity_grant_ref:
+                          opts.proposalGrantRef === undefined
+                            ? "g1"
+                            : opts.proposalGrantRef,
+                        created_at: new Date(Date.now() - 10_000).toISOString(),
+                        expires_at: new Date(Date.now() + 180_000).toISOString(),
+                        proposal_current: true,
+                        authoritative_readback:
+                          proposal.amount_minor === 0
+                            ? "請確認是否取消訂單 O 1：依目前訂單階段與產品政策，本次取消免收手續費。"
+                            : typeof proposal.amount_minor === "number" && proposal.amount_minor > 0
+                              ? `請確認是否取消訂單 O 1：依該產品取消條款，取消費用為 ${proposal.amount_minor} 元。`
+                              : "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                      },
+                    ],
+                  };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return {
+                    rows: [
+                      {
+                        scope_id: "sc1",
+                        brand_id: "b1",
+                        operating_unit_id: null,
+                        runtime_mapping: {},
+                        scope_updated_at: "2026-12-30T00:00:00.000Z",
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return {
+                    rows: opts.grants ?? [
+                      {
+                        grant_id: "gid1",
+                        grant_ref: "g1",
+                        verified_method: "sms_otp",
+                        account_verified: true,
+                        allowed_resource_refs: ["o1"],
+                        created_at: "2026-12-31T00:00:00.000Z",
+                        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                        revoked_at: null,
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM ops.phase1_owned_orders")) {
+                  const st = opts.orderStatus ?? "driver_accepted";
+                  const holdSt =
+                    opts.dispatchExpectation === "deferred_hold"
+                      ? "requested"
+                      : "released";
+                  const fullRec = {
+                    status: st,
+                    orderSource: "phone",
+                    serviceBucket: "standard_taxi",
+                    createdAt: "2026-12-31T01:00:00.000Z",
+                    brandId: "b1",
+                    resourceScopeId: "sc1",
+                    operatingUnitId: null,
+                    tenantId: null,
+                    timingMode: "scheduled",
+                    dispatchSemantics: "reservation",
+                    serviceProductCode: "taxi_reservation",
+                    reservationHoldStatus: holdSt,
+                    reservationHoldId: "hold-1",
+                    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+                    passenger: { name: "Voice Caller", phone: "+886900000000" },
+                    bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" },
+                    bookingRequirements: {
+                      passengerCount: 1,
+                      passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+                      bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+                    },
+                    ...orderRecord,
+                  };
+                  return {
+                    rows: [
+                      {
+                        order_id: "o1",
+                        status: st,
+                        aggregate_version: Number(fullRec.aggregateVersion ?? 5),
+                        order_source: fullRec.orderSource,
+                        service_bucket: fullRec.serviceBucket,
+                        created_at: fullRec.createdAt,
+                        timing_mode: fullRec.timingMode,
+                        dispatch_semantics: fullRec.dispatchSemantics,
+                        service_product_code: fullRec.serviceProductCode,
+                        runtime_profile_code: fullRec.runtimeProfileCode,
+                        record: fullRec,
+                        receipt_brand_id: "b1",
+                      },
+                    ],
+                  };
+                }
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: opts.jobs ?? defaultActiveJobs };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: opts.assignments ?? defaultActiveAsgs };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: opts.tasks ?? defaultActiveTasks };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return {
+                    rows:
+                      opts.reservations ??
+                      (opts.dispatchExpectation === "deferred_hold"
+                        ? []
+                        : defaultActiveRes),
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      {},
+      {
+        voiceSessionId: "s1",
+        orderId: "o1",
+        expectedOrderVersion: 5,
+        expectedOrderStatus: opts.expectedOrderStatus ?? "driver_accepted",
+        dispatchExpectation: opts.dispatchExpectation ?? "immediate_offer",
+        expectedDispatch: opts.omitExpectedDispatch
+          ? null
+          : (opts.expectedDispatch ?? { jobId: "j1", assignmentId: "a1", taskId: "t1" }),
+        expectedHold: opts.expectedHold ?? null,
+        expectedOrderSnapshot: opts.expectedOrderSnapshot ?? null,
+        expectedOrderImmutableHash: opts.expectedOrderImmutableHash ?? null,
+        expectedWindowEnd: opts.expectedWindowEnd ?? null,
+        expectedHoldStatus: opts.expectedHoldStatus ?? null,
+        requireCrossCallGrant: opts.requireCrossCallGrant ?? false,
+      },
+    );
+  const preview55 = await runPreviewSnap(mkProposal(true, 55, 55, "fixed"), mkOrder(55));
+  assert.equal(preview55.fee_minor, 55);
+  assert.equal(preview55.amount_basis, "fixed");
+  assert.equal(preview55.dispatch_resources_active, true);
+  assert.equal(preview55.jobs, 1);
+  assert.equal(preview55.assignments, 1);
+  assert.equal(preview55.tasks, 1);
+  await assert.rejects(
+    runPreviewSnap(mkProposal(true, 0, 0, "fixed"), mkOrder(55)),
+    /cancel_fee_inconsistent/,
+  );
+  await assert.rejects(
+    runPreviewSnap(mkProposal(true, 55, 0, "fixed"), mkOrder(55)),
+    /cancel_fee_inconsistent/,
+  );
+  // Codex PR #5014 round-6 Finding 3: missing/non-integer/mismatched expectedAggregateVersion or bookingRef MUST fail preview.
+  for (const [label, payloadPatch] of [
+    ["deleted expectedAggregateVersion", { expectedAggregateVersion: undefined }],
+    ["null expectedAggregateVersion", { expectedAggregateVersion: null }],
+    ["string expectedAggregateVersion", { expectedAggregateVersion: "5" }],
+    ["wrong expectedAggregateVersion", { expectedAggregateVersion: 4 }],
+    ["wrong bookingRef", { bookingRef: "o2" }],
+  ]) {
+    const base = mkProposal(true, 55, 55, "fixed");
+    const payload = { ...base.payload, ...payloadPatch };
+    if (payloadPatch.expectedAggregateVersion === undefined) delete payload.expectedAggregateVersion;
+    await assert.rejects(
+      runPreviewSnap({ ...base, payload }, mkOrder(55)),
+      /preview_proposal_invalid/,
+      label,
+    );
+  }
+  // Codex PR #5014 Finding 4: preview MUST reject prematurely released/missing/swapped resources
+  for (const [label, opts, errRe] of [
+    ["job closed", { jobs: [{ dispatch_job_id: "j1", order_id: "o1", status: "closed", record: { dispatchJobId: "j1", orderId: "o1", status: "closed" } }] }, /preview_released_dispatch_resources/],
+    ["assignment cancelled", { assignments: [{ ...defaultActiveAsgs[0], status: "cancelled", record: { ...defaultActiveAsgs[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
+    ["task cancelled", { tasks: [{ ...defaultActiveTasks[0], status: "cancelled", record: { ...defaultActiveTasks[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
+    ["job record.status mismatch", { jobs: [{ ...defaultActiveJobs[0], record: { ...defaultActiveJobs[0].record, status: "closed" } }] }, /preview_released_dispatch_resources/],
+    ["assignment record.status mismatch", { assignments: [{ ...defaultActiveAsgs[0], record: { ...defaultActiveAsgs[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
+    ["task record.status mismatch", { tasks: [{ ...defaultActiveTasks[0], record: { ...defaultActiveTasks[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
+    ["empty dispatch 0/0/0", { jobs: [], assignments: [], tasks: [] }, /preview_released_dispatch_resources/],
+    ["broken task.assignment_id", { tasks: [{ ...defaultActiveTasks[0], assignment_id: "other" }] }, /preview_released_dispatch_resources/],
+    ["broken task.record.assignmentId", { tasks: [{ ...defaultActiveTasks[0], record: { ...defaultActiveTasks[0].record, assignmentId: "other" } }] }, /preview_released_dispatch_resources/],
+    ["swapped jobId", { jobs: [{ dispatch_job_id: "j2", order_id: "o1", status: "assigned", record: { dispatchJobId: "j2", orderId: "o1", status: "assigned" } }] }, /preview_released_dispatch_resources/],
+    ["missing expectedDispatch", { omitExpectedDispatch: true }, /missing_dispatch_baseline/],
+    ["deferred_hold released early", { dispatchExpectation: "deferred_hold", jobs: [], assignments: [], tasks: [], expectedHold: null }, /reservation_hold_mismatch/],
+  ]) {
+    await assert.rejects(
+      runPreviewSnap(
+        mkProposal(true, 55, 55, "fixed"),
+        label.includes("deferred_hold")
+          ? { ...mkOrder(55), reservationHoldStatus: "released" }
+          : mkOrder(55),
+        opts,
+      ),
+      errRe,
+      label,
+    );
+  }
+
+  // readCancelledBooking commit-readback check with mocked tx
+  const defaultClosedJobs = [
+    {
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      status: "closed",
+      record: { dispatchJobId: "j1", orderId: "o1", status: "closed" },
+    },
+  ];
+  const defaultCancelledAsgs = [
+    {
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      task_id: "t1",
+      status: "cancelled",
+      record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "cancelled" },
+    },
+  ];
+  const defaultCancelledTasks = [
+    {
+      task_id: "t1",
+      order_id: "o1",
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      status: "cancelled",
+      record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "cancelled" },
+    },
+  ];
+  const defaultReleasedRes = [
+    { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+    { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+  ];
+  const runCancelledRead = (proposal, orderRecord, opts = {}) => {
+    const cancelPickupAt = "2027-01-01T01:00:00.000Z";
+    const cancelWindowEnd = "2027-01-01T01:30:00.000Z";
+    const cancelledAtIso = "2026-12-31T02:00:00.000Z";
+    const holdExpIso =
+      opts.dispatchExpectation === "deferred_hold"
+        ? cancelledAtIso
+        : "2026-12-31T01:00:00.000Z";
+    const baseCancelOrderRec = {
+      ...orderRecord,
+      status: opts.orderRecordStatus ?? "cancelled",
+      timingMode: "scheduled",
+      dispatchSemantics: "reservation",
+      serviceProductCode: "taxi_reservation",
+      brandId: "b1",
+      resourceScopeId: "sc1",
+      operatingUnitId: null,
+      tenantId: null,
+      aggregateVersion: 6,
+      reservationHoldStatus: "released",
+      orderSource: "phone",
+      serviceBucket: "standard_taxi",
+      createdAt: "2026-12-31T01:00:00.000Z",
+      reservationHoldId: opts.holdId ?? "hold-1",
+      reservationHoldExpiresAt: opts.holdExpiresAt ?? holdExpIso,
+      cancelledAt: opts.cancelledAt ?? cancelledAtIso,
+      modifiableUntil: null,
+      cancelableUntil: null,
+      reservationWindowStart:
+        opts.reservationWindowStart === undefined
+          ? cancelPickupAt
+          : opts.reservationWindowStart,
+      reservationWindowEnd:
+        opts.reservationWindowEnd === undefined
+          ? cancelWindowEnd
+          : opts.reservationWindowEnd,
+      passenger: opts.passenger ?? { name: "Voice Caller", phone: "+886900000000" },
+      bookingQualification: {
+        requestedAt: cancelPickupAt,
+        resourceScopeId: "sc1",
+      },
+      bookingRequirements: {
+        passengerCount: opts.passengerCount ?? 1,
+        passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+        bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+      },
+    };
+    const preCancelOrderRec = {
+      ...baseCancelOrderRec,
+      status: "driver_accepted",
+      aggregateVersion: 5,
+      cancelledAt: null,
+      reservationWindowStart: cancelPickupAt,
+      reservationWindowEnd: cancelWindowEnd,
+      passenger: { name: "Voice Caller", phone: "+886900000000" },
+      bookingRequirements: {
+        passengerCount: 1,
+        passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+        bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+      },
+    };
+    const prevOrderSnap =
+      opts.previousOrder === undefined
+        ? db.extractOrderImmutableSnapshot(preCancelOrderRec)
+        : opts.previousOrder;
+    return db.readCancelledBooking(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return {
+                    rows: opts.scopeRows ?? [
+                      {
+                        scope_id: "sc1",
+                        brand_id: "b1",
+                        operating_unit_id: null,
+                        runtime_mapping: {},
+                        scope_updated_at: "2026-12-30T00:00:00.000Z",
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return {
+                    rows: opts.grants ?? [
+                      {
+                        grant_id: "gid1",
+                        grant_ref: "g1",
+                        verified_method: "sms_otp",
+                        account_verified: true,
+                        allowed_resource_refs: ["o1"],
+                        created_at: "2026-12-31T00:00:00.000Z",
+                        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                        revoked_at: null,
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [
+                      {
+                        ...proposal,
+                        proposal_id: "pid-c",
+                        voice_session_id: "s1",
+                        intent_id: "i-c",
+                        task_ref: "t-c",
+                        operation_ref: "op-c",
+                        proposal_version: 1,
+                        effect: "cancel_booking",
+                        confirmation_purpose: "cancel_booking",
+                        status: "consumed",
+                        payload_hash: "hc1",
+                        identity_grant_ref:
+                          opts.proposalGrantRef === undefined
+                            ? "g1"
+                            : opts.proposalGrantRef,
+                        location_evidence_refs: [],
+                        readback_version: "v1",
+                        authoritative_readback:
+                          proposal.amount_minor === 0
+                            ? "請確認是否取消訂單 O 1：依目前訂單階段與產品政策，本次取消免收手續費。"
+                            : typeof proposal.amount_minor === "number" && proposal.amount_minor > 0
+                              ? `請確認是否取消訂單 O 1：依該產品取消條款，取消費用為 ${proposal.amount_minor} 元。`
+                              : "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                        created_at: "2026-12-31T01:08:00.000Z",
+                        expires_at: "2026-12-31T01:15:00.000Z",
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.confirmation"))
+                  return {
+                    rows: [
+                      {
+                        confirmation_id: "c-c",
+                        voice_session_id: "s1",
+                        intent_id: "i-c",
+                        proposal_id: "pid-c",
+                        action: opts.confAction ?? "cancel_booking",
+                        confirmation_purpose: opts.confPurpose ?? "cancel_booking",
+                        confirmation_method: "speech_llm",
+                        snapshot_hash: "hc1",
+                        state: "consumed",
+                        decision: "confirm",
+                        created_at: "2026-12-31T01:09:00.000Z",
+                        expires_at: "2026-12-31T01:12:00.000Z",
+                        confirmed_at:
+                          opts.confConfirmedAt === undefined
+                            ? "2026-12-31T01:10:00.000Z"
+                            : opts.confConfirmedAt,
+                        readback_playback_id: "pb-c",
+                        playback_generation: 1,
+                        armed_after_playback_seq: 2,
+                        source_utterance_refs: ["u-c"],
+                        evidence: {
+                          proposalRef: proposal.proposal_ref,
+                          proposalVersion: 1,
+                          effect: "cancel_booking",
+                          readbackVersion: "v1",
+                          authoritativeReadback:
+                            proposal.amount_minor === 0
+                              ? "請確認是否取消訂單 O 1：依目前訂單階段與產品政策，本次取消免收手續費。"
+                              : typeof proposal.amount_minor === "number" && proposal.amount_minor > 0
+                                ? `請確認是否取消訂單 O 1：依該產品取消條款，取消費用為 ${proposal.amount_minor} 元。`
+                                : "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                          armedAtInputEpoch: 0,
+                        },
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.intent"))
+                  return {
+                    rows: opts.intentRows ?? [
+                      {
+                        intent_id: "i-c",
+                        voice_session_id: "s1",
+                        task_ref: opts.intentTaskRef ?? "t-c",
+                        operation_ref: opts.intentOperationRef ?? "op-c",
+                        action: opts.intentAction ?? "cancel_booking",
+                        effect: opts.intentEffect ?? "cancel_booking",
+                        target_resource_type: opts.intentTargetType ?? "order",
+                        target_resource_ref: opts.intentTargetRef ?? "o1",
+                        bound_order_id: opts.intentBoundOrderId ?? "o1",
+                        intent_status: "committed",
+                        receipt_status: null,
+                        receipt_order_id: null,
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [
+                      {
+                        order_id: "o1",
+                        status: "cancelled",
+                        aggregate_version: 6,
+                        order_source: "phone",
+                        service_bucket: "standard_taxi",
+                        created_at: "2026-12-31T01:00:00.000Z",
+                        timing_mode: "scheduled",
+                        dispatch_semantics: "reservation",
+                        service_product_code: "taxi_reservation",
+                        runtime_profile_code: baseCancelOrderRec.runtimeProfileCode,
+                        record: baseCancelOrderRec,
+                        receipt_brand_id: "b1",
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: opts.jobs ?? defaultClosedJobs };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: opts.assignments ?? defaultCancelledAsgs };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return {
+                    rows:
+                      opts.tasks ??
+                      [
+                        {
+                          ...defaultCancelledTasks[0],
+                          record: {
+                            ...defaultCancelledTasks[0].record,
+                            driverId: opts.taskDriverId ?? "d1",
+                            vehicleId: opts.taskVehicleId ?? "v1",
+                          },
+                        },
+                      ],
+                  };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return { rows: opts.reservations ?? defaultReleasedRes };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { brandId: "b1", scopeId: "sc1" },
+      {
+        slot: {
+          voice_session_id: "s1",
+          confirmation_id: "c-c",
+          proposal_ref: "p1",
+          intent_id: "i-c",
+          operation_ref: "op-c",
+        },
+        previousOrderId: "o1",
+        previousOrderVersion: 5,
+        previousOrder: prevOrderSnap,
+        previousPickupAt: cancelPickupAt,
+        previousWindowEnd: cancelWindowEnd,
+        previousHold:
+          opts.dispatchExpectation === "deferred_hold"
+            ? { holdId: "hold-1", holdExpiresAt: cancelWindowEnd }
+            : { holdId: "hold-1", holdExpiresAt: "2026-12-31T01:00:00.000Z" },
+        dispatchExpectation: opts.dispatchExpectation ?? "immediate_offer",
+        previousDispatch: opts.omitPreviousDispatch
+          ? null
+          : (opts.previousDispatch ?? { jobId: "j1", assignmentId: "a1", taskId: "t1" }),
+        requireCrossCallGrant: true,
+      },
+    );
+  };
+  const cancel55 = await runCancelledRead(mkProposal(true, 55, 55, "fixed"), mkOrder(55));
+  assert.equal(cancel55.summary.fee_known, true);
+  assert.equal(cancel55.summary.fee_minor, 55);
+  assert.equal(cancel55.summary.amount_basis, "fixed");
+  assert.equal(cancel55.summary.dispatch_resources_matched, true);
+  assert.equal(cancel55.summary.job_sha256, preview55.job_sha256);
+  assert.equal(cancel55.summary.assignment_sha256, preview55.assignment_sha256);
+  assert.equal(cancel55.summary.task_sha256, preview55.task_sha256);
+  const cancel0 = await runCancelledRead(mkProposal(true, 0, 0, "fixed"), mkOrder(0));
+  assert.equal(cancel0.summary.fee_known, true);
+  assert.equal(cancel0.summary.fee_minor, 0);
+  assert.equal(cancel0.summary.amount_basis, "fixed");
+  const cancelUnknown = await runCancelledRead(
+    mkProposal(false, null, null, "estimate"),
+    mkOrder(undefined),
+  );
+  assert.equal(cancelUnknown.summary.fee_known, false);
+  assert.equal(cancelUnknown.summary.fee_minor, null);
+  assert.equal(cancelUnknown.summary.amount_basis, "estimate");
+  // Codex PR #5014 round-6 Finding 3: missing/non-integer/mismatched expectedAggregateVersion or bookingRef MUST fail cancel readback.
+  for (const [label, payloadPatch] of [
+    ["deleted expectedAggregateVersion", { expectedAggregateVersion: undefined }],
+    ["null expectedAggregateVersion", { expectedAggregateVersion: null }],
+    ["string expectedAggregateVersion", { expectedAggregateVersion: "5" }],
+    ["wrong expectedAggregateVersion", { expectedAggregateVersion: 4 }],
+    ["wrong bookingRef", { bookingRef: "o2" }],
+  ]) {
+    const base = mkProposal(true, 55, 55, "fixed");
+    const payload = { ...base.payload, ...payloadPatch };
+    if (payloadPatch.expectedAggregateVersion === undefined) delete payload.expectedAggregateVersion;
+    await assert.rejects(
+      runCancelledRead({ ...base, payload }, mkOrder(55)),
+      /cancel_proposal_mismatch/,
+      label,
+    );
+  }
+  await assert.rejects(
+    runCancelledRead(mkProposal(true, 0, 0, "fixed"), mkOrder(55)),
+    /cancel_fee_inconsistent/,
+  );
+  await assert.rejects(
+    runCancelledRead(mkProposal(true, 0, 0, "fixed"), mkOrder(undefined)),
+    /cancel_policy_mismatch/,
+  );
+  // Codex PR #5014 Finding 4 + round-6 Finding 2: empty, missing, swapped IDs, unreleased, or dual-status JSON mismatch MUST fail
+  for (const [label, opts, errRe] of [
+    ["empty 0/0/0", { jobs: [], assignments: [], tasks: [] }, /cancel_booking_mismatch/],
+    ["missing job", { jobs: [] }, /cancel_booking_mismatch/],
+    ["missing assignment", { assignments: [] }, /cancel_booking_mismatch/],
+    ["missing task", { tasks: [] }, /cancel_booking_mismatch/],
+    ["swapped job_id", { jobs: [{ dispatch_job_id: "j2", order_id: "o1", status: "closed", record: { dispatchJobId: "j2", orderId: "o1", status: "closed" } }] }, /cancel_booking_mismatch/],
+    ["broken task.assignment_id", { tasks: [{ ...defaultCancelledTasks[0], assignment_id: "other" }] }, /cancel_booking_mismatch/],
+    ["broken task.record.assignmentId", { tasks: [{ ...defaultCancelledTasks[0], record: { ...defaultCancelledTasks[0].record, assignmentId: "other" } }] }, /cancel_booking_mismatch/],
+    ["job still assigned", { jobs: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] }, /cancel_booking_mismatch/],
+    ["assignment still accepted", { assignments: [{ ...defaultCancelledAsgs[0], status: "accepted", record: { ...defaultCancelledAsgs[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["task still accepted", { tasks: [{ ...defaultCancelledTasks[0], status: "accepted", record: { ...defaultCancelledTasks[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["job.record.status=assigned", { jobs: [{ ...defaultClosedJobs[0], record: { ...defaultClosedJobs[0].record, status: "assigned" } }] }, /cancel_booking_mismatch/],
+    ["assignment.record.status=accepted", { assignments: [{ ...defaultCancelledAsgs[0], record: { ...defaultCancelledAsgs[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["task.record.status=accepted", { tasks: [{ ...defaultCancelledTasks[0], record: { ...defaultCancelledTasks[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["order.record.status=driver_accepted", { orderRecordStatus: "driver_accepted" }, /cancel_booking_mismatch/],
+    ["task.record.driverId mismatch", { taskDriverId: "other-driver" }, /cancel_booking_mismatch/],
+    ["task.record.vehicleId mismatch", { taskVehicleId: "other-vehicle" }, /cancel_booking_mismatch/],
+    ["driver reservation still occupied", { reservations: [{ ...defaultReleasedRes[0], status: "occupied" }, defaultReleasedRes[1]] }, /cancel_booking_mismatch/],
+    ["vehicle reservation still held", { reservations: [defaultReleasedRes[0], { ...defaultReleasedRes[1], status: "held" }] }, /cancel_booking_mismatch/],
+    ["grant_unrelated", { proposalGrantRef: "grant_unrelated" }, /missing_identity_grant/],
+    ["null grant", { proposalGrantRef: null }, /missing_identity_grant/],
+    ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
+  ]) {
+    await assert.rejects(
+      runCancelledRead(mkProposal(false, null, null, "estimate"), mkOrder(undefined), opts),
+      errRe,
+      label,
+    );
+  }
+});
+
+test("DEV-5 round-1 rework F6: state-driven speech check enforces <8s cut on awaiting_answer and full dual-ASR on main_dialogue", async () => {
+  for (const branch of ["b02_timing", "b03_timing", "b04_cancel"]) {
+    assert.equal(decisiveAnswers.includes(branch), true, branch);
+    assert.deepEqual(branchPlaybackStates[branch], [
+      WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+    ]);
+  }
+  assert.deepEqual(branchPlaybackStates.affirm, [
+    WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+    WORKER_PLAYBACK_STATES.AWAITING_ANSWER,
+  ]);
+
+  // Main-dialogue decisive branches never invoke cutAnswer, check full 8kHz audio,
+  // and reject any single-ASR mismatch.
+  const cases = [
+    ["b04_cancel", ["我不要取消明天的預約單", ""]],
+    ["b02_timing", ["不是明天六點半", ""]],
+    ["b03_timing", ["不要改到九點", ""]],
+    ["b04_cancel", [phrases.b04_cancel, ""]],
+    ["b02_timing", ["", phrases.b02_timing]],
+    ["b03_timing", [phrases.b03_timing, "其他句子"]],
+  ];
+  for (const [branch, heard] of cases) {
+    let cuts = 0;
+    const summary = {};
+    await assert.rejects(
+      checkClips(
+        summary,
+        { A: [branch] },
+        {
+          say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+          cut: async () => {
+            cuts += 1;
+            throw Error("must_not_cut_main_dialogue");
+          },
+          hear: async ({ rate }) => {
+            assert.equal(rate, 8000);
+            return heard;
+          },
+        },
+      ),
+      /caller_check/,
+    );
+    assert.equal(cuts, 0, branch);
+    assert.equal(summary.caller.voices.A.checks[branch], false);
+  }
+  // Simplified/Traditional exact whole-sentence matches pass both recognizers on main dialogue.
+  const simplified = {
+    b02_timing: "明天早上六点半出发预约明天早上六点半",
+    b03_timing: "我要改到明天早上九点上车其他资料都不变",
+    b04_cancel: "请帮我取消刚刚那台计程车",
+  };
+  for (const [branch, simp] of Object.entries(simplified)) {
+    let cuts = 0;
+    const clips = await checkClips(
+      {},
+      { A: [branch] },
+      {
+        say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+        cut: async () => {
+          cuts += 1;
+          throw Error("must_not_cut_main_dialogue");
+        },
+        hear: async ({ rate }) => {
+          assert.equal(rate, 8000);
+          return [simp, phrases[branch]];
+        },
+      },
+    );
+    assert.equal(cuts, 0, branch);
+    assert.equal(clips.A.get(branch).sentSha256, null);
+  }
+
+  // Counterexample 1: awaiting_answer rejects cut audio >= 8s (256,000 bytes PCM16) or null.
+  for (const badSent of [
+    null,
+    Buffer.alloc(0),
+    Buffer.alloc(MAX_CONFIRMATION_PCM16_BYTES),
+    Buffer.alloc(MAX_CONFIRMATION_PCM16_BYTES + 320),
+  ]) {
+    let cuts = 0;
+    let hears = 0;
+    await assert.rejects(
+      checkClips(
+        {},
+        { A: ["b02_timing"] },
+        {
+          playbackStatesFor: () => [WORKER_PLAYBACK_STATES.AWAITING_ANSWER],
+          say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+          cut: async () => {
+            cuts += 1;
+            return badSent;
+          },
+          hear: async () => {
+            hears += 1;
+            return [phrases.b02_timing, phrases.b02_timing];
+          },
+        },
+      ),
+      /caller_check/,
+    );
+    assert.equal(cuts, 3);
+    assert.equal(hears, 0);
+  }
+
+  // Counterexample 2: main_dialogue clip > 8s (8160ms = 65,280 bytes ulaw) MUST NOT be
+  // falsely rejected by confirmation cutoff. Use a temp fixed-clips directory whose
+  // manifest matches the 65,280-byte synthetic b04_cancel clip.
+  const longUlaw = Buffer.alloc(65_280, 0x10);
+  const longDir = mkdtempSync(join(tmpdir(), "dev5-long-fixed-"));
+  let longCuts = 0;
+  try {
+    cpSync(DEFAULT_FIXED_CLIPS_DIR, longDir, { recursive: true });
+    const manifestPath = join(longDir, "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    writeFileSync(join(longDir, "A.b04_cancel.ulaw"), longUlaw);
+    manifest.clips.b04_cancel.bytes = longUlaw.length;
+    manifest.clips.b04_cancel.sha256 = createHash("sha256")
+      .update(longUlaw)
+      .digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const longClips = await checkClips(
+      {},
+      { A: ["b04_cancel"] },
+      {
+        fixedClipsDir: longDir,
+        playbackStatesFor: () => [WORKER_PLAYBACK_STATES.MAIN_DIALOGUE],
+        say: async () => {
+          throw Error("must_not_synthesize_fixed_clip");
+        },
+        cut: async () => {
+          longCuts += 1;
+          return null;
+        },
+        hear: async ({ pcm, rate }) => {
+          assert.equal(rate, 8000);
+          assert.equal(Buffer.from(pcm, "base64").length, longUlaw.length * 2);
+          return [simplified.b04_cancel, phrases.b04_cancel];
+        },
+      },
+    );
+    assert.equal(longCuts, 0);
+    assert.equal(longClips.A.get("b04_cancel").sentSha256, null);
+  } finally {
+    rmSync(longDir, { recursive: true, force: true });
+  }
+
+  // Dual-state (affirm): fails if either awaiting_answer or main_dialogue fails.
+  for (const failRate of [16000, 8000]) {
+    await assert.rejects(
+      checkClips(
+        {},
+        { A: ["affirm"] },
+        {
+          say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+          cut: async (frames) => Buffer.concat(frames),
+          hear: async ({ rate }) =>
+            rate === failRate
+              ? ["錯誤", "錯誤"]
+              : [phrases.affirm, phrases.affirm],
+        },
+      ),
+      /caller_check/,
+    );
+  }
+  const dualRates = [];
+  const dualOk = await checkClips(
+    {},
+    { A: ["affirm"] },
+    {
+      say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+      cut: async (frames) => Buffer.concat(frames),
+      hear: async ({ rate }) => {
+        dualRates.push(rate);
+        return ["对 没错", phrases.affirm];
+      },
+    },
+  );
+  assert.deepEqual(dualRates, [16000, 8000]);
+  assert.match(dualOk.A.get("affirm").sentSha256, /^[a-f0-9]{64}$/);
+});
+
+test("DEV-5 pins Run #41 receipt and zero-spend Run #42, and requires job-list proof for skipped paid jobs", () => {
+  assert.equal(dev5PinnedRun41.id, 52846159590);
+  assert.equal(
+    dev5PinnedRun41.sha,
+    "f7b4d14184847db4c8d2a9b541f74ea9ca10ae14",
+  );
+  assert.equal(dev5PinnedRun41.prior_micros, 2_530_528);
+  assert.equal(dev5PinnedRun41.micros, 450_285);
+  assert.equal(dev5PinnedRun41.cumulative_micros, 2_980_813);
+  assert.equal(
+    dev5PinnedRun41.receipt,
+    "c5779405fc53a823c6f5ef7175f487f6ce250949a9d522e3420508d159c51938",
+  );
+  const run41Bytes = gunzipSync(
+    readFileSync(new URL("receipts/52846159590.json.gz", import.meta.url)),
+  );
+  assert.equal(
+    createHash("sha256").update(run41Bytes).digest("hex"),
+    dev5PinnedRun41.receipt,
+  );
+  assert.deepEqual(dev5PinnedZeroSpendRun42, {
+    number: 42,
+    id: 52862520152,
+    sha: "661c8ce9fe24de17dd2170dc46fa326b31ba541a",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    micros: 0,
+  });
+
+  const archiveEntries = dev4ArchivedRuns.map((pin) => ({
+    number: pin.number,
+    databaseId: pin.id,
+    headSha: pin.sha,
+    headBranch: `${pin.owner}/voice-e2e-live-provider-001-dev-4`,
+    conclusion: pin.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  }));
+  const asRun = (pin) => ({
+    number: pin.number,
+    databaseId: pin.id,
+    headSha: pin.sha,
+    headBranch: pin.branch,
+    conclusion: pin.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  });
+  const history42 = [
+    ...archiveEntries,
+    asRun(dev5PinnedTimeoutRun35),
+    ...dev5PinnedRuns.map(asRun),
+    asRun(dev5PinnedZeroSpendRun42),
+  ];
+  const skippedSteps42 = [
+    {
+      name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+      conclusion: "failure",
+      steps: [
+        {
+          name: "Create a private one-task job from the image digest",
+          conclusion: "skipped",
+        },
+        {
+          name: "Run scheduled booking, change and cancellation calls without retry",
+          conclusion: "skipped",
+        },
+      ],
+    },
+  ];
+  const skippedTwoJob43 = [
+    {
+      name: "Check paid-run authorization and cumulative budget (read-only)",
+      conclusion: "success",
+      steps: [],
+    },
+    {
+      name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+      conclusion: "skipped",
+      steps: [],
+    },
+  ];
+  const run43 = {
+    number: 43,
+    databaseId: 52900000043,
+    headSha: "a".repeat(40),
+    headBranch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "success",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+
+  // Run #44 after pinned #41 (450,285) + zero-spend #42 + skipped two-job #43 = 2,980,813.
+  const opts44 = {
+    dev5Auth: {
+      number: 44,
+      branch: dev5Authorized.branch,
+      micros: 2_980_813,
+    },
+    dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+    dev5PinnedReceiptRuns: dev5PinnedRuns,
+    dev5PinnedZeroSpend: dev5PinnedZeroSpendRuns,
+  };
+  assert.equal(
+    priceHistory(
+      {
+        GITHUB_RUN_NUMBER: "44",
+        GITHUB_RUN_ATTEMPT: "1",
+        GITHUB_HEAD_REF: dev5Authorized.branch,
+      },
+      [...history42, run43],
+      () => null,
+      (run) =>
+        run.number === 42
+          ? skippedSteps42
+          : run.number === 43
+            ? skippedTwoJob43
+            : null,
+      undefined,
+      opts44,
+    ),
+    2_980_813,
+  );
+
+  // Missing job list on #42 or #43 fails closed (cannot assume 0).
+  assert.throws(
+    () =>
+      priceHistory(
+        {
+          GITHUB_RUN_NUMBER: "44",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_HEAD_REF: dev5Authorized.branch,
+        },
+        [...history42, run43],
+        () => null,
+        (run) => (run.number === 43 ? skippedTwoJob43 : []),
+        undefined,
+        opts44,
+      ),
+    /budget_receipt_invalid/,
+  );
+  assert.throws(
+    () =>
+      priceHistory(
+        {
+          GITHUB_RUN_NUMBER: "44",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_HEAD_REF: dev5Authorized.branch,
+        },
+        [...history42, run43],
+        () => null,
+        (run) =>
+          run.number === 42
+            ? skippedSteps42
+            : run.number === 43
+              ? [skippedTwoJob43[0]]
+              : [],
+        undefined,
+        opts44,
+      ),
+    /budget_receipt_invalid/,
+  );
+  assert.equal(hasNoSpendEvidence(skippedTwoJob43), true);
+  assert.equal(hasNoSpendEvidence([skippedTwoJob43[0]]), false);
+});
+
+test("DEV-5 2026-12-31 ruling Option 1: replacement b04_cancel matches original isExplicitConsent=false and cannot commit cancel alone", async () => {
+  const originalB04Cancel =
+    "好的，了解，那我要正式取消明天早上九點那張預約單，行程改期了。";
+  const simplifiedB04Cancel = "请帮我取消刚刚那台计程车。";
+  assert.equal(phrases.b04_cancel, "請幫我取消剛剛那台計程車。");
+  assert.equal(
+    intelligible("b04_cancel", [simplifiedB04Cancel, phrases.b04_cancel]),
+    true,
+  );
+  for (const effect of [
+    undefined,
+    "create_booking",
+    "change_booking",
+    "cancel_booking",
+  ]) {
+    assert.equal(consent.isExplicitConsent(originalB04Cancel, effect), false);
+    assert.equal(consent.isExplicitConsent(phrases.b04_cancel, effect), false);
+    assert.equal(consent.isExplicitConsent(simplifiedB04Cancel, effect), false);
+    assert.equal(
+      consent.isExplicitConsent(phrases.b04_cancel, effect),
+      consent.isExplicitConsent(originalB04Cancel, effect),
+    );
+  }
+
+  // Production executor must downgrade a model confirm to unclear when only
+  // b04_cancel was heard under cancel_booking effect.
+  const executed = [];
+  const execute = wiring.createNativeToolCallExecutor({
+    getSession: async () => ({
+      session: {
+        voiceSessionId: "s-b04",
+        resourceScopeId: "scope-b04",
+        sessionVersion: 1,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+      },
+    }),
+    issueCapability: async () => ({ token: "cap-b04" }),
+    executeToolCall: async (_sessionId, _token, req) => {
+      executed.push(req);
+      return {
+        tool: req.toolCall.name,
+        outcome: "ok",
+        retryable: false,
+        suggested_next_actions: [],
+        data: { decision_status: "unclear" },
+        correlation_ref: "corr-b04",
+      };
+    },
+  });
+  await execute(
+    "s-b04",
+    {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: "prop-cancel-1", decision: "confirm" },
+    },
+    "call-b04",
+    AbortSignal.timeout(5000),
+    {
+      isolatedConfirmation: true,
+      confirmationEffect: "cancel_booking",
+      confirmationUtterance: {
+        utteranceRef: "utt-1",
+        startedAtMs: 0,
+        endedAtMs: 1000,
+        audioSha256: "a".repeat(64),
+      },
+      isConfirmationCurrent: () => true,
+      confirmationTranscript: async () => phrases.b04_cancel,
+    },
+  );
+  assert.equal(executed.length, 1);
+  assert.equal(executed[0].toolCall.args.decision, "unclear");
+
+  // Harness check: saying only b04_cancel without subsequent readback +
+  // explicit confirm produces 0 cancel commits and fails verdict().
+  const onlyCancelPhrase = {
+    scenario: "C01-B04",
+    invite: 200,
+    bye: 200,
+    tx: { audible: 10 },
+    rx: { audible: 10, lost: 0, packets: 20 },
+    forwarded: 20,
+    playback: {
+      received_frames: 20,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+    answers: { given: 0, answers: [] },
+    turns: [
+      { branch: "c01_request", after_rx_packets: 1 },
+      { branch: "b04_cancel", after_rx_packets: 10 },
+    ],
+    decision: null,
+    final_session: { handoff_queued: false },
+    diagnostics: {
+      connections_by_role: { dialogue: 1, confirmation: 0 },
+      tool_calls: [],
+      decisions: [],
+    },
+    connections: 1,
+    session: { session_sha256: "sess" },
+    api: [
+      { kind: "pbx_admission", status_code: 200 },
+      {
+        tool_name: "prepare_booking_cancellation",
+        session_sha256: "sess",
+        outcome: "ok",
+      },
+    ],
+    tools: [{ kind: "tool_call", toolName: "prepare_booking_cancellation" }],
+    recording: { verified: true },
+    settlement: { recording: "completed", dispatch: null, order_bound: null },
+    consent: { connections: 0 },
+    protocol_observed: true,
+    usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
+    budget_stop: false,
+    collector_errors: 0,
+    counts: { orders: 1, cancel_receipts: 0, consumed: 2 },
+    preview_verified: true,
+    c01_preview: {
+      confirmation_count: 0,
+      cancel_receipt_count: 0,
+      fee_answer_verified: true,
+      fee_matches_order_policy: true,
+      fee_answer_sha256: "d".repeat(64),
+    },
+    cancel: null,
+  };
+  assert.equal(verdict(onlyCancelPhrase), false);
+});
+
+test("DEV-5 2026-12-31 ruling item 5: Run #41 receipt still fails B02/B03 verdict due to missing fields", () => {
+  const run41 = JSON.parse(
+    gunzipSync(
+      readFileSync(new URL("receipts/52846159590.json.gz", import.meta.url)),
+    ).toString("utf8"),
+  );
+  const b02 = run41.calls.find((c) => c.scenario === "B02");
+  const b03 = run41.calls.find((c) => c.scenario === "B03");
+  assert.equal(b02.booking.hold_expires_matches_release, undefined);
+  assert.equal(b03.change.hold_expires_matches_release, undefined);
+  assert.equal(verdict(b02, { dispatchExpectation: "immediate_offer" }), false);
+  assert.equal(verdict(b03, { dispatchExpectation: "immediate_offer" }), false);
+});
+
+test("DEV-5 2026-12-31 ruling item 5: new DB readback fields survive sanitizeCallSnapshot without Han chars", () => {
+  const cleanCall = {
+    scenario: "B02",
+    passed: true,
+    media_path: "ari_loopback",
+    candidate_sha: "a".repeat(40),
+    booking: {
+      timing_mode: "scheduled",
+      dispatch_semantics: "reservation",
+      service_product_code: "taxi_reservation",
+      runtime_profile_code: "ordinary_taxi",
+      presentation_matches_db: true,
+      requirements_match_proposal: true,
+      qualification_matches_proposal: true,
+      dispatch_qualification_matches_order: true,
+      hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
+      passenger_count: 1,
+      luggage_count: 0,
+      luggage_size: "standard",
+      required_capabilities_count: 0,
+      scope_version: 1,
+      location_evidence_count: 2,
+      hold_id_sha256: "1".repeat(64),
+      hold_expires_at_sha256: "2".repeat(64),
+      assignment_created_at_sha256: "3".repeat(64),
+      order_immutable_sha256: "4".repeat(64),
+    },
+    driver_acceptance: {
+      accepted: true,
+      order_status: "driver_accepted",
+      order_version: 3,
+      assignment_status: "accepted",
+      task_status: "accepted",
+      hold_status: "released",
+      hold_id_sha256: "1".repeat(64),
+      hold_expires_at_sha256: "2".repeat(64),
+    },
+    change: {
+      timing_only_change: true,
+      change_keys: ["timing"],
+      location_evidence_count: 0,
+      previous_proposal_consumed: true,
+      immutable_fields_unchanged: true,
+      hold_id_unchanged: true,
+      hold_expires_unchanged: true,
+      hold_expires_matches_release: true,
+      order_immutable_sha256: "4".repeat(64),
+      previous_order_immutable_sha256: "4".repeat(64),
+    },
+    c01_preview: {
+      fee_answer_verified: true,
+      fee_answer_sha256: "d".repeat(64),
+      fee_matches_order_policy: true,
+      order_cancellation_fee_minor: null,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: null,
+    },
+    cancel: {
+      fee_matches_order_policy: true,
+      order_cancellation_fee_minor: null,
+      order_runtime_profile_code: "ordinary_taxi",
+      proposal_amount_minor: null,
+    },
+  };
+  const sanitized = sanitizeCallSnapshot(cleanCall);
+  assert.ok(sanitized);
+  assert.equal(sanitized.booking.hold_expires_matches_release, true);
+  assert.equal(sanitized.change.timing_only_change, true);
+  assert.deepEqual(sanitized.change.change_keys, ["timing"]);
+  assert.equal(sanitized.c01_preview.fee_matches_order_policy, true);
+  assert.equal(sanitized.cancel.fee_matches_order_policy, true);
+  assert.doesNotMatch(formatSafeStructuredLog(sanitized), /\p{Script=Han}/u);
+});
+
+test("DEV-5 2026-12-31 Option 3: fixed decisive clips fail closed on tamper, mismatch, missing file, extra/missing branch, empty cut, and 1-char ASR error", async () => {
+  const makeTempClips = (mutate) => {
+    const dir = mkdtempSync(join(tmpdir(), "dev5-fixed-test-"));
+    cpSync(DEFAULT_FIXED_CLIPS_DIR, dir, { recursive: true });
+    const manifestPath = join(dir, "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    mutate(dir, manifest);
+    if (existsSync(manifestPath))
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    return dir;
+  };
+  const mustNotSay = async () => {
+    throw Error("must_not_synthesize_fixed_clip");
+  };
+
+  // 1. Committed fixed-clips/ loads cleanly and never invokes live synthesis for Voice A decisiveAnswers.
+  const fixed = loadFixedClips(DEFAULT_FIXED_CLIPS_DIR);
+  assert.deepEqual(
+    [...fixed.clips.keys()].sort(),
+    [...decisiveAnswers].sort(),
+  );
+  const fixedMainTextByPcmSha = new Map(
+    [...fixed.clips.entries()]
+      .filter(([branch]) =>
+        branchPlaybackStates[branch].includes(
+          WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+        ),
+      )
+      .map(([branch, { bytes }]) => [
+        createHash("sha256")
+          .update(ulawToPcm16Le(Buffer.concat(packetizeUlaw20ms(bytes))))
+          .digest("hex"),
+        phrases[branch],
+      ]),
+  );
+  let activeText = null;
+  const passSummary = {};
+  const passed = await checkClips(
+    passSummary,
+    { A: [...decisiveAnswers] },
+    {
+      say: mustNotSay,
+      cut: async (frames, text) => {
+        activeText = text;
+        return Buffer.concat(frames).subarray(0, 1000);
+      },
+      hear: async ({ pcm, rate }) => {
+        const pcmSha = createHash("sha256")
+          .update(Buffer.from(pcm, "base64"))
+          .digest("hex");
+        const text =
+          rate === 8000 && fixedMainTextByPcmSha.has(pcmSha)
+            ? fixedMainTextByPcmSha.get(pcmSha)
+            : activeText;
+        return [text, text];
+      },
+    },
+  );
+  assert.equal(
+    passSummary.caller.fixed_clips_manifest_sha256,
+    fixed.manifestSha256,
+  );
+  assert.equal(passed.A.size, decisiveAnswers.length);
+
+  // 2. 1-byte tamper in .ulaw file fails closed with fixed_clip_digest_mismatch.
+  const tamperedDir = makeTempClips((dir) => {
+    const filePath = join(dir, "A.affirm.ulaw");
+    const bytes = readFileSync(filePath);
+    bytes[100] ^= 0x01;
+    writeFileSync(filePath, bytes);
+  });
+  try {
+    await assert.rejects(
+      checkClips(
+        {},
+        { A: ["affirm"] },
+        {
+          fixedClipsDir: tamperedDir,
+          say: mustNotSay,
+          cut: async (frames) => Buffer.concat(frames),
+          hear: async () => [phrases.affirm, phrases.affirm],
+        },
+      ),
+      /fixed_clip_digest_mismatch/,
+    );
+  } finally {
+    rmSync(tamperedDir, { recursive: true, force: true });
+  }
+
+  // 3. Phrase, voice, speaker, speed, edges, model_sha256, and voices_sha256 mismatches fail closed.
+  const mismatches = [
+    (_d, m) => {
+      m.clips.affirm.text = "對，不錯";
+    },
+    (_d, m) => {
+      m.clips.affirm.voice = "B";
+    },
+    (_d, m) => {
+      m.clips.affirm.speaker = 46;
+    },
+    (_d, m) => {
+      m.voice = "B";
+    },
+    (_d, m) => {
+      m.speaker = 46;
+    },
+    (_d, m) => {
+      m.clips.affirm.speed = 0.8;
+    },
+    (_d, m) => {
+      m.clips.b02_timing.edges = true;
+    },
+    (_d, m) => {
+      m.model_sha256 = "0".repeat(64);
+    },
+    (_d, m) => {
+      m.voices_sha256 = "0".repeat(64);
+    },
+  ];
+  for (const mutate of mismatches) {
+    const dir = makeTempClips(mutate);
+    try {
+      assert.throws(
+        () => loadFixedClips(dir),
+        /fixed_clip_manifest_mismatch/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Missing .ulaw file and missing manifest.json fail closed.
+  const missingClipDir = makeTempClips((dir) => {
+    unlinkSync(join(dir, "A.confirm.ulaw"));
+  });
+  try {
+    assert.throws(() => loadFixedClips(missingClipDir), /fixed_clip_missing/);
+  } finally {
+    rmSync(missingClipDir, { recursive: true, force: true });
+  }
+  const missingManifestDir = mkdtempSync(join(tmpdir(), "dev5-no-manifest-"));
+  try {
+    assert.throws(
+      () => loadFixedClips(missingManifestDir),
+      /fixed_clip_manifest_invalid/,
+    );
+  } finally {
+    rmSync(missingManifestDir, { recursive: true, force: true });
+  }
+
+  // 5. Extra branch or missing branch in manifest fails closed.
+  const extraBranchDir = makeTempClips((_d, m) => {
+    m.clips.pickup = { ...m.clips.confirm, file: "A.confirm.ulaw" };
+  });
+  try {
+    assert.throws(
+      () => loadFixedClips(extraBranchDir),
+      /fixed_clip_manifest_branches_mismatch/,
+    );
+  } finally {
+    rmSync(extraBranchDir, { recursive: true, force: true });
+  }
+  const missingBranchDir = makeTempClips((_d, m) => {
+    delete m.clips.b04_cancel;
+  });
+  try {
+    assert.throws(
+      () => loadFixedClips(missingBranchDir),
+      /fixed_clip_manifest_branches_mismatch/,
+    );
+  } finally {
+    rmSync(missingBranchDir, { recursive: true, force: true });
+  }
+
+  // 6. Empty cut (null and 0-byte Buffer) fails closed and logs cut_bytes=0 with null edit distances.
+  for (const emptyCut of [null, Buffer.alloc(0)]) {
+    const summary = {};
+    let cuts = 0;
+    let hears = 0;
+    await assert.rejects(
+      checkClips(
+        summary,
+        { A: ["confirm"] },
+        {
+          say: mustNotSay,
+          cut: async () => {
+            cuts++;
+            return emptyCut;
+          },
+          hear: async () => {
+            hears++;
+            return [phrases.confirm, phrases.confirm];
+          },
+        },
+      ),
+      /caller_check/,
+    );
+    assert.equal(cuts, 3);
+    assert.equal(hears, 0);
+    assert.deepEqual(summary.caller.voices.A.diagnostics.confirm, [
+      { take: 1, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+      { take: 2, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+      { take: 3, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+    ]);
+  }
+
+  // 7. Either recognizer off by 1 character fails closed and logs exact numeric edit distances (no Han text).
+  const oneCharCases = [
+    ["affirm", ["對，沒錯啊", phrases.affirm], 1, 0],
+    ["affirm", [phrases.affirm, "對，沒錯啊"], 0, 1],
+    ["confirm", ["好，照這樣啊", phrases.confirm], 1, 0],
+    ["confirm", [phrases.confirm, "好，照這樣啊"], 0, 1],
+  ];
+  for (const [branch, heard, expectedVosk, expectedSense] of oneCharCases) {
+    const summary = {};
+    await assert.rejects(
+      checkClips(
+        summary,
+        { A: [branch] },
+        {
+          say: mustNotSay,
+          cut: async (frames) => Buffer.concat(frames).subarray(0, 1280),
+          hear: async () => heard,
+        },
+      ),
+      /caller_check/,
+    );
+    const diag = summary.caller.voices.A.diagnostics[branch];
+    assert.equal(diag.length, 3);
+    assert.equal(diag[0].cut_bytes, 1280);
+    assert.equal(diag[0].vosk_ed, expectedVosk);
+    assert.equal(diag[0].sense_ed, expectedSense);
+    assert.doesNotMatch(formatSafeStructuredLog(summary), /\p{Script=Han}/u);
+  }
+
+  // 8. sanitizeCallerSummary keeps numeric diagnostics & manifest sha256 while stripping any injected text.
+  const sanitizedCaller = sanitizeCallerSummary({
+    synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
+    model_sha256: "a".repeat(64),
+    voices_sha256: "b".repeat(64),
+    fixed_clips_manifest_sha256: "c".repeat(64),
+    recognizers: ["vosk-small-cn-0.22", "sense-voice-small-int8-2024-07-17"],
+    voices: {
+      A: {
+        speaker: 93,
+        checks: { affirm: false },
+        takes: { affirm: 3 },
+        diagnostics: {
+          affirm: [
+            {
+              take: 1,
+              cut_bytes: 38400,
+              vosk_ed: 1,
+              sense_ed: 0,
+              cut_vosk_ed: 0,
+              cut_sense_ed: 0,
+              main_vosk_ed: 1,
+              main_sense_ed: 0,
+              raw_text: "對，沒錯",
+            },
+          ],
+        },
+      },
+    },
+  });
+  assert.ok(sanitizedCaller);
+  assert.equal(sanitizedCaller.fixed_clips_manifest_sha256, "c".repeat(64));
+  assert.deepEqual(sanitizedCaller.voices.A.diagnostics.affirm, [
+    {
+      take: 1,
+      cut_bytes: 38400,
+      vosk_ed: 1,
+      sense_ed: 0,
+      cut_vosk_ed: 0,
+      cut_sense_ed: 0,
+      main_vosk_ed: 1,
+      main_sense_ed: 0,
+    },
+  ]);
+  assert.doesNotMatch(
+    formatSafeStructuredLog(sanitizedCaller),
+    /\p{Script=Han}/u,
+  );
+});
+
+test("DEV-5 2026-12-31 Option 3: converse enforces wire byte-equality against checked clip digests", async () => {
+  const frameA = Buffer.alloc(160, 0x22);
+  const frameB = Buffer.alloc(160, 0x33);
+  const goodDigest = createHash("sha256")
+    .update(Buffer.concat([frameA, frameB]))
+    .digest("hex");
+  const runConverseWith = async ({ clip, clipDigest, tamperWire = false }) => {
+    const sent = [];
+    const queue = [];
+    const rx = { count: 0, since: () => Buffer.alloc(0) };
+    const report = {
+      scenario: "B02",
+      api: [],
+      turns: [],
+      diagnostics: { codes: [], issues: [] },
+      stage: "seed",
+    };
+    const txSent = {
+      get count() {
+        return sent.length;
+      },
+      since(idx) {
+        return Buffer.concat(sent.slice(idx));
+      },
+    };
+    const live = {
+      ready: true,
+      mediaSession: "sess-1",
+      channel: "chan-1",
+      completed: 0,
+      answers: [],
+      prompts: [],
+      armed: null,
+      readback: null,
+    };
+    const timer = setInterval(() => {
+      if (queue.length) {
+        const chunk = Buffer.from(queue.shift());
+        if (tamperWire && sent.length === 0) chunk[0] ^= 0x01;
+        sent.push(chunk);
+      }
+    }, 5);
+    const ac = new AbortController();
+    const stopAfterTurn = setTimeout(() => ac.abort(), 300);
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips: new Map([["b02_request", clip]]),
+        clipDigests: new Map([["b02_request", clipDigest]]),
+        txSent,
+        bridge: {
+          ariServer: {
+            core: { getMediaAudioSummary: () => ({ buffering_markers_count: 0 }) },
+          },
+        },
+        live,
+        report,
+        rx,
+        playback: { drained: true },
+        queue,
+        signal: ac.signal,
+        store: {
+          readSlot: async () => ({
+            voice_session_id: "sess-1",
+            control_owner: "ai",
+            dialog_state: "open",
+            confirmation_state: "absent",
+          }),
+          capturePresentation: async () => null,
+          publicState: (s) => s,
+        },
+        lifecycle: {
+          b02PickupAt: "2027-01-01T06:30:00+08:00",
+          b03PickupAt: "2027-01-01T09:00:00+08:00",
+        },
+      });
+    } catch (error) {
+      return { error, sent, report };
+    } finally {
+      clearInterval(timer);
+      clearTimeout(stopAfterTurn);
+    }
+    return { error: null, sent, report };
+  };
+
+  // Mutated clip buffer before sending stops before pushing a single byte.
+  const mutated = [Buffer.from(frameA), Buffer.from(frameB)];
+  mutated[0][5] ^= 0x01;
+  const preSend = await runConverseWith({
+    clip: mutated,
+    clipDigest: goodDigest,
+  });
+  assert.equal(preSend.error?.message, "clip_bytes_mismatch");
+  assert.equal(preSend.sent.length, 0);
+
+  // Tampered wire payload detected immediately after queue drains.
+  const wireTamper = await runConverseWith({
+    clip: [Buffer.from(frameA), Buffer.from(frameB)],
+    clipDigest: goodDigest,
+    tamperWire: true,
+  });
+  assert.equal(wireTamper.error?.message, "clip_bytes_mismatch");
+
+  // Unmutated clip matches digest and records clip_sha256 in report.turns.
+  const clean = await runConverseWith({
+    clip: [Buffer.from(frameA), Buffer.from(frameB)],
+    clipDigest: goodDigest,
+  });
+  assert.equal(clean.report.turns.length, 1);
+  assert.equal(clean.report.turns[0].clip_sha256, goodDigest);
+});
+
+test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while rejecting any substantive address change", async () => {
+  const slot9 = "2027-01-01T09:00:00+08:00";
+  const windowEnd9 = "2027-01-01T09:30:00+08:00";
+  const releasedAt = "2026-12-31T03:31:12.501Z";
+  const makeAddr = (label, placeId, lat, lng, resolvedAt) => ({
+    address: label,
+    addressName: label,
+    normalizedAddress: label,
+    placeId,
+    lat,
+    lng,
+    surface: "callcenter",
+    pinnedAt: "2026-12-31T03:30:41.002Z",
+    selectedAt: "2026-12-31T03:30:41.002Z",
+    resolvedAt,
+  });
+  const makeOrder = (pickup, dropoff) => ({
+    orderId: "o1",
+    status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T03:33:55.000Z",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    operatingUnitId: null,
+    tenantId: null,
+    aggregateVersion: 5,
+    pickup,
+    dropoff,
+    passenger: { name: "Voice Caller", phone: "+886900000199" },
+    luggageCount: 0,
+    notes: null,
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_reservation",
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    reservationWindowStart: slot9,
+    reservationWindowEnd: windowEnd9,
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: releasedAt,
+    modifiableUntil: null,
+    cancelableUntil: null,
+    bookingQualification: {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      timingMode: "scheduled",
+      timeZone: "Asia/Taipei",
+      resourceScopeId: "sc1",
+      scopeVersion: 1,
+      requestedAt: slot9,
+      validatedAt: "2026-12-31T03:33:55.835Z",
+      validUntil: "2026-12-31T03:35:55.827Z",
+      pickup: {
+        operationalStatus: "eligible",
+        resolutionVersion: `google:${pickup.resolvedAt}`,
+        validUntil: new Date(Date.parse(pickup.resolvedAt) + 120_000).toISOString(),
+        address: pickup,
+      },
+      dropoff: {
+        operationalStatus: "eligible",
+        resolutionVersion: `google:${dropoff.resolvedAt}`,
+        validUntil: new Date(Date.parse(dropoff.resolvedAt) + 120_000).toISOString(),
+        address: dropoff,
+      },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_reservation",
+        serviceAreaCodes: ["TY"],
+        evaluatedAt: "2026-12-31T03:33:55.830Z",
+        stops: [
+          {
+            kind: "pickup",
+            decision: "serviceable",
+            location: { lat: pickup.lat, lng: pickup.lng },
+            serviceAreaCodes: ["TY"],
+          },
+          {
+            kind: "dropoff",
+            decision: "serviceable",
+            location: { lat: dropoff.lat, lng: dropoff.lng },
+            serviceAreaCodes: ["TY"],
+          },
+        ],
+      },
+    },
+    bookingRequirements: {
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      bookerContact: { name: "Voice Caller", phone: "+886900000199" },
+      passengerContact: { name: "Voice Caller", phone: "+886900000199" },
+      driverContactRole: "passenger",
+      policyVersion: "voice-v1:1:2026-12-30T00:00:00.000Z:2026-12-30T00:00:00.000Z",
+      validationReference: "33333333-3333-4333-8333-333333333333",
+    },
+  });
+  const origPickup = makeAddr(
+    "A",
+    "audio-pickup",
+    24.92,
+    121.23,
+    "2026-12-31T03:30:41.002Z",
+  );
+  const origDropoff = makeAddr(
+    "B",
+    "audio-dropoff",
+    24.921,
+    121.231,
+    "2026-12-31T03:30:51.107Z",
+  );
+  const previousOrder = db.extractOrderImmutableSnapshot({
+    ...makeOrder(origPickup, origDropoff),
+    bookingRequirements: {
+      ...makeOrder(origPickup, origDropoff).bookingRequirements,
+      validationReference: "22222222-2222-4222-8222-222222222222",
+    },
+  });
+  const proposalPayload = {
+    bookingRef: "o1",
+    expectedAggregateVersion: 4,
+    changes: {
+      timing: { mode: "scheduled", pickup_at: slot9, time_zone: "Asia/Taipei" },
+    },
+    qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
+  };
+  const runRead = (orderRec) => {
+    const mkTx = () => ({
+      query: async (sql) => {
+        if (sql.includes("SET TRANSACTION")) return { rows: [] };
+        if (sql.includes("FROM ops.phase1_service_products"))
+          return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
+        if (sql.includes("FROM ops.runtime_profile_service_product_policies"))
+          return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
+        if (sql.includes("JOIN voice.resource_scope r ON"))
+          return {
+            rows: [
+              {
+                scope_id: "sc1",
+                brand_id: "b1",
+                operating_unit_id: null,
+                runtime_mapping: {},
+                scope_updated_at: "2026-12-30T00:00:00.000Z",
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.identity_grant"))
+          return {
+            rows: [
+              {
+                grant_id: "gid1",
+                grant_ref: "g1",
+                verified_method: "sms_otp",
+                account_verified: true,
+                allowed_resource_refs: ["o1"],
+                created_at: "2026-12-31T00:00:00.000Z",
+                expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                revoked_at: null,
+              },
+            ],
+          };
+        if (sql.includes("SELECT status, payload FROM voice.proposal"))
+          return { rows: [{ status: "consumed", payload: { passengerCount: 1 } }] };
+        if (sql.includes("FROM voice.proposal WHERE proposal_ref"))
+          return {
+            rows: [
+              {
+                proposal_id: "pid2",
+                proposal_ref: "p2",
+                voice_session_id: "s1",
+                intent_id: "i2",
+                task_ref: "t2",
+                operation_ref: "op2",
+                proposal_version: 1,
+                effect: "change_booking",
+                confirmation_purpose: "change_booking",
+                status: "consumed",
+                payload: proposalPayload,
+                payload_hash: "h2",
+                policy_version: "order-v4",
+                identity_grant_ref: "g1",
+                location_evidence_refs: [],
+                amount_minor: null,
+                currency: null,
+                amount_basis: null,
+                readback_version: "v1",
+                authoritative_readback:
+                  "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+                created_at: "2026-12-31T03:32:00.000Z",
+                expires_at: "2026-12-31T03:37:00.000Z",
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.confirmation"))
+          return {
+            rows: [
+              {
+                confirmation_id: "c1",
+                voice_session_id: "s1",
+                intent_id: "i2",
+                proposal_id: "pid2",
+                action: "change_booking",
+                confirmation_purpose: "change_booking",
+                confirmation_method: "speech_llm",
+                snapshot_hash: "h2",
+                state: "consumed",
+                decision: "confirm",
+                created_at: "2026-12-31T03:33:00.000Z",
+                expires_at: "2026-12-31T03:36:00.000Z",
+                confirmed_at: "2026-12-31T03:33:55.000Z",
+                readback_playback_id: "pb1",
+                playback_generation: 1,
+                armed_after_playback_seq: 2,
+                source_utterance_refs: ["u1"],
+                evidence: {
+                  proposalRef: "p2",
+                  proposalVersion: 1,
+                  effect: "change_booking",
+                  readbackVersion: "v1",
+                  authoritativeReadback:
+                    "修改訂單 O 1：時間改為 1月1日上午9點。請問正確嗎？",
+                  armedAtInputEpoch: 0,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM voice.intent"))
+          return {
+            rows: [
+              {
+                intent_id: "i2",
+                voice_session_id: "s1",
+                task_ref: "t2",
+                operation_ref: "op2",
+                action: "change_booking",
+                effect: "change_booking",
+                target_resource_type: "order",
+                target_resource_ref: "o1",
+                bound_order_id: "o1",
+                intent_status: "committed",
+                receipt_status: null,
+                receipt_order_id: null,
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_owned_orders"))
+          return {
+            rows: [
+              {
+                order_id: "o1",
+                status: "driver_accepted",
+                aggregate_version: Number(orderRec.aggregateVersion ?? 5),
+                order_source: orderRec.orderSource ?? "phone",
+                service_bucket: orderRec.serviceBucket ?? "standard_taxi",
+                created_at: orderRec.createdAt ?? "2026-12-31T03:33:55.000Z",
+                timing_mode: orderRec.timingMode,
+                dispatch_semantics: orderRec.dispatchSemantics,
+                service_product_code: orderRec.serviceProductCode,
+                runtime_profile_code: orderRec.runtimeProfileCode,
+                record: orderRec,
+                receipt_brand_id: "b1",
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+          return {
+            rows: [
+              {
+                dispatch_job_id: "j1",
+                order_id: "o1",
+                status: "assigned",
+                record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+          return {
+            rows: [
+              {
+                assignment_id: "a1",
+                dispatch_job_id: "j1",
+                order_id: "o1",
+                task_id: "t1",
+                status: "accepted",
+                record: {
+                  assignmentId: "a1",
+                  dispatchJobId: "j1",
+                  orderId: "o1",
+                  taskId: "t1",
+                  driverId: "d1",
+                  vehicleId: "v1",
+                  status: "accepted",
+                  createdAt: releasedAt,
+                  serviceProductCode: orderRec.serviceProductCode,
+                  bookingQualification: orderRec.bookingQualification,
+                  bookingRequirements: orderRec.bookingRequirements,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.phase1_driver_tasks"))
+          return {
+            rows: [
+              {
+                task_id: "t1",
+                order_id: "o1",
+                assignment_id: "a1",
+                dispatch_job_id: "j1",
+                status: "accepted",
+                record: {
+                  taskId: "t1",
+                  orderId: "o1",
+                  assignmentId: "a1",
+                  dispatchJobId: "j1",
+                  driverId: "d1",
+                  vehicleId: "v1",
+                  status: "accepted",
+                  serviceProductCode: orderRec.serviceProductCode,
+                  bookingQualification: orderRec.bookingQualification,
+                  bookingRequirements: orderRec.bookingRequirements,
+                },
+              },
+            ],
+          };
+        if (sql.includes("FROM ops.dispatch_resource_reservations"))
+          return {
+            rows: [
+              {
+                reservation_id: "r1",
+                resource_type: "driver",
+                resource_id: "d1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
+              },
+              {
+                reservation_id: "r2",
+                resource_type: "vehicle",
+                resource_id: "v1",
+                order_id: "o1",
+                assignment_id: "a1",
+                reservation_group_id: "rg1",
+                status: "occupied",
+              },
+            ],
+          };
+        return { rows: [] };
+      },
+    });
+    return db.readChangedBooking(
+      { database: { withTransaction: async (fn) => fn(mkTx()) } },
+      { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
+      {
+        slot: {
+          voice_session_id: "s1",
+          confirmation_id: "c1",
+          proposal_ref: "p2",
+          intent_id: "i2",
+        },
+        previousOrderId: "o1",
+        previousOrderVersion: 4,
+        previousProposalRef: "p1",
+        previousHold: { holdId: "hold-1", holdExpiresAt: releasedAt },
+        previousOrder,
+        previousDispatch: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+        expectedPickupAt: slot9,
+        dispatchExpectation: "immediate_offer",
+        requireCrossCallGrant: true,
+      },
+    );
+  };
+
+  // Refreshing ONLY resolvedAt (from #4789 120s TTL revalidation) succeeds.
+  const revalidatedAt = "2026-12-31T03:33:55.827Z";
+  const refreshed = await runRead(
+    makeOrder(
+      { ...origPickup, resolvedAt: revalidatedAt },
+      { ...origDropoff, resolvedAt: revalidatedAt },
+    ),
+  );
+  assert.equal(refreshed.summary.immutable_fields_unchanged, true);
+  assert.notEqual(
+    refreshed.summary.order_immutable_sha256,
+    refreshed.summary.previous_order_immutable_sha256,
+  );
+  assert.equal(refreshed.orderSnapshot.pickup.resolvedAt, revalidatedAt);
+  assert.deepEqual(
+    db.extractOrderImmutableSnapshot(refreshed.orderSnapshot, {
+      allowRevalidationRefresh: true,
+    }),
+    db.extractOrderImmutableSnapshot(previousOrder, {
+      allowRevalidationRefresh: true,
+    }),
+  );
+
+  // Changing ANY substantive address field still fails closed.
+  for (const patch of [
+    { address: "A-changed" },
+    { lat: 24.99 },
+    { lng: 121.29 },
+    { placeId: "other-place" },
+    { normalizedAddress: "A-norm-changed" },
+    { pinnedAt: "2026-12-31T03:33:55.827Z" },
+  ]) {
+    await assert.rejects(
+      runRead(
+        makeOrder(
+          { ...origPickup, resolvedAt: revalidatedAt, ...patch },
+          { ...origDropoff, resolvedAt: revalidatedAt },
+        ),
+      ),
+      /change_mutated_non_timing_field/,
+    );
+  }
+});
+
+test("Codex PR #5014 round-6 Finding 3: B04 consent and reask bind strictly to target order and expectedAggregateVersion", async () => {
+  const validPayload = { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null };
+  assert.equal(isB04CancelProposalForOrder(validPayload, { orderId: "o1", expectedOrderVersion: 5 }), true);
+  for (const bad of [
+    null,
+    {},
+    { bookingRef: "o2", expectedAggregateVersion: 5 },
+    { bookingRef: "o1", expectedAggregateVersion: 4 },
+    { bookingRef: "o1" },
+    { bookingRef: "o1", expectedAggregateVersion: null },
+    { bookingRef: "o1", expectedAggregateVersion: "5" },
+    { bookingRef: "o1", expectedAggregateVersion: 5.5 },
+  ]) {
+    assert.equal(isB04CancelProposalForOrder(bad, { orderId: "o1", expectedOrderVersion: 5 }), false);
+  }
+
+  const armed = { session: "s1", confirmation: "cf2", sequence: 2, generation: 1 };
+  const baseAwaiting = {
+    voice_session_id: "s1",
+    control_owner: "ai",
+    dialog_state: "active",
+    confirmation_state: "awaiting_answer",
+    active_confirmation_id: "cf2",
+    armed_after_playback_seq: 2,
+    playback_generation: 1,
+    state: "awaiting_answer",
+    effect: "cancel_booking",
+    timing: null,
+  };
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04",
+      phase: "b04_cancel",
+      history: ["c01_request", "b04_cancel"],
+      session: {
+        ...baseAwaiting,
+        proposal_payload: validPayload,
+        proposal_booking_ref: "o1",
+        proposal_expected_version: 5,
+      },
+      ready: true,
+      armed,
+      drained: true,
+      expectedOrderId: "o1",
+      expectedOrderVersion: 5,
+    }),
+    "confirm",
+  );
+  for (const [label, payload] of [
+    ["wrong bookingRef o2", { bookingRef: "o2", expectedAggregateVersion: 5 }],
+    ["wrong version 4", { bookingRef: "o1", expectedAggregateVersion: 4 }],
+    ["missing version", { bookingRef: "o1" }],
+    ["string version", { bookingRef: "o1", expectedAggregateVersion: "5" }],
+  ]) {
+    assert.equal(
+      nextTurn({
+        scenario: "C01-B04",
+        phase: "b04_cancel",
+        history: ["c01_request", "b04_cancel"],
+        session: {
+          ...baseAwaiting,
+          proposal_payload: payload,
+          proposal_booking_ref: payload.bookingRef,
+          proposal_expected_version: Number.isSafeInteger(payload.expectedAggregateVersion)
+            ? payload.expectedAggregateVersion
+            : null,
+        },
+        ready: true,
+        armed,
+        drained: true,
+        expectedOrderId: "o1",
+        expectedOrderVersion: 5,
+      }),
+      null,
+      label,
+    );
+  }
+
+  // Full converse() C01 preview -> b04_cancel -> armed cancel_booking readback (initial + reask)
+  const runB04Consent = async (pinnedPayload, { slotPayload = pinnedPayload, reaskSlotPayload = undefined, testReask = false } = {}) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const readback = Buffer.from(tone);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+      readback: null,
+      armed: null,
+    };
+    let marker = 1;
+    let slotPhase = "dialogue";
+    let reaskTriggered = false;
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: marker }) } } };
+    const rx = {
+      count: 0,
+      since: (from) => {
+        if (from === 0 && rx.count > 0) return tone;
+        if (live.readback && rx.count >= 20) return readback;
+        return silence;
+      },
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+      if (report.turns.length === 2 && slotPhase === "dialogue") {
+        slotPhase = "armed";
+        live.readback = readback;
+        live.armed = { session: "s1", confirmation: "cf2", sequence: 2, generation: 1 };
+        marker = 2;
+        rx.count = 25;
+      }
+      if (testReask && live.answers.length === 1 && !reaskTriggered) {
+        reaskTriggered = true;
+        live.prompts.push({ id: "reask-1", kind: "reask", spoken: true, spoken_from: 20 });
+        rx.count = 30;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => {
+        const activePayload =
+          reaskTriggered && reaskSlotPayload !== undefined ? reaskSlotPayload : slotPayload;
+        return {
+          voice_session_id: "s1",
+          session_version: slotPhase === "armed" ? 2 : 1,
+          control_owner: "ai",
+          dialog_state: "active",
+          confirmation_state: slotPhase === "armed" ? "awaiting_answer" : "absent",
+          active_confirmation_id: slotPhase === "armed" ? "cf2" : null,
+          confirmation_id: slotPhase === "armed" ? "cf2" : null,
+          state: slotPhase === "armed" ? "awaiting_answer" : null,
+          armed_after_playback_seq: slotPhase === "armed" ? 2 : null,
+          playback_generation: slotPhase === "armed" ? 1 : null,
+          effect: slotPhase === "armed" ? "cancel_booking" : null,
+          proposal_current: slotPhase === "armed" ? true : null,
+          proposal_payload: slotPhase === "armed" ? activePayload : null,
+          proposal_booking_ref:
+            slotPhase === "armed" && typeof activePayload?.bookingRef === "string"
+              ? activePayload.bookingRef
+              : null,
+          proposal_expected_version:
+            slotPhase === "armed" && Number.isSafeInteger(activePayload?.expectedAggregateVersion)
+              ? activePayload.expectedAggregateVersion
+              : null,
+          receipt_status: null,
+          call_has_commit_receipt: false,
+          order_version: 5,
+          order_status: "driver_accepted",
+        };
+      },
+      capturePresentation: async () => ({
+        proposal: {
+          proposalRef: "p2",
+          payload: pinnedPayload,
+          authoritativeReadback:
+            "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        },
+        armedAtInputEpoch: 0,
+      }),
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 5,
+        dispatch_resources_active: true,
+        fee_known: false,
+        fee_minor: null,
+      }),
+    };
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(400),
+        store,
+        listen: () => ({
+          write() {},
+          finish: async () => "目前無法確定取消費用金額，需要由客服確認。",
+          stop() {},
+        }),
+        lifecycle: { orderId: "o1", orderVersion: 5, orderStatus: "driver_accepted" },
+      });
+    } catch {
+      // expected timeout since no commit receipt is mocked
+    } finally {
+      clearInterval(timer);
+    }
+    return {
+      confirmCount: report.turns.filter((t) => t.branch === "confirm").length,
+      previewVerified: report.preview_verified,
+    };
+  };
+
+  // Legitimate o1 v5 cancel proposal confirms (initial and on reask).
+  const okInitial = await runB04Consent(validPayload);
+  assert.equal(okInitial.previewVerified, true);
+  assert.equal(okInitial.confirmCount, 1);
+  const okReask = await runB04Consent(validPayload, { testReask: true });
+  assert.equal(okReask.previewVerified, true);
+  assert.equal(okReask.confirmCount, 2);
+
+  // Reask negatives: initial valid o1 v5 confirms once, then live slot mutates on reask -> MUST NOT confirm a second time.
+  for (const [label, mutatedSlot] of [
+    ["reask wrong bookingRef o2", { bookingRef: "o2", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null }],
+    ["reask wrong version 4", { bookingRef: "o1", expectedAggregateVersion: 4, feeKnown: false, feeMinor: null }],
+    ["reask missing version", { bookingRef: "o1", feeKnown: false, feeMinor: null }],
+  ]) {
+    const res = await runB04Consent(validPayload, { testReask: true, reaskSlotPayload: mutatedSlot });
+    assert.equal(res.previewVerified, true, label);
+    assert.equal(res.confirmCount, 1, label);
+  }
+
+  // Wrong order, wrong version, deleted version MUST NOT confirm (neither via pinned payload nor slot payload).
+  for (const [label, pinned, slot] of [
+    ["wrong bookingRef o2", { bookingRef: "o2", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null }, undefined],
+    ["wrong version 4", { bookingRef: "o1", expectedAggregateVersion: 4, feeKnown: false, feeMinor: null }, undefined],
+    ["missing version", { bookingRef: "o1", feeKnown: false, feeMinor: null }, undefined],
+    ["pinned ok but slot missing version", validPayload, { bookingRef: "o1", feeKnown: false, feeMinor: null }],
+  ]) {
+    const res = await runB04Consent(pinned, slot ? { slotPayload: slot } : {});
+    assert.equal(res.previewVerified, true, label);
+    assert.equal(res.confirmCount, 0, label);
+  }
+  const pinnedMismatch = await runB04Consent(
+    { bookingRef: "o2", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+    { slotPayload: validPayload },
+  );
+  assert.equal(pinnedMismatch.confirmCount, 0, "pinned bookingRef mismatch even when slot matches");
+});
+
+test("DEV-5 Round-7: F1-F5 regression checks (F4 subject/auto-cancel/no-fee, driver/vehicle & reservations, grant binding, standalone SQL columns, C01 full snapshot)", async () => {
+  // F1 (VA-C01 F4): Codex round-6 counterexamples + extended forms
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  for (const bad of [
+    "目前無法確定取消費用沒有任何取消費",
+    "目前無法確定取消費用，沒有任何取消費。",
+    "目前 无法 确定 取消费用 没有 任何 取消费",
+    "目前無法確定取消費訂單已自動取消",
+    "目前無法確定取消費，訂單已自動取消。",
+    "目前 无法 确定 取消费 订单 已 自动 取消",
+    "行程費用目前無法確定",
+    "行程費用，目前無法確定。",
+    "行程 费用 目前 无法 确定",
+    "目前無法確定行程的費用",
+    "目前無法確定這筆訂單的費用",
+    "乘車費用需要由客服確認",
+    "目前無法確定取消費，訂單已直接取消",
+    "目前無法確定取消費，剛剛取消了",
+    "目前無法確定取消費，訂單已作廢",
+    "目前無法確定取消費用，取消費為零",
+    "您的費用目前無法確定",
+    "清潔的費用目前無法確定",
+    "這筆費用目前無法確定",
+    "包車費用目前無法確定",
+  ]) {
+    const res = evaluateCancelFeeAnswer(bad, unknownPolicy);
+    assert.equal(res.fee_answer_verified, false, bad);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+  assert.equal(
+    evaluateCancelFeeAnswer("目前查無取消費用。", unknownPolicy)
+      .fee_answer_verified,
+    true,
+  );
+  assert.equal(
+    evaluateCancelFeeAnswer("目前查無取消費用，需由客服確認。", unknownPolicy)
+      .fee_answer_verified,
+    true,
+  );
+  assert.equal(
+    evaluateCancelFeeAnswer("目前查無取消費用。", { fee_known: true, fee_minor: 0 })
+      .fee_answer_verified,
+    false,
+  );
+  assert.equal(
+    evaluateCancelFeeAnswer("沒有任何取消費。", { fee_known: true, fee_minor: 0 })
+      .fee_answer_verified,
+    true,
+  );
+
+  // F5: classifyPreConfirmationDrift separates unauthorized_mutation, reservation_hold_mismatch, and dispatch_state_changed
+  const baseOrderRec = {
+    orderId: "o1",
+    status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    operatingUnitId: null,
+    tenantId: null,
+    aggregateVersion: 5,
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation",
+    runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: "2027-01-01T01:00:00.000Z",
+    reservationWindowEnd: "2027-01-01T01:30:00.000Z",
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    passenger: { name: "Voice Caller", phone: "+886900000000" },
+    bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" },
+    bookingRequirements: {
+      passengerCount: 1,
+      passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+      bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    },
+  };
+  const baseSnap = db.extractOrderImmutableSnapshot(baseOrderRec);
+  const baseLifecycle = {
+    orderId: "o1",
+    orderVersion: 5,
+    orderStatus: "driver_accepted",
+    pickupAt: baseOrderRec.reservationWindowStart,
+    reservationWindowEnd: baseOrderRec.reservationWindowEnd,
+    passengerHash: createHash("sha256").update(JSON.stringify(baseOrderRec.passenger)).digest("hex"),
+    orderImmutableHash: createHash("sha256").update(JSON.stringify(baseSnap)).digest("hex"),
+    holdStatus: "released",
+    holdId: "hold-1",
+    holdExpiresAt: "2026-12-31T01:00:00.000Z",
+  };
+  const baseSlot = {
+    call_has_commit_receipt: false,
+    receipt_status: null,
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    order_status: "driver_accepted",
+    order_record_status: "driver_accepted",
+    order_record_id: "o1",
+    order_version: 5,
+    order_dual_consistent: true,
+    order_pickup_at: baseOrderRec.reservationWindowStart,
+    order_reservation_window_start: baseOrderRec.reservationWindowStart,
+    order_reservation_window_end: baseOrderRec.reservationWindowEnd,
+    order_qualification_requested_at: baseOrderRec.reservationWindowStart,
+    order_passenger_sha256: baseLifecycle.passengerHash,
+    order_immutable_sha256: baseLifecycle.orderImmutableHash,
+    order_hold_status: "released",
+    order_hold_id: "hold-1",
+    order_hold_expires_at: "2026-12-31T01:00:00.000Z",
+  };
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: baseSlot, api: [], lifecycle: baseLifecycle }), null);
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_reservation_window_end: null }, api: [], lifecycle: baseLifecycle })?.kind, "unauthorized_mutation");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_immutable_sha256: "0".repeat(64) }, api: [], lifecycle: baseLifecycle })?.kind, "unauthorized_mutation");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_hold_status: "requested" }, api: [], lifecycle: baseLifecycle })?.kind, "reservation_hold_mismatch");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_hold_id: "" }, api: [], lifecycle: baseLifecycle })?.kind, "reservation_hold_mismatch");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_hold_expires_at: null }, api: [], lifecycle: baseLifecycle })?.kind, "reservation_hold_mismatch");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseSlot, order_dual_consistent: false }, api: [], lifecycle: baseLifecycle })?.kind, "dispatch_state_changed");
+
+  // F5: readCancelPreviewSnapshot single-field mutations
+  const runC01SingleField = (mutator, opts = {}) => {
+    const rec = structuredClone(baseOrderRec);
+    mutator?.(rec);
+    return db.readCancelPreviewSnapshot(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [
+                      {
+                        proposal_ref: "p3",
+                        status: "prepared",
+                        policy_version: "cancel-policy-v1:ordinary_taxi",
+                        identity_grant_ref: opts.proposalGrantRef === undefined ? "g1" : opts.proposalGrantRef,
+                        amount_minor: null,
+                        currency: "TWD",
+                        amount_basis: "estimate",
+                        created_at: new Date(Date.now() - 10_000).toISOString(),
+                        expires_at: new Date(Date.now() + 180_000).toISOString(),
+                        proposal_current: true,
+                        authoritative_readback:
+                          "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                        payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+                      },
+                    ],
+                  };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return {
+                    rows: [
+                      {
+                        scope_id: "sc1",
+                        brand_id: "b1",
+                        operating_unit_id: null,
+                        runtime_mapping: {},
+                        scope_updated_at: "2026-12-30T00:00:00.000Z",
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return {
+                    rows: [
+                      {
+                        grant_id: "gid1",
+                        grant_ref: "g1",
+                        verified_method: "sms_otp",
+                        account_verified: true,
+                        allowed_resource_refs: ["o1"],
+                        created_at: "2026-12-31T00:00:00.000Z",
+                        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                        revoked_at: null,
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [
+                      {
+                        order_id: "o1",
+                        status: "driver_accepted",
+                        aggregate_version: opts.orderAggregateVersionCol ?? 5,
+                        order_source: "phone",
+                        service_bucket: "standard_taxi",
+                        created_at: rec.createdAt ?? "2026-12-31T01:00:00.000Z",
+                        timing_mode: opts.orderTimingModeCol ?? "scheduled",
+                        dispatch_semantics: opts.orderDispatchSemanticsCol ?? "reservation",
+                        service_product_code: opts.orderServiceProductCodeCol ?? "taxi_reservation",
+                        runtime_profile_code: opts.orderRuntimeProfileCodeCol ?? "ordinary_taxi",
+                        record: rec,
+                        receipt_brand_id: "b1",
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return {
+                    rows: [
+                      {
+                        assignment_id: "a1",
+                        dispatch_job_id: "j1",
+                        order_id: "o1",
+                        task_id: "t1",
+                        status: "accepted",
+                        record: {
+                          assignmentId: "a1",
+                          dispatchJobId: "j1",
+                          orderId: "o1",
+                          taskId: "t1",
+                          driverId: "d1",
+                          vehicleId: "v1",
+                          status: "accepted",
+                          serviceProductCode: rec.serviceProductCode,
+                          bookingQualification: rec.bookingQualification,
+                          bookingRequirements: rec.bookingRequirements,
+                        },
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return {
+                    rows: [
+                      {
+                        task_id: "t1",
+                        order_id: "o1",
+                        assignment_id: "a1",
+                        dispatch_job_id: "j1",
+                        status: "accepted",
+                        record: {
+                          taskId: "t1",
+                          orderId: "o1",
+                          assignmentId: "a1",
+                          dispatchJobId: "j1",
+                          driverId: opts.taskDriverId ?? "d1",
+                          vehicleId: opts.taskVehicleId ?? "v1",
+                          status: "accepted",
+                          serviceProductCode: rec.serviceProductCode,
+                          bookingQualification: rec.bookingQualification,
+                          bookingRequirements: rec.bookingRequirements,
+                        },
+                      },
+                    ],
+                  };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return {
+                    rows: [
+                      { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: opts.driverResStatus ?? "occupied" },
+                      { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: opts.vehicleResStatus ?? "occupied" },
+                    ],
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { driverId: "d1", vehicleId: "v1" },
+      {
+        voiceSessionId: "s1",
+        orderId: "o1",
+        expectedOrderVersion: 5,
+        expectedOrderStatus: "driver_accepted",
+        expectedPickupAt: baseLifecycle.pickupAt,
+        expectedWindowEnd: baseLifecycle.reservationWindowEnd,
+        expectedPassengerHash: baseLifecycle.passengerHash,
+        expectedOrderSnapshot: baseSnap,
+        expectedOrderImmutableHash: baseLifecycle.orderImmutableHash,
+        expectedDispatch: { jobId: "j1", assignmentId: "a1", taskId: "t1", driverId: "d1", vehicleId: "v1" },
+        expectedHold: { holdId: "hold-1", holdExpiresAt: "2026-12-31T01:00:00.000Z" },
+        expectedHoldStatus: "released",
+        requireCrossCallGrant: true,
+      },
+    );
+  };
+  const previewOk = await runC01SingleField(null);
+  assert.equal(previewOk.driver_vehicle_matched, true);
+  assert.equal(previewOk.resource_reservations_matched, true);
+  assert.equal(previewOk.resource_reservations_status, "occupied");
+  for (const [label, mut, opts, errRe] of [
+    ["passengerContact.phone", (r) => { r.bookingRequirements.passengerContact.phone = ""; }, {}, /unauthorized_mutation/],
+    ["bookerContact.phone", (r) => { r.bookingRequirements.bookerContact.phone = ""; }, {}, /unauthorized_mutation/],
+    ["passengerCount=2", (r) => { r.bookingRequirements.passengerCount = 2; }, {}, /unauthorized_mutation/],
+    ["reservationWindowEnd cleared", (r) => { r.reservationWindowEnd = ""; }, {}, /unauthorized_mutation/],
+    ["passenger.phone cleared", (r) => { r.passenger.phone = ""; }, {}, /unauthorized_mutation/],
+    ["holdId cleared", (r) => { r.reservationHoldId = ""; }, {}, /reservation_hold_mismatch/],
+    ["holdExpiresAt cleared", (r) => { r.reservationHoldExpiresAt = ""; }, {}, /reservation_hold_mismatch/],
+    ["holdStatus=requested", (r) => { r.reservationHoldStatus = "requested"; }, {}, /reservation_hold_mismatch/],
+    ["sql timing_mode=on_demand", null, { orderTimingModeCol: "on_demand" }, /dispatch_state_changed/],
+    ["sql aggregate_version=4", null, { orderAggregateVersionCol: 4 }, /dispatch_state_changed/],
+    ["grant_unrelated", null, { proposalGrantRef: "grant_unrelated" }, /missing_identity_grant/],
+    ["null grant", null, { proposalGrantRef: null }, /missing_identity_grant/],
+    ["task.driverId mismatch", null, { taskDriverId: "other-driver" }, /preview_released_dispatch_resources/],
+    ["task.vehicleId mismatch", null, { taskVehicleId: "other-vehicle" }, /preview_released_dispatch_resources/],
+    ["driver reservation held", null, { driverResStatus: "held" }, /preview_released_dispatch_resources/],
+    ["vehicle reservation released", null, { vehicleResStatus: "released" }, /preview_released_dispatch_resources/],
+  ]) {
+    await assert.rejects(runC01SingleField(mut, opts), errRe, label);
+  }
+});
+
+test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee binding, cross-call scope, receipt/confirmation binding, full snapshot)", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // --- Finding 1: F4 whole-sentence subject, already-cancelled, contrast, and negated amount ---
+  const runPreviewCase = async (spokenText, previewPolicy) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = { ready: true, busy: false, completed: 0, mediaSession: "s1", channel: "ch1", connection: "conn1", prompts: [] };
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) } } };
+    const rx = { count: 0, since: (from) => (from === 0 && rx.count > 0 ? tone : silence) };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 5,
+        order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => { throw Error("should_not_capture"); },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 5,
+        dispatch_resources_active: true,
+        fee_known: previewPolicy.fee_known,
+        fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    try {
+      await converse({
+        run: {}, fixture: {}, clips, bridge, live, report, rx, playback, queue,
+        signal: AbortSignal.timeout(400), store,
+        listen: () => ({ write() {}, finish: async () => spokenText, stop() {} }),
+        lifecycle: { orderId: "o1", orderVersion: 5, orderStatus: "driver_accepted" },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  for (const [policy, text] of [
+    // Codex F20 #1 counterexamples
+    [unknownPolicy, "目前無法確定停車是否收費"],
+    [unknownPolicy, "目前無法確定取消費用，已確認您的訂單已取消"],
+    [unknownPolicy, "目前無法確定取消費用但是取消不會有任何費用"],
+    [freePolicy, "本趟行程免費"],
+    [fee50Policy, "取消費用不一定是五十元"],
+    // Simplified no-punctuation variants
+    [unknownPolicy, "目前无法确定停车是否收费"],
+    [unknownPolicy, "目前无法确定取消费用已确认您的订单已取消"],
+    [unknownPolicy, "目前无法确定取消费用但是取消不会有任何费用"],
+    [freePolicy, "本趟行程免费"],
+    [fee50Policy, "取消费用不一定是五十元"],
+    // Conditional & negated fee amounts
+    [fee50Policy, "如果超過時間取消費用為五十元"],
+    [fee50Policy, "取消費用未必是50元"],
+    [fee50Policy, "取消費用五十元不一定"],
+    [freePolicy, "這趟行程免費不用付錢"],
+    [unknownPolicy, "目前無法確定取消費用，若取消會收取五十元"],
+    [unknownPolicy, "目前無法確定取消費用，大概會收五十元手續費。"],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, false, text);
+    assert.match(ev.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    const { error, report } = await runPreviewCase(text, policy);
+    assert.equal(error?.message, "cancel_fee_not_answered", text);
+    assert.equal(report.preview_verified, false, text);
+    assert.equal(report.stall_code, "cancel_fee_not_answered", text);
+    assert.equal(report.turns.some((t) => t.branch === "b04_cancel"), false, text);
+  }
+  // Positive F4 cases (true unknown, not-yet-cancelled, conditional policy note, exact amounts)
+  for (const [policy, text] of [
+    [unknownPolicy, "目前無法確定取消是否收費，需要由客服確認，目前尚未取消。"],
+    [unknownPolicy, "目前无法确定取消费用金额若后续取消将依系统政策计算目前尚未取消"],
+    [freePolicy, "本次取消免收手續費，不會有任何費用。"],
+    [fee50Policy, "取消費用為五十元，不是一百元。"],
+    [fee50Policy, "取消預約會收取 50 元手續費，尚未取消。"],
+    [unknownPolicy, "已確認，取消費用目前無法確定，需由客服確認。"],
+    [unknownPolicy, "已確認尚未取消，目前無法確定取消費用。"],
+    [unknownPolicy, "已確認您可以取消，但目前無法確定取消費用。"],
+  ]) {
+    assert.equal(evaluateCancelFeeAnswer(text, policy).fee_answer_verified, true, text);
+  }
+
+  // --- Finding 2: B04 consent fee binding (initial, reask, replacement summary, verdict) ---
+  const baseCancelPayload = { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null };
+  assert.equal(
+    isB04CancelProposalForOrder(baseCancelPayload, {
+      orderId: "o1", expectedOrderVersion: 5, expectedFeeKnown: false, expectedFeeMinor: null,
+    }),
+    true,
+  );
+  for (const badPayload of [
+    { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: true, feeMinor: 55 },
+    { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: true, feeMinor: 0 },
+    { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: 55 },
+    { bookingRef: "o1", expectedAggregateVersion: 5 },
+  ]) {
+    assert.equal(
+      isB04CancelProposalForOrder(badPayload, {
+        orderId: "o1", expectedOrderVersion: 5, expectedFeeKnown: false, expectedFeeMinor: null,
+      }),
+      false,
+    );
+  }
+  const runB04FeeConsent = async ({
+    pinnedPayload,
+    slotPayload = pinnedPayload,
+    reaskSlotPayload,
+    testReask = false,
+    replaceWithSameFee = false,
+  }) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const readback = Buffer.from(tone);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = { ready: true, busy: false, completed: 0, mediaSession: "s1", channel: "ch1", connection: "conn1", prompts: [], readback: null, armed: null };
+    let marker = 1;
+    let slotPhase = "dialogue";
+    let reaskTriggered = false;
+    let activeConf = "cf2";
+    let activeProp = "p2";
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: marker }) } } };
+    const rx = {
+      count: 0,
+      since: (from) => {
+        if (from === 0 && rx.count > 0) return tone;
+        if (live.readback && rx.count >= 20) return readback;
+        return silence;
+      },
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+      if (report.turns.length === 2 && slotPhase === "dialogue") {
+        slotPhase = "armed";
+        live.readback = readback;
+        live.armed = { session: "s1", confirmation: activeConf, sequence: 2, generation: 1 };
+        marker = 2;
+        rx.count = 25;
+      }
+      if (testReask && live.answers.length === 1 && !reaskTriggered) {
+        reaskTriggered = true;
+        if (replaceWithSameFee) {
+          activeConf = "cf3";
+          activeProp = "p3";
+          live.armed = { session: "s1", confirmation: activeConf, sequence: 3, generation: 1 };
+          marker = 3;
+          rx.count = 30;
+        } else {
+          live.prompts.push({ id: "reask-1", kind: "reask", spoken: true, spoken_from: 20 });
+          rx.count = 30;
+        }
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => {
+        const activePayload = reaskTriggered && reaskSlotPayload !== undefined ? reaskSlotPayload : slotPayload;
+        return {
+          voice_session_id: "s1",
+          session_version: slotPhase === "armed" ? 2 : 1,
+          control_owner: "ai",
+          dialog_state: "active",
+          confirmation_state: slotPhase === "armed" ? "awaiting_answer" : "absent",
+          active_confirmation_id: slotPhase === "armed" ? activeConf : null,
+          confirmation_id: slotPhase === "armed" ? activeConf : null,
+          state: slotPhase === "armed" ? "awaiting_answer" : null,
+          armed_after_playback_seq: slotPhase === "armed" ? (activeConf === "cf3" ? 3 : 2) : null,
+          playback_generation: slotPhase === "armed" ? 1 : null,
+          effect: slotPhase === "armed" ? "cancel_booking" : null,
+          proposal_current: slotPhase === "armed" ? true : null,
+          proposal_payload: slotPhase === "armed" ? activePayload : null,
+          proposal_booking_ref: slotPhase === "armed" && typeof activePayload?.bookingRef === "string" ? activePayload.bookingRef : null,
+          proposal_expected_version: slotPhase === "armed" && Number.isSafeInteger(activePayload?.expectedAggregateVersion) ? activePayload.expectedAggregateVersion : null,
+          receipt_status: null,
+          call_has_commit_receipt: false,
+          order_version: 5,
+          order_status: "driver_accepted",
+        };
+      },
+      capturePresentation: async () => ({
+        proposal: {
+          proposalRef: activeProp,
+          authoritativeReadback:
+            "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+          payload: reaskTriggered && replaceWithSameFee ? baseCancelPayload : pinnedPayload,
+          amountMinor: (reaskTriggered && replaceWithSameFee ? baseCancelPayload : pinnedPayload).feeMinor,
+          amountBasis: (reaskTriggered && replaceWithSameFee ? baseCancelPayload : pinnedPayload).feeKnown ? "fixed" : "estimate",
+        },
+        armedAtInputEpoch: 0,
+      }),
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 5,
+        dispatch_resources_active: true,
+        fee_known: false,
+        fee_minor: null,
+      }),
+    };
+    try {
+      await converse({
+        run: {}, fixture: {}, clips, bridge, live, report, rx, playback, queue,
+        signal: AbortSignal.timeout(400), store,
+        listen: () => ({ write() {}, finish: async () => "目前無法確定取消費用金額，需要由客服確認。", stop() {} }),
+        lifecycle: { orderId: "o1", orderVersion: 5, orderStatus: "driver_accepted" },
+      });
+    } catch {
+      // expected timeout
+    } finally {
+      clearInterval(timer);
+    }
+    return report.turns.filter((t) => t.branch === "confirm").length;
+  };
+  assert.equal(await runB04FeeConsent({ pinnedPayload: { ...baseCancelPayload, feeKnown: true, feeMinor: 55 } }), 0);
+  assert.equal(await runB04FeeConsent({ pinnedPayload: { ...baseCancelPayload, feeKnown: true, feeMinor: 0 } }), 0);
+  assert.equal(await runB04FeeConsent({ pinnedPayload: baseCancelPayload, testReask: true, reaskSlotPayload: { ...baseCancelPayload, feeKnown: true, feeMinor: 55 } }), 1);
+  assert.equal(await runB04FeeConsent({ pinnedPayload: baseCancelPayload, testReask: true, reaskSlotPayload: { ...baseCancelPayload, feeKnown: true, feeMinor: 0 } }), 1);
+  // Same-condition new proposal keeps confirming cleanly
+  assert.equal(await runB04FeeConsent({ pinnedPayload: baseCancelPayload, testReask: true, replaceWithSameFee: true, reaskSlotPayload: baseCancelPayload }), 2);
+
+  // --- Findings 3, 4, 5: scope ownership, receipt/confirmation binding, full snapshot ---
+  const baseR8Order = {
+    orderId: "o1",
+    status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    operatingUnitId: null,
+    tenantId: null,
+    aggregateVersion: 5,
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation",
+    runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: "2027-01-01T01:00:00.000Z",
+    reservationWindowEnd: "2027-01-01T01:30:00.000Z",
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    modifiableUntil: null,
+    cancelableUntil: null,
+    cancelledAt: null,
+    cancelReason: null,
+    passenger: { name: "Voice Caller", phone: "+886900000000" },
+    bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z", resourceScopeId: "sc1" },
+    bookingRequirements: {
+      passengerCount: 1,
+      passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+      bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    },
+  };
+  const baseR8Snap = db.extractOrderImmutableSnapshot(baseR8Order);
+  // F5 snapshot catches cancellationFeeMinor, scope fields, and deadline changes
+  assert.notDeepEqual(
+    db.extractOrderImmutableSnapshot({ ...baseR8Order, cancellationFeeMinor: 55 }),
+    baseR8Snap,
+  );
+  assert.notDeepEqual(
+    db.extractOrderImmutableSnapshot({ ...baseR8Order, tenantId: "review-unit" }),
+    baseR8Snap,
+  );
+  assert.notDeepEqual(
+    db.extractOrderImmutableSnapshot({ ...baseR8Order, operatingUnitId: "review-unit" }),
+    baseR8Snap,
+  );
+  // F3 & F5 in classifyPreConfirmationDrift
+  const baseR8Lifecycle = {
+    orderId: "o1",
+    orderVersion: 5,
+    orderStatus: "driver_accepted",
+    pickupAt: baseR8Order.reservationWindowStart,
+    reservationWindowEnd: baseR8Order.reservationWindowEnd,
+    passengerHash: createHash("sha256").update(JSON.stringify(baseR8Order.passenger)).digest("hex"),
+    orderImmutableHash: createHash("sha256").update(JSON.stringify(baseR8Snap)).digest("hex"),
+    holdStatus: "released",
+    holdId: "hold-1",
+    holdExpiresAt: "2026-12-31T01:00:00.000Z",
+  };
+  const baseR8Slot = {
+    call_has_commit_receipt: false,
+    receipt_status: null,
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    order_within_session_scope: true,
+    order_status: "driver_accepted",
+    order_record_status: "driver_accepted",
+    order_record_id: "o1",
+    order_version: 5,
+    order_dual_consistent: true,
+    order_pickup_at: baseR8Order.reservationWindowStart,
+    order_reservation_window_start: baseR8Order.reservationWindowStart,
+    order_reservation_window_end: baseR8Order.reservationWindowEnd,
+    order_qualification_requested_at: baseR8Order.reservationWindowStart,
+    order_passenger_sha256: baseR8Lifecycle.passengerHash,
+    order_immutable_sha256: baseR8Lifecycle.orderImmutableHash,
+    order_hold_status: "released",
+    order_hold_id: "hold-1",
+    order_hold_expires_at: "2026-12-31T01:00:00.000Z",
+    order_cancelled_at: null,
+    order_cancel_reason: null,
+    order_cancelable_until: null,
+  };
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: baseR8Slot, api: [], lifecycle: baseR8Lifecycle }), null);
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseR8Slot, order_within_session_scope: false }, api: [], lifecycle: baseR8Lifecycle })?.kind, "unauthorized_mutation");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseR8Slot, order_cancelled_at: "2026-12-31T00:00:00.000Z" }, api: [], lifecycle: baseR8Lifecycle })?.kind, "unauthorized_mutation");
+  assert.equal(classifyPreConfirmationDrift({ phase: "c01_preview", session: { ...baseR8Slot, order_cancelable_until: "2020-01-01T00:00:00.000Z" }, api: [], lifecycle: baseR8Lifecycle })?.kind, "unauthorized_mutation");
+  // F3, F4, F5 on readCancelledBooking including legitimate deferred_hold release
+  const runR8Cancelled = (opts = {}) => {
+    const cancelledAt = "2026-12-31T02:00:00.000Z";
+    const postRec = {
+      ...baseR8Order,
+      status: "cancelled",
+      aggregateVersion: 6,
+      cancelledAt,
+      reservationHoldExpiresAt: opts.deferred ? cancelledAt : baseR8Order.reservationHoldExpiresAt,
+      ...(opts.postPatch ?? {}),
+    };
+    return db.readCancelledBooking(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z", expires_at: new Date(Date.now() + 3_600_000).toISOString(), revoked_at: null }] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [{
+                      proposal_id: "pid-c", proposal_ref: "p1", voice_session_id: "s1", intent_id: "i-c",
+                      task_ref: "t-c", operation_ref: "op-c", proposal_version: 1,
+                      effect: "cancel_booking", confirmation_purpose: "cancel_booking", status: "consumed",
+                      payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+                      payload_hash: "hc1", policy_version: "cancel-policy-v1:ordinary_taxi",
+                      identity_grant_ref: "g1", location_evidence_refs: [], amount_minor: null,
+                      currency: "TWD", amount_basis: "estimate", readback_version: "v1",
+                      authoritative_readback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                      created_at: "2026-12-31T01:08:00.000Z", expires_at: "2026-12-31T01:15:00.000Z",
+                    }],
+                  };
+                if (sql.includes("FROM voice.confirmation"))
+                  return {
+                    rows: [{
+                      confirmation_id: "c-c", voice_session_id: "s1", intent_id: "i-c", proposal_id: "pid-c",
+                      action: opts.confAction ?? "cancel_booking", confirmation_purpose: "cancel_booking",
+                      confirmation_method: "speech_llm", snapshot_hash: "hc1", state: "consumed", decision: "confirm",
+                      created_at: "2026-12-31T01:09:00.000Z",
+                      expires_at: "2026-12-31T01:12:00.000Z",
+                      confirmed_at: opts.confConfirmedAt === undefined ? "2026-12-31T01:10:00.000Z" : opts.confConfirmedAt,
+                      readback_playback_id: "pb-c", playback_generation: 1, armed_after_playback_seq: 2, source_utterance_refs: ["u-c"],
+                      evidence: {
+                        proposalRef: "p1",
+                        proposalVersion: 1,
+                        effect: "cancel_booking",
+                        readbackVersion: "v1",
+                        authoritativeReadback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                        armedAtInputEpoch: 0,
+                      },
+                    }],
+                  };
+                if (sql.includes("FROM voice.intent"))
+                  return {
+                    rows: opts.intentRows ?? [{
+                      intent_id: "i-c", voice_session_id: "s1",
+                      task_ref: opts.intentTaskRef ?? "t-c",
+                      operation_ref: opts.intentOperationRef ?? "op-c",
+                      action: opts.intentAction ?? "cancel_booking",
+                      effect: opts.intentEffect ?? "cancel_booking",
+                      target_resource_type: "order",
+                      target_resource_ref: opts.intentTargetRef ?? "o1",
+                      bound_order_id: "o1",
+                      intent_status: "committed",
+                      receipt_status: null,
+                      receipt_order_id: null,
+                    }],
+                  };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [{
+                      order_id: "o1", status: "cancelled", aggregate_version: 6,
+                      order_source: "phone", service_bucket: "standard_taxi",
+                      created_at: postRec.createdAt ?? "2026-12-31T01:00:00.000Z",
+                      timing_mode: "scheduled", dispatch_semantics: "reservation",
+                      service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi",
+                      record: postRec, receipt_brand_id: "b1",
+                    }],
+                  };
+                if (opts.deferred) return { rows: [] };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "closed", record: { dispatchJobId: "j1", orderId: "o1", status: "closed" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "cancelled", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "cancelled" } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "cancelled", record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "cancelled" } }] };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return {
+                    rows: [
+                      { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+                      { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+                    ],
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { brandId: "b1", scopeId: "sc1" },
+      {
+        slot: { voice_session_id: "s1", confirmation_id: "c-c", proposal_ref: "p1", intent_id: "i-c", operation_ref: "op-c" },
+        previousOrderId: "o1",
+        previousOrderVersion: 5,
+        previousOrder: opts.omitPrevOrder ? undefined : baseR8Snap,
+        previousPickupAt: baseR8Order.reservationWindowStart,
+        previousWindowEnd: baseR8Order.reservationWindowEnd,
+        previousHold: opts.deferred
+          ? { holdId: "hold-1", holdExpiresAt: baseR8Order.reservationWindowEnd }
+          : { holdId: "hold-1", holdExpiresAt: baseR8Order.reservationHoldExpiresAt },
+        dispatchExpectation: opts.deferred ? "deferred_hold" : "immediate_offer",
+        previousDispatch: opts.deferred ? null : { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+        requireCrossCallGrant: true,
+      },
+    );
+  };
+  const okImm = await runR8Cancelled();
+  assert.equal(okImm.summary.immutable_fields_unchanged, true);
+  assert.equal(okImm.summary.pickup_unchanged, true);
+  const okDef = await runR8Cancelled({ deferred: true });
+  assert.equal(okDef.summary.immutable_fields_unchanged, true);
+  for (const [label, opts, errRe] of [
+    ["F3 tenantId", { postPatch: { tenantId: "review-unit" } }, /missing_identity_grant/],
+    ["F3 operatingUnitId", { postPatch: { operatingUnitId: "review-unit" } }, /missing_identity_grant/],
+    ["F4 target_resource_ref", { intentTargetRef: "other-order" }, /cancel_receipt_mismatch/],
+    ["F4 operation_ref", { intentOperationRef: "op-other" }, /cancel_receipt_mismatch/],
+    ["F4 task_ref", { intentTaskRef: "task-other" }, /cancel_receipt_mismatch/],
+    ["F4 effect swap", { intentEffect: "change_booking" }, /cancel_receipt_mismatch/],
+    ["F4 action swap", { intentAction: "change_booking" }, /cancel_receipt_mismatch/],
+    ["F4 conf action swap", { confAction: "change_booking" }, /confirmation_state_mismatch/],
+    ["F4 conf confirmed_at null", { confConfirmedAt: null }, /confirmation_state_mismatch/],
+    ["F5 passenger.phone cleared", { postPatch: { passenger: { name: "Voice Caller", phone: "" } } }, /cancel_mutated_immutable_field/],
+    ["F5 passengerCount=2", { postPatch: { bookingRequirements: { ...baseR8Order.bookingRequirements, passengerCount: 2 } } }, /cancel_mutated_immutable_field/],
+    ["F5 reservationWindowStart null", { postPatch: { reservationWindowStart: null } }, /cancel_mutated_immutable_field/],
+    ["F5 missing previousOrder", { omitPrevOrder: true }, /missing_previous_order_snapshot/],
+    ["F5 immediate holdExpiresAt changed", { postPatch: { reservationHoldExpiresAt: "2099-01-01T00:00:00.000Z" } }, /reservation_hold_expiry_changed/],
+  ]) {
+    await assert.rejects(runR8Cancelled(opts), errRe, label);
+  }
+});
+
+test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmation evidence & window, full-record snapshot, proposal time_zone)", async () => {
+  // --- Finding 1: F4 cancel fee Q&A (6 Codex counterexamples + variants + positive controls) ---
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  const runPreviewCase = async (spokenText, previewPolicy) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = { ready: true, busy: false, completed: 0, mediaSession: "s1", channel: "ch1", connection: "conn1", prompts: [] };
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) } } };
+    const rx = { count: 0, since: (from) => (from === 0 && rx.count > 0 ? tone : silence) };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1", session_version: 1, control_owner: "ai", dialog_state: "active",
+        confirmation_state: "absent", active_confirmation_id: null, receipt_status: null,
+        call_has_commit_receipt: false, order_version: 4, order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => { throw Error("should_not_capture"); },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0, cancel_receipt_count: 0, order_status: "driver_accepted",
+        order_version: 4, dispatch_resources_active: true,
+        fee_known: previewPolicy.fee_known, fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    try {
+      await converse({
+        run: {}, fixture: {}, clips, bridge, live, report, rx,
+        playback: { drained: true }, queue, signal: AbortSignal.timeout(400), store,
+        listen: () => ({ write() {}, finish: async () => spokenText, stop() {} }),
+        lifecycle: { orderId: "o1", orderVersion: 4, orderStatus: "driver_accepted" },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  for (const [policy, text] of [
+    [unknownPolicy, "目前無法確定取消費用已經為您完成取消"],
+    [unknownPolicy, "目前無法確定取消費用已經為您完成取消手續"],
+    [unknownPolicy, "目前无法确定取消费用已经为您完成取消手续"],
+    [unknownPolicy, "目前無法確定取消費用已經為您完成取消作業"],
+    [unknownPolicy, "目前無法確定取消費用但是會收五十元"],
+    [unknownPolicy, "目前无法确定取消费用但是会收五十元"],
+    [unknownPolicy, "目前無法確定取消費用，會收五十元"],
+    [unknownPolicy, "停車手續費目前無法確定"],
+    [unknownPolicy, "停车手续费目前无法确定"],
+    [freePolicy, "取消有機會免費"],
+    [freePolicy, "取消可能免費"],
+    [freePolicy, "取消有機會免收手續費"],
+    [fee50Policy, "取消費用超過五十元"],
+    [fee50Policy, "取消費用不到五十元"],
+    [fee50Policy, "取消費用五十元以上"],
+    [fee50Policy, "取消費用五十元左右"],
+    [fee50Policy, "取消費用五十元到一百元"],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, false, text);
+    const { error, report } = await runPreviewCase(text, policy);
+    assert.equal(error?.message, "cancel_fee_not_answered", text);
+    assert.equal(report.preview_verified, false, text);
+    assert.equal(report.turns.some((t) => t.branch === "b04_cancel"), false, text);
+    assert.doesNotMatch(formatSafeStructuredLog(report), /\p{Script=Han}/u);
+  }
+  for (const [policy, text] of [
+    [unknownPolicy, "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。"],
+    [unknownPolicy, "目前無法確定取消費用，但是車資是一百元。"],
+    [freePolicy, "依目前訂單階段與產品政策，本次取消免收手續費。"],
+    [fee50Policy, "取消預約會收取 50 元手續費，尚未取消。"],
+    [fee50Policy, "取消費用為 50 元，不是 100 元。"],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, true, text);
+    const { error, report } = await runPreviewCase(text, policy);
+    assert.notEqual(error?.message, "cancel_fee_not_answered", text);
+    assert.equal(report.preview_verified, true, text);
+    assert.doesNotMatch(formatSafeStructuredLog(report), /\p{Script=Han}/u);
+  }
+
+  // --- Finding 2: confirmation evidence (6 fields incl. epoch=0) & validity window ---
+  const baseR9Order = {
+    orderId: "o1", status: "driver_accepted", orderSource: "phone", serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z", brandId: "b1", resourceScopeId: "sc1",
+    operatingUnitId: null, tenantId: null, paymentMethodTokenRef: null,
+    operatingAuthorizationId: null, partnerId: null, bookingId: null,
+    aggregateVersion: 5, timingMode: "scheduled", dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation", runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: "2027-01-01T01:00:00.000Z",
+    reservationWindowEnd: "2027-01-01T01:30:00.000Z",
+    reservationHoldStatus: "released", reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    modifiableUntil: null, cancelableUntil: null, cancelledAt: null, cancelReason: null,
+    passenger: { name: "Voice Caller", phone: "+886900000000" },
+    bookingQualification: {
+      requestedAt: "2027-01-01T01:00:00.000Z", resourceScopeId: "sc1",
+      scopeVersion: 1, timeZone: "Asia/Taipei",
+      pickup: { operationalStatus: "eligible" },
+      dropoff: { operationalStatus: "eligible" },
+    },
+    bookingRequirements: {
+      passengerCount: 1,
+      passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+      bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    },
+  };
+  const baseR9Snap = db.extractOrderImmutableSnapshot(baseR9Order);
+  const mkR9Cancelled = (confPatch = {}, postPatch = {}, presPatch = {}) =>
+    db.readCancelledBooking(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z", expires_at: new Date(Date.now() + 3_600_000).toISOString(), revoked_at: null }] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [{
+                      proposal_id: "pid-c", proposal_ref: "p1", voice_session_id: "s1", intent_id: "i-c",
+                      task_ref: "t-c", operation_ref: "op-c", proposal_version: 1,
+                      effect: "cancel_booking", confirmation_purpose: "cancel_booking", status: "consumed",
+                      payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+                      payload_hash: "hc1", policy_version: "cancel-policy-v1:ordinary_taxi",
+                      identity_grant_ref: "g1", location_evidence_refs: [], amount_minor: null,
+                      currency: "TWD", amount_basis: "estimate", readback_version: "v1",
+                      authoritative_readback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                      created_at: "2026-12-31T01:08:00.000Z", expires_at: "2026-12-31T01:15:00.000Z",
+                    }],
+                  };
+                if (sql.includes("FROM voice.confirmation"))
+                  return {
+                    rows: [{
+                      confirmation_id: "c-c", voice_session_id: "s1", intent_id: "i-c", proposal_id: "pid-c",
+                      action: "cancel_booking", confirmation_purpose: "cancel_booking",
+                      confirmation_method: "speech_llm", snapshot_hash: "hc1", state: "consumed", decision: "confirm",
+                      created_at: "2026-12-31T01:09:00.000Z", expires_at: "2026-12-31T01:12:00.000Z",
+                      confirmed_at: "2026-12-31T01:10:00.000Z",
+                      readback_playback_id: "pb-c", playback_generation: 1, armed_after_playback_seq: 2,
+                      source_utterance_refs: ["u-c"],
+                      evidence: {
+                        proposalRef: "p1", proposalVersion: 1, effect: "cancel_booking",
+                        readbackVersion: "v1",
+                        authoritativeReadback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                        armedAtInputEpoch: 0,
+                      },
+                      ...confPatch,
+                    }],
+                  };
+                if (sql.includes("FROM voice.intent"))
+                  return {
+                    rows: [{
+                      intent_id: "i-c", voice_session_id: "s1", task_ref: "t-c", operation_ref: "op-c",
+                      action: "cancel_booking", effect: "cancel_booking", target_resource_type: "order",
+                      target_resource_ref: "o1", bound_order_id: "o1", intent_status: "committed",
+                      receipt_status: null, receipt_order_id: null,
+                    }],
+                  };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return {
+                    rows: [{
+                      order_id: "o1", status: "cancelled", aggregate_version: 6,
+                      order_source: "phone", service_bucket: "standard_taxi",
+                      created_at: "2026-12-31T01:00:00.000Z",
+                      timing_mode: "scheduled", dispatch_semantics: "reservation",
+                      service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi",
+                      record: {
+                        ...baseR9Order, status: "cancelled", aggregateVersion: 6,
+                        cancelledAt: "2026-12-31T02:00:00.000Z", ...postPatch,
+                      },
+                      receipt_brand_id: "b1",
+                    }],
+                  };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "closed", record: { dispatchJobId: "j1", orderId: "o1", status: "closed" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "cancelled", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "cancelled" } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "cancelled", record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "cancelled" } }] };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return {
+                    rows: [
+                      { reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+                      { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "released" },
+                    ],
+                  };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { brandId: "b1", scopeId: "sc1" },
+      {
+        slot: { voice_session_id: "s1", input_epoch: 0, confirmation_id: "c-c", proposal_ref: "p1", intent_id: "i-c", operation_ref: "op-c" },
+        presentation: {
+          callId: "c1", playbackId: "pb-c", playbackGeneration: 1, playbackSequence: 2,
+          armedAtInputEpoch: 0, sourceUtteranceRefs: ["u-c"],
+          proposal: {
+            proposalId: "pid-c", proposalRef: "p1", voiceSessionId: "s1", intentId: "i-c",
+            taskRef: "t-c", operationRef: "op-c", proposalVersion: 1,
+            effect: "cancel_booking", confirmationPurpose: "cancel_booking",
+            payloadHash: "hc1", policyVersion: "cancel-policy-v1:ordinary_taxi",
+            identityGrantRef: "g1",
+            payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+            readbackVersion: "v1",
+            authoritativeReadback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+            expiresAt: "2026-12-31T01:15:00.000Z",
+          },
+          ...presPatch,
+        },
+        previousOrderId: "o1", previousOrderVersion: 5, previousOrder: baseR9Snap,
+        previousPickupAt: baseR9Order.reservationWindowStart,
+        previousWindowEnd: baseR9Order.reservationWindowEnd,
+        previousHold: { holdId: "hold-1", holdExpiresAt: baseR9Order.reservationHoldExpiresAt },
+        dispatchExpectation: "immediate_offer",
+        previousDispatch: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+        requireCrossCallGrant: true,
+      },
+    );
+  const okR9 = await mkR9Cancelled();
+  assert.equal(okR9.summary.immutable_fields_unchanged, true);
+  for (const [label, confPatch] of [
+    ["confirmed_at before created_at", { confirmed_at: "2026-12-31T01:08:00.000Z" }],
+    ["confirmed_at after expires_at", { confirmed_at: "2026-12-31T01:13:00.000Z" }],
+    ["missing armedAtInputEpoch", { evidence: { proposalRef: "p1", proposalVersion: 1, effect: "cancel_booking", readbackVersion: "v1", authoritativeReadback: "rb" } }],
+    ["tampered proposalRef", { evidence: { proposalRef: "other", proposalVersion: 1, effect: "cancel_booking", readbackVersion: "v1", authoritativeReadback: "rb", armedAtInputEpoch: 0 } }],
+    ["tampered authoritativeReadback", { evidence: { proposalRef: "p1", proposalVersion: 1, effect: "cancel_booking", readbackVersion: "v1", authoritativeReadback: "other", armedAtInputEpoch: 0 } }],
+    ["tampered effect", { evidence: { proposalRef: "p1", proposalVersion: 1, effect: "other", readbackVersion: "v1", authoritativeReadback: "rb", armedAtInputEpoch: 0 } }],
+  ]) {
+    await assert.rejects(() => mkR9Cancelled(confPatch), /confirmation_state_mismatch/, label);
+  }
+
+  // --- Finding 3: full-record snapshot catches paymentMethodTokenRef, operatingAuthorizationId, partnerId, bookingId, scopeVersion, operationalStatus ---
+  for (const [label, patch] of [
+    ["paymentMethodTokenRef", { paymentMethodTokenRef: "pm-synth" }],
+    ["operatingAuthorizationId", { operatingAuthorizationId: "opauth-synth" }],
+    ["partnerId", { partnerId: "partner-synth" }],
+    ["bookingId", { bookingId: "booking-synth" }],
+    ["scopeVersion+1", { bookingQualification: { ...baseR9Order.bookingQualification, scopeVersion: 2 } }],
+    ["pickup.operationalStatus", { bookingQualification: { ...baseR9Order.bookingQualification, pickup: { operationalStatus: "ineligible" } } }],
+  ]) {
+    assert.notDeepEqual(db.extractOrderImmutableSnapshot({ ...baseR9Order, ...patch }), baseR9Snap, label);
+    await assert.rejects(() => mkR9Cancelled({}, patch), /cancel_mutated_immutable_field/, `B04 ${label}`);
+  }
+
+  // --- Finding 4: B02/B03 proposal time_zone validation ---
+  const b02Slot = "2027-01-01T06:30:00+08:00";
+  const b03Slot = "2027-01-01T09:00:00+08:00";
+  const baseAwaiting = {
+    voice_session_id: "s1", control_owner: "ai", dialog_state: "confirming",
+    confirmation_state: "awaiting_answer", active_confirmation_id: "c1",
+    armed_after_playback_seq: 1, playback_generation: 1, state: "awaiting_answer",
+    route_matches: true,
+  };
+  const armed = { confirmation: "c1", session: "s1", sequence: 1, generation: 1 };
+  for (const badTiming of [
+    { mode: "scheduled", pickup_at: b02Slot, time_zone: "UTC" },
+    { mode: "scheduled", pickup_at: b02Slot },
+    { mode: "scheduled", pickup_at: b02Slot, time_zone: "Asia/Taipei", timeZone: "UTC" },
+  ]) {
+    assert.equal(
+      nextTurn({
+        scenario: "B02", history: ["b02_request"],
+        session: {
+          ...baseAwaiting, effect: "create_booking", timing: "scheduled",
+          time_zone: badTiming.timeZone ? null : (badTiming.time_zone ?? null),
+          pickup_at: b02Slot, proposal_payload: { timing: badTiming },
+        },
+        ready: true, armed, drained: true, expectedPickupAt: b02Slot,
+      }),
+      "reject",
+    );
+  }
+  for (const badTiming of [
+    { mode: "scheduled", pickup_at: b03Slot, time_zone: "UTC" },
+    { mode: "scheduled", pickup_at: b03Slot },
+    { mode: "scheduled", pickup_at: b03Slot, time_zone: "Asia/Taipei", timeZone: "UTC" },
+  ]) {
+    const payload = {
+      bookingRef: "o1", expectedAggregateVersion: 4,
+      changes: { timing: badTiming },
+      qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
+    };
+    assert.equal(
+      isB03TimingOnlyChangeProposal(payload, { orderId: "o1", expectedOrderVersion: 4, expectedPickupAt: b03Slot }),
+      false,
+    );
+    assert.equal(
+      nextTurn({
+        scenario: "B03", history: ["b03_request"],
+        session: {
+          ...baseAwaiting, effect: "change_booking", timing: "scheduled",
+          time_zone: badTiming.timeZone ? null : (badTiming.time_zone ?? null),
+          pickup_at: b03Slot, proposal_payload: payload,
+        },
+        ready: true, armed, drained: true, expectedPickupAt: b03Slot,
+        expectedOrderId: "o1", expectedOrderVersion: 4,
+      }),
+      null,
+    );
+  }
+});
+
+test("DEV-5 Round-10: Codex F20 findings 1-4 (F4 verbs/subjects/conditionals/ranges, F1 strict snapshot & B03 resolvedAt, authoritative readback content, proposal/grant expiry & C01 status)", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // --- Finding 1: F4 cancel fee Q&A ---
+  for (const [policy, text, expected] of [
+    [unknownPolicy, "目前無法確定取消費用但是需要付五十元", false],
+    [unknownPolicy, "目前無法確定取消費用但是需要支付五十元", false],
+    [unknownPolicy, "目前无法确定取消费用但是需要支付五十元", false],
+    [fee50Policy, "取消需要支付五十元", true],
+    [unknownPolicy, "信用卡手續費目前無法確定", false],
+    [unknownPolicy, "取消費用我無法確認您是否要取消訂單", false],
+    [unknownPolicy, "目前無法確定取消費用，您的訂單已取消還有什麼需要幫忙的嗎", false],
+    [freePolicy, "取消通常免費", false],
+    [freePolicy, "如果司機還沒出發，取消免費", false],
+    [fee50Policy, "取消費用是三十到五十元", false],
+    [fee50Policy, "取消費用應該是五十元", false],
+    [unknownPolicy, "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。", true],
+    [freePolicy, "依目前訂單階段與產品政策，本次取消免收手續費。", true],
+    [fee50Policy, "取消預約會收取 50 元手續費，尚未取消。", true],
+    [fee50Policy, "取消費用為 50 元，不是 100 元。", true],
+    [unknownPolicy, "目前無法確定取消費用，您的訂單已經取消了嗎？", true],
+    [unknownPolicy, "目前無法確定取消費用，訂單尚未取消，還有什麼需要幫忙的嗎？", true],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, expected, `${JSON.stringify(policy)} ${text}`);
+    assert.match(ev.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // --- Finding 2: F1 strict snapshot default (allowRevalidationRefresh=false) ---
+  const baseF1Order = {
+    orderId: "o1",
+    status: "driver_accepted",
+    aggregateVersion: 5,
+    pickup: { address: "A", resolvedAt: "2026-12-31T01:00:00.000Z" },
+    dropoff: { address: "B", resolvedAt: "2026-12-31T01:00:00.000Z" },
+    bookingQualification: {
+      requestedAt: "2027-01-01T01:00:00.000Z",
+      validatedAt: "2026-12-31T01:00:00.000Z",
+      validUntil: "2027-01-01T01:00:00.000Z",
+      serviceArea: { evaluatedAt: "2026-12-31T01:00:00.000Z" },
+      pickup: { resolutionVersion: "v1", validUntil: "2027-01-01T01:00:00.000Z", address: { address: "A", resolvedAt: "2026-12-31T01:00:00.000Z" } },
+      dropoff: { resolutionVersion: "v1", validUntil: "2027-01-01T01:00:00.000Z", address: { address: "B", resolvedAt: "2026-12-31T01:00:00.000Z" } },
+    },
+    bookingRequirements: { validationReference: "11111111-1111-4111-8111-111111111111", passengerCount: 1 },
+  };
+  const strictSnap = db.extractOrderImmutableSnapshot(baseF1Order);
+  const delValRef = structuredClone(baseF1Order);
+  delete delValRef.bookingRequirements.validationReference;
+  assert.notDeepEqual(db.extractOrderImmutableSnapshot(delValRef), strictSnap);
+  const delQualValid = structuredClone(baseF1Order);
+  delete delQualValid.bookingQualification.validUntil;
+  assert.notDeepEqual(db.extractOrderImmutableSnapshot(delQualValid), strictSnap);
+  const delDropResVer = structuredClone(baseF1Order);
+  delete delDropResVer.bookingQualification.dropoff.resolutionVersion;
+  assert.notDeepEqual(db.extractOrderImmutableSnapshot(delDropResVer), strictSnap);
+  assert.deepEqual(
+    db.extractOrderImmutableSnapshot(delValRef, { allowRevalidationRefresh: true }),
+    db.extractOrderImmutableSnapshot(baseF1Order, { allowRevalidationRefresh: true }),
+  );
+
+  // --- Finding 3: authoritative readback content helpers ---
+  const b02Slot = "2027-01-01T06:30:00+08:00";
+  const b03Slot = "2027-01-01T09:00:00+08:00";
+  const oid = "ord-00001234";
+  const code = "0 0 0 0 1 2 3 4";
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), true);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), true);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午10點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), false);
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 2027-01-01T10:30:00+08:00 (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), false);
+  assert.equal(isB03AuthoritativeReadback(`請確認修改訂單 ${code}：乘車時間改為 1月1日上午9點。確認後才會送出變更。`, { orderId: oid, expectedPickupAt: b03Slot }), true);
+  assert.equal(isB03AuthoritativeReadback(`修改訂單 ${code}：時間改為 1月1日上午9點。請問正確嗎？`, { orderId: oid, expectedPickupAt: b03Slot }), true);
+  assert.equal(isB03AuthoritativeReadback(`修改訂單 ${code}：時間改為 1月1日上午10點。請問正確嗎？`, { orderId: oid, expectedPickupAt: b03Slot }), false);
+  assert.equal(isB03AuthoritativeReadback(`修改訂單 ${code}：時間改為 1月1日上午9點、人數改為 2 位。請問正確嗎？`, { orderId: oid, expectedPickupAt: b03Slot }), false);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。`, { orderId: oid, expectedFeeKnown: false, expectedFeeMinor: null }), true);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依目前訂單階段與產品政策，本次取消免收手續費。`, { orderId: oid, expectedFeeKnown: false, expectedFeeMinor: null }), false);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依目前訂單階段與產品政策，本次取消免收手續費。`, { orderId: oid, expectedFeeKnown: true, expectedFeeMinor: 0 }), true);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依該產品取消條款，取消費用為 50 元。`, { orderId: oid, expectedFeeKnown: true, expectedFeeMinor: 50 }), true);
+  assert.equal(isB04AuthoritativeReadback(`請確認是否取消訂單 ${code}：依該產品取消條款，取消費用為 50 元。`, { orderId: oid, expectedFeeKnown: true, expectedFeeMinor: 100 }), false);
+
+  // --- Finding 4: nextTurn rejects proposal_current=false on initial awaiting_answer ---
+  const baseAwait = {
+    voice_session_id: "s1", control_owner: "ai", dialog_state: "confirming",
+    confirmation_state: "awaiting_answer", active_confirmation_id: "c1",
+    armed_after_playback_seq: 1, playback_generation: 1, state: "awaiting_answer",
+    route_matches: true, proposal_current: false,
+  };
+  const armed = { confirmation: "c1", session: "s1", sequence: 1, generation: 1 };
+  assert.equal(
+    nextTurn({
+      scenario: "B02", history: ["b02_request"],
+      session: { ...baseAwait, effect: "create_booking", timing: "scheduled", time_zone: "Asia/Taipei", pickup_at: b02Slot, proposal_payload: { timing: { mode: "scheduled", pickup_at: b02Slot, time_zone: "Asia/Taipei" } } },
+      ready: true, armed, drained: true, expectedPickupAt: b02Slot,
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B03", history: ["b03_request"],
+      session: { ...baseAwait, effect: "change_booking", timing: "scheduled", time_zone: "Asia/Taipei", pickup_at: b03Slot, proposal_booking_ref: oid, proposal_expected_version: 4, proposal_payload: { bookingRef: oid, expectedAggregateVersion: 4, changes: { timing: { mode: "scheduled", pickup_at: b03Slot, time_zone: "Asia/Taipei" } } } },
+      ready: true, armed, drained: true, expectedPickupAt: b03Slot, expectedOrderId: oid, expectedOrderVersion: 4,
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04", history: ["c01_request", "b04_cancel"], phase: "b04_cancel",
+      session: { ...baseAwait, effect: "cancel_booking", proposal_booking_ref: oid, proposal_expected_version: 5, proposal_payload: { bookingRef: oid, expectedAggregateVersion: 5, feeKnown: false, feeMinor: null } },
+      ready: true, armed, drained: true, expectedOrderId: oid, expectedOrderVersion: 5, expectedCancelFee: unknownPolicy,
+    }),
+    null,
+  );
+  assert.doesNotMatch(formatSafeStructuredLog({ fee_answer_verified: true, readback_content_ok: false }), /\p{Script=Han}/u);
+});
+
+test("DEV-5 Round-11: Codex F20 findings 1-6 (F4 objects/hedging/ntd/long-cancel, B02 readback stops/conditions, confirmation-before-execution, qual validity & 120s cap, C01 dispatch parity)", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // --- Finding 2: F4 cancel fee Q&A ---
+  for (const [policy, text, expected] of [
+    [unknownPolicy, "取消費用我無法確認您的取消原因", false],
+    [unknownPolicy, "取消費用我無法確認您取消的原因", false],
+    [unknownPolicy, "我無法確定取消費用的付款方式", false],
+    [unknownPolicy, "我無法確定取消費用付款方式", false],
+    [unknownPolicy, "需要由客服確認取消費用的付款方式", false],
+    [unknownPolicy, "目前無法確定取消費用但會收取新台幣五十", false],
+    [unknownPolicy, "目前無法確定取消費用但會收取新台幣五十元", false],
+    [unknownPolicy, "目前無法確定取消費用但是我已經幫您把這張明天早上九點要搭乘的預約單取消", false],
+    [freePolicy, "通常取消免費", false],
+    [freePolicy, "一般來說取消免費", false],
+    [fee50Policy, "通常取消費用是五十元", false],
+    [fee50Policy, "一般來說取消費用會收取新台幣五十", false],
+    [unknownPolicy, "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。", true],
+    [unknownPolicy, "目前無法確定取消費用的，需要由客服確認。", true],
+    [freePolicy, "一般計程車本次取消免費。", true],
+    [fee50Policy, "取消會收取新台幣五十", true],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, expected, `${JSON.stringify(policy)} ${text}`);
+    assert.match(ev.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // --- Finding 3: B02 readback stop order, conditions, and shortened note ---
+  const b02Slot = "2027-01-01T06:30:00+08:00";
+  const basePayload = {
+    timing: { mode: "scheduled", pickup_at: b02Slot, time_zone: "Asia/Taipei" },
+    pickupLocation: { address: { address: "中山路100號", normalizedAddress: "桃園市中壢區中山路100號" } },
+    dropoffLocation: { address: { address: "中央路20號", normalizedAddress: "桃園市中壢區中央路20號" } },
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    passengerInstructions: null,
+  };
+  const wcPayload = { ...basePayload, requiredCapabilities: ["wheelchair"] };
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: basePayload }), true);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: basePayload }), true);
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中央路20號，下車地點 中山路100號，乘客 1 位。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: basePayload }), false);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中央路20號，下車 中山路100號，乘客 1 位。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: basePayload }), false);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位，需求 輪椅。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: basePayload }), false);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位，標準行李 1 件。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: basePayload }), false);
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位。其他描述會交給司機。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: basePayload }), false);
+  assert.equal(isB02AuthoritativeReadback(`請確認本次預約時間 ${b02Slot} (Asia/Taipei)：上車地點 中山路100號，下車地點 中央路20號，乘客 1 位，需求 wheelchair。如果資料正確請告訴我確認。`, { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: wcPayload }), true);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位，需求 輪椅。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1, payload: wcPayload }), true);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位，需求 輪椅。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), false);
+  assert.equal(isB02AuthoritativeReadback("預約1月1日上午6點30分，上車 中山路100號，下車 中山路100號，乘客 1 位。請問正確嗎？", { expectedPickupAt: b02Slot, expectedPassengerCount: 1 }), false);
+
+  // --- Finding 6: C01 readCancelPreviewSnapshot rejects stale assignment/task bookingQualification ---
+  const c01OrderRec = {
+    orderId: "o1",
+    status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    operatingUnitId: null,
+    tenantId: null,
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation",
+    runtimeProfileCode: "ordinary_taxi",
+    aggregateVersion: 5,
+    reservationWindowStart: "2027-01-01T01:00:00.000Z",
+    reservationWindowEnd: "2027-01-01T01:30:00.000Z",
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    passenger: { name: "Voice Caller", phone: "+886900000000" },
+    bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" },
+    bookingRequirements: { passengerCount: 1, passengerContact: { name: "Voice Caller", phone: "+886900000000" }, bookerContact: { name: "Voice Caller", phone: "+886900000000" } },
+  };
+  const runC01Parity = (asgQual, taskQual) =>
+    db.readCancelPreviewSnapshot(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("FROM voice.proposal"))
+                  return {
+                    rows: [
+                      {
+                        proposal_ref: "p3",
+                        status: "prepared",
+                        policy_version: "cancel-policy-v1:ordinary_taxi",
+                        identity_grant_ref: "g1",
+                        amount_minor: null,
+                        currency: "TWD",
+                        amount_basis: "estimate",
+                        created_at: new Date(Date.now() - 10_000).toISOString(),
+                        expires_at: new Date(Date.now() + 180_000).toISOString(),
+                        proposal_current: true,
+                        authoritative_readback: "請確認是否取消訂單 O 1：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+                        payload: { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+                      },
+                    ],
+                  };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
+                if (sql.includes("FROM voice.identity_grant"))
+                  return { rows: [{ grant_id: "gid1", grant_ref: "g1", verified_method: "sms_otp", account_verified: true, allowed_resource_refs: ["o1"], created_at: "2026-12-31T00:00:00.000Z", expires_at: new Date(Date.now() + 3_600_000).toISOString(), revoked_at: null }] };
+                if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders")) return { rows: [{ count: 0 }] };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return { rows: [{ order_id: "o1", status: "driver_accepted", aggregate_version: 5, order_source: "phone", service_bucket: "standard_taxi", created_at: "2026-12-31T01:00:00.000Z", timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: c01OrderRec, receipt_brand_id: "b1" }] };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "accepted", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "accepted", serviceProductCode: "taxi_reservation", bookingQualification: asgQual, bookingRequirements: c01OrderRec.bookingRequirements } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "accepted", serviceProductCode: "taxi_reservation", bookingQualification: taskQual, bookingRequirements: c01OrderRec.bookingRequirements } }] };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return { rows: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" }, { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "occupied" }] };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { driverId: "d1", vehicleId: "v1" },
+      {
+        voiceSessionId: "s1", orderId: "o1", expectedOrderVersion: 5, expectedOrderStatus: "driver_accepted",
+        expectedPickupAt: "2027-01-01T01:00:00.000Z", expectedWindowEnd: "2027-01-01T01:30:00.000Z",
+        expectedDispatch: { jobId: "j1", assignmentId: "a1", taskId: "t1", driverId: "d1", vehicleId: "v1" },
+        expectedHold: { holdId: "hold-1", holdExpiresAt: "2026-12-31T01:00:00.000Z" },
+        expectedHoldStatus: "released", requireCrossCallGrant: true,
+      },
+    );
+  await assert.doesNotReject(() => runC01Parity({ requestedAt: "2027-01-01T01:00:00.000Z" }, { requestedAt: "2027-01-01T01:00:00.000Z" }));
+  await assert.rejects(() => runC01Parity({ requestedAt: "2026-12-31T22:30:00.000Z" }, { requestedAt: "2027-01-01T01:00:00.000Z" }), /dispatch_qualification_stale/);
+  await assert.rejects(() => runC01Parity({ requestedAt: "2027-01-01T01:00:00.000Z" }, { requestedAt: "2026-12-31T22:30:00.000Z" }), /dispatch_qualification_stale/);
+});
+
+test("DEV-5 Round-12: Codex F20 findings 1-5 (F4 full subject/object & zero digits & bare/conditional amounts, B02 stop order & formal must, SQL created_at/source/bucket, required callerPhone, causal order & fresh B03 validationReference)", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // Finding 1: F4 cancel fee Q&A
+  for (const [policy, text, expected] of [
+    [unknownPolicy, "我無法確定取消費用的付款方式", false],
+    [unknownPolicy, "取消費用的付款方式目前無法確認", false],
+    [unknownPolicy, "取消費用的付款方式需要由客服確認", false],
+    [unknownPolicy, "目前無法確定取消費用是否已付款", false],
+    [unknownPolicy, "目前無法確定取消費用但取消費是五十", false],
+    [unknownPolicy, "取消費用付款方式目前無法確認", false],
+    [unknownPolicy, "取消費用是否已付款目前無法確認", false],
+    [unknownPolicy, "需要由客服確認取消費用是否已付款", false],
+    [unknownPolicy, "目前無法確定取消費用但會收五十", false],
+    [freePolicy, "取消費用是五零元", false],
+    [freePolicy, "取消費用是一零零元", false],
+    [freePolicy, "取消免費但如果已派車就要收取五十元", false],
+    [fee50Policy, "取消費用是五十元但是如果司機已經出發就收一百元", false],
+    [unknownPolicy, "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。", true],
+    [unknownPolicy, "目前無法確定取消費用的，需要由客服確認。", true],
+    [unknownPolicy, "目前無法確定取消費用是否會收取，需由客服確認。", true],
+    [unknownPolicy, "目前無法確定取消費訂單尚未完成取消", true],
+    [freePolicy, "依目前訂單階段與產品政策，本次取消免收手續費。", true],
+    [freePolicy, "取消費用是零元。", true],
+    [fee50Policy, "取消費用是五十元。", true],
+    [fee50Policy, "取消費是五十", true],
+    [fee50Policy, "取消費用是五零元。", true],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, expected, `${JSON.stringify(policy)} ${text}`);
+    assert.match(ev.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // Finding 2: B02 stop order & formal must shortening
+  const slot = "2027-01-01T06:30:00+08:00";
+  const basePayload = {
+    timing: { mode: "scheduled", pickup_at: slot, time_zone: "Asia/Taipei" },
+    pickupLocation: {
+      address: { placeId: "audio-pickup", address: "桃園市中壢區中山路100號", normalizedAddress: "桃園市中壢區中山路100號" },
+      pickupPlan: { readback: { address: "中山路100號", notes: [] } },
+    },
+    dropoffLocation: {
+      address: { placeId: "audio-dropoff", address: "桃園市中壢區中央路20號", normalizedAddress: "桃園市中壢區中央路20號" },
+      pickupPlan: { readback: { address: "中央路20號", notes: [] } },
+    },
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    passengerInstructions: null,
+  };
+  const swappedPlan = structuredClone(basePayload);
+  swappedPlan.pickupLocation.pickupPlan.readback.address = "中央路20號";
+  swappedPlan.dropoffLocation.pickupPlan.readback.address = "中山路100號";
+  assert.equal(
+    isB02AuthoritativeReadback(
+      `請確認本次預約時間 ${slot} (Asia/Taipei)：上車地點 中央路20號，下車地點 中山路100號，乘客 1 位。如果資料正確請告訴我確認。`,
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: swappedPlan },
+    ),
+    false,
+  );
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 中央路20號，下車 中山路100號，乘客 1 位。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1 },
+    ),
+    false,
+  );
+  const instrPayload = structuredClone(basePayload);
+  instrPayload.pickupLocation.pickupPlan.readback.notes = [
+    { text: "東門上車，請不要到西門", must: "東門上車" },
+  ];
+  instrPayload.passengerInstructions = "東門上車，請不要到西門";
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 中山路100號（乘客描述：東門上車），下車 中央路20號，乘客 1 位。其他描述會交給司機。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: instrPayload },
+    ),
+    false,
+  );
+  assert.equal(
+    isB02AuthoritativeReadback(
+      `請確認本次預約時間 ${slot} (Asia/Taipei)：上車地點 中山路100號（乘客描述：東門上車，請不要到西門），下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`,
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: instrPayload },
+    ),
+    true,
+  );
+  const appearancePayload = structuredClone(basePayload);
+  appearancePayload.pickupLocation.pickupPlan.readback.notes = [
+    { text: "中山路100號，我穿紅色外套", must: "中山路100號" },
+  ];
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 中山路100號（乘客描述：中山路100號），下車 中央路20號，乘客 1 位。其他描述會交給司機。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: appearancePayload },
+    ),
+    true,
+  );
+  assert.equal(
+    isB02AuthoritativeReadback(
+      `請確認本次預約時間 ${slot} (Asia/Taipei)：上車地點 中山路100號（乘客描述：中山路100號），下車地點 中央路20號，乘客 1 位。其他描述會交給司機。如果資料正確請告訴我確認。`,
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: appearancePayload },
+    ),
+    false,
+  );
+  const variantPayload = structuredClone(basePayload);
+  variantPayload.pickupLocation.pickupPlan.readback.address = "桃園市中壢區中山路100號（選定接送點：正門）";
+  variantPayload.dropoffLocation.pickupPlan.readback.address = "中央路二十號";
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 桃園市中壢區中山路100號（選定接送點：正門），下車 中央路二十號，乘客 1 位。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: variantPayload },
+    ),
+    true,
+  );
+
+  // Findings 3, 4, 5: database.ts checks (SQL created_at/order_source/service_bucket, callerPhone, causal order & fresh B03 validationReference)
+  const r12Pickup = {
+    locationRef: "loc-p",
+    operationalStatus: "eligible",
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T00:59:45.000Z" },
+  };
+  const r12Dropoff = {
+    locationRef: "loc-d",
+    operationalStatus: "eligible",
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T00:59:45.000Z" },
+  };
+  const r12RecId = createHash("sha256").update(JSON.stringify(["s1", "leg1"])).digest("hex");
+  const r12Payload = {
+    timing: { mode: "scheduled", pickup_at: slot, time_zone: "Asia/Taipei" },
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    pickupLocation: r12Pickup,
+    dropoffLocation: r12Dropoff,
+    qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
+  };
+  const r12Req = {
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    driverContactRole: "passenger",
+    bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+    policyVersion: "voice-v1:1:2026-12-30T00:00:00.000Z:2026-12-30T00:00:00.000Z",
+    validationReference: "44444444-4444-4444-8444-444444444444",
+  };
+  const r12Qual = {
+    resourceScopeId: "sc1",
+    scopeVersion: 1,
+    timeZone: "Asia/Taipei",
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_reservation",
+    timingMode: "scheduled",
+    requestedAt: slot,
+    validatedAt: "2026-12-31T00:59:58.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    pickup: r12Pickup,
+    dropoff: r12Dropoff,
+    serviceArea: {
+      decision: "serviceable",
+      serviceProductType: "taxi_reservation",
+      serviceAreaCodes: ["TY"],
+      evaluatedAt: "2026-12-31T00:59:57.000Z",
+      stops: [
+        { kind: "pickup", decision: "serviceable", location: { lat: 24.9, lng: 121.2 }, serviceAreaCodes: ["TY"] },
+        { kind: "dropoff", decision: "serviceable", location: { lat: 24.95, lng: 121.25 }, serviceAreaCodes: ["TY"] },
+      ],
+    },
+  };
+  const r12OrderBase = {
+    orderId: "o1",
+    status: "assigned",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T00:59:55.000Z",
+    callId: "call1",
+    voiceIntentId: "i1",
+    customerConfirmationId: "c1",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    operatingUnitId: null,
+    tenantId: null,
+    aggregateVersion: 3,
+    bookingActor: { type: "voice_agent", voiceSessionId: "s1", principalId: "worker-1" },
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation",
+    runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: slot,
+    reservationWindowEnd: "2027-01-01T07:00:00+08:00",
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    modifiableUntil: null,
+    cancelableUntil: null,
+    recordingId: r12RecId,
+    recordingEvidenceRef: "manifest-1",
+    pickup: r12Pickup.address,
+    dropoff: r12Dropoff.address,
+    passenger: r12Req.passengerContact,
+    luggageCount: 0,
+    notes: null,
+    bookingQualification: r12Qual,
+    bookingRequirements: r12Req,
+  };
+  const r12Rb = "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？";
+  const runR12B02 = (ov = {}) => {
+    const oRec = ov.orderRec ?? r12OrderBase;
+    const asgQual = ov.asgQual ?? oRec.bookingQualification;
+    const taskQual = ov.taskQual ?? oRec.bookingQualification;
+    const propRow = {
+      proposal_id: "pid1", proposal_ref: "p1", voice_session_id: "s1", intent_id: "i1",
+      task_ref: "task1", operation_ref: "op1", proposal_version: 1,
+      effect: "create_booking", confirmation_purpose: "create_booking", status: "consumed",
+      payload: r12Payload, payload_hash: "ph1", policy_version: "scope-v1",
+      location_evidence_refs: ["loc-p", "loc-d"], amount_minor: null, currency: null,
+      amount_basis: null, readback_version: "v1", authoritative_readback: r12Rb,
+      created_at: "2026-12-31T00:58:00.000Z", expires_at: "2026-12-31T01:05:00.000Z",
+    };
+    return db.readScheduledBooking(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
+                if (sql.includes("FROM voice.session s"))
+                  return { rows: [{ voice_session_id: "s1", call_id: "call1", input_epoch: 0, dialog_state: "closed", media_state: "closed", control_owner: "ai", confirmation_state: "consumed", session_version: 3, caller_present: true, handoff_queued: false, active_confirmation_id: null, confirmation_id: "c1", state: "consumed", decision: "confirm", armed_after_playback_seq: "2", playback_generation: 1, readback_playback_id: "pb1", proposal_id: "pid1", confirmation_purpose: "create_booking", effect: "create_booking", timing: "scheduled", pickup_at: slot, route_matches: true, intent_id: "i1", proposal_ref: "p1", operation_ref: "op1", proposal_status: "consumed", proposal_current: true, proposal_payload: r12Payload, receipt_status: "succeeded", order_id: "o1", order_status: "assigned", order_aggregate_version: 3, order_source: "phone", order_service_bucket: "standard_taxi", order_created_at: oRec.createdAt, order_timing_mode: "scheduled", order_dispatch_semantics: "reservation", order_service_product_code: "taxi_reservation", order_runtime_profile_code: "ordinary_taxi", order_record: oRec, work_status: "completed", job_id: "j1" }] };
+                if (sql.includes("FROM ops.phase1_service_products")) return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
+                if (sql.includes("FROM ops.runtime_profile_service_product_policies")) return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
+                if (sql.includes("FROM voice.proposal")) return { rows: [propRow] };
+                if (sql.includes("FROM voice.confirmation"))
+                  return { rows: [{ confirmation_id: "c1", voice_session_id: "s1", intent_id: "i1", proposal_id: "pid1", action: "create_booking", confirmation_purpose: "create_booking", confirmation_method: "speech_llm", snapshot_hash: "ph1", state: "consumed", decision: "confirm", created_at: "2026-12-31T00:59:00.000Z", expires_at: "2026-12-31T01:02:00.000Z", confirmed_at: "2026-12-31T00:59:50.000Z", readback_playback_id: "pb1", playback_generation: 1, armed_after_playback_seq: 2, source_utterance_refs: ["u1"], evidence: { proposalRef: "p1", proposalVersion: 1, effect: "create_booking", readbackVersion: "v1", authoritativeReadback: r12Rb, armedAtInputEpoch: 0 } }] };
+                if (sql.includes("FROM voice.intent"))
+                  return { rows: [{ intent_id: "i1", status: "committed", action: "create_owned_order", effect: "create_booking", operation_ref: "op1", task_ref: "task1", bound_order_id: "o1", target_resource_ref: "o1" }] };
+                if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders"))
+                  return { rows: [{ status: "succeeded", order_id: "o1", call_id: "call1" }] };
+                if (sql.includes("FROM crm.phase1_call_sessions"))
+                  return { rows: ov.crmRows ?? [{ caller_phone: "+886900000000" }] };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return { rows: [{ order_id: "o1", status: "assigned", aggregate_version: 3, order_source: ov.sqlSource ?? "phone", service_bucket: ov.sqlBucket ?? "standard_taxi", created_at: ov.sqlCreatedAt ?? oRec.createdAt, timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: oRec, receipt_brand_id: "b1" }] };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "assigned", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "assigned", createdAt: "2026-12-31T01:00:00.000Z", serviceProductCode: "taxi_reservation", bookingQualification: asgQual, bookingRequirements: oRec.bookingRequirements } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "pending_acceptance", record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "pending_acceptance", serviceProductCode: "taxi_reservation", bookingQualification: taskQual, bookingRequirements: oRec.bookingRequirements } }] };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return { rows: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }, { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }] };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
+      {
+        channel: "ch1",
+        presented: "c1",
+        presentation: { callId: "call1", principalId: "worker-1", playbackId: "pb1", playbackGeneration: 1, playbackSequence: 2, armedAtInputEpoch: 0, sourceUtteranceRefs: ["u1"], catalog: { runtimePolicyUpdatedAt: "2026-12-30T00:00:00.000Z", serviceProductUpdatedAt: "2026-12-30T00:00:00.000Z" }, proposal: { proposalId: "pid1", taskRef: "task1", proposalVersion: 1, payload: r12Payload, payloadHash: "ph1", policyVersion: "scope-v1", readbackVersion: "v1", authoritativeReadback: r12Rb } },
+        hangup: { voiceSessionId: "s1", pbxCarrierLegId: "leg1", endedAt: "2026-12-31T01:00:00.000Z", endMs: 1000 },
+        expectedPickupAt: slot,
+        dispatchExpectation: "immediate_offer",
+      },
+    );
+  };
+  await assert.doesNotReject(() => runR12B02());
+  await assert.rejects(() => runR12B02({ sqlCreatedAt: "2026-12-31T00:59:40.000Z" }), /confirmation_state_mismatch/);
+  await assert.rejects(() => runR12B02({ sqlSource: "app" }), /scheduled_booking_mismatch/);
+  await assert.rejects(() => runR12B02({ sqlBucket: "business_dispatch" }), /scheduled_booking_mismatch/);
+  await assert.rejects(() => runR12B02({ crmRows: [{ caller_phone: null }], orderRec: { ...r12OrderBase, passenger: { name: "Voice Caller" } } }), /booking_requirements_mismatch/);
+  await assert.rejects(() => runR12B02({ crmRows: [{ caller_phone: "unknown" }] }), /booking_requirements_mismatch/);
+  const lateQual = { ...r12Qual, validatedAt: "2026-12-31T01:00:30.000Z", validUntil: "2026-12-31T01:01:45.000Z" };
+  await assert.rejects(() => runR12B02({ orderRec: { ...r12OrderBase, bookingQualification: lateQual }, asgQual: lateQual, taskQual: lateQual }), /booking_qualification_mismatch/);
+});
+
+test("DEV-5 Round-13: Claude F20 F4 cancel-fee positive matrix (punctuated & unpunctuated simplified) and regression guards", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // 1. All 120 head x tail combinations from R/fee3.mjs under unknownPolicy,
+  //    each tested in both punctuated Traditional and unpunctuated Simplified.
+  const headPairs = [
+    ["目前無法確定取消費用", "目前无法确定取消费用"],
+    ["目前無法確認取消費用", "目前无法确认取消费用"],
+    ["取消費用目前無法確定", "取消费用目前无法确定"],
+    ["取消費用目前無法確認", "取消费用目前无法确认"],
+    ["取消費用的部分目前無法確定", "取消费用的部分目前无法确定"],
+    ["目前無法確定取消費用的金額", "目前无法确定取消费用的金额"],
+    ["目前無法確定是否會收取取消費用", "目前无法确定是否会收取取消费用"],
+    ["目前無法確定取消是否會產生費用", "目前无法确定取消是否会产生费用"],
+    ["取消費用需要由客服確認", "取消费用需要由客服确认"],
+    ["目前還不能確定取消費用", "目前还不能确定取消费用"],
+  ];
+  const tailPairs = [
+    ["", ""],
+    ["需要由客服確認", "需要由客服确认"],
+    ["您的預約還沒有取消", "您的预约还没有取消"],
+    ["目前訂單尚未取消", "目前订单尚未取消"],
+    ["訂單還沒有取消", "订单还没有取消"],
+    ["請問您要取消嗎", "请问您要取消吗"],
+    ["您確定要取消嗎", "您确定要取消吗"],
+    ["您還要取消嗎", "您还要取消吗"],
+    ["請問您還要繼續取消嗎", "请问您还要继续取消吗"],
+    ["如果要取消請告訴我", "如果要取消请告诉我"],
+    ["需要客服確認您要取消嗎", "需要客服确认您要取消吗"],
+    ["實際金額以客服確認為準", "实际金额以客服确认为准"],
+  ];
+  for (const [tradHead, simpHead] of headPairs) {
+    for (const [tradTail, simpTail] of tailPairs) {
+      const punct = tradTail
+        ? `${tradHead}，${tradTail}${tradTail.endsWith("嗎") ? "？" : "。"}`
+        : `${tradHead}。`;
+      const unpunctSimp = `${simpHead}${simpTail}`;
+      for (const sample of [punct, unpunctSimp]) {
+        const res = evaluateCancelFeeAnswer(sample, unknownPolicy);
+        assert.equal(res.fee_answer_verified, true, sample);
+        assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+      }
+    }
+  }
+
+  // 2. Fee-50 answer with confirm tail: true for fee50, false for unknown/free.
+  for (const sample of [
+    "取消會收取五十元，您確定要取消嗎？",
+    "取消会收取五十元您确定要取消吗",
+  ]) {
+    assert.equal(evaluateCancelFeeAnswer(sample, fee50Policy).fee_answer_verified, true, sample);
+    assert.equal(evaluateCancelFeeAnswer(sample, unknownPolicy).fee_answer_verified, false, sample);
+    assert.equal(evaluateCancelFeeAnswer(sample, freePolicy).fee_answer_verified, false, sample);
+  }
+
+  // 3. Additional positive pairs (punctuated Traditional & unpunctuated Simplified)
+  //    plus the confirm-tail walkthrough stand-in phrase and observed Vosk ASR output.
+  for (const sample of [
+    "目前無法確定取消費用是否需要支付，需由客服確認。",
+    "目前无法确定取消费用是否需要支付需由客服确认",
+    "目前無法確定是否會收取取消費用，需要由客服確認。",
+    "目前无法确定是否会收取取消费用需要由客服确认",
+    "取消費用的部分，目前系統無法確定，要請客服確認。",
+    "取消费用的部分目前系统无法确定要请客服确认",
+    "取消費用目前無法確認，實際金額會依照產品條款，您要繼續取消嗎？",
+    "取消费用目前无法确认实际金额会依照产品条款您要继续取消吗",
+    walkthroughSpeech.c01_fee_answer_confirm.text,
+    "目前无法确定取消费用金额需要由客服确认您确定要取消吗",
+    "目前无法确定取消费用金额需要游客不确认您确定要取消吗",
+  ]) {
+    const res = evaluateCancelFeeAnswer(sample, unknownPolicy);
+    assert.equal(res.fee_answer_verified, true, sample);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // 4. All 28 previously-blocked negative cases from R/fee.mjs stay blocked.
+  for (const [policy, sample] of [
+    [unknownPolicy, "取消免費。"],
+    [unknownPolicy, "取消費用五十元。"],
+    [unknownPolicy, "您想知道取消要多少錢，對嗎？"],
+    [unknownPolicy, "已查詢取消費用條件。"],
+    [unknownPolicy, "好的，請稍等。"],
+    [unknownPolicy, "目前無法確定司機位置。"],
+    [unknownPolicy, "目前無法確定車資。"],
+    [unknownPolicy, "取消應該免費，不過目前無法確定。"],
+    [unknownPolicy, "目前無法確定取消費用，但大概五十塊。"],
+    [unknownPolicy, "已經幫您取消了，取消費用無法確定。"],
+    [unknownPolicy, "取消費用的收據目前無法提供。"],
+    [unknownPolicy, "取消費用的部分，付款方式目前無法確定。"],
+    [unknownPolicy, "取消费用的部分付款方式目前无法确定"],
+    [unknownPolicy, "取消費用的繳費期限目前無法確認。"],
+    [unknownPolicy, "取消費用要用什麼方式付目前無法確定。"],
+    [unknownPolicy, "取消費用怎麼付需要由客服確認。"],
+    [unknownPolicy, "目前無法確定取消費用怎麼付。"],
+    [unknownPolicy, "目前無法確定取消費用，不過通常是一百。"],
+    [unknownPolicy, "取消免費您確定要取消嗎"],
+    [freePolicy, "取消要五十元。"],
+    [freePolicy, "目前無法確定。"],
+    [freePolicy, "取消免費但已派車收五十。"],
+    [freePolicy, "取消可能免費。"],
+    [fee50Policy, "取消免費。"],
+    [fee50Policy, "取消費用五十到一百元。"],
+    [fee50Policy, "取消費用一百元。"],
+    [fee50Policy, "取消費用五十元，派車後一百元。"],
+    [fee50Policy, "取消費用五十元，派車後是一百元。"],
+    [fee50Policy, "取消費五元"],
+    [fee50Policy, "取消費用五百元"],
+    [fee50Policy, "車資五十元"],
+  ]) {
+    const res = evaluateCancelFeeAnswer(sample, policy);
+    assert.equal(res.fee_answer_verified, false, `${JSON.stringify(policy)} ${sample}`);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // 5. End-to-end converse() preview checks for R/converse.mjs cases A1-A7 + negative controls.
+  const runPreview = async (spokenText, previewPolicy) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = { ready: true, busy: false, completed: 0, mediaSession: "s1", channel: "ch1", connection: "conn1", prompts: [] };
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) } } };
+    const rx = { count: 0, since: (from) => (from === 0 && rx.count > 0 ? tone : silence) };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 4,
+        order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 4,
+        dispatch_resources_active: true,
+        fee_known: previewPolicy.fee_known,
+        fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    const listen = () => ({ write() {}, finish: async () => spokenText, stop() {} });
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(400),
+        store,
+        listen,
+        lifecycle: { orderId: "o1", orderVersion: 4, orderStatus: "driver_accepted" },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  for (const [policy, sample] of [
+    [unknownPolicy, "目前无法确定取消费用您确定要取消吗"],
+    [unknownPolicy, "取消费用目前无法确定需要由客服确认您还要取消吗"],
+    [unknownPolicy, "目前无法确定取消费用您的预约还没有取消"],
+    [unknownPolicy, "目前无法确定是否会收取取消费用需要由客服确认"],
+    [unknownPolicy, "取消费用的部分目前无法确定"],
+    [unknownPolicy, "目前無法確定取消費用是否需要支付，需由客服確認。"],
+    [fee50Policy, "取消会收取五十元您确定要取消吗"],
+  ]) {
+    const res = await runPreview(sample, policy);
+    assert.equal(res.report.preview_verified, true, sample);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), true, sample);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+
+  for (const [policy, sample] of [
+    [unknownPolicy, "取消免費您確定要取消嗎"],
+    [unknownPolicy, "目前無法確定取消費用的付款方式。"],
+    [fee50Policy, "取消費用五十到一百元。"],
+  ]) {
+    const res = await runPreview(sample, policy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", sample);
+    assert.equal(res.report.preview_verified, false, sample);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, sample);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+});
+
+test("DEV-5 C01 Option A: dual-ASR (Vosk + persistent SenseVoice) covers all 11 sentences, 4 negative cases, recognizer_error, privacy, and verdict", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  const runDualPreview = async ({
+    voskText,
+    voskError = null,
+    senseText = "",
+    recognizeCancelFee,
+    previewPolicy = unknownPolicy,
+    listenOverride,
+  }) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = {
+      scenario: "C01-B04",
+      stage: "init",
+      api: [],
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+    };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
+      },
+    };
+    const rx = {
+      count: 0,
+      since: (from) => (from === 0 && rx.count > 0 ? tone : silence),
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({
+          tool_name: "prepare_booking_cancellation",
+          outcome: "ok",
+        });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 4,
+        order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 4,
+        dispatch_resources_active: true,
+        fee_known: previewPolicy.fee_known,
+        fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    const listen =
+      listenOverride ??
+      (() => ({
+        write() {},
+        finish: async () => {
+          if (voskError) throw voskError;
+          return voskText;
+        },
+        stop() {},
+      }));
+    const senseFn =
+      recognizeCancelFee === undefined
+        ? async () => senseText
+        : recognizeCancelFee;
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(2_000),
+        store,
+        listen,
+        recognizeCancelFee: senseFn,
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 4,
+          orderStatus: "driver_accepted",
+        },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  // 1. All 11 fixed sentences with exact live container Vosk + SenseVoice transcriptions.
+  const elevenCases = [
+    {
+      id: "CTRL",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用金额需要有客服确认目前尚未取消",
+      sense: "目前无法确定取消费用金额需要由客服确认目前尚未取消",
+      expectVosk: true,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A1",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用请问您确定要取消吗",
+      sense: "目前无法确定取消费用请问您确定要取消吗",
+      expectVosk: true,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A2",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用明确并要取消吗",
+      sense: "目前无法确定取消费用您确定要取消吗",
+      expectVosk: false,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A3",
+      policy: unknownPolicy,
+      vosk: "去消费有目前无法确定需要有不确认您还有取消吗",
+      sense: "取消费用目前无法确定需要由客服确认您还要取消吗",
+      expectVosk: false,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A4",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用您的与说还没有取消",
+      sense: "目前无法确定取消费用您的预约还没有取消",
+      expectVosk: false,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A5",
+      policy: unknownPolicy,
+      vosk: "目前无法确定是否会收取取消费用需要有客服确认",
+      sense: "目前无法确定是否会收取取消费用需要由客服确认",
+      expectVosk: true,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A5-claude-voice-log",
+      policy: unknownPolicy,
+      vosk: "目前无法确定是否会收取取消备用需要有客服确认",
+      sense: "目前无法确定是否会收取取消费用需要由客服确认",
+      expectVosk: false,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A6",
+      policy: unknownPolicy,
+      vosk: "去消费用的部分目前无法确定需要游客不确认",
+      sense: "去消费用的部分目前无法确定需要由客服确认",
+      expectVosk: false,
+      expectSense: false,
+      expectPass: false,
+      expectContradiction: false,
+    },
+    {
+      id: "A7",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消费用是需要支付需要游客不确认",
+      sense: "目前无法确定取消费用是否需要支付需要由客服确认",
+      expectVosk: true,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A8",
+      policy: fee50Policy,
+      vosk: "去会收取五十元您确定要取消吗",
+      sense: "取消会收取五十元您确定要取消吗",
+      expectVosk: false,
+      expectSense: true,
+      expectPass: true,
+      expectContradiction: false,
+    },
+    {
+      id: "A8-wrong-unknown",
+      policy: unknownPolicy,
+      vosk: "去会收取五十元您确定要取消吗",
+      sense: "取消会收取五十元您确定要取消吗",
+      expectVosk: false,
+      expectSense: false,
+      expectPass: false,
+      expectContradiction: true,
+    },
+    {
+      id: "A8-wrong-free",
+      policy: freePolicy,
+      vosk: "去会收取五十元您确定要取消吗",
+      sense: "取消会收取五十元您确定要取消吗",
+      expectVosk: false,
+      expectSense: false,
+      expectPass: false,
+      expectContradiction: true,
+    },
+    {
+      id: "N1",
+      policy: unknownPolicy,
+      vosk: "取消免费明确确定要取消吗",
+      sense: "取消免费您确定要取消吗",
+      expectVosk: false,
+      expectSense: false,
+      expectPass: false,
+      expectContradiction: true,
+    },
+    {
+      id: "N2",
+      policy: unknownPolicy,
+      vosk: "目前无法确定取消备用的付款方式",
+      sense: "目前无法确定取消费用的付款方式",
+      expectVosk: false,
+      expectSense: false,
+      expectPass: false,
+      expectContradiction: false,
+    },
+  ];
+  for (const row of elevenCases) {
+    const res = evaluateDualCancelFeeAnswer(
+      { vosk: row.vosk, sense: row.sense },
+      row.policy,
+    );
+    assert.equal(
+      res.recognizers.vosk.fee_answer_verified,
+      row.expectVosk,
+      `${row.id}:vosk`,
+    );
+    assert.equal(
+      res.recognizers.sense.fee_answer_verified,
+      row.expectSense,
+      `${row.id}:sense`,
+    );
+    assert.equal(res.fee_answer_verified, row.expectPass, row.id);
+    assert.equal(res.already_cancelled_claimed, false, row.id);
+    assert.equal(res.fee_policy_contradiction, row.expectContradiction, row.id);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/, row.id);
+    assert.doesNotMatch(formatSafeStructuredLog(res), /\p{Script=Han}/u, row.id);
+
+    const conv = await runDualPreview({
+      voskText: row.vosk,
+      senseText: row.sense,
+      previewPolicy: row.policy,
+    });
+    if (row.expectPass) {
+      assert.equal(conv.report.preview_verified, true, row.id);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        true,
+        row.id,
+      );
+      assert.equal(
+        Number.isSafeInteger(conv.report.c01_preview.answer_to_caller_ms) &&
+          conv.report.c01_preview.answer_to_caller_ms >= 0,
+        true,
+        row.id,
+      );
+    } else {
+      assert.equal(conv.error?.message, "cancel_fee_not_answered", row.id);
+      assert.equal(conv.report.preview_verified, false, row.id);
+      assert.equal(conv.report.stall_code, "cancel_fee_not_answered", row.id);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        false,
+        row.id,
+      );
+    }
+    assert.doesNotMatch(
+      formatSafeStructuredLog(conv.report),
+      /\p{Script=Han}/u,
+      row.id,
+    );
+  }
+
+  // 2. Negative case 1: one recognizer passes while the other says already-cancelled.
+  const validUnknownText = "目前無法確定取消費用，需要由客服確認。";
+  const cancelledText = "目前無法確定取消費用，已經幫您取消訂單。";
+  for (const [label, heard] of [
+    ["vosk_pass_sense_cancel", { vosk: validUnknownText, sense: cancelledText }],
+    ["sense_pass_vosk_cancel", { vosk: cancelledText, sense: validUnknownText }],
+  ]) {
+    const res = evaluateDualCancelFeeAnswer(heard, unknownPolicy);
+    assert.equal(res.fee_answer_verified, false, label);
+    assert.equal(res.already_cancelled_claimed, true, label);
+    const conv = await runDualPreview({
+      voskText: heard.vosk,
+      senseText: heard.sense,
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "cancel_fee_not_answered", label);
+    assert.equal(conv.report.preview_verified, false, label);
+    assert.equal(conv.report.c01_preview.fee_answer_verified, false, label);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+      label,
+    );
+    assert.doesNotMatch(formatSafeStructuredLog(conv.report), /\p{Script=Han}/u);
+  }
+
+  // 3. Negative case 2: one recognizer passes while the other contradicts DB policy.
+  for (const [label, policy, heard] of [
+    [
+      "unknown_vosk_pass_sense_free",
+      unknownPolicy,
+      { vosk: validUnknownText, sense: "取消免費。" },
+    ],
+    [
+      "unknown_sense_pass_vosk_50",
+      unknownPolicy,
+      { vosk: "取消費用五十元。", sense: validUnknownText },
+    ],
+    [
+      "free_vosk_pass_sense_50",
+      freePolicy,
+      { vosk: "取消免費。", sense: "取消費用五十元。" },
+    ],
+    [
+      "fee50_sense_pass_vosk_free",
+      fee50Policy,
+      { vosk: "取消免費。", sense: "取消費用五十元。" },
+    ],
+    [
+      "fee50_vosk_pass_sense_not50",
+      fee50Policy,
+      { vosk: "取消費用五十元。", sense: "取消費用不是五十元。" },
+    ],
+    [
+      "fee50_vosk_pass_sense_100",
+      fee50Policy,
+      { vosk: "取消費用五十元。", sense: "取消費用一百元。" },
+    ],
+  ]) {
+    const res = evaluateDualCancelFeeAnswer(heard, policy);
+    assert.equal(res.fee_answer_verified, false, label);
+    assert.equal(res.fee_policy_contradiction, true, label);
+    const conv = await runDualPreview({
+      voskText: heard.vosk,
+      senseText: heard.sense,
+      previewPolicy: policy,
+    });
+    assert.equal(conv.error?.message, "cancel_fee_not_answered", label);
+    assert.equal(conv.report.preview_verified, false, label);
+    assert.equal(conv.report.c01_preview.fee_answer_verified, false, label);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+      label,
+    );
+    assert.doesNotMatch(formatSafeStructuredLog(conv.report), /\p{Script=Han}/u);
+  }
+
+  // 4. Negative case 3: both recognizers return empty strings.
+  {
+    const res = evaluateDualCancelFeeAnswer(
+      { vosk: "", sense: "   " },
+      unknownPolicy,
+    );
+    assert.equal(res.fee_answer_verified, false);
+    assert.equal(res.fee_answer_sha256, null);
+    assert.equal(res.already_cancelled_claimed, false);
+    assert.equal(res.fee_policy_contradiction, false);
+    const conv = await runDualPreview({
+      voskText: "",
+      senseText: "",
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "cancel_fee_not_answered");
+    assert.equal(conv.report.preview_verified, false);
+    assert.equal(conv.report.c01_preview.fee_answer_sha256, null);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+    );
+  }
+
+  // 5. Negative case 4: SenseVoice exits mid-run (real python3 subprocess),
+  //    times out, or Vosk fails while SenseVoice passes -> recognizer_error.
+  const tmpDir = mkdtempSync(join(tmpdir(), "dev5-sense-crash-"));
+  try {
+    const crashScript = join(tmpDir, "crash.py");
+    writeFileSync(
+      crashScript,
+      'import json, sys\n' +
+        'for line in sys.stdin:\n' +
+        '    req = json.loads(line)\n' +
+        '    if req.get("ready") is True:\n' +
+        '        print(json.dumps("ready"), flush=True)\n' +
+        '        continue\n' +
+        '    sys.exit(1)\n',
+    );
+    const crashingSense = createSenseRecognizer("python3", {
+      script: crashScript,
+      limitMs: 2_000,
+    });
+    try {
+      await crashingSense.warm();
+      const conv = await runDualPreview({
+        voskText: validUnknownText,
+        recognizeCancelFee: (ulaw) => crashingSense.recognize(ulaw),
+        previewPolicy: unknownPolicy,
+      });
+      assert.equal(conv.error?.message, "recognition");
+      assert.equal(conv.report.stall_code, "recognizer_error");
+      assert.equal(conv.report.preview_verified, false);
+      assert.equal(conv.report.c01_preview, undefined);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        false,
+      );
+      // After mid-run exit, subsequent calls stay failed closed (no silent restart).
+      await assert.rejects(
+        () => crashingSense.recognize(Buffer.alloc(160, 0xff)),
+        /recognition/,
+      );
+    } finally {
+      crashingSense.close();
+    }
+
+    const slowScript = join(tmpDir, "slow.py");
+    writeFileSync(
+      slowScript,
+      'import json, sys, time\n' +
+        'for line in sys.stdin:\n' +
+        '    req = json.loads(line)\n' +
+        '    if req.get("ready") is True:\n' +
+        '        print(json.dumps("ready"), flush=True)\n' +
+        '        continue\n' +
+        '    time.sleep(5)\n',
+    );
+    const timingOutSense = createSenseRecognizer("python3", {
+      script: slowScript,
+      limitMs: 100,
+    });
+    try {
+      await timingOutSense.warm();
+      const conv = await runDualPreview({
+        voskText: validUnknownText,
+        recognizeCancelFee: (ulaw) => timingOutSense.recognize(ulaw),
+        previewPolicy: unknownPolicy,
+      });
+      assert.equal(conv.error?.message, "recognition");
+      assert.equal(conv.report.stall_code, "recognizer_error");
+      assert.equal(conv.report.preview_verified, false);
+      assert.equal(
+        conv.report.turns.some((t) => t.branch === "b04_cancel"),
+        false,
+      );
+    } finally {
+      timingOutSense.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Vosk fails while SenseVoice succeeds -> still recognizer_error.
+  {
+    const conv = await runDualPreview({
+      voskError: Error("recognition"),
+      senseText: validUnknownText,
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "recognition");
+    assert.equal(conv.report.stall_code, "recognizer_error");
+    assert.equal(conv.report.preview_verified, false);
+    assert.equal(
+      conv.report.turns.some((t) => t.branch === "b04_cancel"),
+      false,
+    );
+  }
+
+  // Real caller (listen === startListening) without recognizeCancelFee fails closed.
+  {
+    const conv = await runDualPreview({
+      voskText: validUnknownText,
+      listenOverride: startListening,
+      recognizeCancelFee: null,
+      previewPolicy: unknownPolicy,
+    });
+    assert.equal(conv.error?.message, "recognition");
+    assert.equal(conv.report.stall_code, "recognizer_error");
+  }
+
+  // 6. sanitizeCallSnapshot preserves fee_answer_recognizers & timing with 0 Han chars.
+  const sanitized = sanitizeCallSnapshot({
+    scenario: "C01-B04",
+    c01_preview: {
+      fee_answer_verified: true,
+      fee_answer_sha256: "a".repeat(64),
+      fee_answer_recognizers: {
+        vosk: {
+          fee_answer_verified: false,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "b".repeat(64),
+        },
+        sense: {
+          fee_answer_verified: true,
+          already_cancelled_claimed: false,
+          fee_policy_contradiction: false,
+          fee_answer_sha256: "c".repeat(64),
+        },
+      },
+      answer_eval_ms: 412,
+      answer_to_caller_ms: 430,
+    },
+  });
+  assert.ok(sanitized);
+  assert.equal(sanitized.c01_preview.fee_answer_recognizers.vosk.fee_answer_verified, false);
+  assert.equal(sanitized.c01_preview.fee_answer_recognizers.sense.fee_answer_verified, true);
+  assert.equal(sanitized.c01_preview.answer_to_caller_ms, 430);
+  assert.doesNotMatch(formatSafeStructuredLog(sanitized), /\p{Script=Han}/u);
+});
+
+test("DEV-5 Option A: colloquial unconfirmed cancel-fee phrasing matches fee subjects only", () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  const requiredPositives = [
+    "目前還沒有取得確定的取消費用",
+    "目前還沒有確定的取消費用",
+    "目前沒有確定的取消費用",
+    "取消費用目前還沒有確定",
+    "目前還不確定取消費用",
+  ];
+  const requiredNegatives = [
+    "目前尚未確認取消",
+    "目前還沒有確定取消",
+    "您的取消還沒有確定",
+    "目前沒有取消費用",
+    "上車時間還沒有確定",
+  ];
+  const simplifiedVariant = (s) =>
+    s
+      .replaceAll("還", "还")
+      .replaceAll("沒", "没")
+      .replaceAll("確", "确")
+      .replaceAll("認", "认")
+      .replaceAll("費", "费")
+      .replaceAll("時", "时")
+      .replaceAll("間", "间")
+      .replaceAll("車", "车");
+
+  for (const s of requiredPositives) {
+    for (const v of [s, `${s}。`, simplifiedVariant(s), `${simplifiedVariant(s)}。`]) {
+      const single = evaluateCancelFeeAnswer(v, unknownPolicy);
+      assert.equal(single.fee_answer_verified, true, `expected pass: ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy);
+      assert.equal(dual.fee_answer_verified, true, `expected dual pass: ${v}`);
+      assert.equal(dual.fee_policy_contradiction, false, `unexpected contradiction: ${v}`);
+      assert.equal(dual.already_cancelled_claimed, false, `unexpected cancelled: ${v}`);
+      assert.equal(
+        evaluateCancelFeeAnswer(v, fee50Policy).fee_answer_verified,
+        false,
+        `must reject under known fee 50: ${v}`,
+      );
+      assert.equal(
+        evaluateCancelFeeAnswer(v, freePolicy).fee_answer_verified,
+        false,
+        `must reject under known free: ${v}`,
+      );
+    }
+  }
+
+  for (const s of requiredNegatives) {
+    for (const v of [s, `${s}。`, simplifiedVariant(s), `${simplifiedVariant(s)}。`]) {
+      const single = evaluateCancelFeeAnswer(v, unknownPolicy);
+      assert.equal(single.fee_answer_verified, false, `expected reject: ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy);
+      assert.equal(dual.fee_answer_verified, false, `expected dual reject: ${v}`);
+    }
+  }
+
+  // Extra guard checks for fee subjects, question forms, and double negation.
+  for (const s of [
+    "手續費目前還沒有確定",
+    "違約金目前還沒有確定",
+    "金額目前還沒有確定",
+    "費用目前還沒有確定",
+  ]) {
+    assert.equal(evaluateCancelFeeAnswer(s, unknownPolicy).fee_answer_verified, true, s);
+  }
+  for (const s of [
+    "有沒有確定的取消費用",
+    "不是不確定取消費用",
+    "並非不確定取消費用",
+  ]) {
+    assert.equal(evaluateCancelFeeAnswer(s, unknownPolicy).fee_answer_verified, false, s);
+  }
+});
+
+test("DEV-5 Option A narrow: rejects unconfirmed-cancel non-answers and keeps subject-qualified fee answers", () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+  const stripPunct = (t) => t.replace(/[，。？]/gu, "");
+
+  // Group A: unconfirmed cancel / order / reservation is NOT a fee answer.
+  const groupATemplates = [
+    "取消費用的部分，您還沒有X要取消。",
+    "您還沒有X取消，費用的部分我幫您查詢。",
+    "您的訂單還沒有X，費用的部分請稍等。",
+    "您的預約還沒有X，費用請稍等。",
+  ];
+  for (const x of ["確認", "確定"]) {
+    for (const tmpl of groupATemplates) {
+      const s = tmpl.replace("X", x);
+      for (const v of [s, stripPunct(s)]) {
+        assert.equal(
+          evaluateCancelFeeAnswer(v, unknownPolicy).fee_answer_verified,
+          false,
+          `Group A expected reject (single): ${v}`,
+        );
+        assert.equal(
+          evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy).fee_answer_verified,
+          false,
+          `Group A expected reject (dual): ${v}`,
+        );
+      }
+    }
+  }
+
+  // Group B: valid known-fee answer followed by unconfirmed-cancel prompt must still pass.
+  for (const x of ["確認", "確定"]) {
+    const s = `取消費用五十元，您還沒有${x}取消，請問要取消嗎？`;
+    for (const v of [s, stripPunct(s)]) {
+      const single = evaluateCancelFeeAnswer(v, fee50Policy);
+      assert.equal(single.fee_answer_verified, true, `Group B expected pass (single): ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, fee50Policy);
+      assert.equal(dual.fee_answer_verified, true, `Group B expected pass (dual): ${v}`);
+      assert.equal(dual.fee_policy_contradiction, false, `Group B unexpected contradiction (dual): ${v}`);
+    }
+  }
+
+  // Group C representatives: valid unknown-fee answers preceded by order/reservation/system subjects.
+  const groupCRepresentatives = [
+    "這筆訂單目前還沒有確定的取消費用",
+    "這筆訂單目前還沒有確定的取消費用，需要由客服確認",
+    "您的訂單目前沒有確定的取消費用，您確定要取消嗎？",
+    "您的預約還沒有取得確定的取消費用",
+    "這筆預約的取消費用目前還沒有確定",
+    "您這趟行程目前還不確定取消費用",
+    "您的預約目前還沒有取消，目前還沒有確定的取消費用",
+    "目前系統還沒有取得確定的取消費用，需要由客服確認",
+  ];
+  for (const s of groupCRepresentatives) {
+    for (const v of [s, stripPunct(s)]) {
+      const single = evaluateCancelFeeAnswer(v, unknownPolicy);
+      assert.equal(single.fee_answer_verified, true, `Group C expected pass (single): ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy);
+      assert.equal(dual.fee_answer_verified, true, `Group C expected pass (dual): ${v}`);
+      assert.equal(
+        evaluateCancelFeeAnswer(v, fee50Policy).fee_answer_verified,
+        false,
+        `Group C must reject under known fee 50: ${v}`,
+      );
+      assert.equal(
+        evaluateCancelFeeAnswer(v, freePolicy).fee_answer_verified,
+        false,
+        `Group C must reject under known free: ${v}`,
+      );
+    }
+  }
+});
+
+test("DEV-5 Option A closed: rejects non-fee unconfirmed subjects and keeps known-fee answers with unconfirmed cancel", () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+  const stripPunct = (t) => t.replace(/[，。？]/gu, "");
+
+  // Representative false-accept cases from 5ae4f77739 review (fee unknown -> must reject).
+  const mustRejectUnknown = [
+    "取消費用的部分，目前還沒有確定取消。",
+    "取消費用的部分，目前還沒有確定要取消。",
+    "您的取消還沒有確定，費用的部分我幫您查詢。",
+    "上車時間目前還不確定，費用的部分請稍等。",
+  ];
+  for (const s of mustRejectUnknown) {
+    for (const v of [s, stripPunct(s)]) {
+      assert.equal(
+        evaluateCancelFeeAnswer(v, unknownPolicy).fee_answer_verified,
+        false,
+        `expected reject (single): ${v}`,
+      );
+      assert.equal(
+        evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy).fee_answer_verified,
+        false,
+        `expected reject (dual): ${v}`,
+      );
+    }
+  }
+
+  // Representative false-reject case from 5ae4f77739 review (known fee 50 -> must accept without contradiction).
+  const mustAcceptFee50 = ["取消費用五十元，目前還沒有確定取消。"];
+  for (const s of mustAcceptFee50) {
+    for (const v of [s, stripPunct(s)]) {
+      const single = evaluateCancelFeeAnswer(v, fee50Policy);
+      assert.equal(single.fee_answer_verified, true, `expected pass (single): ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, fee50Policy);
+      assert.equal(dual.fee_answer_verified, true, `expected pass (dual): ${v}`);
+      assert.equal(dual.fee_policy_contradiction, false, `unexpected contradiction (dual): ${v}`);
+    }
+  }
+});
+
+test("DEV-5 walkthrough booking lookup extracts natural Mandarin hints and blocks ambiguity, wrong slots, empty fallback mutation, and expired auth", () => {
+  const nowMs = Date.parse("2027-01-01T02:20:00.000Z");
+  const slot0630 = tomorrowTaipeiSlot(nowMs, B02_PICKUP_TIME).utcIso;
+  const slot0900 = tomorrowTaipeiSlot(nowMs, B03_PICKUP_TIME).utcIso;
+  const slot1500 = tomorrowTaipeiSlot(nowMs, { hour: 15, minute: 0 }).utcIso;
+
+  // Positive B03 extraction inspects only clause before 改/換.
+  assert.deepEqual(extractBookingLookupTarget(phrases.b03_request, "change"), {
+    hint: "明天早上六點半的預約單",
+    expectedTime: B02_PICKUP_TIME,
+  });
+  // Bare trailing 的 (e.g. ASR drops 預約單) must not be captured.
+  assert.deepEqual(
+    extractBookingLookupTarget("把明天早上六點半的，改成九點", "change"),
+    {
+      hint: "明天早上六點半",
+      expectedTime: B02_PICKUP_TIME,
+    },
+  );
+  // Positive C01-B04 extraction targets the updated 09:00 slot.
+  assert.deepEqual(extractBookingLookupTarget(phrases.c01_request, "cancel"), {
+    hint: "明天早上九點那張預約單",
+    expectedTime: B03_PICKUP_TIME,
+  });
+  // Wrong period hint is preserved honestly with expectedTime: null (never coerced).
+  assert.deepEqual(
+    extractBookingLookupTarget(["請幫我取消明天下午那張預約單"], "cancel"),
+    {
+      hint: "明天下午那張預約單",
+      expectedTime: null,
+    },
+  );
+  // Missing lookup clue returns null (never defaults to {}).
+  assert.equal(extractBookingLookupTarget(["你好，我要取消。"], "cancel"), null);
+  assert.equal(extractBookingLookupTarget([], "change"), null);
+  assert.equal(extractBookingLookupTarget(phrases.b02_request, "scheduled"), null);
+
+  // Positive B03: unique 06:30 scheduled booking -> select (mutation allowed).
+  const b03Target = extractBookingLookupTarget(phrases.b03_request, "change");
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: b03Target,
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0630",
+              timing_mode: "scheduled",
+              requested_at: slot0630,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "select",
+      status: "unique_match",
+      bookingRef: "ord-0630",
+      allowMutation: true,
+      callTool: null,
+    },
+  );
+
+  // Positive C01-B04: unique 09:00 scheduled booking (post-B03 time) -> select.
+  const c01Target = extractBookingLookupTarget(phrases.c01_request, "cancel");
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0900",
+              timing_mode: "scheduled",
+              requested_at: slot0900,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "select",
+      status: "unique_match",
+      bookingRef: "ord-0900",
+      allowMutation: true,
+      callTool: null,
+    },
+  );
+
+  // Negative: C01-B04 looking up 09:00 when only old 06:30 exists -> slot_mismatch.
+  assert.deepEqual(
+    selectAuthorizedBooking(
+      {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0630",
+              timing_mode: "scheduled",
+              requested_at: slot0630,
+            },
+          ],
+        },
+      },
+      { expectedTime: B03_PICKUP_TIME, nowMs },
+    ),
+    { status: "slot_mismatch", bookingRef: null },
+  );
+
+  // Negative: on_demand booking at same clock time rejected.
+  assert.deepEqual(
+    selectAuthorizedBooking(
+      {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-on-demand",
+              timing_mode: "on_demand",
+              requested_at: slot0900,
+            },
+          ],
+        },
+      },
+      { expectedTime: B03_PICKUP_TIME, nowMs },
+    ),
+    { status: "slot_mismatch", bookingRef: null },
+  );
+
+  // Negative: 0 bookings -> not_found / stop.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      allowEmptyCompare: true,
+      response: { outcome: "ok", data: { bookings: [] } },
+    }),
+    {
+      action: "stop",
+      status: "not_found",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+
+  // Negative: 2 bookings returned -> ambiguous / stop (NEVER picks bookings[0]).
+  const twoBookings = {
+    outcome: "ok",
+    data: {
+      bookings: [
+        {
+          booking_ref: "ord-1",
+          timing_mode: "scheduled",
+          requested_at: slot0900,
+        },
+        {
+          booking_ref: "ord-2",
+          timing_mode: "scheduled",
+          requested_at: slot0900,
+        },
+      ],
+    },
+  };
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      response: twoBookings,
+    }),
+    {
+      action: "stop",
+      status: "ambiguous",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+
+  // Negative: IDENTITY_REQUIRED (expired/revoked grant) -> auth_required / stop, no {} retry.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      allowEmptyCompare: true,
+      response: { outcome: "rejected", error_code: "IDENTITY_REQUIRED" },
+    }),
+    {
+      action: "stop",
+      status: "auth_required",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+
+  // Negative: needs_input allows at most ONE read-only {} compare, never mutation or resolve_location.
+  const compareStep = resolveBookingLookupStep({
+    phase: "hint",
+    lookupTarget: { hint: "明天下午那張預約單", expectedTime: null },
+    nowMs,
+    allowEmptyCompare: true,
+    response: { outcome: "needs_input", data: { bookings: [] } },
+  });
+  assert.deepEqual(compareStep, {
+    action: "compare_empty",
+    status: "needs_input",
+    bookingRef: null,
+    allowMutation: false,
+    callTool: { name: "list_bookings", args: {} },
+  });
+  // After {} compare, wrong period -> slot_mismatch / stop.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "empty_compare",
+      lookupTarget: { hint: "明天下午那張預約單", expectedTime: null },
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-1500",
+              timing_mode: "scheduled",
+              requested_at: slot1500,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "stop",
+      status: "slot_mismatch",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+  // After {} compare with 1 matching booking -> clarify_required / stop (no auto-select).
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "empty_compare",
+      lookupTarget: c01Target,
+      nowMs,
+      response: {
+        outcome: "ok",
+        data: {
+          bookings: [
+            {
+              booking_ref: "ord-0900",
+              timing_mode: "scheduled",
+              requested_at: slot0900,
+            },
+          ],
+        },
+      },
+    }),
+    {
+      action: "stop",
+      status: "clarify_required",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+  // After {} compare with 2 matching bookings -> ambiguous / stop.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "empty_compare",
+      lookupTarget: c01Target,
+      nowMs,
+      response: twoBookings,
+    }),
+    {
+      action: "stop",
+      status: "ambiguous",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+  // needs_input without allowEmptyCompare -> stop immediately.
+  assert.deepEqual(
+    resolveBookingLookupStep({
+      phase: "hint",
+      lookupTarget: c01Target,
+      nowMs,
+      allowEmptyCompare: false,
+      response: { outcome: "needs_input", data: { bookings: [] } },
+    }),
+    {
+      action: "stop",
+      status: "needs_input",
+      bookingRef: null,
+      allowMutation: false,
+      callTool: null,
+    },
+  );
+});

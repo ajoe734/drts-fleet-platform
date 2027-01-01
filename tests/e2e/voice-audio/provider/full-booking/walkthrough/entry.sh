@@ -8,6 +8,7 @@ mkdir -m 700 /tmp/walkthrough
 [[ "${WALKTHROUGH_PRECISE_TIMES:-0}" != 1 ]] || touch /tmp/walkthrough/precise-times
 [[ "${WALKTHROUGH_KILL_MEDIA_ON_END:-0}" != 1 ]] || touch /tmp/walkthrough/kill-media-on-end
 [[ "${WALKTHROUGH_B02_ON_DEMAND_GUARD:-0}" != 1 ]] || touch /tmp/walkthrough/b02-on-demand-guard
+[[ "${WALKTHROUGH_C01_CONFIRM_TAIL:-0}" != 1 ]] || touch /tmp/walkthrough/c01-confirm-tail
 TSX_TSCONFIG_PATH="$PWD/$folder/loader.json" \
   node --import tsx "$folder/walkthrough/stand-ins.mjs" >/tmp/walkthrough/stand-ins.log 2>&1 &
 stand_ins=$!
