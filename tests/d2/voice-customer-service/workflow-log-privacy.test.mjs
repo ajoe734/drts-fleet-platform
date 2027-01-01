@@ -8,12 +8,15 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readCurrentCandidate } from "../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs";
+import { R05_PG_SERVICE_FILE } from "../../../tools/voice-d2-live-provider/r05-pending-fixture.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const WORKFLOW_PATH = join(
@@ -427,4 +430,205 @@ test("auditWorkflowLogPrivacy catches legacy vars.* leaks and bypass variants", 
       `${label}: expected ${expectedCode}, got ${JSON.stringify(res.violations)}`,
     );
   }
+});
+
+const pin = "private-r05-service:17";
+const readbackUrl = "https://127.0.0.1:8081/private-speech";
+const runtime = "worker@synthetic.invalid";
+const dnis = "synthetic-dnis";
+const candidate = readCurrentCandidate();
+const toolSha = "b".repeat(40);
+const target = { project_id: "offline-project", region: "us-central1" };
+
+// Exercise the workflow scripts in sequence. Only checkout identity, Actions
+// contexts and Cloud SDK responses are synthetic. In particular the dispatch
+// parser, approval, pricing, metadata helper and deploy arguments are real.
+function dispatch({
+  cases = "VA-R05",
+  provider = "openai_realtime",
+  dryRun = false,
+  version = pin,
+  mode = "tts_only",
+  url = readbackUrl,
+  grant = "",
+  versions = {},
+  pgState = "ENABLED",
+} = {}) {
+  return withTempDir((dir) => {
+    const workflow = readFileSync(WORKFLOW_PATH, "utf8");
+    symlinkSync(REPO_ROOT, join(dir, "_harness"), "dir");
+    symlinkSync(REPO_ROOT, join(dir, "candidate"), "dir");
+    writeFileSync(join(dir, "git"), '#!/bin/bash\necho "$TOOL_SHA"\n', {
+      mode: 0o755,
+    });
+    writeFileSync(
+      join(dir, "gcloud"),
+      `#!/bin/bash
+case "$1 $2 $3" in
+  "run jobs list") ;;
+  "run services describe") echo https://api.example.invalid ;;
+  "services list "*) echo aiplatform.googleapis.com ;;
+  "secrets describe "*) ;;
+  "secrets versions describe")
+    if [[ "$6" == private-r05-service ]]; then echo "$PG_STATE"; else echo ENABLED; fi ;;
+  "run jobs deploy") printf '%s\\n' "$@" > deploy.args ;;
+  "run jobs execute") echo offline-execution ;;
+  "run jobs executions") echo '{"status":{"succeededCount":1}}' ;;
+  *) exit 99 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    const vars = {
+      DEV_VOICE_NATIVE_PROVIDER: provider,
+      DEV_VOICE_OPENAI_KEY_VERSION: "3",
+      VOICE_D2_PREPARED_GRANT_SECRET_VERSION: "private-grant:4",
+      VOICE_D2_C07_PGSERVICE_SECRET_VERSION: "private-c07-service:5",
+      VOICE_D2_G08_PGSERVICE_SECRET_VERSION: "private-g08-service:6",
+      VOICE_D2_R06_PGSERVICE_SECRET_VERSION: "private-r06-service:7",
+      VOICE_D2_R05_PGSERVICE_SECRET_VERSION: version,
+      VOICE_CONFIRMATION_READBACK_MODE: mode,
+      ...versions,
+    };
+    const secrets = {
+      VOICE_D2_SYNTHETIC_DNIS: dnis,
+      VOICE_CONFIRMATION_TTS_URL: url,
+      VOICE_D2_PREPARED_GRANT_BASE64: grant,
+    };
+    const templates = {
+      "steps.target.outputs.project_id": target.project_id,
+      "steps.target.outputs.region": target.region,
+      "steps.target.outputs.secret_prefix": "offline",
+      "steps.target.outputs.api_service": "offline-api",
+      "steps.target.outputs.registry": "registry.invalid",
+      "steps.target.outputs.cloudsql": "offline-sql",
+      "steps.runtime_identity.outputs.runtime_sa": runtime,
+      "steps.runtime_identity.outputs.runtime_principal_sha256":
+        sha256(runtime),
+      "steps.build.outputs.digest": "sha256:" + "c".repeat(64),
+      "github.run_id": "1234",
+    };
+    // Bind plain vars/secrets and step outputs from the YAML, so removing a
+    // binding or substituting another case's reference also fails this test.
+    function bindings(block) {
+      const env = {};
+      for (const [, key, source, name] of block.matchAll(
+        /^\s+(\w+):\s*\$\{\{\s*(vars|secrets|steps\.\w+\.outputs)\.(\w+)\s*\}\}/gm,
+      )) {
+        env[key] =
+          (source === "vars"
+            ? vars[name]
+            : source === "secrets"
+              ? secrets[name]
+              : templates[`${source}.${name}`]) ?? "";
+      }
+      return env;
+    }
+    const jobEnv = bindings(workflow.split("\n    steps:")[0]);
+    function step(id, extra = {}) {
+      const block = extractStepBlock(workflow, id);
+      const output = join(dir, id + ".out");
+      writeFileSync(output, "");
+      const res = spawnSync(
+        "bash",
+        ["-c", extractStepRunScript(block, templates)],
+        {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 10_000,
+          env: {
+            PATH: `${dir}:${process.env.PATH}`,
+            NODE_OPTIONS: "--preserve-symlinks-main",
+            GITHUB_OUTPUT: output,
+            GITHUB_RUN_ID: templates["github.run_id"],
+            GITHUB_SERVER_URL: "https://example.invalid",
+            GITHUB_REPOSITORY: "example/offline",
+            TOOL_SHA: toolSha,
+            CANDIDATE_SHA: candidate.candidate_sha,
+            CASES: cases,
+            DRY_RUN: String(dryRun),
+            DEV_GCP_PROJECT_ID: target.project_id,
+            DEV_GCP_REGION: target.region,
+            VOICE_NATIVE_PROVIDER: provider || "gemini_live",
+            D2_PREPARED_GRANT_BASE64: grant,
+            D2_CANDIDATE_ROOT: "candidate",
+            D2_PREFLIGHT_OUT: ".artifacts/preflight.json",
+            PG_STATE: pgState,
+            ...jobEnv,
+            ...bindings(block),
+            ...extra,
+          },
+        },
+      );
+      assert.ifError(res.error);
+      const log = res.stdout.replace(/^::add-mask::.*$/gm, "") + res.stderr;
+      const raw = readFileSync(output, "utf8");
+      for (const value of [
+        version,
+        url,
+        runtime,
+        dnis,
+        grant,
+        "private-sandbox-query",
+        "private-probe",
+      ]) {
+        if (value)
+          assert.equal(
+            (log + raw).includes(value),
+            false,
+            `${id} leaked private data`,
+          );
+      }
+      const outputs = {};
+      for (const line of raw.trim().split("\n")) {
+        const at = line.indexOf("=");
+        if (at <= 0) continue;
+        const key = line.slice(0, at);
+        outputs[key] = line.slice(at + 1);
+        templates[`steps.${id}.outputs.${key}`] = outputs[key];
+      }
+      return { status: res.status, outputs, log };
+    }
+
+    const inputs = step("inputs");
+    if (inputs.status !== 0) return { inputs };
+    const preflight = step("preflight");
+    assert.equal(preflight.status, 0, preflight.log);
+    const result = { inputs, preflight };
+    if (preflight.outputs.ok !== "true") return result;
+    result.iam = step("iam_check");
+    assert.equal(result.iam.status, 0, result.iam.log);
+    if (result.iam.outputs.ok !== "true") return result;
+    const job = extractStepBlock(workflow, "run_job");
+    assert.match(
+      job,
+      /if: steps\.preflight\.outputs\.ok == 'true' && steps\.iam_check\.outputs\.ok == 'true'/,
+    );
+    const run = step("run_job");
+    assert.equal(run.status, 0, run.log);
+    assert.equal(run.outputs.status, "succeeded");
+    const args = readFileSync(join(dir, "deploy.args"), "utf8")
+      .trim()
+      .split("\n");
+    const flag = (key) => {
+      assert.equal(args.filter((arg) => arg === key).length, 1);
+      return args[args.indexOf(key) + 1];
+    };
+    result.mounts = flag("--set-secrets").split(",");
+    result.settings = flag("--set-env-vars").split("@");
+    result.budget = JSON.parse(
+      readFileSync(join(dir, ".artifacts/preflight.json"), "utf8"),
+    ).budget_reservation;
+    return result;
+  });
+}
+
+test("live VA-R05 gets its own pinned pgservice in the workflow's deployed Job", () => {
+  const { mounts, settings, budget } = dispatch();
+  assert.deepEqual(
+    mounts.filter((m) => m.endsWith(pin) || m.includes("pg_service.conf")),
+    [`${R05_PG_SERVICE_FILE}=${pin}`],
+  );
+  assert.ok(settings.includes("VOICE_NATIVE_PROVIDER=openai_realtime"));
+  assert.equal(budget.planned_provider_sessions, 7);
 });
