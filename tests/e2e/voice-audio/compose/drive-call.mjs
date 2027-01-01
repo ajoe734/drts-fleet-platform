@@ -572,7 +572,7 @@ export function bookingReadback(run, fixture, store, tools) {
         requireCheck(
           tools.events.every(
             (e) => e.sessionIdHash === tools.events[0].sessionIdHash,
-          ),
+          ) && names.indexOf("prepare_booking") === names.length - 3,
           "unconfirmed_booking",
         );
       }

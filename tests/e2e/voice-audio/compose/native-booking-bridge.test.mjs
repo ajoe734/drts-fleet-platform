@@ -49,6 +49,7 @@ async function setup(t, options = {}) {
       const input = await fixture("confirm", true, "bridge", {
         wrap: options.ignoreObserver ? (f) => f : wrap,
         omitOutput: options.omitOutput,
+        names: options.names,
         async beforeAnswer(ack) {
           db.recording.events[0].channel.protocol_id = "sip";
           const args = {
@@ -123,6 +124,10 @@ B(
   "real wrapped main and decision sockets through the original two steps",
   async (t) => {
     const s = await setup(t);
+    assert.equal(
+      s.exchanges.filter((e) => e.name === "prepare_booking").length,
+      1,
+    );
     await assert.rejects(s.drive(3), /booking_stage_order/u);
     assert.deepEqual(await s.drive(2), blocked);
     assert.deepEqual(s.call.diagnostic(), {
@@ -187,10 +192,14 @@ B("beforeAnswer detects a new judge pair during SQL", async () => {
   await assert.rejects(db.present(), /changed_presentation/u);
 });
 B(
-  "beforeAnswer rejects missing resolve_location or out-of-order prepare_booking",
+  "beforeAnswer and no-proof booking enforce single prepare_booking order",
   async () => {
-    for (const [sequence, shouldPass] of [
-      [["prepare_booking", "prepare_booking", "present_confirmation"], false],
+    for (const [sequence, stage, expected] of [
+      [
+        ["prepare_booking", "prepare_booking", "present_confirmation"],
+        "present",
+        /invalid_booking_sequence/u,
+      ],
       [
         [
           "resolve_location",
@@ -198,7 +207,8 @@ B(
           "resolve_location",
           "present_confirmation",
         ],
-        false,
+        "present",
+        /invalid_booking_sequence/u,
       ],
       [
         [
@@ -207,7 +217,25 @@ B(
           "prepare_booking",
           "present_confirmation",
         ],
-        true,
+        "booking",
+        /unconfirmed_booking/u,
+      ],
+      [
+        [
+          "resolve_location",
+          "prepare_booking",
+          "prepare_booking",
+          "prepare_booking",
+          "prepare_booking",
+          "present_confirmation",
+        ],
+        "booking",
+        /unconfirmed_booking/u,
+      ],
+      [
+        ["resolve_location", "prepare_booking", "present_confirmation"],
+        "pass",
+        null,
       ],
     ]) {
       const db = exampleBooking();
@@ -223,15 +251,52 @@ B(
           { ...shared, kind: "tool_output" },
         );
       });
-      if (shouldPass) {
-        const p = await db.present();
-        assert.equal(p.callId, "call");
+      if (stage === "present") {
+        await assert.rejects(db.present(), expected);
       } else {
-        await assert.rejects(db.present(), /invalid_booking_sequence/u);
+        await db.present();
+        db.confirm();
+        if (stage === "booking") {
+          await assert.rejects(db.readback.booking(db.answer), expected);
+        } else {
+          const result = await db.readback.booking(db.answer);
+          assert.equal(result.status, "passed");
+        }
       }
     }
   },
 );
+B("step two rejects multiple API-backed prepare_booking calls", async (t) => {
+  for (const [count, names] of [
+    [
+      2,
+      [
+        "resolve_location",
+        "prepare_booking",
+        "prepare_booking",
+        "present_confirmation",
+      ],
+    ],
+    [
+      3,
+      [
+        "resolve_location",
+        "prepare_booking",
+        "prepare_booking",
+        "prepare_booking",
+        "present_confirmation",
+      ],
+    ],
+  ]) {
+    const s = await setup(t, { names });
+    assert.equal(
+      s.exchanges.filter((e) => e.name === "prepare_booking").length,
+      count,
+    );
+    await assert.rejects(s.drive(2), /unbound_api/u);
+    await assert.rejects(s.drive(3), /booking_stage_order/u);
+  }
+});
 for (const [title, options, error] of [
   [
     "foreign initial SIP binding",
@@ -333,6 +398,38 @@ for (const [title, options, expected] of [
     "foreign answer",
     { after: (s) => (s.db.answer.utterance.providerItemId = "other") },
     /unbound_utterance/u,
+  ],
+  [
+    "foreign utterance requestId",
+    { after: (s) => (s.db.answer.utterance.requestId = "other") },
+    /unbound_utterance/u,
+  ],
+  [
+    "foreign utterance providerCallId",
+    { after: (s) => (s.db.answer.utterance.providerCallId = "other") },
+    /unbound_utterance/u,
+  ],
+  [
+    "foreign utterance providerResponseId",
+    { after: (s) => (s.db.answer.utterance.providerResponseId = "other") },
+    /unbound_utterance/u,
+  ],
+  [
+    "foreign native connections arriving during recording",
+    {
+      after: (s) => {
+        const read = s.db.store.readSettlement;
+        let fired = false;
+        s.db.store.readSettlement = async (...args) => {
+          if (!fired) {
+            fired = true;
+            await fixture("confirm", true, "bridge");
+          }
+          return read(...args);
+        };
+      },
+    },
+    /changed_evidence/u,
   ],
   [
     "different playback ACK",
@@ -521,12 +618,22 @@ for (const [title, change, expected] of [
       }),
     /booking_stage_order/u,
   ],
+  [
+    "approved scope",
+    (s) => (s.approvedScope.promptSha256 = "d".repeat(64)),
+    /changed_scope/u,
+  ],
+  [
+    "native connections from another call",
+    () => fixture("confirm", true, "bridge"),
+    /changed_evidence/u,
+  ],
 ]) {
   B("step three rejects changed " + title, async (t) => {
     const s = await setup(t);
     assert.deepEqual(await s.drive(2), blocked);
     s.abort = new AbortController();
-    change(s);
+    await change(s);
     await assert.rejects(s.drive(3, { signal: s.abort.signal }), expected);
     assert.notEqual(s.call.diagnostic().phase, "dispatch_verified");
     await assert.rejects(s.drive(3), /booking_stage_order|changed_scope/u);

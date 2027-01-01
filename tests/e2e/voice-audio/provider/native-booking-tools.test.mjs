@@ -217,7 +217,11 @@ export async function fixture(
     await connecting;
     const mainExchanges = [];
     const mainNames = bridge
-      ? ["resolve_location", "prepare_booking", "present_confirmation"]
+      ? (hooks?.names ?? [
+          "resolve_location",
+          "prepare_booking",
+          "present_confirmation",
+        ])
       : mainTools === "booking"
         ? ["prepare_booking", "present_confirmation"]
         : mainTools
@@ -511,7 +515,8 @@ export async function fixture(
     );
     assert.equal(
       parent.sent.filter((x) => x.toolResponse).length,
-      mainNames.length + (mainNames.includes("prepare_booking") ? 1 : 0),
+      mainNames.length +
+        mainNames.filter((n) => n === "prepare_booking").length,
     );
     return input;
   } finally {

@@ -128,7 +128,11 @@ function join(summary, tools, results, exchanges, session, candidate) {
       need(call.toolName === "respond_to_confirmation", "unbound_native_tools");
     }
   }
-  need(apiIndex === calls.length, "unbound_api");
+  need(
+    apiIndex === calls.length &&
+      calls.filter((x) => x.name === "prepare_booking").length === 1,
+    "unbound_api",
+  );
 }
 
 // The transport and API sources are in-process fixtures. No authorization,
