@@ -228,13 +228,13 @@ export const dev5PinnedRuns = Object.freeze([
   dev5PinnedRun41,
 ]);
 export const dev5PinnedZeroSpendRuns = Object.freeze([dev5PinnedZeroSpendRun42]);
-// Run #41 is pinned above; DEV-5 remains under the US$5.00 acceptance cap with
-// per-call reservation (spent + 750,000 <= 4,500,000 micros). Keep authorized
-// run number locked at 41 until Supervisor authorizes the next paid run.
+// Run #41 is pinned above (cumulative 2,980,813 micros). Per Supervisor
+// 2027-01-01 ruling, authorize single paid run #60 on this branch under the
+// US$5.00 acceptance cap with per-call reservation (spent + 750,000 <= 4,500,000).
 export const dev5Authorized = Object.freeze({
-  number: 41,
+  number: 60,
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-  micros: 2_530_528,
+  micros: 2_980_813,
 });
 const pinnedRuns = Object.freeze([
   {

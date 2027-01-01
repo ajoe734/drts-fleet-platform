@@ -831,9 +831,9 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: 41,
+    number: 60,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 2_530_528,
+    micros: 2_980_813,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.equal(
@@ -1776,8 +1776,31 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "budget_run_unauthorized",
   );
   assert.equal(
-    rawPriorSpend(env41, prior40, missing, () => ctx.job35),
+    rawPriorSpend(
+      env41,
+      prior40,
+      missing,
+      () => ctx.job35,
+      undefined,
+      run41Opts(),
+    ),
     2_530_528,
+  );
+  reject(
+    "closed_run_41",
+    () => rawPriorSpend(env41, prior40, missing, () => ctx.job35),
+    "budget_run_unauthorized",
+  );
+  reject(
+    "unapproved_next_61",
+    () =>
+      priorSpend(
+        { ...env41, GITHUB_RUN_NUMBER: "61" },
+        prior40,
+        () => assert.fail(),
+        () => assert.fail(),
+      ),
+    "budget_run_unauthorized",
   );
   reject(
     "unapproved_next_42",

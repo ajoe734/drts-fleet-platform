@@ -6379,9 +6379,9 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 41,
+    number: 60,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 2_530_528,
+    micros: 2_980_813,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.deepEqual(dev5PinnedRun38, {
@@ -6710,17 +6710,21 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate (number: 41) accepts Run #41 at 2,530,528 micros
-  // and rejects runs 35/36/37/38/39/40 (closed) AND run 42 (next) BEFORE cloud auth.
+  // Explicit Run #41 auth accepts Run #41 at 2,530,528 micros, while default
+  // single-run gate (number: 60) rejects closed runs 35..42 AND next run 61
+  // BEFORE cloud auth.
   assert.equal(
     priceHistory(
       env41,
       prior40,
       () => null,
       () => null,
+      undefined,
+      run41Opts(),
     ),
     2_530_528,
   );
+  const env61 = { ...env35, GITHUB_RUN_NUMBER: "61" };
   for (const [envRun, hist] of [
     [env35, archiveEntries],
     [env36, [...archiveEntries, pinnedRun35]],
@@ -6728,7 +6732,9 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     [env38, [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37]],
     [env39, prior38],
     [env40, prior39],
+    [env41, prior40],
     [env42, prior40],
+    [env61, prior40],
   ]) {
     assert.throws(
       () =>
@@ -9013,14 +9019,14 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
   const baseEnv = {
     NEEDS_RUN: "true",
     PR_DRAFT: "true",
-    GITHUB_RUN_NUMBER: "43",
+    GITHUB_RUN_NUMBER: "62",
     GITHUB_HEAD_REF: "gemini2/voice-e2e-live-provider-001-dev-5",
   };
   let checked = 0;
   let midnight = 0;
   const noopCheck = () => {
     checked += 1;
-    return 2_530_528;
+    return 2_980_813;
   };
   const noopMidnight = () => {
     midnight += 1;
@@ -9056,7 +9062,7 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
     assert.throws(
       () =>
         evaluatePaidGate(
-          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "41" },
+          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "60" },
           {
             checkHistoryFn: () => {
               throw Error("budget_spend_mismatch");
@@ -9076,7 +9082,7 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
           {
             ...baseEnv,
             PR_DRAFT: draftVal,
-            GITHUB_RUN_NUMBER: "41",
+            GITHUB_RUN_NUMBER: "60",
             GITHUB_HEAD_REF: "other/voice-e2e-live-provider-001-dev-5",
           },
           { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
@@ -9085,8 +9091,8 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
     );
   }
 
-  // 5. 下一個流水號 (42, 43 when dev5Authorized.number === 41)
-  for (const nextNum of ["42", "43"]) {
+  // 5. 下一個流水號 (61, 62 when dev5Authorized.number === 60)
+  for (const nextNum of ["61", "62"]) {
     const skipped = evaluatePaidGate(
       { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: nextNum },
       { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
@@ -9102,14 +9108,14 @@ test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend m
     );
   }
 
-  // Positive: authorized run 41 on exact branch passes checkHistory and midnight guard.
+  // Positive: authorized run 60 on exact branch passes checkHistory and midnight guard.
   const ok = evaluatePaidGate(
-    { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: "41" },
+    { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: "60" },
     { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
   );
   assert.equal(ok.allowPaid, true);
   assert.equal(ok.outcome, "authorized");
-  assert.equal(ok.priorMicros, 2_530_528);
+  assert.equal(ok.priorMicros, 2_980_813);
   assert.equal(checked, 1);
   assert.equal(midnight, 1);
 
