@@ -5,7 +5,7 @@ import {
 } from "../pax-psp-sandbox/ecpay-browser";
 import { Redactor, STAGE_TEST_CARD } from "../pax-psp-sandbox/evidence";
 import { decodePassengerPaymentMethod } from "../../../packages/passenger-client/src/payment/client";
-import { safeRequest } from "./safe-request";
+import { readErrorCode, safeRequest } from "./safe-request";
 
 type Provider = "fake" | "ecpay";
 const observed = new WeakMap<Page, Provider>();
@@ -297,7 +297,8 @@ export async function bindReviewCard(
     if (posts !== 1) throw new Error("Duplicate binding request");
     console.log(`[PM-02] confirmed posts=1 http=${http} readback=${readback}`);
     return created.paymentMethodId;
-  } catch {
+  } catch (error) {
+    if (readErrorCode(error) === "ETIMEDOUT") timedOut = true;
     // Never propagate a Playwright call log, response bytes or PSP identifiers.
     throw new Error(
       `[PM-02] failed phase=${phase} posts=${posts} http=${http ?? "none"} timeout=${timedOut} readback=${readback}`,

@@ -272,6 +272,8 @@ async function assertReadback(
     `${journey.id}/${operationName} readback`,
   );
   const readbackBody = (await readbackResponse.json()) as unknown;
+  if (journey.surface === "referral")
+    expect(valueAtPath(readbackBody, "ok")).toBe(true);
   expect(valueAtPath(readbackBody, readback.idPath)).toBe(resultId);
   if (expectedQuoteId !== undefined)
     expect(
@@ -362,10 +364,11 @@ async function runMutation(
   if (param && !destination) throw new Error(`${label} missing result page`);
   if (param && source && destination?.screen === "cancelled") {
     expect(source.searchParams.getAll("screen")).toEqual(["trip"]);
+    const ids = source.searchParams.getAll(param);
     expect(
-      source.searchParams.getAll(param),
+      ids.length === 1 && ids[0] === previousId,
       "Cancel the trip just created",
-    ).toEqual([previousId]);
+    ).toBe(true);
   }
   const responsePromise = page.waitForResponse(
     (response) =>
@@ -393,7 +396,13 @@ async function runMutation(
   let quoteId: string | undefined;
   if (param && destination) {
     if (destination.screen === "trip") {
-      const submitted = response.request().postDataJSON()?.quoteId;
+      let submitted: unknown;
+      try {
+        submitted = response.request().postDataJSON()?.quoteId;
+      } catch {
+        // The booking payload also contains the passenger's addresses.
+        throw new Error("Invalid booking payload");
+      }
       if (typeof submitted !== "string" || !submitted.trim())
         throw new Error("Booking did not submit a quote ID");
       quoteId = submitted;

@@ -222,7 +222,17 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
         let sessions = 0,
           uiAccountReads = 0,
           listReads = 0;
-        const methods: (typeof testMethod)[] = [];
+        const previous = retry
+          ? [
+              {
+                ...testMethod,
+                paymentMethodId: "private-old",
+                isDefault: false,
+              },
+            ]
+          : [];
+        const methods = [...previous];
+        let releaseLate: (() => Promise<void>) | undefined;
         const server = createServer(async (req, res) => {
           // On a reused HTTP/1.1 connection Chromium can transparently replay
           // a POST when the server resets before headers. Isolate the failed
@@ -345,7 +355,11 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
                 isDefault: false,
                 paymentMethodId: "private-extra",
               });
-            if (mode === "held after commit") return;
+            if (mode === "held after commit") {
+              releaseLate = () =>
+                send({ status: "completed", method: testMethod }, 201);
+              return;
+            }
             if (mode === "stalled body") {
               res.writeHead(201, { "content-type": "application/json" });
               res.write('{"data":');
@@ -429,7 +443,8 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
               await page
                 .getByRole("button", { name: "刪除", exact: true })
                 .count(),
-            ).toBe(1);
+            ).toBe(previous.length + 1);
+            expect(methods).toEqual([...previous, testMethod]);
           }
           expect(listeners()).toBe(before);
           expect(sessions).toBe(stage ? 1 : 0);
@@ -445,6 +460,22 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
           if (posts.length) expect(credentialMatches).toBe(true);
           expect(replies).toBe(failure?.includes("http=none") ? 0 : 1);
           expect(listReads).toBe(mode === "changed owner" ? 1 : 2);
+          if (mode === "held after commit") {
+            // Let the original request finish only after the helper has failed
+            // and detached. A late success must not start another operation.
+            const late = page.waitForResponse(
+              (r) =>
+                r.url() === origin + methodsPath &&
+                r.request().method() === "POST",
+              { timeout: 3000 },
+            );
+            await releaseLate!();
+            expect((await late).status()).toBe(201);
+            await expect(result).rejects.toThrow(failure);
+            expect(posts).toEqual([methodsPath]);
+            expect(listReads).toBe(2);
+            expect(listeners()).toBe(before);
+          }
         } finally {
           await context.close();
           server.closeAllConnections();
