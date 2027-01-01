@@ -1,4 +1,8 @@
 import {
+  bindReviewCard,
+  paymentEvidence,
+} from "./pax-review-shared-order/payment-binding";
+import {
   expect,
   test,
   type BrowserContext,
@@ -343,19 +347,7 @@ async function freeCardSlots(page: Page, needed: number) {
 }
 
 async function bind(page: Page, scenario: "success" | "retry_once") {
-  await page.goto(`${PAX}/account/payment-methods`);
-  await page
-    .getByLabel("模擬 PSP 結果", { exact: true })
-    .selectOption(scenario);
-  await page.getByRole("button", { name: "新增信用卡", exact: true }).click();
-  const bound = page.waitForResponse(
-    (r) =>
-      r.url().endsWith("/payment-methods") && r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "綁定卡片", exact: true }).click();
-  const result = camel(await (await bound).json()).data;
-  expect(result.status).toBe("completed");
-  return result.method.paymentMethodId as string;
+  return bindReviewCard(page, PAX, scenario);
 }
 
 async function book(
@@ -1769,7 +1761,7 @@ test(threeRoleJourney, async ({ browser }, info) => {
     await step("Passenger free card slots for this run", () =>
       freeCardSlots(pax, 2),
     );
-    const firstMethod = await step("A bind successful simulated PSP", () =>
+    const firstMethod = await step("A bind a card for normal capture", () =>
       bind(pax, "success"),
     );
     const normal = await step("A Passenger book", () =>
@@ -1893,8 +1885,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
       });
     });
 
-    const retryMethod = await step("B bind retry-once simulated PSP", () =>
-      bind(pax, "retry_once"),
+    const retryMethod = await step(
+      "B bind a card for the scheduled retry",
+      () => bind(pax, "retry_once"),
     );
     const retry = await step("B Passenger book", () =>
       bookAndCheckPassengerRide(pax, retryMethod),
@@ -2432,8 +2425,9 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
     await step("Wheelchair free one card slot through normal UI", () =>
       freeCardSlots(pax, 1),
     );
-    const method = await step("Wheelchair bind explicitly simulated PSP", () =>
-      bind(pax, "success"),
+    const method = await step(
+      "Wheelchair bind via the active review provider",
+      () => bind(pax, "success"),
     );
     const orderId = await step(
       "Wheelchair Passenger checks requirement, quotes and confirms the original order",
@@ -2575,10 +2569,13 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
             enteredFare,
             enteredTotalMinor: minimum * 100,
             serviceSelection: completed.order.serviceSelection,
+            ...paymentEvidence(pax),
             simulatedExternalFacts: [
               "vehicle equipment and qualifications",
               "SMS",
-              "PSP",
+              ...(paymentEvidence(pax).paymentProvider === "fake"
+                ? ["PSP"]
+                : []),
               "GPS positions",
               "meter fare values",
             ],

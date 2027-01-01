@@ -1,3 +1,8 @@
+import {
+  bindReviewCard,
+  paymentEvidence,
+  reviewProvider,
+} from "../pax-review-shared-order/payment-binding";
 import { readFile } from "node:fs/promises";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
@@ -84,6 +89,7 @@ test("public self-serve passenger trial books a ride, follows the test driver an
   });
   const pickers = page.locator("[data-address-map-picker]");
   await test.step("Read the public trial terms and enter with a test account", async () => {
+    const provider = await reviewProvider(page, PAX);
     const entry = await page.goto(PAX + "/trial");
     expect(entry?.status()).toBe(200);
     await page.getByRole("link", { name: "測試環境使用說明" }).click();
@@ -112,6 +118,22 @@ test("public self-serve passenger trial books a ride, follows the test driver an
       await page.getByRole("button", { name: "繼續", exact: true }).click();
     }
     // Allow the real per-phone 60s login cooldown. No account writes or reloads.
+    if (provider === "ecpay") {
+      await page.waitForURL(
+        (url) =>
+          url.origin === PAX &&
+          ["/", "/account/payment-methods"].includes(url.pathname),
+        { timeout: 100000 },
+      );
+      if (new URL(page.url()).pathname === "/account/payment-methods") {
+        await bindReviewCard(page, PAX, "success", true);
+        expect(cardBindings).toBe(1);
+        await page
+          .getByLabel("線上試用")
+          .getByRole("link", { name: "叫車", exact: true })
+          .click();
+      }
+    }
     await expect(page).toHaveURL(PAX + "/", { timeout: 100_000 });
     await expect(page.getByLabel("線上試用")).toBeVisible();
 
@@ -267,6 +289,7 @@ test("public self-serve passenger trial books a ride, follows the test driver an
         environment: sharedDev ? "shared-dev" : "isolated-hosted",
         entry: "/trial",
         contactStatuses,
+        ...paymentEvidence(page),
         cardBindings,
         bookings,
         orderId,
@@ -287,7 +310,9 @@ test("public self-serve passenger trial books a ride, follows the test driver an
         ],
         simulated: [
           "trial account and SMS",
-          "payment card and PSP",
+          ...(paymentEvidence(page).paymentProvider === "fake"
+            ? ["payment card and PSP"]
+            : []),
           "driver, vehicle and GPS",
         ],
         map: sharedDev

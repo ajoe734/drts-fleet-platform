@@ -121,7 +121,7 @@ test("additional real orders cover booking prerequisites, contact fallback, acce
       ).toBeNull();
     });
     const method = await step(
-      "Bind external simulated PSP through actual API",
+      "Bind the active review provider through the actual API",
       () => bind(pax, "success"),
     );
     const cancelled = await step(

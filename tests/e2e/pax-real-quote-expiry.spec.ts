@@ -1,3 +1,4 @@
+import { paymentEvidence } from "./pax-review-shared-order/payment-binding";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -807,7 +808,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
       signInOnReviewPage(pax, 77),
     );
     const paymentMethodId = await step(
-      "Bind simulated external PSP through the original payment UI",
+      "Bind the active review provider through the original payment UI",
       () => bind(pax, "success"),
     );
     const scheduledAt = await step(
@@ -1129,7 +1130,8 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
           actualInternalNetworkMocks: false,
           actualClockAdvanced: false,
           actualBackendExpiryConfigurationChanged: false,
-          externalSMSandPSPSimulated: true,
+          externalSMSSimulated: true,
+          ...paymentEvidence(pax),
         }),
       },
     );

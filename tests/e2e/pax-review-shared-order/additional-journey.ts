@@ -1,3 +1,4 @@
+import { bindReviewCard } from "./payment-binding";
 import { safeRequest } from "./safe-request";
 import { expect, type Page, type TestInfo } from "@playwright/test";
 import { createJourneyProgress } from "./progress";
@@ -120,19 +121,7 @@ async function freeOneCardSlot(page: Page) {
 
 export async function bind(page: Page, scenario: "success" | "retry_once") {
   await freeOneCardSlot(page);
-  await page.goto(`${PAX}/account/payment-methods`);
-  await page
-    .getByLabel("模擬 PSP 結果", { exact: true })
-    .selectOption(scenario);
-  await page.getByRole("button", { name: "新增信用卡", exact: true }).click();
-  const bound = page.waitForResponse(
-    (r) =>
-      r.url().endsWith("/payment-methods") && r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "綁定卡片", exact: true }).click();
-  const result = camel(await (await bound).json()).data;
-  expect(result.status).toBe("completed");
-  return result.method.paymentMethodId as string;
+  return bindReviewCard(page, PAX, scenario);
 }
 
 export async function prepareBooking(
