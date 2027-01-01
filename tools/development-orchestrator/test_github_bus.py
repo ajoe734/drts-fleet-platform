@@ -80,6 +80,11 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
             "id": task_id, "title": "Original candidate", "status": "integrating",
             "owner": "Codex", "reviewer": "Claude2", "mutates_canonical": True,
             "candidate_sha": sha, "reviewed_sha": sha, "candidate_branch": branch,
+            "candidate_generation": "bound-generation",
+            "candidate_review_handoff": {
+                "owner": "Codex", "reviewer": "Claude2", "candidate_sha": sha,
+                "candidate_branch": branch, "candidate_generation": "bound-generation",
+            },
             "pr_url": f"https://github.com/{self.REPO}/pull/{self.number}",
         }
         self.bound = {
@@ -172,6 +177,19 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                 self.assertEqual(self.calls, [self.view_argv()])
                 self.assertTrue(self.observation["isDraft"])
                 self.assertTrue(self.state["tasks"][self.task["id"]]["pr_is_draft"])
+
+    def test_missing_or_stale_native_handoff_cannot_post_approval(self) -> None:
+        for field, value in (
+            ("candidate_review_handoff", None), ("candidate_generation", ""),
+            ("candidate_generation", "new-generation"), ("reviewer", "Codex"),
+            ("previous_owners", ["Claude2"]),
+            ("worker_outcomes", {"old": {"command": "reopen", "candidate_generation": "bound-generation"}}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.configure_case(self.CASES[0])
+                self.task[field] = value
+                self.upsert()
+                self.assertEqual(self.calls, [self.view_argv()])
 
     def test_already_ready_is_observed_without_mutation_even_with_identical_cache(self) -> None:
         for cache in ("cold", "warm"):
@@ -633,7 +651,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             "depends_on": [],
             "artifacts": ["foo.md"],
             "next": "ready for review",
-            "candidate_sha": "abc123",
+            "candidate_sha": "a" * 40,
             "candidate_branch": "feature/lin-001",
         }
 
@@ -657,7 +675,7 @@ class GitHubBusCommandTests(unittest.TestCase):
                 github_bus, "candidate_pr_observation",
                 return_value={
                     "isDraft": True, "state": "OPEN", "baseRefName": "dev",
-                    "headRefOid": "abc123", "headRefName": "feature/lin-001",
+                    "headRefOid": task["candidate_sha"], "headRefName": "feature/lin-001",
                 },
             ),
         ):
@@ -676,7 +694,14 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertTrue(bus_state["tasks"]["LIN-001"]["pr_is_draft"])
 
         # After same-SHA approval, the next outbound sync promotes draft -> ready.
-        approved_task = {**task, "status": "integrating", "reviewed_sha": "abc123"}
+        approved_task = {
+            **task, "status": "integrating", "reviewed_sha": task["candidate_sha"],
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/12", "candidate_generation": "gen-1",
+            "candidate_review_handoff": {
+                "owner": "Codex", "reviewer": "Claude", "candidate_sha": task["candidate_sha"],
+                "candidate_branch": task["candidate_branch"], "candidate_generation": "gen-1",
+            },
+        }
         with (
             mock.patch.object(github_bus, "branch_exists", return_value=True),
             mock.patch.object(github_bus, "branch_has_diff", return_value=True),
@@ -687,7 +712,8 @@ class GitHubBusCommandTests(unittest.TestCase):
                 github_bus, "candidate_pr_observation",
                 return_value={
                     "isDraft": True, "state": "OPEN", "baseRefName": "dev",
-                    "headRefOid": "abc123", "headRefName": "feature/lin-001",
+                    "headRefOid": task["candidate_sha"], "headRefName": "feature/lin-001",
+                    "number": 12, "url": approved_task["pr_url"],
                 },
             ),
         ):
@@ -5416,6 +5442,10 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             "depends_on": [], "artifacts": [], "acceptance": [],
             "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
             "candidate_generation": "gen-1",
+            "candidate_review_handoff": {
+                "owner": "Claude2", "reviewer": "Codex", "candidate_sha": self.SHA1,
+                "candidate_branch": "claude/t1", "candidate_generation": "gen-1",
+            },
             "candidate_sha": self.SHA1, "candidate_branch": "claude/t1",
             "reviewed_sha": self.SHA1, "pr_url": pr1,
         }
@@ -14159,6 +14189,527 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             c = h.read_task(self.TASK)
             self.assertEqual((c["status"], c["ci_status"]), ("in_progress", "failure"))
             self.assertEqual(h.merge_calls, [])
+
+    def _cancelled_bridge(self, *, full_sibling: bool = False):
+        """An interrupted changes job and unstarted dependants of the waiting bridge."""
+        obs, runs = self._draft_fast_ci(self.SHA1, is_draft=False)
+        checks = obs["statusCheckRollup"]
+        template = checks.pop()
+        if full_sibling:
+            full, full_runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+            checks[:] = full["statusCheckRollup"][:3]
+            runs[0] = full_runs[0]
+        bridge = runs[1]
+        bridge["conclusion"] = "cancelled"
+        indicators = [
+            "Unit test API image", "build", "cross-surface-e2e", "dependency-security",
+            "i18n-guard", "iam-negative-matrix", "integration", "lint", "orchestrator-tests",
+            "typecheck", "ui-airport-shared-order-e2e", "ui-bureau-acceptance-e2e",
+            "ui-route-e2e", "ui-shared-order-e2e",
+        ]
+        for jid, name in enumerate([
+            "candidate", github_bus.TRANSITION_BRIDGE_CHECK_NAME, "changes", "Sync sibling full CI",
+            *indicators, "Unit tests", "e2e",
+        ], start=5000):
+            checks.append({
+                **template, "name": name, "detailsUrl": f"{bridge['html_url']}/job/{jid}",
+                "conclusion": "SUCCESS" if name == "candidate" else "CANCELLED",
+            })
+        key = {"pr": self.PR, "head_sha": self.SHA1, "candidate_generation": "gen-1"}
+        old = {**key, "head_sha": self.SHA2, "candidate_generation": "previous"}
+        entry = {
+            "full_ci_attested": key if full_sibling else old,
+            "full_ci_trigger": {**(key if full_sibling else old), "pre_existing_run_ids": []},
+            "pre_approval_run_ids": {} if full_sibling else {
+                f"{self.PR}:{self.SHA1}": [run["id"] for run in runs],
+            },
+            "partial_draft_reruns": {
+                "key": key, "cancelled_run_ids": [bridge["id"]], "retried_run_ids": [],
+            },
+        }
+        path, pages = self.harness.attempt_jobs(obs, bridge)
+        for job in pages[0]["jobs"]:
+            job["steps"] = [{"conclusion": "cancelled"}] if job["name"] == "changes" else []
+        return obs, runs, entry, path, pages
+
+    def _bridge_sync(self, obs, runs, *, reads=3):
+        h = self.harness
+        h.queue_view(self.PR, *([obs] * reads))
+        h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * reads))
+        h.sync()
+        state = github_bus.load_bus_state(h.config)
+        self.assertIsNone(state["last_error"])
+        return h.read_task(self.TASK), state["tasks"][self.TASK]
+
+    def _add_old_cancelled_bridge(self, obs, runs):
+        cancelled, (_, old), _, _, _ = self._cancelled_bridge()
+        old_url = old["html_url"]
+        old.update(id=8102, html_url=f"https://github.com/{self.REPO}/actions/runs/8102",
+                   created_at="2026-12-26T16:50:00Z", updated_at="2026-12-26T17:00:00Z")
+        runs.append(old)
+        obs["statusCheckRollup"].extend(
+            {**row, "detailsUrl": row["detailsUrl"].replace(old_url, old["html_url"])}
+            for row in cancelled["statusCheckRollup"] if row["detailsUrl"].startswith(old_url + "/")
+        )
+        return old["id"]
+
+    def test_reapproved_same_sha_promotes_draft_despite_old_cancelled_bridge(self) -> None:
+        h = self.harness
+        h.write_tasks([self._approved_receipt_task()])
+        draft, initial = self._draft_fast_ci(self.SHA1)
+        self._bridge_sync(draft, initial)
+        self.assertEqual(len(h.ready_calls), 1)
+
+        # First ready event superseded the waiting bridge. Rework returns
+        # the PR to draft, then the same SHA is handed off in a new generation.
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        self._add_old_cancelled_bridge(obs, runs)
+        h.write_tasks([self._task(status="in_progress")])
+        _, saved = self._bridge_sync(obs, runs, reads=1)
+        self.assertNotIn("full_ci_trigger", saved)
+        self.assertIn("--undo", h.ready_calls[-1])
+        obs["isDraft"] = True
+        handoff = {**self._task()["candidate_review_handoff"], "candidate_generation": "gen-2"}
+        h.write_tasks([self._task(candidate_generation="gen-2", candidate_review_handoff=handoff)])
+        card, _ = self._bridge_sync(obs, runs)
+        self.assertEqual(card["status"], "review")
+        self.assertEqual(len(h.ready_calls), 2)
+        task = self._approved_receipt_task(approved_at="2026-12-26T18:00:00Z",
+                                           candidate_generation="gen-2", candidate_review_handoff=handoff)
+        task["worker_outcomes"]["approve-1"]["candidate_generation"] = "gen-2"
+        h.write_tasks([task])
+        for draft in (True, False, False):
+            card, saved = self._bridge_sync({**obs, "isDraft": draft}, runs)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+            self.assertEqual(["--undo" in call for call in h.ready_calls], [False, True, False])
+            self.assertEqual(saved["full_ci_trigger"]["candidate_generation"], "gen-2")
+            self.assertTrue({r["id"] for r in runs}.issubset(saved["full_ci_trigger"]["pre_existing_run_ids"]))
+            self.assertEqual(len(h.comment_calls), 3)  # approval, revocation, fresh approval
+            self.assertFalse(h.merge_calls or h.rerun_calls or h.cancel_calls)
+
+    def test_newer_draft_checks_supersede_cancelled_bridge_before_ready_cycle(self) -> None:
+        h = self.harness
+        for receipt in (False, True):
+            with self.subTest(receipt=receipt):
+                self._reset_harness()
+                obs, runs = self._draft_fast_ci(self.SHA1, is_draft=False)
+                old_id = self._add_old_cancelled_bridge(obs, runs)
+                if receipt:
+                    _, _, entry, _, _ = self._cancelled_bridge()
+                    entry["partial_draft_reruns"]["cancelled_run_ids"] = [old_id]
+                    github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+                h.write_tasks([self._approved_receipt_task()])
+                for _ in range(3):
+                    card, saved = self._bridge_sync(obs, runs)
+                    self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                    self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
+                    self.assertIn(old_id, saved["full_ci_trigger"]["pre_existing_run_ids"])
+                    self.assertEqual(len(h.comment_calls), 1)
+                    self.assertFalse(h.merge_calls or h.rerun_calls or h.cancel_calls)
+
+    def test_partial_bridge_read_cannot_cycle_on_fast_sibling_alone(self) -> None:
+        h = self.harness
+        for case in ("missing_pr_link_without_receipt", "missing_run_with_receipt"):
+            with self.subTest(case=case):
+                self._reset_harness()
+                obs, runs, entry, _, _ = self._cancelled_bridge()
+                if case == "missing_pr_link_without_receipt":
+                    # The active cancelled check is visible but absent from
+                    # the PR-linked runs used to classify draft-only checks.
+                    runs[1]["pull_requests"] = []
+                    entry.pop("partial_draft_reruns")
+                else:
+                    runs.pop()
+                    del obs["statusCheckRollup"][3:]
+                h.write_tasks([self._approved_receipt_task()])
+                github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+                card, saved = self._bridge_sync(obs, runs)
+                self.assertNotEqual(card.get("ci_status"), "success")
+                self.assertEqual(saved["full_ci_trigger"], entry["full_ci_trigger"])
+                self.assertFalse(h.ready_calls or h.comment_calls or h.merge_calls or h.rerun_calls or h.cancel_calls)
+
+    def test_interrupted_bridge_cycle_resumes_after_undo(self) -> None:
+        h = self.harness
+        h.config["github_bus"]["offline_backoff_seconds"] = 0
+        for failure in ("comment_502", "ready_502", "stop_before_comment", "stop_before_ready",
+                        "stop_before_ready_stale_read", "stop_before_ready_new_failure"):
+            with self.subTest(failure=failure):
+                self._reset_harness()
+                obs, runs, entry, path, pages = self._cancelled_bridge()
+                h.write_tasks([self._approved_receipt_task()])
+                github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+                h.queue_api(path, pages, pages, pages, pages)
+
+                def interrupt(args, **kwargs):
+                    target = ["issue", "comment"] if "comment" in failure else ["pr", "ready"]
+                    if args[:2] == target and "--undo" not in args:
+                        if failure.startswith("stop"):
+                            raise KeyboardInterrupt()
+                        return subprocess.CompletedProcess(args, 1, "", "HTTP 502: Bad Gateway")
+                    return h._gh_process(args, **kwargs)
+
+                h.queue_view(self.PR, obs, obs)
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 2))
+                with mock.patch.object(github_bus, "run_gh_process", side_effect=interrupt):
+                    if failure.startswith("stop"):
+                        with self.assertRaises(KeyboardInterrupt):
+                            h.sync()
+                    else:
+                        h.sync()
+                        self.assertIn("HTTP 502", github_bus.load_bus_state(h.config)["last_error"])
+                self.assertEqual(["--undo" in call for call in h.ready_calls], [True])
+                if failure.endswith("new_failure"):
+                    runs[0]["conclusion"] = "failure"
+                    obs["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+                    card, _ = self._bridge_sync({**obs, "isDraft": True}, runs)
+                    self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+                    self.assertEqual(["--undo" in call for call in h.ready_calls], [True])
+                    self.assertFalse(h.rerun_calls or h.merge_calls or h.cancel_calls)
+                    continue
+                if failure.endswith("stale_read"):
+                    card, _ = self._bridge_sync(obs, runs)
+                    self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                    self.assertEqual(["--undo" in call for call in h.ready_calls], [True])
+                for draft in (True, True, False, False):
+                    card, saved = self._bridge_sync({**obs, "isDraft": draft}, runs)
+                    self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                    self.assertEqual(saved["full_ci_attested"], entry["partial_draft_reruns"]["key"])
+                    self.assertEqual(len(h.comment_calls), 1)
+                    self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
+                    self.assertFalse(h.rerun_calls or h.merge_calls or h.cancel_calls)
+
+    def test_persistent_draft_after_trigger_recovers_once_and_excludes_old_green_runs(self) -> None:
+        h = self.harness
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        key = {"pr": self.PR, "head_sha": self.SHA1, "candidate_generation": "gen-1"}
+        h.write_tasks([self._approved_receipt_task()])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: {
+            "full_ci_attested": key, "full_ci_trigger": {**key, "pre_existing_run_ids": [8102]},
+        }}})
+        draft = {**obs, "isDraft": True}
+        for _ in range(github_bus.MAX_GATE_RERUN_PROPAGATION_POLLS):
+            card, _ = self._bridge_sync(draft, runs)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+            self.assertFalse(h.ready_calls or h.comment_calls or h.merge_calls)
+
+        card, saved = self._bridge_sync(draft, runs)
+        self.assertEqual(h.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(saved["full_ci_trigger"]["pre_existing_run_ids"], [8102, 9201, 9202])
+        for _ in range(github_bus.MAX_GATE_RERUN_PROPAGATION_POLLS + 1):
+            card, _ = self._bridge_sync(draft, runs)
+        self.assertIn("still a draft", card["next"])
+        card, _ = self._bridge_sync(obs, runs)
+        self.assertNotIn("still a draft", card["next"])
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+        self.assertEqual(len(h.ready_calls), 1)
+        self.assertFalse(h.comment_calls or h.merge_calls or h.cancel_calls or h.rerun_calls)
+
+    def test_persistent_stale_draft_never_repeats_verified_bridge_retry(self) -> None:
+        h = self.harness
+        obs, runs, entry, path, pages = self._cancelled_bridge()
+        h.write_tasks([self._approved_receipt_task()])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+        h.queue_api(path, pages)
+        self._bridge_sync(obs, runs)
+        # No post-trigger runs at all. Report the stall instead of cycling
+        # the same cancelled attempt again, even after a long propagation lag.
+        for _ in range(github_bus.MAX_GATE_RERUN_PROPAGATION_POLLS + 2):
+            card, _ = self._bridge_sync({**obs, "isDraft": True}, runs)
+        self.assertIn("still a draft", card["next"])
+        self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
+        self.assertEqual(len(h.comment_calls), 1)
+        self.assertFalse(h.merge_calls or h.cancel_calls or h.rerun_calls)
+        # GitHub may temporarily drop all checks. Keep the reason visible
+        # even when the board's CI state changes from running to queued.
+        h.queue_view(self.PR, *([{**obs, "isDraft": True, "statusCheckRollup": []}] * 3))
+        h.sync()
+        card = h.read_task(self.TASK)
+        self.assertEqual(card["ci_status"], "queued")
+        self.assertIn("still a draft", card["next"])
+        self.assertEqual(len(h.ready_calls), 2)
+
+    def test_resumed_approved_bridge_waits_for_new_checks_before_restoring_integration(self) -> None:
+        h = self.harness
+        obs, runs, entry, path, pages = self._cancelled_bridge()
+        task = self._approved_receipt_task(status="in_progress", ci_status="failure", ci_sha=self.SHA1,
+                                           ci_run_url=obs["statusCheckRollup"][4]["detailsUrl"])
+        h.write_tasks([task])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+        subprocess.run(["git", "branch", self.BRANCH, self.SHA1], cwd=h.root, check=True, timeout=5)
+        # Exercise actual board commands inside the harness's temporary repo.
+        with mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
+            result = github_bus.run_task_board_command(
+                h.config, "blocker", [self.TASK, "CI bridge", task["reviewer"]], environ={"AI_NAME": task["owner"]},
+            )
+            self.assertTrue(result.ok, result.error)
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(
+                h.config, github_bus.load_bus_state(h.config), github_bus.load_status(h.config), self.REPO,
+                runtime_state={},
+            ))
+            self.assertEqual(h.read_task(self.TASK)["status"], "blocked")
+            result = github_bus.run_task_board_command(
+                h.config, "resume-blocked", [self.TASK, "in_progress", "Verified bridge fix installed"],
+                environ={"AI_NAME": "Supervisor"},
+            )
+            self.assertTrue(result.ok, result.error)
+        h.queue_api(path, pages)
+        for _ in range(3):
+            card, saved = self._bridge_sync(obs, runs, reads=1)
+            self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+            self.assertEqual(card["candidate_review_handoff"], task["candidate_review_handoff"])
+            self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
+            self.assertEqual(len(h.comment_calls), 1)
+            self.assertEqual(saved["full_ci_attested"], entry["partial_draft_reruns"]["key"])
+            self.assertFalse(h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+        full, fresh = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        full["statusCheckRollup"].extend(obs["statusCheckRollup"])
+        incomplete = copy.deepcopy(full)
+        incomplete["statusCheckRollup"].pop(3)
+        card, _ = self._bridge_sync(incomplete, runs + fresh, reads=1)
+        self.assertEqual(card["status"], "in_progress")
+        self.assertFalse(h.merge_calls)
+        card, _ = self._bridge_sync(full, runs + fresh, reads=3)
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "success"))
+        self.assertEqual(card["candidate_generation"], task["candidate_generation"])
+        self.assertEqual(card["reviewed_sha"], self.SHA1)
+        self.assertEqual((len(h.comment_calls), len(h.ready_calls), len(h.merge_calls)), (1, 2, 1))
+
+    def test_retained_bridge_rejects_unrelated_failure_or_superseded_authority(self) -> None:
+        h = self.harness
+        for case in ("unapproved", "no_receipt", "revoked", "wrong_generation", "other_run",
+                     "external", "real_failure", "merge_conflict", "new_local_work"):
+            with self.subTest(case=case):
+                self._reset_harness()
+                obs, runs, entry, path, pages = self._cancelled_bridge()
+                task = self._approved_receipt_task(status="in_progress", ci_status="failure", ci_sha=self.SHA1,
+                                                   ci_run_url=obs["statusCheckRollup"][4]["detailsUrl"])
+                if case == "unapproved":
+                    task.pop("reviewed_sha")
+                elif case == "no_receipt":
+                    task["worker_outcomes"] = {}
+                elif case == "revoked":
+                    task["worker_outcomes"]["reopen"] = {"command": "reopen", "candidate_generation": "gen-1"}
+                elif case == "wrong_generation":
+                    entry["partial_draft_reruns"]["key"]["candidate_generation"] = "older"
+                elif case == "other_run":
+                    task["ci_run_url"] = runs[0]["html_url"]
+                elif case == "external":
+                    entry.pop("partial_draft_reruns")
+                elif case == "real_failure":
+                    pages[0]["jobs"][-1]["conclusion"] = "failure"
+                elif case == "merge_conflict":
+                    obs["mergeStateStatus"] = "DIRTY"
+                elif case == "new_local_work":
+                    subprocess.run(["git", "branch", self.BRANCH, self.SHA2], cwd=h.root, check=True, timeout=5)
+                h.write_tasks([task])
+                github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+                h.queue_api(path, pages, pages)
+                card, _ = self._bridge_sync(obs, runs, reads=1)
+                self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+                self.assertFalse(h.ready_calls or h.comment_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_self_cancelled_bridge_with_draft_sibling_needs_one_new_ready_event(self) -> None:
+        h = self.harness
+        obs, runs, entry, path, pages = self._cancelled_bridge()
+        key = entry["partial_draft_reruns"]["key"]
+        h.write_tasks([self._approved_receipt_task()])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+        h.queue_api(path, pages)
+        attempts = set()
+        raw = github_bus.candidate_ci_status({**obs, "workflowRuns": runs}, failed_attempts=attempts)
+        self.assertEqual((raw[0], attempts), ("failure", {f"{runs[1]['id']}:1"}))
+
+        # Each sync loads the persisted bus state. GitHub may continue to return
+        # attempt 1, even the temporary draft state, before the new runs appear.
+        for draft in (False, False, True, False):
+            card, saved = self._bridge_sync({**obs, "isDraft": draft}, runs)
+            self.assertEqual((card["status"], card.get("ci_status")), ("integrating", "running"))
+            self.assertEqual(saved["full_ci_attested"], key)
+            self.assertEqual(saved["full_ci_trigger"], {
+                **key, "pre_existing_run_ids": sorted(run["id"] for run in runs),
+            })
+            self.assertEqual(len(h.comment_calls), 1)
+            self.assertIn(github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1),
+                          h.comment_calls[0][-1])
+            self.assertEqual(h.ready_calls, [
+                ["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO],
+                ["pr", "ready", str(self.PR), "--repo", self.REPO],
+            ])
+            self.assertFalse(h.cancel_calls or h.rerun_calls or h.merge_calls)
+        full, fresh = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        card, _ = self._bridge_sync(full, fresh, reads=4)
+        self.assertEqual(card["ci_status"], "success")
+        self.assertEqual(len(h.merge_calls), 1)
+        h.ready_calls.clear()
+        h.merge_calls.clear()
+        self._assert_merged_receipt(full, fresh, self._merged_gate_evidence(full, fresh), accepted=True)
+
+    def test_self_cancelled_bridge_retries_only_the_post_trigger_attempt(self) -> None:
+        h = self.harness
+        obs, runs, entry, path, pages = self._cancelled_bridge(full_sibling=True)
+        bridge = runs[1]
+        rid = bridge["id"]
+        entry.pop("partial_draft_reruns")
+        h.write_tasks([self._approved_receipt_task()])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+        waiting = copy.deepcopy(obs)
+        waiting["statusCheckRollup"] = waiting["statusCheckRollup"][:5]
+        waiting["statusCheckRollup"][-1].update(status="WAITING", conclusion=None)
+        waiting_runs = [runs[0], {**bridge, "status": "waiting", "conclusion": None}]
+        for _ in range(2):
+            card, saved = self._bridge_sync(waiting, waiting_runs)
+            self.assertEqual(saved["partial_draft_reruns"]["cancelled_run_ids"], [rid])
+            self.assertFalse(h.rerun_calls)
+        endpoint = f"repos/{self.REPO}/actions/runs/{rid}"
+        self.assertEqual(h.cancel_calls, [["api", "--method", "POST", f"{endpoint}/cancel"]])
+        h.queue_api(path, *([pages] * 6))
+        for _ in range(3):
+            card, saved = self._bridge_sync(obs, runs)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+            self.assertEqual(saved["partial_draft_reruns"]["retried_run_ids"], [rid])
+            self.assertEqual(h.rerun_calls, [["api", "--method", "POST", f"{endpoint}/rerun"]])
+            self.assertFalse(h.ready_calls or h.comment_calls or h.merge_calls)
+
+        full, _ = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        full["statusCheckRollup"][-1]["detailsUrl"] = f"{bridge['html_url']}/job/6000"
+        second = [runs[0], {**bridge, "run_attempt": 2, "conclusion": "success"}]
+        card, _ = self._bridge_sync(full, second, reads=4)
+        self.assertEqual(card["ci_status"], "success")
+        self.assertEqual(len(h.merge_calls), 1)
+        self.assertEqual((len(h.cancel_calls), len(h.rerun_calls)), (1, 1))
+        # A late first-attempt observation must not cause a second cancel.
+        self._bridge_sync(waiting, waiting_runs)
+        self.assertEqual((len(h.cancel_calls), len(h.rerun_calls)), (1, 1))
+
+    def test_bridge_retry_receipts_survive_interruption_before_end_of_sync(self) -> None:
+        h = self.harness
+        for full_sibling in (False, True):
+            with self.subTest(full_sibling=full_sibling):
+                self._reset_harness()
+                obs, runs, entry, path, pages = self._cancelled_bridge(full_sibling=full_sibling)
+                h.write_tasks([self._approved_receipt_task()])
+                github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+                h.queue_api(path, pages, pages, pages)
+                log = github_bus.write_activity_log
+
+                def interrupt_after_write(config, event):
+                    if event["type"] in {
+                        "github_candidate_partial_draft_rerun_requested", "github_review_pr_full_ci_retriggered",
+                    }:
+                        raise KeyboardInterrupt()
+                    return log(config, event)
+
+                with mock.patch.object(github_bus, "write_activity_log", side_effect=interrupt_after_write):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._bridge_sync(obs, runs)
+                h.view_scripts.clear()
+                h.actions_scripts.clear()
+                card, _ = self._bridge_sync(obs, runs)
+                self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                self.assertEqual(
+                    (len(h.comment_calls), len(h.ready_calls), len(h.rerun_calls)),
+                    (0, 0, 1) if full_sibling else (1, 2, 0),
+                )
+                self.assertFalse(h.cancel_calls or h.merge_calls)
+
+    def test_cancelled_bridge_requires_ownership_approval_and_no_real_failures(self) -> None:
+        h = self.harness
+        for case in (
+            "external", "wrong_run", "wrong_generation", "wrong_sha", "wrong_pr", "wrong_branch",
+            "wrong_run_branch", "wrong_workflow", "second_attempt", "no_bridge", "no_gate", "missing_sibling",
+            "no_approval", "stale_approval", "revoked", "wrong_handoff", "wrong_reviewer",
+            "run_failed", "sibling_failed", "fast_check_failed", "other_workflow_failed", "prior_full_failure",
+            "job_failed", "job_ran", "job_pending", "job_timed_out", "job_steps", "changes_failed",
+            "hidden_failure", "different_attempt", "missing_jobs", "incomplete_jobs",
+        ):
+            with self.subTest(case=case):
+                self._reset_harness()
+                task = self._approved_receipt_task()
+                obs, runs, entry, path, pages = self._cancelled_bridge()
+                stored = entry["partial_draft_reruns"]
+                checks = obs["statusCheckRollup"]
+                lint = next(row for row in checks if row["name"] == "lint")
+                jobs = pages[0]["jobs"]
+                if case == "external":
+                    del entry["partial_draft_reruns"]
+                elif case == "wrong_run":
+                    stored["cancelled_run_ids"] = [runs[0]["id"]]
+                elif case == "wrong_generation":
+                    stored["key"]["candidate_generation"] = "previous"
+                elif case == "wrong_sha":
+                    stored["key"]["head_sha"] = self.SHA2
+                elif case == "wrong_pr":
+                    runs[1]["pull_requests"] = [{"number": self.PR + 1}]
+                elif case == "wrong_branch":
+                    obs["headRefName"] = "foreign"
+                elif case == "wrong_run_branch":
+                    runs[1]["head_branch"] = "foreign"
+                elif case == "wrong_workflow":
+                    runs[1]["path"] = ".github/workflows/unrelated.yml"
+                elif case == "second_attempt":
+                    runs[1]["run_attempt"] = 2
+                elif case == "no_bridge":
+                    checks[:] = [row for row in checks if row["name"] != github_bus.TRANSITION_BRIDGE_CHECK_NAME]
+                elif case == "no_gate":
+                    checks[:] = [row for row in checks if row["name"] != "candidate"]
+                elif case == "missing_sibling":
+                    runs.pop(0)
+                    del checks[:3]
+                elif case == "no_approval":
+                    task["worker_outcomes"] = {}
+                elif case == "stale_approval":
+                    task["worker_outcomes"]["approve-1"]["candidate_generation"] = "previous"
+                elif case == "revoked":
+                    task["worker_outcomes"]["reopen"] = {"command": "reopen", "candidate_generation": "gen-1"}
+                elif case == "wrong_handoff":
+                    task["candidate_review_handoff"]["candidate_generation"] = "previous"
+                elif case == "wrong_reviewer":
+                    task["worker_outcomes"]["approve-1"]["agent"] = task["owner"]
+                elif case == "run_failed":
+                    runs[1]["conclusion"] = "failure"
+                elif case == "sibling_failed":
+                    runs[0]["conclusion"] = "failure"
+                elif case == "fast_check_failed":
+                    checks[0]["conclusion"] = "FAILURE"
+                elif case == "other_workflow_failed":
+                    runs.append({**runs[0], "id": 9900, "workflow_id": 900, "name": "Other",
+                                 "path": ".github/workflows/other.yml", "conclusion": "failure"})
+                elif case == "prior_full_failure":
+                    url = f"https://github.com/{self.REPO}/actions/runs/9000"
+                    runs.append({**runs[1], "id": 9000, "html_url": url, "conclusion": "failure"})
+                    checks.append({**lint, "detailsUrl": f"{url}/job/4999", "conclusion": "FAILURE"})
+                elif case == "job_failed":
+                    lint["conclusion"] = "FAILURE"
+                elif case == "job_ran":
+                    lint["conclusion"] = "SUCCESS"
+                elif case == "job_pending":
+                    lint.update(status="IN_PROGRESS", conclusion=None)
+                elif case == "job_timed_out":
+                    lint["conclusion"] = "TIMED_OUT"
+                elif case == "job_steps":
+                    next(j for j in jobs if j["name"] == "lint")["steps"] = [{"conclusion": "cancelled"}]
+                elif case == "changes_failed":
+                    next(j for j in jobs if j["name"] == "changes")["steps"] = [{"conclusion": "failure"}]
+                elif case == "hidden_failure":
+                    jobs[-1]["conclusion"] = "failure"
+                    checks.pop()
+                elif case == "different_attempt":
+                    jobs[-1]["run_attempt"] = 2
+                elif case == "missing_jobs":
+                    pages = []
+                elif case == "incomplete_jobs":
+                    jobs.pop()
+                h.write_tasks([task])
+                github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+                h.queue_api(path, pages, pages)
+                card, saved = self._bridge_sync(obs, runs)
+                self.assertFalse(h.comment_calls or h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+                self.assertEqual(saved["full_ci_trigger"], entry["full_ci_trigger"])
+                if case in {"wrong_branch", "wrong_run_branch"}:
+                    self.assertNotEqual(card.get("ci_status"), "success")
+                else:
+                    self.assertEqual((card["status"], card.get("ci_status")), ("in_progress", "failure"))
 
     def test_single_side_attestation_comment_lag_recovers_only_draft_workflow_and_merges_once(self) -> None:
         h = self.harness
