@@ -1,3 +1,4 @@
+import { bindReviewCard, reviewProvider } from "./payment-binding";
 import { safeRequest } from "./safe-request";
 import { expect, type Page, type TestInfo } from "@playwright/test";
 import { createJourneyProgress } from "./progress";
@@ -86,7 +87,10 @@ async function freeOneCardSlot(page: Page) {
   await expect(
     remove.first().or(page.getByText("尚未設定付款卡片", { exact: true })),
   ).toBeVisible();
-  for (let count = await remove.count(); count >= 5; ) {
+  let count = await remove.count();
+  // Binding also rechecks this profile after the destructive operation.
+  if (count >= 5) await reviewProvider(page, PAX);
+  while (count >= 5) {
     let freed = false;
     for (let index = 1; index < count; index += 1) {
       await remove.nth(index).click();
@@ -120,19 +124,7 @@ async function freeOneCardSlot(page: Page) {
 
 export async function bind(page: Page, scenario: "success" | "retry_once") {
   await freeOneCardSlot(page);
-  await page.goto(`${PAX}/account/payment-methods`);
-  await page
-    .getByLabel("模擬 PSP 結果", { exact: true })
-    .selectOption(scenario);
-  await page.getByRole("button", { name: "新增信用卡", exact: true }).click();
-  const bound = page.waitForResponse(
-    (r) =>
-      r.url().endsWith("/payment-methods") && r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "綁定卡片", exact: true }).click();
-  const result = camel(await (await bound).json()).data;
-  expect(result.status).toBe("completed");
-  return result.method.paymentMethodId as string;
+  return bindReviewCard(page, PAX, scenario);
 }
 
 export async function prepareBooking(

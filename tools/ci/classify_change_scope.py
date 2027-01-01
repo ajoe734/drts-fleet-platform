@@ -54,6 +54,8 @@ E2E_CONSUMED_PREFIXES = (
     ".github/workflows/deploy-staging.yml",
     ".github/workflows/shared-dev-password-journey.yml",
     "apps/api/tests/integration/voice-order-fixture.ts",
+    "tests/e2e/pax-psp-sandbox/ecpay-browser.ts",
+    "tests/e2e/pax-psp-sandbox/evidence.ts",
     "tests/e2e/system-remediation/sr-driver-web-001/",
     "tests/e2e/system-remediation/sr-partner-notify-qa-20260917/",
     "tests/e2e/system-remediation/sr-qa-tenant-001/",

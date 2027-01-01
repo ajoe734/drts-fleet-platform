@@ -7,6 +7,7 @@ import { DatabaseService } from "../../../common/db/database.service";
 import type { OwnedMobilityMultiTaxiTripCompletedEvent } from "../../owned-mobility/owned-mobility-events";
 import type { CaptureDisposition } from "./payment-capture.policy";
 import type { EncryptedPaymentToken } from "./payment-token-cipher";
+import { REVIEW_RETRY_BIND_PREFIX } from "./payment-method.repository";
 import { paymentMethodId } from "./payment-method.service";
 import { MultiTaxiRepository } from "../../multi-taxi/multi-taxi.repository";
 import {
@@ -439,6 +440,19 @@ export class PaymentChargeSession {
     });
   }
 
+  async isReviewRetryMethod(
+    passengerId: string,
+    methodId: string,
+  ): Promise<boolean> {
+    const result = await this.client.query(
+      `SELECT 1 FROM passenger.payment_idempotency_keys
+       WHERE operation='bind' AND outcome='completed' AND drts_passenger_id=$1
+         AND entity_id=$2 AND idempotency_key=($3::text || credential_digest)`,
+      [passengerId, methodId, REVIEW_RETRY_BIND_PREFIX],
+    );
+    return result.rows.length === 1;
+  }
+
   async getPriorFailureForMethod(
     passengerId: string,
     methodId: string,
@@ -527,14 +541,19 @@ export class PaymentChargeRepository {
     }
   }
 
-  async listDueOrders(limit: number): Promise<string[]> {
+  async listDueOrders(limit: number, deferEcpay = false): Promise<string[]> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new Error("payment_batch_invalid");
+    // Skip deferred orders before LIMIT so one batch cannot starve fake orders.
+    const providerFilter = deferEcpay
+      ? `AND NOT EXISTS (SELECT 1 FROM passenger.psp_tokens t
+          WHERE t.payment_method_id=c.payment_method_id AND t.provider='ecpay')`
+      : "";
     try {
       const result = await this.database.query(
-        `SELECT order_id FROM passenger.payment_charge_records
+        `SELECT order_id FROM passenger.payment_charge_records c
          WHERE status IN ('not_selected','failed') AND next_operation IS NOT NULL
-           AND (retry_at IS NULL OR retry_at<=now())
+           AND (retry_at IS NULL OR retry_at<=now()) ${providerFilter}
          ORDER BY retry_at NULLS FIRST,created_at,order_id LIMIT $1`,
         [limit],
       );

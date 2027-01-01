@@ -8,7 +8,7 @@ export const t = {
   sharedOrderIntro:
     "乘客、調度、司機共用 API 與資料庫中的同一張訂單。每一輪新建三筆獨立訂單，畫面上的 UUID 是跨視窗核對依據。",
   simulationNotice:
-    "簡訊、車司資格、司機 GPS、PSP、通知均為明示模擬；選址預設固定演練點，也可切換一般地址與目前位置。不出車、不扣款、不通知真人，下載非正式憑證。",
+    "簡訊、車司資格、司機 GPS、通知均為明示模擬；選址預設固定演練點，也可切換一般地址與目前位置。不出車、不扣款、不通知真人，下載非正式憑證。",
   disabled: "此環境尚未啟用共享演練，或目前仍在本機 demo。",
   enterShared: "進入共享後端演練（保留本機 demo 資料）",
   passengerAccount: "乘客演練帳戶",
@@ -45,15 +45,15 @@ export const t = {
   updatesStep:
     "乘客保持行程頁，觀察即時狀態；暫停位置可觀察過期，停網後恢復可觀察重連。",
   journeysStep:
-    "第一單正常付款與五星；第二單先選失敗付款方式、完程後依政策補繳與低分案件；第三單取消後回歷史讀回。",
+    "第一單正常付款與五星；第二單選擇首次扣款失敗情境，完程後確認原單依政策重試與低分案件；第三單取消後回歷史讀回。",
   localDemo: "原本機功能示範",
   termsTitle: "共享演練條款與隱私說明",
   termsVersion:
     "版本 review-terms-v1 / review-privacy-v1。本入口供審查演練，不提供實際運輸服務。",
   termsPersistence:
-    "僅使用合成聯絡資料。演練帳戶、預約、派遣、司機任務、模擬付款、評價及內部案件寫入共享開發資料庫，由授權演練人員操作與讀取；重新整理不會刪除。",
+    "僅使用合成聯絡資料。演練帳戶、預約、派遣、司機任務、測試付款、評價及內部案件寫入共享開發資料庫，由授權演練人員操作與讀取；重新整理不會刪除。",
   termsSimulation:
-    "簡訊、車司資格、司機定位、支付及通知為模擬；選址可用固定演練點，或一般地址與瀏覽器目前位置，圖資依本環境設定。無實際派車、收款或真人通知。請勿輸入真卡號、證件、電話或真實乘車個資。下載文件不供正式報帳，不代表已取得營運許可。",
+    "簡訊、車司資格、司機定位及通知為模擬。付款方式依頁面標示，使用綠界測試環境時只可使用公開測試卡；選址可用固定演練點，或一般地址與瀏覽器目前位置，圖資依本環境設定。無實際派車、收款或真人通知。請勿輸入真卡號、證件、電話或真實乘車個資。下載文件不供正式報帳，不代表已取得營運許可。",
   backToReview: "回演練入口",
   recordFailed: "無法讀取本人同單演練紀錄，請重新登入後重試。",
   recordTitle: "演練紀錄・非正式憑證",
@@ -67,7 +67,7 @@ export const t = {
   bannerLabel: "同單審查演練",
   bannerTitle: "同單審查演練・真實後端資料",
   bannerSimulation:
-    "簡訊、車司資格、司機定位、付款與通知為模擬；選址方式依叫車頁選項。不出車、不扣真款、不通知真人。下載資料非正式憑證。",
+    "簡訊、車司資格、司機定位與通知為模擬；選址方式依叫車頁選項。不出車、不扣真款、不通知真人。下載資料非正式憑證。",
   leadTimeNotice:
     "演練預約前置時間為 1 分鐘；請依畫面設定未來時間，實際等到預約時間才開始。車資依當下日夜間費率計算。",
   reviewNav: "演練操作",
@@ -77,7 +77,7 @@ export const t = {
   rideLabel: "演練同單核對",
   realOrderId: "真實訂單 UUID：",
   rideNotice:
-    "調度與司機視窗必須核對同一 UUID。付款結果由模擬 PSP 寫入真實演練付款紀錄。",
+    "調度與司機視窗必須核對同一 UUID。請核對此訂單的測試付款結果與扣款次數。",
   retryFailed: "補繳未完成，請確認登入與付款配置後重試。",
   checkingPayment: "正在確認付款狀態",
   retryPayment: "依既有政策重試演練付款",
@@ -97,7 +97,7 @@ export const enUS: LocalizedResource<typeof t> = {
   sharedOrderIntro:
     "Passenger, dispatcher and driver use the same order in the API and database. Each run creates three separate orders. Match the UUID shown in each window.",
   simulationNotice:
-    "SMS, driver and vehicle qualifications, driver GPS, PSP and notifications are explicitly simulated. Fixed rehearsal locations are selected by default; ordinary addresses and your current location are also available. No vehicle is dispatched, no real charge or notification is made, and downloaded records are unofficial.",
+    "SMS, driver and vehicle qualifications, driver GPS and notifications are explicitly simulated. Fixed rehearsal locations are selected by default; ordinary addresses and your current location are also available. No vehicle is dispatched, no real charge or notification is made, and downloaded records are unofficial.",
   disabled:
     "Shared rehearsal is not enabled in this environment, or local demo mode is still active.",
   enterShared: "Enter shared-backend rehearsal (keep local demo data)",
@@ -138,15 +138,15 @@ export const enUS: LocalizedResource<typeof t> = {
   updatesStep:
     "Keep the passenger ride page open to observe live status. Pause locations to observe stale data; disconnect and reconnect the network to observe recovery.",
   journeysStep:
-    "Order one: successful payment and a five-star rating. Order two: select the failing payment method first, then complete the ride, retry payment under the existing policy and submit a low-rating case. Order three: cancel and read it back in history.",
+    "Order one: successful payment and a five-star rating. Order two: select the first-attempt failure scenario, complete the ride, verify the scheduled retry and submit a low-rating case. Order three: cancel and read it back in history.",
   localDemo: "Original local feature demo",
   termsTitle: "Shared-rehearsal terms and privacy information",
   termsVersion:
     "Versions review-terms-v1 / review-privacy-v1. This entry is for review rehearsals and does not provide actual transport services.",
   termsPersistence:
-    "Use synthetic contact information only. Rehearsal accounts, bookings, dispatches, driver tasks, simulated payments, ratings and internal cases are stored in the shared development database and accessed by authorized rehearsal staff. Refreshing does not delete them.",
+    "Use synthetic contact information only. Rehearsal accounts, bookings, dispatches, driver tasks, test payments, ratings and internal cases are stored in the shared development database and accessed by authorized rehearsal staff. Refreshing does not delete them.",
   termsSimulation:
-    "SMS, driver and vehicle qualifications, driver locations, payments and notifications are simulated. Choose fixed rehearsal locations, ordinary addresses or your browser's current location; map services follow this environment's configuration. No real dispatch, charge or notification occurs. Do not enter real card numbers, identification details, phone numbers or passenger personal data. Downloads are not reimbursement documents and do not establish an operating permit.",
+    "SMS, driver and vehicle qualifications, driver locations and notifications are simulated. Check the payment page and use only a public test card on ECPay Stage. Choose fixed rehearsal locations, ordinary addresses or your browser's current location; map services follow this environment's configuration. No real dispatch, charge or notification occurs. Do not enter real card numbers, identification details, phone numbers or passenger personal data. Downloads are not reimbursement documents and do not establish an operating permit.",
   backToReview: "Back to rehearsal entry",
   recordFailed:
     "Unable to read your shared-order rehearsal record. Sign in again and retry.",
@@ -161,7 +161,7 @@ export const enUS: LocalizedResource<typeof t> = {
   bannerLabel: "Shared-order review rehearsal",
   bannerTitle: "Shared-order review rehearsal · real backend data",
   bannerSimulation:
-    "SMS, driver and vehicle qualifications, driver locations, payments and notifications are simulated. Location selection follows the booking page options. No real dispatch, charge or notification occurs. Downloads are unofficial records.",
+    "SMS, driver and vehicle qualifications, driver locations and notifications are simulated. Location selection follows the booking page options. No real dispatch, charge or notification occurs. Downloads are unofficial records.",
   leadTimeNotice:
     "The rehearsal booking lead time is 1 minute. Choose a future time on the page and wait until that time to start. Fares use the applicable day or night rate.",
   reviewNav: "Rehearsal controls",
@@ -171,7 +171,7 @@ export const enUS: LocalizedResource<typeof t> = {
   rideLabel: "Match this rehearsal order",
   realOrderId: "Real order UUID: ",
   rideNotice:
-    "Dispatcher and driver windows must show this same UUID. The simulated PSP writes its result to the real rehearsal payment record.",
+    "Dispatcher and driver windows must show this same UUID. Check the test payment result and attempt count for this order.",
   retryFailed:
     "Payment retry was not completed. Check your sign-in and payment configuration, then try again.",
   checkingPayment: "Checking payment status",
@@ -185,3 +185,11 @@ export const enUS: LocalizedResource<typeof t> = {
   captureNotice:
     "The result is saved with this rehearsal token. Each order is retried independently; existing orders are not changed.",
 };
+
+export const paymentNotice = {
+  "zh-TW": { fake: "付款採用模擬 PSP。", ecpay: "付款使用綠界測試環境。" },
+  "en-US": {
+    fake: "Payments use a simulated PSP.",
+    ecpay: "Payments use ECPay Stage.",
+  },
+} as const;

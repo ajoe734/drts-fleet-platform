@@ -32,6 +32,7 @@ export type PaymentBindResult = BindResult;
 
 export interface PaymentBindContext {
   passengerId?: string;
+  orderResultUrl?: string;
 }
 
 export interface OrphanedBindCardRollbackRecord {
