@@ -17,9 +17,31 @@ import {
   parseVoiceProviderToolCall,
   VOICE_AGENT_TOOL_REGISTRY,
 } from "../../../packages/contracts/src/voice-agent-tools";
+import { fixture as rebookFixture } from "../voice-w7-rebook-preflight-20261212/fixture";
 
 describe("resolve_location tool description teaches the select step", () => {
   const description = VOICE_AGENT_TOOL_REGISTRY.resolve_location.description;
+
+  it("distinguishes the booking task from the location task in the tool and both reference fields", () => {
+    const props = VOICE_AGENT_TOOL_REGISTRY.resolve_location
+      .parametersJsonSchema.properties as Record<
+      string,
+      { description: string }
+    >;
+    for (const text of [description, props.task_ref!.description]) {
+      expect(text).toContain("task_ref is optional for search");
+      expect(text).toContain("Omit task_ref for refine and select");
+    }
+    for (const text of [description, props.location_task_ref!.description]) {
+      expect(text).toContain(
+        "location_task_ref is required for refine and select",
+      );
+      expect(text).toContain("Omit location_task_ref for search");
+    }
+    expect(props.task_ref!.description).toContain(
+      "other stop of the same trip",
+    );
+  });
 
   it("never implies search/refine already resolved a location_ref", () => {
     expect(description).toMatch(/never (set|invent)/i);
@@ -40,6 +62,60 @@ describe("resolve_location tool description teaches the select step", () => {
 });
 
 describe("prepare_booking / prepare_booking_change teach what pickup/dropoff_location_ref must be", () => {
+  it("distinguishes fresh stops, an existing draft and a requested vehicle replacement", () => {
+    const props = VOICE_AGENT_TOOL_REGISTRY.prepare_booking.parametersJsonSchema
+      .properties as { task_ref: { description: string } };
+    const rule = props.task_ref.description;
+    expect(rule).toMatch(
+      /new booking, omit task_ref unless both selected stops share/,
+    );
+    expect(rule).toContain("draft's prepare_booking task_ref");
+    expect(rule).toContain(
+      "task_ref returned by prepare_booking_change with requires_rebooking=true",
+    );
+    const bad = parseVoiceProviderToolCall("prepare_booking", {
+      task_ref: "private-".repeat(21),
+      pickup_location_ref: "private-pickup",
+      dropoff_location_ref: "private-dropoff",
+      passenger_count: 1,
+      timing: { mode: "on_demand" },
+    });
+    if (bad.success) throw new Error("accepted an oversized task_ref");
+    expect(bad.feedback?.error_message).toContain(rule);
+    expect(JSON.stringify(bad.feedback)).not.toContain("private-");
+  });
+
+  it("requires the authorized change request before a replacement preview can use its task_ref", async () => {
+    // Real domain ports and qualification, with the existing offline storage
+    // and order doubles. A syntactically valid handle alone grants no access.
+    const h = rebookFixture();
+    const original = await h.run("get_booking", { booking_ref: "original" });
+    const task_ref = original.data.replacement_task_ref;
+    expect(task_ref).toEqual(expect.any(String));
+    const refusal = {
+      outcome: "rejected",
+      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    };
+    expect(await h.preview(task_ref)).toMatchObject(refusal);
+    const request = await h.run("prepare_booking_change", {
+      booking_ref: "original",
+      task_ref,
+      changes: { passenger_count: 3, timing: { mode: "on_demand" } },
+    });
+    expect(request).toMatchObject({
+      outcome: "ok",
+      data: { requires_rebooking: true, task_ref },
+    });
+    expect(await h.preview(`${task_ref}-other`)).toMatchObject(refusal);
+    expect(h.proposals.size).toBe(0);
+    expect(await h.preview(request.data.task_ref)).toMatchObject({
+      outcome: "ok",
+      data: { task_ref, proposal_ref: expect.any(String) },
+    });
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
+
   it("prepare_booking's declared parameters say location_ref must come from a successful select", () => {
     const props = VOICE_AGENT_TOOL_REGISTRY.prepare_booking.parametersJsonSchema
       .properties as Record<string, { description?: string }>;

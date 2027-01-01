@@ -685,11 +685,16 @@ const LOCATION_REF_RULE =
 const SEARCH_TASK_RULE = locationFields.fieldGuidance("task_ref");
 const LOCATION_TASK_RULE = locationFields.fieldGuidance("location_task_ref");
 const LOCATION_REFERENCE_RULES = `${SEARCH_TASK_RULE} ${LOCATION_TASK_RULE}`;
+const SEARCH_TASK_SOURCE =
+  "Omit task_ref for a new task. Reuse the returned task_ref to search for the other stop of the same trip.";
 const LOCATION_VERSION_RULE =
-  "Use the latest resolution_version for the same field as expected_resolution_version.";
-const RESOLVE_LOCATION_SELECT_GUIDANCE = `${LOCATION_REFERENCE_RULES} search and refine return data.candidates and never set data.location_ref. To obtain location_ref, call mode=select with the same field, its location_task_ref and a candidate_ref from data.candidates. ${LOCATION_VERSION_RULE} Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Select directly only when exactly one entry is returned and it matches what the caller described.`;
-const BOOKING_TASK_RULE =
-  "For a new booking, omit task_ref unless both selected stops share a server-issued task_ref. For a correction, reuse the draft's prepare_booking task_ref. For a vehicle replacement, use the task_ref returned by prepare_booking_change with requires_rebooking=true. Never use a location_task_ref here.";
+  "Use this field's returned location_task_ref and set expected_resolution_version to its latest resolution_version.";
+const SELECT_CANDIDATE_RULE = "Use a candidate_ref from data.candidates.";
+const RESOLVE_LOCATION_SELECT_GUIDANCE = `${LOCATION_REFERENCE_RULES} Modes search and refine return data.candidates and never set data.location_ref. To obtain location_ref, call mode=select with the same field. ${LOCATION_VERSION_RULE} ${SELECT_CANDIDATE_RULE} Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Select directly only when exactly one entry is returned and it matches what the caller described.`;
+const BOOKING_TASK_PARAMETER = {
+  ...REF,
+  description: `${REF.description} For a new booking, omit task_ref unless both selected stops share a server-issued task_ref. For a correction, reuse the draft's prepare_booking task_ref. For a vehicle replacement, use the task_ref returned by prepare_booking_change with requires_rebooking=true. Never use a location_task_ref here.`,
+};
 const APPEND_RULE = "append requires case_ref. It is optional for create.";
 const TIMING_MODE_GUIDANCE =
   "Use mode=scheduled with pickup_at and time_zone whenever the caller mentions a future date, a future clock time, or a reservation (預約); use mode=on_demand only when the caller asks to depart now or immediately (現在/馬上); if timing is unclear, ask the caller first instead of defaulting to on_demand.";
@@ -746,7 +751,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
         field: { type: "string", enum: voiceLocationFieldSchema.options },
         task_ref: {
           ...REF,
-          description: `${REF.description} ${SEARCH_TASK_RULE} Omit for a new task. Reuse the returned task_ref to search for the other stop of the same trip.`,
+          description: `${REF.description} ${SEARCH_TASK_RULE} ${SEARCH_TASK_SOURCE}`,
         },
         location_task_ref: {
           ...REF,
@@ -934,10 +939,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: {
-          ...REF,
-          description: `${REF.description} ${BOOKING_TASK_RULE}`,
-        },
+        task_ref: BOOKING_TASK_PARAMETER,
         ...BOOKING_FIELDS,
         product_preference: SHORT,
         booker_contact_ref: REF,
@@ -1310,9 +1312,11 @@ function argumentGuidance(
         locationFields.guidance(args),
         LOCATION_REFERENCE_RULES,
         "field must be pickup or dropoff. Never invent coordinates.",
+        args.mode === "search" ? SEARCH_TASK_SOURCE : "",
         args.mode === "select" || args.mode === "refine"
           ? LOCATION_VERSION_RULE
           : "",
+        args.mode === "select" ? SELECT_CANDIDATE_RULE : "",
         args.mode === "refine"
           ? `${REFINE_RULE} ${updateFields.parameter.description} ${UPDATE_VALUE}`
           : "",
@@ -1322,6 +1326,15 @@ function argumentGuidance(
     case "prepare_booking":
     case "prepare_booking_change": {
       const change = name === "prepare_booking_change";
+      // A malformed task handle needs its source, not a suggestion to
+      // discard a valid replacement request or bypass a domain refusal.
+      if (
+        !change &&
+        !voiceAgentToolArgsSchemas.prepare_booking.shape.task_ref.safeParse(
+          args.task_ref,
+        ).success
+      )
+        return `${fields} task_ref — ${BOOKING_TASK_PARAMETER.description} pickup_location_ref/dropoff_location_ref — ${LOCATION_REF_RULE} ${TIMING_MODE_GUIDANCE}`;
       const source = change ? args.changes : args;
       const timing = isArgumentObject(source) && source.timing;
       return [
