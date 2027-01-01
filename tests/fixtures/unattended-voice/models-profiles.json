@@ -82,7 +82,7 @@
       {
         "type": "function",
         "name": "resolve_location",
-        "description": "Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates. search and refine only return candidates in data.candidates; they never set data.location_ref. To obtain location_ref, call mode=select with the same location_task_ref, expected_resolution_version equal to the response's resolution_version, and a candidate_ref taken from data.candidates. Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Call select directly, without a separate disambiguation question, only when data.candidates has exactly one entry that already matches what the caller described.",
+        "description": "Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates. task_ref is optional for search. Omit task_ref for refine and select. location_task_ref is required for refine and select. Omit location_task_ref for search. Modes search and refine return data.candidates and never set data.location_ref. To obtain location_ref, call mode=select with the same field. Use this field's returned location_task_ref and set expected_resolution_version to its latest resolution_version. Use a candidate_ref from data.candidates. Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Select directly only when exactly one entry is returned and it matches what the caller described.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -97,11 +97,11 @@
             },
             "task_ref": {
               "type": "string",
-              "description": "1-160 UTF-16 units after trimming."
+              "description": "1-160 UTF-16 units after trimming. task_ref is optional for search. Omit task_ref for refine and select. Omit task_ref for a new task. Reuse the returned task_ref to search for the other stop of the same trip."
             },
             "location_task_ref": {
               "type": "string",
-              "description": "1-160 UTF-16 units after trimming."
+              "description": "1-160 UTF-16 units after trimming. location_task_ref is required for refine and select. Omit location_task_ref for search. Use the returned location_task_ref for this field."
             },
             "expected_resolution_version": {
               "type": "integer",
@@ -343,7 +343,7 @@
           "properties": {
             "task_ref": {
               "type": "string",
-              "description": "1-160 UTF-16 units after trimming."
+              "description": "1-160 UTF-16 units after trimming. For a new booking, omit task_ref unless both selected stops share a server-issued task_ref. For a correction, reuse the draft's prepare_booking task_ref. For a vehicle replacement, use the task_ref returned by prepare_booking_change with requires_rebooking=true. Never use a location_task_ref here."
             },
             "pickup_location_ref": {
               "type": "string",
