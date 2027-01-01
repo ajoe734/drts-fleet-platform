@@ -11,6 +11,7 @@ import {
   positive,
 } from "../evidence/format.mjs";
 import { verifyArtifactBytes } from "../evidence/store.mjs";
+import { runHarness, REQUIRED_STAGE_IDS } from "./run-harness.mjs";
 import { PINNED_FIELDS } from "./resource-pins.mjs";
 import { loadSmokePlan } from "./smoke-plan.mjs";
 
@@ -191,46 +192,146 @@ async function teardown(sources, key) {
   );
 }
 
+// The entire invocation is the capability. Neither its serialized plan nor
+// a copied options object is sufficient. Only launch() adds an entry.
+const admissions = new WeakMap();
+export function consumeD2Admission(options) {
+  const cases = admissions.get(options);
+  admissions.delete(options);
+  return cases;
+}
+
 async function launch(sources, control, cancellation) {
+  const { driveCall } = await import("./drive-call.mjs");
+  const plan = ticket(control);
+  const planSha256 = manifestSha256(plan);
   // Reservation I/O cannot extend an approval or shorten the priced window.
   const approved = checkWindow(control, sources.clock());
-  const plan = ticket(control);
   need(plan.smokePlanSha256 === approved.smokePlanSha256);
-  const planSha256 = manifestSha256(plan);
+  const runId = String(plan.runId);
   const abort = new AbortController();
   const unsubscribe = cancellation.onCancel(() => abort.abort());
-  const deadline = AbortSignal.timeout(
+  const deadline = setTimeout(
+    () => cancellation.cancel("task_deadline_elapsed"),
     approved.envelope.taskTimeoutSeconds * 1000,
   );
-  const signal = AbortSignal.any([abort.signal, deadline]);
+
+  // Only the protected runner broker receives these messages. The candidate
+  // never supplies a factory, verdict function, endpoint or resource handle.
+  async function send(action, fields, signal = abort.signal) {
+    signal.throwIfAborted();
+    const command = { plan, action, ...fields };
+    const digest = manifestSha256(command);
+    // The lifecycle drains late acquisitions. Bound even a transport which
+    // ignores abort so that the controller can always reach global teardown.
+    let onAbort;
+    const interrupted = new Promise((resolve) => {
+      onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    let reply;
+    try {
+      reply = await Promise.race([
+        interrupted,
+        sources.isolated(structuredClone(command), signal),
+      ]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+    need(reply?.requestSha256 === digest && reply.ok === true);
+    return reply;
+  }
+  const stageFactories = Object.fromEntries(
+    REQUIRED_STAGE_IDS.map((stage) => [
+      stage,
+      () => ({
+        timeoutMs: 280_000,
+        async acquireResource() {
+          await send("acquire", { stage });
+          if (stage !== "provider") return stage;
+          return {
+            runId,
+            candidateSha: plan.candidateSha,
+            async diagnose(signal) {
+              // Existing SIP read-only gate. Never add a paid session to the
+              // priced case list or silently substitute a booking diagnostic.
+              const reply = await send("readonly", {}, signal);
+              need(reply.nonMutating === true && reply.providerSessions === 0);
+            },
+          };
+        },
+        async observeResources() {
+          return (await send("observe", { stage })).resources;
+        },
+        async releaseResource() {
+          await send("release", { stage }, AbortSignal.timeout(30_000));
+        },
+      }),
+    ]),
+  );
+  let caseConclusion;
+  const invocation = {
+    runId,
+    request: control.request,
+    approvedScope: control.request.provider.run.scope,
+    admission: plan,
+    cancellation,
+    stageFactories,
+    timeouts: {
+      acquireMs: 280_000,
+      callMs: 450_000,
+      drainMs: 10_000,
+      releaseMs: 35_000,
+    },
+    async driveCall(ctx) {
+      if (!ctx.step.caseId) return driveCall(ctx);
+      const { caseId } = ctx.step;
+      caseConclusion = undefined;
+      const reply = await send("case", { caseId }, ctx.signal);
+      need(conclusions.includes(reply.conclusion));
+      caseConclusion = reply.conclusion;
+      return reply.conclusion === "success"
+        ? { status: "passed" }
+        : { status: "failed", reason: reply.conclusion };
+    },
+  };
+  admissions.set(invocation, plan.cases);
   try {
-    if (signal.aborted) return { conclusion: "cancelled" };
-    const interrupted = new Promise((resolve) =>
-      signal.addEventListener("abort", () => resolve(null), { once: true }),
-    );
-    const result = await Promise.race([
-      interrupted,
-      sources.runIsolated(plan, signal),
-    ]);
-    if (signal.aborted)
-      return {
-        conclusion: deadline.aborted ? "timed_out" : "cancelled",
-      };
-    need(
-      result.planSha256 === planSha256 &&
-        conclusions.includes(result.conclusion),
-    );
-    // A request or acquisition failure cannot establish that a call ran.
-    // Keep the first phase even if provider teardown subsequently fails.
-    const { conclusion, firstFailurePhase } = result;
-    need(
-      conclusion === "success"
-        ? firstFailurePhase === null
-        : ["request", "acquire", "call", "cleanup"].includes(firstFailurePhase),
-    );
-    return { conclusion, firstFailurePhase, planSha256 };
+    const report = await runHarness(invocation);
+    const failure = report.firstFailure;
+    const reason = failure?.reason;
+    const conclusion =
+      report.status === "passed"
+        ? "success"
+        : [
+              "timed_out",
+              "stage_deadline_elapsed",
+              "overall_deadline_elapsed",
+              "call_deadline_elapsed",
+              "task_deadline_elapsed",
+            ].includes(reason)
+          ? "timed_out"
+          : ["SIGTERM", "SIGINT", "cancelled"].includes(reason)
+            ? "cancelled"
+            : "failure";
+    return {
+      conclusion,
+      planSha256,
+      confirmed:
+        caseConclusion === conclusion &&
+        (failure === null || failure.reason === caseConclusion),
+      firstFailurePhase: failure?.phase ?? null,
+      firstFailureReason: reason ?? null,
+      firstFailureStep: failure?.stepId ?? failure?.stageId ?? null,
+      disposed:
+        report.cleanup.length === REQUIRED_STAGE_IDS.length &&
+        report.cleanup.every(({ status }) => status === "released") &&
+        !report.unsettledStepId,
+    };
   } finally {
+    admissions.delete(invocation);
     unsubscribe();
+    clearTimeout(deadline);
   }
 }
 
@@ -244,7 +345,7 @@ export async function executeD2(sources, cancellation) {
     "clock",
     "reserveOnce",
     "pending",
-    "runIsolated",
+    "isolated",
     "stopBilling",
     "cleanup",
     "saveOutcome",
@@ -280,7 +381,7 @@ export async function executeD2(sources, cancellation) {
     // A lost executor is a failure, never permission to launch a second one.
   } finally {
     const released = await teardown(sources, key);
-    result.released = released;
+    result.released = released && result.disposed === true;
     await sources.saveOutcome(key, { ...result });
   }
   return result.released && result.conclusion === "success"
@@ -339,6 +440,8 @@ export async function finalizeD2(sources) {
     outcome?.planSha256 === manifestSha256(ticket(control)) &&
     (outcome.firstFailurePhase === null ||
       outcome.firstFailurePhase === "call") &&
+    outcome.confirmed === true &&
+    outcome.disposed === true &&
     outcome.released === true &&
     outcome.conclusion === originalConclusion &&
     originalConclusion !== null;

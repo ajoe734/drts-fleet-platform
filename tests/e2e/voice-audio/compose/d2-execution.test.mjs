@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { main } from "../run.mjs";
@@ -18,11 +17,11 @@ const builders = (await readFile(url, "utf8"))
     /from "(\.{1,2}\/[^"\n]+)"/gu,
     (_, path) => `from "${new URL(path, url).href}"`,
   );
-const { fixture, sealBill, example } = await import(
+const { fixture, sealBill } = await import(
   "data:text/javascript;base64," +
-    Buffer.from(
-      builders + "\nexport { fixture, sealBill, example };\n",
-    ).toString("base64")
+    Buffer.from(builders + "\nexport { fixture, sealBill };\n").toString(
+      "base64",
+    )
 );
 
 const hold = 4_000_000;
@@ -37,7 +36,7 @@ async function setup(conclusion = "success", options) {
   const { evidence, control } = f;
   const { request, preflight, candidateSha, controllerSha } = control;
   const log = [];
-  const state = { log, f, commits: [], holds: [], tickets: [] };
+  const state = { log, f, commits: [], holds: [], tickets: [], commands: [] };
   const env = {
     GITHUB_REPOSITORY: "ajoe734/drts-fleet-platform",
     GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -95,13 +94,24 @@ async function setup(conclusion = "success", options) {
       return { created: true };
     },
     pending: () => state.active,
-    runIsolated(plan) {
-      log.push("launch");
-      state.tickets.push(plan);
+    isolated(command) {
+      const { plan, action, stage } = command;
+      if (action === "acquire" && stage === "api_db") {
+        log.push("launch");
+        state.tickets.push(plan);
+      }
+      state.commands.push(command);
       return {
-        conclusion,
-        firstFailurePhase: conclusion === "success" ? null : "call",
-        planSha256: manifestSha256(plan),
+        ok: true,
+        requestSha256: manifestSha256(command),
+        ...(action === "observe" && {
+          resources: structuredClone(request.provider.run.scope),
+        }),
+        ...(action === "readonly" && {
+          nonMutating: true,
+          providerSessions: 0,
+        }),
+        ...(action === "case" && { conclusion }),
       };
     },
     stopBilling(key) {
@@ -473,7 +483,7 @@ for (const [label, change, expected = hold] of [
 
 test("a missing original outcome prevents settlement on recovery", async () => {
   const s = await setup("cancelled");
-  s.d2.runIsolated = denied;
+  s.d2.isolated = denied;
   s.d2.saveOutcome = denied;
   s.d2.cleanup = denied;
   s.d2.stopBilling = denied;
@@ -514,133 +524,66 @@ test("first failure survives teardown errors and later recovery", async () => {
   assert.equal(s.holds[0].originalConclusion, "timed_out");
 });
 
-// Exercise the process boundary on a separately pinned zero-cost diagnostic.
-// The first three steps use driveCall. Resources, remaining driver responses,
-// GitHub and the private D2 materials are synthetic. A diagnostic itself
-// supplies no grant, usage, pricing, publication or settlement input.
-function isolatedChild(plan, mode) {
-  const { scope } = example({ deterministic: true }).bundle.run;
-  delete scope.executionAuthorization;
-  delete scope.budgetReservation;
-  delete scope.pricingSha256;
-  const harness = new URL("./run-harness.mjs", import.meta.url);
-  const lifecycle = new URL("./lifecycle.mjs", import.meta.url);
-  const driver = new URL("./drive-call.mjs", import.meta.url);
-  const script = `
-    import { readFileSync, writeSync } from "node:fs";
-    import { runHarness, REQUIRED_STAGE_IDS } from "${harness.href}";
-    import { createLifecycleCancellation } from "${lifecycle.href}";
-    import { driveCall } from "${driver.href}";
-    const { ticket, mode, scope } = JSON.parse(readFileSync(0));
-    if (Object.keys(process.env).length || /private|approval|budget|pricing|authorization|token/i.test(JSON.stringify(ticket))) process.exit(9);
-    const { candidateSha } = ticket;
-    const profile = scope.profile;
-    const runId = String(ticket.runId);
-    const trace = (line) => writeSync(2, line + "\\n");
-    const cancellation = createLifecycleCancellation();
-    process.on("SIGTERM", () => cancellation.cancel("SIGTERM"));
-    const provider = {
-      runId, candidateSha,
-      async diagnose(signal) {
-        trace("readonly");
-        if (mode === "killed") process.kill(process.pid, "SIGKILL");
-        if (mode === "cancelled") process.kill(process.pid, "SIGTERM");
-        if (["cancelled", "timed_out"].includes(mode))
-          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
-        if (mode === "failure") throw new Error("private-sip-diagnostic");
-      },
-      book() { trace("book"); return { status: "passed" }; },
-      dispatch() { trace("readback"); return { status: "passed" }; },
-    };
-    const observed = structuredClone(scope);
-    if (mode === "drift") observed.configSha256 = "f".repeat(64);
-    const stageFactories = Object.fromEntries(REQUIRED_STAGE_IDS.map(id => [id, () => ({
-      timeoutMs: 1000,
-      acquireResource: () => id === "provider" ? provider : id,
-      observeResources: () => observed,
-      releaseResource: () => trace("release:" + id),
-    })]));
-    const result = await runHarness({
-      request: { candidateSha, profile },
-      control: { candidateSha, checkoutSha: candidateSha, event: "workflow_dispatch" },
-      runId, approvedScope: scope, stageFactories, cancellation,
-      timeouts: { acquireMs: 5000, callMs: mode === "timed_out" ? 30 : 3000, drainMs: 100, releaseMs: 1000 },
-      driveCall: ctx => ctx.step.order <= 3 ? driveCall(ctx) : { status: "passed" },
-    });
-    if (result.smokePlanSha256 !== ticket.smokePlanSha256 || result.liveAuthorized || result.livePasses) process.exit(8);
-    const reason = result.firstFailure?.reason;
-    const conclusion = reason === "SIGTERM" ? "cancelled" :
-      reason === "call_deadline_elapsed" ? "timed_out" :
-      result.status === "passed" ? "success" : "failure";
-    writeSync(1, JSON.stringify({ conclusion, firstFailurePhase: result.firstFailure?.phase ?? null, count: result.results.passed.length }));
-  `;
-  return spawnSync(
-    process.execPath,
-    ["--no-warnings", "--input-type=module", "-e", script],
-    {
-      env: {},
-      input: JSON.stringify({ ticket: plan, mode, scope }),
-      encoding: "utf8",
-      timeout: 15_000,
-      killSignal: "SIGKILL",
-    },
+test("only selected cases follow the read-only gate and a failure stops the batch", async () => {
+  const s = await setup("failure", { mixed: true });
+  assert.equal(await s.execute(), 1);
+  assert.deepEqual(
+    s.commands.map(({ action, stage, caseId }) => [action, stage ?? caseId]),
+    [
+      ...["api_db", "asterisk", "worker", "provider"].flatMap((stage) => [
+        ["acquire", stage],
+        ["observe", stage],
+      ]),
+      ["readonly", undefined],
+      ["case", "VA-R06"],
+      ...["provider", "worker", "asterisk", "api_db"].map((stage) => [
+        "release",
+        stage,
+      ]),
+    ],
   );
-}
+  assert.equal(s.active.outcome.firstFailureStep, "VA-R06");
+  assert.equal(await s.finalize(), 1);
+  assert.equal(s.commits.length, 1);
+});
 
-for (const mode of [
-  "success",
-  "failure",
-  "cancelled",
-  "timed_out",
-  "killed",
-  "drift",
-]) {
-  test(`isolated harness ${mode} unwinds before independent recovery`, async () => {
-    const conclusion =
-      mode === "killed" ? "cancelled" : mode === "drift" ? "failure" : mode;
-    const s = await setup(conclusion);
-    let child;
-    s.d2.runIsolated = (plan) => {
-      child = isolatedChild(plan, mode);
-      if (child.status !== 0) denied();
-      return { ...JSON.parse(child.stdout), planSha256: manifestSha256(plan) };
+for (const fault of ["drift", "readonly", "release", "lost_ack"]) {
+  test(`harness ${fault} keeps the full hold even after external cleanup`, async () => {
+    const s = await setup("failure");
+    const { isolated } = s.d2;
+    s.d2.isolated = (command) => {
+      const answer = isolated(command);
+      if (fault === "drift" && command.action === "observe")
+        answer.resources.configSha256 = "0".repeat(64);
+      if (fault === "readonly" && command.action === "readonly")
+        answer.providerSessions++;
+      if (
+        fault === "release" &&
+        command.action === "release" &&
+        command.stage === "provider"
+      )
+        denied();
+      if (fault === "lost_ack" && command.action === "case") denied();
+      return answer;
     };
-    const exit = mode === "success" ? 0 : 1;
-    assert.equal(await s.execute(), exit);
-    assert.equal(child.error, undefined);
-    const events = child.stderr.trim().split("\n");
-    if (mode === "killed") {
-      assert.equal(child.signal, "SIGKILL");
-      assert.deepEqual(events, ["readonly"]);
-    } else {
-      assert.equal(child.status, 0, child.stderr);
-      const report = JSON.parse(child.stdout);
-      assert.equal(report.conclusion, conclusion);
-      assert.equal(report.count, mode === "success" ? 10 : 0);
-      if (mode === "drift")
-        assert.ok(events.every((line) => line.startsWith("release:")));
-      else
-        assert.deepEqual(events, [
-          "readonly",
-          ...(mode === "success" ? ["book", "readback"] : []),
-          "release:provider",
-          "release:worker",
-          "release:asterisk",
-          "release:api_db",
-        ]);
+    assert.equal(await s.execute(), 1);
+    if (["drift", "readonly"].includes(fault))
+      assert.ok(!s.commands.some((c) => c.action === "case"));
+    if (fault === "release") {
+      assert.equal(s.active.outcome.firstFailureStep, "VA-R06");
+      assert.equal(s.active.outcome.firstFailureReason, "failure");
+      assert.equal(s.commands.filter((c) => c.action === "release").length, 4);
     }
-    assert.equal(await s.finalize(), exit);
-    if (mode === "killed" || mode === "drift") {
-      assert.equal(s.commits.length, 0);
-      assert.equal(s.holds[0].accountedUsdMicros, hold);
-    } else assert.equal(s.commits.length, 1);
+    assert.equal(await s.finalize(), 1);
+    assert.equal(s.commits.length, 0);
+    assert.equal(s.holds[0].accountedUsdMicros, hold);
   });
 }
 
 test("controller cancellation breaks a stuck launch and still stops and cleans up", async () => {
   const s = await setup("cancelled");
   let aborted = 0;
-  s.d2.runIsolated = (_, signal) => {
+  s.d2.isolated = (_, signal) => {
     signal.addEventListener("abort", () => aborted++);
     process.emit("SIGTERM", "SIGTERM");
     process.emit("SIGTERM", "SIGTERM");
@@ -658,8 +601,12 @@ test("controller cancellation breaks a stuck launch and still stops and cleans u
 
 test("a different execution plan cannot confirm a successful run", async () => {
   const s = await setup();
-  const { runIsolated } = s.d2;
-  s.d2.runIsolated = (plan) => runIsolated({ ...plan, jobId: plan.jobId + 1 });
+  const { isolated } = s.d2;
+  s.d2.isolated = (command) =>
+    isolated({
+      ...command,
+      plan: { ...command.plan, jobId: command.plan.jobId + 1 },
+    });
   assert.equal(await s.execute(), 1);
   assert.equal(await s.finalize(), 1);
   assert.equal(s.holds[0].accountedUsdMicros, hold);
