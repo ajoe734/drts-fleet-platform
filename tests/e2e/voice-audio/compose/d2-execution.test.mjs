@@ -904,6 +904,7 @@ async function privateSources(conclusion) {
     assert.equal(auth, "Bearer private-" + role);
     const key = role + "/" + decodeURIComponent(encoded);
     assert.ok(Object.hasOwn(objects, key), key);
+    if (s.late === key && ++s.readCount <= s.misses) return null;
     return objects[key];
   }
   async function cli(phase) {
@@ -916,7 +917,7 @@ async function privateSources(conclusion) {
         Date.now=()=>Date.parse("${hosted.provider.now}");
         let seq=0;
         const pending=new Map();
-        process.on("message",({id,bytes,generation})=>pending.get(id)(new Response(bytes,{status:bytes?200:412,headers:{
+        process.on("message",({id,bytes,generation})=>pending.get(id)(new Response(bytes,{status:bytes?200:404,headers:{
           "cache-control":"private, no-store","x-goog-generation":String(generation),date:new Date(Date.now()).toUTCString()
         }})));
         globalThis.fetch=(url,{method,body,headers,redirect,signal,cache})=>{
@@ -1010,7 +1011,7 @@ async function privateSources(conclusion) {
       await rm(dir, { force: true, recursive: true });
     }
   }
-  return Object.assign(s, { cli, objects, env, journal, events });
+  return Object.assign(s, { cli, objects, env, journal, events, readCount: 0 });
 }
 
 // Reproduce actual manual history through both ledger reads. A bare row is
@@ -1305,10 +1306,109 @@ test("a failed conditional write or revoked grant never admits an isolated runne
   assert.equal(s.journal().pending.row.reservedUsdMicros, hold);
 });
 
+for (const role of [
+  "publication",
+  "archive",
+  "billing",
+  "records",
+  "pins",
+  "receipts",
+  "archive object",
+]) {
+  test("a late " + role + " object is retried and settles once", async () => {
+    const s = await privateSources("success");
+    assert.equal(await s.cli("execute"), 0);
+    const prefix =
+      role === "archive object"
+        ? "archive/sha256/"
+        : role === "receipts"
+          ? "receipts/sha256/"
+          : role + "/runs/";
+    s.late = Object.keys(s.objects).find((key) => key.startsWith(prefix));
+    s.misses = 1;
+    assert.equal(await s.cli("finalize"), 0);
+    assert.equal(s.readCount, 2);
+    assert.equal(s.journal().pending, null);
+    assert.equal(s.journal().settlements.length, 1);
+    assert.equal(s.events.filter((a) => a === "case").length, 1);
+  });
+}
+
+test("missing evidence exhausts bounded reads, blocks spending and can be rechecked only against attempt one", async () => {
+  const s = await privateSources("success");
+  assert.equal(await s.cli("execute"), 0);
+  s.late = "billing/runs/31/1/310/billing.json";
+  s.misses = Infinity;
+  assert.equal(await s.cli("finalize"), 1);
+  assert.equal(s.readCount, 3);
+  const { row, waiting, anomaly } = s.journal().pending;
+  assert.equal(row.reservedUsdMicros, hold);
+  assert.equal(waiting.accountedUsdMicros, hold);
+  assert.equal(anomaly, undefined);
+  assert.equal(await s.cli("execute"), 2);
+  s.env.GITHUB_RUN_ATTEMPT = "2";
+  s.misses = 0;
+  assert.equal(await s.cli("finalize"), 0);
+  assert.equal(s.journal().pending, null);
+  assert.equal(s.journal().settlements.length, 1);
+  assert.equal(s.journal().settlements[0].record.attempt, 1);
+  assert.equal(s.events.filter((a) => a === "case").length, 1);
+});
+
+test("the provisional bill needs a matching reissue bound to the independent publication", async () => {
+  const s = await privateSources("success");
+  assert.equal(await s.cli("execute"), 0);
+  const path = "billing/runs/31/1/310/billing.json";
+  const original = s.objects[path];
+  s.f.bill.runSha256 = null;
+  sealBill(s.f);
+  s.objects[path] = s.f.control.costReceipt;
+  s.objects["billing/sha256/" + s.f.control.costReceipt.sha256] =
+    s.f.evidence.costBytes;
+  assert.equal(await s.cli("finalize"), 1);
+  assert.equal(s.journal().pending.waiting.accountedUsdMicros, hold);
+  s.objects[path] = original;
+  s.env.GITHUB_RUN_ATTEMPT = "2";
+  assert.equal(await s.cli("finalize"), 0);
+  assert.equal(s.journal().settlements.length, 1);
+});
+
+for (const fault of [
+  "wrong pin",
+  "swapped while waiting",
+  "malformed publication",
+]) {
+  test(
+    "a contradiction stays locked after a complete recheck: " + fault,
+    async () => {
+      const s = await privateSources("success");
+      assert.equal(await s.cli("execute"), 0);
+      const pin = s.objects["pins/runs/31/1/310/pins.json"];
+      const pubKey = "publication/runs/31/1/310/publication.json";
+      const publication = s.objects[pubKey];
+      if (fault === "malformed publication")
+        s.objects[pubKey] = Buffer.from("{");
+      else pin.jobId++;
+      if (fault !== "wrong pin") delete s.env.D2_BILLING_TOKEN;
+      assert.equal(await s.cli("finalize"), 1);
+      if (fault !== "swapped while waiting")
+        assert.equal(s.journal().pending.anomaly.accountedUsdMicros, hold);
+      if (fault !== "malformed publication") pin.jobId--;
+      s.objects[pubKey] = publication;
+      s.env.D2_BILLING_TOKEN = "private-billing";
+      s.env.GITHUB_RUN_ATTEMPT = "2";
+      assert.equal(await s.cli("finalize"), 1);
+      assert.equal(s.journal().pending.anomaly.accountedUsdMicros, hold);
+      assert.equal(s.journal().settlements.length, 0);
+    },
+  );
+}
+
 test("a missing pin and excess bill stay locked, including after another finalize", async () => {
   const s = await privateSources("failure");
   assert.equal(await s.cli("execute"), 1);
   const { bill, control, evidence } = s.f;
+  const original = control.costReceipt;
   bill.billedUsdMicros = hold + 200;
   sealBill(s.f);
   s.objects["billing/runs/31/1/310/billing.json"] = control.costReceipt;
@@ -1325,6 +1425,12 @@ test("a missing pin and excess bill stay locked, including after another finaliz
   assert.equal(await s.cli("finalize"), 1);
   assert.deepEqual(s.journal().pending.anomaly, anomaly);
   assert.equal(await s.cli("execute"), 2);
+  s.env.D2_BILLING_TOKEN = "private-billing";
+  s.objects["billing/runs/31/1/310/billing.json"] = original;
+  s.env.GITHUB_RUN_ATTEMPT = "2";
+  assert.equal(await s.cli("finalize"), 1);
+  assert.deepEqual(s.journal().pending.anomaly, anomaly);
+  assert.equal(s.journal().settlements.length, 0);
   assert.equal(s.events.filter((a) => a === "case").length, 1);
 });
 
