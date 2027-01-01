@@ -1,4 +1,7 @@
-import { EcpayPaymentProvider, type EcpayFetchFn } from "./ecpay-payment-provider";
+import {
+  EcpayPaymentProvider,
+  type EcpayFetchFn,
+} from "./ecpay-payment-provider";
 import {
   FakePaymentProvider,
   assertFakePaymentEnvironment,
@@ -7,11 +10,17 @@ import {
   UnconfiguredPaymentProvider,
   type PaymentProviderPort,
 } from "./payment-provider.port";
+import reviewProfile from "../review-demo/simulation-profile.json";
 import { PaymentTokenCipher } from "./payment-token-cipher";
 
 export interface PaymentRuntime {
   provider: PaymentProviderPort;
   cipher: PaymentTokenCipher | null;
+  /** Only for already-booked rehearsal orders. Never used to bind or select a card. */
+  priorReviewCapture?: {
+    provider: FakePaymentProvider;
+    cipher: PaymentTokenCipher;
+  };
 }
 
 export const ECPAY_PAYMENT_REQUIRED_SECRETS = [
@@ -56,6 +65,8 @@ export function paymentRuntimeFromEnv(
     throw new Error("PSP_SANDBOX must be true or false.");
 
   if (selection === "ecpay") {
+    if (env.DRTS_ENV === "development" && env.PSP_SANDBOX !== "true")
+      throw new Error("Development ECPay requires Stage.");
     const cipher = new PaymentTokenCipher(env.PSP_TOKEN_ENCRYPTION_KEY_NAME!);
     const rawBindingAuthAmount = env.PSP_BINDING_AUTH_AMOUNT_TWD?.trim();
     const bindingAuthAmountTwd =
@@ -75,6 +86,23 @@ export function paymentRuntimeFromEnv(
       ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
       ...(options?.now ? { now: options.now } : {}),
     });
+    if (
+      env.DRTS_ENV === "development" &&
+      env.PAX_REVIEW_DEMO_ENABLED === "true"
+    ) {
+      // During a rollout, a fake order can complete on the new revision.
+      // Keep its public profile separate from the mounted ECPay key ring.
+      return {
+        provider,
+        cipher,
+        priorReviewCapture: {
+          provider: new FakePaymentProvider(env),
+          cipher: new PaymentTokenCipher(
+            JSON.stringify(reviewProfile.payment.PSP_TOKEN_ENCRYPTION_KEY_NAME),
+          ),
+        },
+      };
+    }
     return { provider, cipher };
   }
 
