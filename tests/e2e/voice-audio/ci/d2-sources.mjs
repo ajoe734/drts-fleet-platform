@@ -67,6 +67,36 @@ function bindings(env, missing, selected = roles) {
 }
 
 class SourceUnavailable extends Error {}
+const retryDelays = [0, 1000, 3000];
+
+// Only transport failures are retryable. A readable denial, stale snapshot
+// or malformed document must never be replaced by a more convenient answer.
+async function retryUnavailable(operation, signal) {
+  for (const wait of retryDelays) {
+    signal?.throwIfAborted();
+    if (wait) await delay(wait, undefined, { signal });
+    try {
+      return await operation();
+    } catch (error) {
+      if (!(error instanceof SourceUnavailable)) throw error;
+    }
+  }
+  throw new SourceUnavailable();
+}
+
+async function request200(url, options) {
+  let response;
+  try {
+    response = await fetch(url, options);
+  } catch {
+    throw new SourceUnavailable();
+  }
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => {});
+    throw new SourceUnavailable();
+  }
+  return response;
+}
 
 // Keep the approval gate, body reads, both preflights and the grant
 // recheck on a single deadline. A new HTTP Date cannot renew an earlier read.
@@ -84,7 +114,7 @@ function transport() {
   }
   async function read(url, token, limit, signal, storage = false, bodyBytes) {
     clock();
-    const response = await fetch(url, {
+    const response = await request200(url, {
       method: bodyBytes ? "POST" : "GET",
       body: bodyBytes,
       redirect: "error",
@@ -103,13 +133,7 @@ function transport() {
     });
     const { headers, body } = response;
     try {
-      if (
-        !response.redirected &&
-        ([404, 408, 412, 429].includes(response.status) ||
-          response.status >= 500)
-      )
-        throw new SourceUnavailable();
-      requireRead(response.status === 200 && !response.redirected && body);
+      requireRead(!response.redirected && body);
       requireRead(
         !headers.has("content-range") && !headers.has("content-encoding"),
       );
@@ -128,11 +152,20 @@ function transport() {
       if (size !== null) requireRead(Number(size) <= limit);
       let length = 0;
       const chunks = [];
-      for await (const chunk of body) {
+      const stream = body.values();
+      for (;;) {
+        const { done, value: chunk } = await stream.next().catch(() => {
+          throw new SourceUnavailable();
+        });
+        if (done) break;
         length += chunk.length;
-        requireRead(length <= limit);
+        if (length > limit) {
+          await stream.return().catch(() => {});
+          requireRead(false);
+        }
         chunks.push(chunk);
       }
+      if (size !== null && length < Number(size)) throw new SourceUnavailable();
       requireRead(length > 0 && (size === null || length === Number(size)));
       clock();
       return { headers, bytes: Buffer.concat(chunks, length) };
@@ -249,9 +282,9 @@ function storageReaders(stores, runId, { read, clock }, unavailable) {
     const url = objectUrl(stores[role], key);
     try {
       return (await read(url, token, limit, undefined, true)).bytes;
-    } catch {
+    } catch (error) {
       unavailable(role);
-      throw new Error("source_unavailable");
+      throw error;
     }
   }
   // One complete, canonical object per inventory. A partial page, repeated
@@ -401,12 +434,14 @@ function reservationStore(store) {
   const name = "d2-journal.json";
   const limit = 8 * 1024 * 1024;
   async function current() {
-    const { bytes, headers } = await transport().read(
-      objectUrl(store, name),
-      store.token,
-      limit,
-      undefined,
-      true,
+    const { bytes, headers } = await retryUnavailable(() =>
+      transport().read(
+        objectUrl(store, name),
+        store.token,
+        limit,
+        undefined,
+        true,
+      ),
     );
     const generation = headers.get("x-goog-generation");
     requireRead(/^[1-9][0-9]*$/u.test(generation));
@@ -420,9 +455,7 @@ function reservationStore(store) {
     return { state, generation };
   }
 
-  async function replace({ state, generation }) {
-    const data = manifestBytes(state);
-    requireRead(data.length <= limit);
+  async function write(data, generation) {
     const boundary = randomUUID();
     const metadata = JSON.stringify({
       name,
@@ -430,7 +463,7 @@ function reservationStore(store) {
       contentType: "application/json",
     });
     const part = "--" + boundary + "\r\nContent-Type: application/json\r\n\r\n";
-    const response = await fetch(
+    const response = await request200(
       "https://storage.googleapis.com/upload/storage/v1/b/" +
         store.bucket +
         "/o?uploadType=multipart&ifGenerationMatch=" +
@@ -455,12 +488,29 @@ function reservationStore(store) {
         signal: AbortSignal.timeout(15_000),
       },
     );
-    await response.body?.cancel();
-    requireRead(response.status === 200 && !response.redirected);
-    const saved = await current();
-    requireRead(
-      saved.generation !== generation && isDeepStrictEqual(saved.state, state),
-    );
+    await response.body?.cancel().catch(() => {});
+    requireRead(!response.redirected);
+  }
+
+  async function replace({ state, generation }, creating = false) {
+    const data = manifestBytes(state);
+    requireRead(data.length <= limit);
+    // A lost response can hide a successful write. Read back before every
+    // retry and never replay against a different generation. A new launch
+    // additionally needs its own successful POST, even for identical bytes.
+    for (const wait of creating ? [0] : retryDelays) {
+      if (wait) await delay(wait);
+      try {
+        await write(data, generation);
+      } catch (error) {
+        if (creating || !(error instanceof SourceUnavailable)) throw error;
+      }
+      const saved = await current();
+      if (saved.generation === generation) continue;
+      requireRead(isDeepStrictEqual(saved.state, state));
+      return;
+    }
+    throw new SourceUnavailable();
   }
 
   async function locked(key) {
@@ -524,7 +574,7 @@ function reservationStore(store) {
           budgetReservation: artifactRef(manifestSha256(row)),
         },
       };
-      await replace(entry);
+      await replace(entry, true);
       return { created: true };
     },
     async pending(key) {
@@ -625,40 +675,21 @@ const finalRoles = [
   "pins",
   "receipts",
 ];
-function settlementReaders(stores) {
+function settlementReaders(stores, status) {
   // The archive consists of many objects. Bound each GET separately and
   // limit the entire readback, including backoff, to three minutes.
   const io = transport();
   let deadline;
-  const status = { missing: false, invalid: false, observed: {} };
   async function object(role, path, limit) {
     deadline ??= AbortSignal.timeout(180_000);
     const store = stores[role];
     if (!store) throw new SourceUnavailable();
-    for (const wait of [0, 1000, 3000]) {
-      deadline.throwIfAborted();
-      if (wait) await delay(wait, undefined, { signal: deadline });
-      try {
-        const signal = AbortSignal.any([deadline, AbortSignal.timeout(15_000)]);
-        return (
-          await io.read(
-            objectUrl(store, path),
-            store.token,
-            limit,
-            signal,
-            true,
-          )
-        ).bytes;
-      } catch (error) {
-        if (
-          !(error instanceof SourceUnavailable) &&
-          error.name !== "TimeoutError" &&
-          !(error instanceof TypeError)
-        )
-          throw error;
-      }
-    }
-    throw new SourceUnavailable();
+    return retryUnavailable(async () => {
+      const signal = AbortSignal.any([deadline, AbortSignal.timeout(15_000)]);
+      return (
+        await io.read(objectUrl(store, path), store.token, limit, signal, true)
+      ).bytes;
+    }, deadline);
   }
   function unavailable(error) {
     if (error instanceof SourceUnavailable || deadline.aborted)
@@ -813,11 +844,23 @@ export function protectedD2Sources(env, finalize, writeSummary) {
     return result;
   }
   const journal = reservationStore(stores.journal);
+  const status = { missing: false, invalid: false, observed: {} };
+  // Recovery can repeat only reads and the broker's idempotent teardown.
+  // Keep validation failures distinct from a missing transport response.
+  async function confirmed(operation) {
+    try {
+      return await retryUnavailable(operation);
+    } catch (error) {
+      if (!(error instanceof SourceUnavailable)) status.invalid = true;
+      throw error;
+    }
+  }
   const common = {
     env: workflow,
     pending: journal.pending,
-    stopBilling: (key) => broker(stop, { action: "stop", key }),
-    cleanup: (key) => broker(stop, { action: "cleanup", key }),
+    stopBilling: (key) =>
+      confirmed(() => broker(stop, { action: "stop", key })),
+    cleanup: (key) => confirmed(() => broker(stop, { action: "cleanup", key })),
   };
   if (finalize)
     return {
@@ -825,10 +868,12 @@ export function protectedD2Sources(env, finalize, writeSummary) {
       commitOnce: journal.commitOnce,
       retain: journal.retain,
       defer: journal.defer,
-      ...settlementReaders(stores),
-      async get(url, options) {
-        if (!url.includes("/jobs?")) await authorize();
-        return get(url, options);
+      ...settlementReaders(stores, status),
+      get(url, options) {
+        return confirmed(async () => {
+          if (!url.includes("/jobs?")) await authorize();
+          return get(url, { ...options, signal: AbortSignal.timeout(15_000) });
+        });
       },
     };
   let checkedGrant;
@@ -853,19 +898,21 @@ export function protectedD2Sources(env, finalize, writeSummary) {
       writeSummary(result.json);
       return snapshot;
     },
-    async confirm() {
+    confirm() {
       // A delayed reservation must not survive revocation in the meantime.
-      await authorize();
-      const { readGrant } = storageReaders(
-        stores,
-        workflow.GITHUB_RUN_ID,
-        io,
-        () => {},
-      );
-      const grant = await readGrant();
-      requireRead(
-        isDeepStrictEqual(grant, { ...checkedGrant, readAt: grant.readAt }),
-      );
+      return retryUnavailable(async () => {
+        await authorize();
+        const { readGrant } = storageReaders(
+          stores,
+          workflow.GITHUB_RUN_ID,
+          io,
+          () => {},
+        );
+        const grant = await readGrant();
+        requireRead(
+          isDeepStrictEqual(grant, { ...checkedGrant, readAt: grant.readAt }),
+        );
+      });
     },
     isolated: (command, signal) => broker(launch, command, signal),
   };
