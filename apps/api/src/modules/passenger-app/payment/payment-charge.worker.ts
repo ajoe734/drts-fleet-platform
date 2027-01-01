@@ -53,7 +53,7 @@ export class PaymentChargeWorker
 
   private async drain(): Promise<void> {
     const orders = this.service.isCaptureConfigured()
-      ? await this.repository.listDueOrders(25)
+      ? await this.repository.listDueOrders(25, this.service.deferEcpay)
       : [];
     await Promise.all(
       orders.map(async (orderId) => {

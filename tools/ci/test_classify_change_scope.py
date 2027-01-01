@@ -477,14 +477,31 @@ class E2eReferenceTest(unittest.TestCase):
             "in tools/ci/classify_change_scope.py.",
         )
 
+    def test_shared_order_payment_inputs_individually_require_e2e(self) -> None:
+        via = self.consumed()
+        for name, required in (
+            ("ecpay-browser.ts", True),
+            ("evidence.ts", True),
+            ("product-order-harness.ts", False),
+        ):
+            path = f"tests/e2e/pax-psp-sandbox/{name}"
+            with self.subTest(path=path):
+                self.assertIn(path, self.tracked)
+                self.assertEqual(path in via, required)
+                self.assertEqual(
+                    change_scope.classify_paths([path]),
+                    {"scope": "product", "product": "true", "orchestrator": "false",
+                     "e2e": "true" if required else "false"},
+                )
+
     def test_a_new_reference_to_an_inert_file_is_reported(self) -> None:
         """Make one E2E input read one inert file, once for each way of naming it."""
         spec = "tests/e2e/pax-functional-demo.spec.ts"
         api_test = "apps/api/tests/unit/driver-onboarding-delivery.pg.test.ts"
         for edited, old, new, target in (
             (self.WORKFLOW, "run: ./tests/e2e/run-e2e-hermetic.sh",
-             "run: node tests/e2e/pax-psp-sandbox/evidence.ts",
-             "tests/e2e/pax-psp-sandbox/evidence.ts"),
+             "run: node tests/e2e/pax-psp-sandbox/product-order-harness.ts",
+             "tests/e2e/pax-psp-sandbox/product-order-harness.ts"),
             ("playwright.passenger-demo.config.ts", r"/pax-functional-demo\.spec\.ts/",
              r"/shared-dev-second-tenant\/.*\.ts/",
              "tests/e2e/shared-dev-second-tenant/second-tenant-session.ts"),

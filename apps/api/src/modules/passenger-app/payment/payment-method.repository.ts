@@ -7,6 +7,10 @@ import { ApiRequestError } from "../../../common/api-envelope";
 import type { EncryptedPaymentToken } from "./payment-token-cipher";
 import { deriveEcpayMerchantTradeNo } from "./ecpay-cipher";
 
+// The command digest remains unique across scenarios. Store the opt-in on
+// the original bind claim so 3DS callbacks and new API replicas see it too.
+export const REVIEW_RETRY_BIND_PREFIX = "pax:bind:review-retry:";
+
 export const MAX_BOUND_CARDS_PER_MEMBER = 5;
 
 export const PAYMENT_IDEMPOTENCY_ERROR_CODES = [
@@ -176,16 +180,20 @@ export class PaymentMethodRepository {
     passengerId: string,
     provider: string,
     credential: string,
+    reviewCapture?: "retry_once",
   ): Promise<BindingClaim> {
     const digest = createHash("sha256")
       .update(JSON.stringify([provider, credential]))
       .digest("hex");
-    const idempotencyKey = `pax:bind:${digest}`;
+    const idempotencyKey =
+      (reviewCapture === "retry_once"
+        ? REVIEW_RETRY_BIND_PREFIX
+        : "pax:bind:") + digest;
     return this.withAccount(passengerId, async (client) => {
       await client.query(
         `INSERT INTO passenger.payment_idempotency_keys
           (idempotency_key,operation,drts_passenger_id,entity_id,credential_digest)
-         VALUES ($1,'bind',$2,$3,$4) ON CONFLICT (idempotency_key) DO NOTHING`,
+         VALUES ($1,'bind',$2,$3,$4) ON CONFLICT DO NOTHING`,
         [idempotencyKey, passengerId, randomUUID(), digest],
       );
       const claim = await client.query(

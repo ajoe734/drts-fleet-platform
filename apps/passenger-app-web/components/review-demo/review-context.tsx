@@ -14,6 +14,12 @@ import { isDemoMode, subscribeDemo } from "../../lib/demo/store";
 import { isTrialMode, subscribeTrial } from "../../lib/trial/store";
 import { passengerChrome } from "../../lib/passenger-presentation";
 
+import {
+  ReviewPaymentContext,
+  type ReviewPaymentProvider,
+} from "../payment/review-payment-context";
+import { paymentNotice } from "./translations";
+
 const ReviewContext = createContext(false);
 const ReviewPendingContext = createContext(false);
 const OpsUrlContext = createContext("");
@@ -82,7 +88,9 @@ function TrialStrip() {
 export function ReviewDemoProvider({ children }: { children: ReactNode }) {
   const { review: t } = usePassengerMessages();
 
+  const { locale } = usePassengerLocale();
   const pathname = usePathname();
+  const [documentPath] = useState(pathname);
   const demoEntry =
     pathname === "/demo" || pathname?.startsWith("/demo/") === true;
   const trialEntry =
@@ -91,6 +99,7 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
   const [pending, setPending] = useState(true);
   const [localDemo, setLocalDemo] = useState(false);
   const [trialFlag, setTrialFlag] = useState(false);
+  const [provider, setProvider] = useState<ReviewPaymentProvider>(null);
   const [opsUrl, setOpsUrl] = useState("");
   useEffect(() => {
     const update = () => setLocalDemo(isDemoMode());
@@ -116,13 +125,20 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
     }, 30_000);
     function settle(
       body: {
-        data?: { enabled?: boolean; ops_url?: string; opsUrl?: string };
+        data?: {
+          enabled?: boolean;
+          payment_provider?: unknown;
+          ops_url?: string;
+          opsUrl?: string;
+        };
       } | null,
     ) {
       if (!active || settled) return;
       settled = true;
       clearTimeout(timeout);
       setEnabled(body?.data?.enabled === true);
+      const payment = body?.data?.payment_provider;
+      setProvider(payment === "fake" || payment === "ecpay" ? payment : null);
       const url = body?.data?.ops_url ?? body?.data?.opsUrl;
       if (typeof url === "string" && /^https?:\/\//.test(url)) setOpsUrl(url);
       setPending(false);
@@ -142,6 +158,18 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
   }, [demoEntry, localDemo]);
   const review = enabled && !localDemo && !demoEntry;
   const trial = review && (trialFlag || trialEntry);
+  // Next links and history navigation keep the document CSP. Only PM-02
+  // allows the Stage SDK, and only ordinary pages allow the map scripts.
+  const paymentPath = "/account/payment-methods";
+  const needsNewDocument =
+    documentPath === paymentPath
+      ? pathname !== paymentPath
+      : pathname === paymentPath && review && provider === "ecpay";
+  useEffect(() => {
+    if (needsNewDocument) window.location.reload();
+  }, [needsNewDocument]);
+  // Do not mount the destination or run its effects under the old policy.
+  if (needsNewDocument) return null;
   return (
     <ReviewContext.Provider value={review}>
       <ReviewPendingContext.Provider
@@ -156,7 +184,10 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
                 style={{ background: "#fff3cd", padding: 12, fontSize: 13 }}
               >
                 <strong>{t.bannerTitle}</strong>
-                <p>{t.bannerSimulation}</p>
+                <p>
+                  {t.bannerSimulation}{" "}
+                  {provider && paymentNotice[locale][provider]}
+                </p>
                 <p>{t.leadTimeNotice}</p>
                 <nav
                   style={{ display: "flex", flexWrap: "wrap", gap: "6px 12px" }}
@@ -168,7 +199,11 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
                 </nav>
               </aside>
             )}
-            {children}
+            <ReviewPaymentContext.Provider
+              value={review && !pending ? provider : null}
+            >
+              {children}
+            </ReviewPaymentContext.Provider>
           </TrialContext.Provider>
         </OpsUrlContext.Provider>
       </ReviewPendingContext.Provider>

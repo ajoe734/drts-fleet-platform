@@ -34,7 +34,10 @@ export class PaymentMethodController {
     return account.drtsPassengerId;
   }
 
-  private async ownerBindingSession(identity: RequestIdentity | null) {
+  private async ownerBindingSession(
+    identity: RequestIdentity | null,
+    origin?: string,
+  ) {
     const { account } = await this.accounts.getMe(identity);
     const extended = account as {
       email?: string | null;
@@ -50,19 +53,35 @@ export class PaymentMethodController {
       extended.verifiedPhone?.trim() ||
       extended.contactPhone?.trim() ||
       "";
-    return this.methods.createBindingSession(account.drtsPassengerId, {
-      ...(email ? { email } : {}),
-      ...(phone ? { phone } : {}),
-    });
+    return this.methods.createBindingSession(
+      account.drtsPassengerId,
+      {
+        ...(email ? { email } : {}),
+        ...(phone ? { phone } : {}),
+      },
+      origin,
+    );
   }
 
   @Get()
   async list(
     @CurrentIdentity() identity: RequestIdentity | null,
     @Query("binding_session") bindingSession?: string,
+    @Headers("origin") origin?: string,
+    @Headers("referer") referer?: string,
   ) {
     if (bindingSession === "1" || bindingSession === "true") {
-      return toApiSuccessEnvelope(await this.ownerBindingSession(identity));
+      // The non-review web client also uses this legacy native GET. On a
+      // same-origin GET the browser sends a Referer but no Origin. Extract
+      // only its origin for the same exact lookup. Native sends neither.
+      const browserOrigin =
+        origin ??
+        (referer === undefined
+          ? undefined
+          : (URL.parse(referer)?.origin ?? ""));
+      return toApiSuccessEnvelope(
+        await this.ownerBindingSession(identity, browserOrigin),
+      );
     }
     return toApiSuccessEnvelope(
       await this.methods.list(await this.owner(identity)),
@@ -71,8 +90,11 @@ export class PaymentMethodController {
   @Post("binding-session")
   async createBindingSession(
     @CurrentIdentity() identity: RequestIdentity | null,
+    @Headers("origin") origin?: string,
   ) {
-    return toApiSuccessEnvelope(await this.ownerBindingSession(identity));
+    return toApiSuccessEnvelope(
+      await this.ownerBindingSession(identity, origin ?? ""),
+    );
   }
   @Post("ecpay/callback")
   @OpenRoute()
@@ -107,9 +129,22 @@ export class PaymentMethodController {
   async bind(
     @CurrentIdentity() identity: RequestIdentity | null,
     @Body() body: unknown,
+    @Query("review_capture") reviewCapture?: string,
+    @Headers("origin") origin?: string,
   ) {
+    const { account } = await this.accounts.getMe(identity);
     return toApiSuccessEnvelope(
-      await this.methods.bind(await this.owner(identity), body),
+      await this.methods.bind(
+        account.drtsPassengerId,
+        body,
+        reviewCapture === undefined
+          ? undefined
+          : {
+              scenario: reviewCapture,
+              verifiedPhone: account.verifiedPhone ?? "",
+            },
+        origin,
+      ),
     );
   }
   @Put(":id/default")

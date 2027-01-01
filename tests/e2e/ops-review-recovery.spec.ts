@@ -1,3 +1,4 @@
+import { paymentEvidence } from "./pax-review-shared-order/payment-binding";
 import { expect, test, type BrowserContext } from "@playwright/test";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
@@ -97,7 +98,7 @@ test("Ops recovers after a real declined assignment and keeps the original backe
       ).toBeNull();
     });
     const method = await step(
-      "Bind external simulated PSP through actual API",
+      "Bind the active review provider through the actual API",
       () => bind(pax, "success"),
     );
     const orderId = await step(
@@ -292,7 +293,8 @@ test("Ops recovers after a real declined assignment and keeps the original backe
         actualOriginalOrderCancelled: true,
         actualInternalNetworkMocks: false,
         actualClockAdvanced: false,
-        externalSMSQualificationsGPSAndPSPSimulated: true,
+        externalSMSQualificationsGPSSimulated: true,
+        ...paymentEvidence(pax),
         actualFormalPGJoinsChecked: !sharedDev,
       }),
     });

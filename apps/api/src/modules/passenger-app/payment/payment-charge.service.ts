@@ -67,6 +67,25 @@ export class PaymentChargeService {
     });
   }
 
+  reviewPaymentProvider(): "fake" | "ecpay" | "unavailable" {
+    if (!this.runtime.provider.available || !this.runtime.cipher)
+      return "unavailable";
+    if (this.runtime.provider.name === "fake") return "fake";
+    if (
+      this.runtime.stageReview &&
+      this.runtime.provider.name === "ecpay" &&
+      this.runtime.provider.sandbox === true
+    )
+      return "ecpay";
+    return "unavailable";
+  }
+
+  get deferEcpay(): boolean {
+    return (
+      this.runtime.provider.name === "fake" && this.runtime.deferEcpay === true
+    );
+  }
+
   isCaptureConfigured(): boolean {
     return (
       this.policy !== null &&
@@ -140,11 +159,23 @@ export class PaymentChargeService {
     charge: StoredCharge,
     now: Date,
   ): Promise<void> {
+    // A Stage trip can finish as the last Stage revision drains. Preserve
+    // the original operation for that provider, including unknown readbacks.
+    if (charge.provider === "ecpay" && this.deferEcpay) return;
     const policy = this.policy;
+    // load()/initialize() verify the original method against the booking owner,
+    // billing row and journal. A retry must use that method's original PSP.
+    const runtime: PaymentRuntime =
+      charge.provider === "fake" &&
+      this.runtime.provider.name === "ecpay" &&
+      this.runtime.provider.sandbox === true &&
+      this.runtime.stageReview?.priorCapture
+        ? this.runtime.stageReview.priorCapture
+        : this.runtime;
     if (
       !policy ||
-      !this.runtime.provider.available ||
-      !this.runtime.cipher ||
+      !runtime.provider.available ||
+      !runtime.cipher ||
       !["not_selected", "failed"].includes(charge.status) ||
       (charge.retryAt && Date.parse(charge.retryAt) > now.getTime())
     )
@@ -164,7 +195,7 @@ export class PaymentChargeService {
         : { status: "unknown" };
     if (!exhausted) {
       try {
-        if (claim.provider !== this.runtime.provider.name) {
+        if (claim.provider !== runtime.provider.name) {
           // Never ask another PSP to acknowledge this provider's operation.
           result =
             operation === "readback"
@@ -172,11 +203,11 @@ export class PaymentChargeService {
               : { status: "failed", error: "invalid_method", retryable: false };
         } else if (operation === "readback") {
           // Reading an old operation does not require a still-active card.
-          result = await this.runtime.provider.readCapture(claim.key);
+          result = await runtime.provider.readCapture(claim.key);
         } else if (
           !claim.methodActive ||
           !claim.tokenEnvelope ||
-          claim.provider !== this.runtime.provider.name
+          claim.provider !== runtime.provider.name
         ) {
           result = {
             status: "failed",
@@ -209,40 +240,57 @@ export class PaymentChargeService {
               error: priorError,
               retryable: false,
             };
+          } else if (
+            runtime.stageReview &&
+            runtime.provider.sandbox === true &&
+            claim.attemptCount === 1 &&
+            (await session.isReviewRetryMethod(
+              claim.passengerId,
+              claim.methodId,
+            ))
+          ) {
+            // Explicit shared rehearsal B: a pre-send outage, never a declined
+            // or unknown PSP acknowledgement. Only Stage can confirm payment
+            // when the unchanged retry policy next permits a capture.
+            result = {
+              status: "failed",
+              error: "unavailable",
+              retryable: true,
+            };
           } else {
-            const token = this.runtime.cipher.decrypt(
+            const token = runtime.cipher.decrypt(
               claim.tokenEnvelope,
               claim.passengerId,
               claim.methodId,
             );
-            result = await this.runtime.provider.capture({
+            result = await runtime.provider.capture({
               idempotencyKey: claim.key,
               token,
               amountMinor: claim.amountMinor,
               currency: "TWD",
-              ...(this.runtime.provider.capturePassengerContext
+              ...(runtime.provider.capturePassengerContext
                 ? { passengerId: claim.passengerId }
                 : {}),
-              ...(this.runtime.provider.captureAttemptMetadata
+              ...(runtime.provider.captureAttemptMetadata
                 ? { attemptCount: claim.attemptCount }
                 : {}),
             });
           }
         } else {
-          const token = this.runtime.cipher.decrypt(
+          const token = runtime.cipher.decrypt(
             claim.tokenEnvelope,
             claim.passengerId,
             claim.methodId,
           );
-          result = await this.runtime.provider.capture({
+          result = await runtime.provider.capture({
             idempotencyKey: claim.key,
             token,
             amountMinor: claim.amountMinor,
             currency: "TWD",
-            ...(this.runtime.provider.capturePassengerContext
+            ...(runtime.provider.capturePassengerContext
               ? { passengerId: claim.passengerId }
               : {}),
-            ...(this.runtime.provider.captureAttemptMetadata
+            ...(runtime.provider.captureAttemptMetadata
               ? { attemptCount: claim.attemptCount }
               : {}),
           });

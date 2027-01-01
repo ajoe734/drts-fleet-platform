@@ -3,13 +3,16 @@ import { usePassengerMessages } from "../../../lib/i18n";
 
 import { isDemoMode } from "../../../lib/demo/store";
 import { demoPaymentFields } from "../../../lib/demo/payment-fields";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import type { PassengerPaymentFieldsAvailability } from "@drts/passenger-client";
 import { ECPAY_ACTION_ORIGINS } from "../../../components/payment/ecpay-csp";
 import { EcpayHostedFields } from "../../../components/payment/ecpay-hosted-fields";
+import { ReviewPaymentContext } from "../../../components/payment/review-payment-context";
+import { StageReviewPaymentMethods } from "../../../components/payment/stage-review-payment-methods";
 import { PaymentMethodsScreen } from "../../../components/payment/payment-methods-screen";
 import {
   useReviewDemo,
+  useReviewDemoPending,
   useTrialMode,
 } from "../../../components/review-demo/review-context";
 
@@ -23,10 +26,28 @@ const NATIVE_PASSENGER_PAYMENT_RETURN_URI =
   "drtspassenger://payment-methods/return";
 
 export default function PaymentMethodsPage() {
-  const { trial: trialT, review: t } = usePassengerMessages();
-
+  const { review: t } = usePassengerMessages();
   const review = useReviewDemo();
   const trial = useTrialMode();
+  const pending = useReviewDemoPending();
+  const provider = useContext(ReviewPaymentContext);
+  if (pending) return <p role="status">{t.checkingPayment}</p>;
+  if (review) {
+    if (provider === "ecpay")
+      return <StageReviewPaymentMethods trial={trial} />;
+    if (provider !== "fake") return <p role="alert">{t.operationFailed}</p>;
+  }
+  return <RuntimePaymentMethods review={review} trial={trial} />;
+}
+
+function RuntimePaymentMethods({
+  review,
+  trial,
+}: {
+  review: boolean;
+  trial: boolean;
+}) {
+  const { trial: trialT, review: t } = usePassengerMessages();
   const [captureResult, setCaptureResult] = useState<"success" | "retry_once">(
     "success",
   );

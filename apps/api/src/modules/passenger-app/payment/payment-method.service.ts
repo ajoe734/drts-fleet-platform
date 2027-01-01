@@ -9,6 +9,7 @@ import {
   MAX_BOUND_CARDS_PER_MEMBER,
   PaymentMethodRepository,
 } from "./payment-method.repository";
+import { isSyntheticReviewMobile } from "../review-demo/review-demo.config";
 import { type PaymentRuntime } from "./payment-runtime.config";
 import type { EncryptedPaymentToken } from "./payment-token-cipher";
 
@@ -48,6 +49,16 @@ export class PaymentMethodService {
     @Inject(PAYMENT_RUNTIME) private readonly runtime: PaymentRuntime,
   ) {}
 
+  // The BFF checks same-origin POSTs. Select a prebuilt URL here as well,
+  // before creating a PSP session or claiming a one-use credential.
+  private browserReturn(origin?: string) {
+    const urls = this.runtime.orderResultUrls;
+    if (!urls || origin === undefined) return {};
+    const orderResultUrl = urls.get(origin);
+    if (!orderResultUrl) invalid();
+    return { orderResultUrl };
+  }
+
   async list(passengerId: string): Promise<PaymentMethodsResponse> {
     return {
       methods: await this.repository.list(
@@ -80,7 +91,19 @@ export class PaymentMethodService {
   async bind(
     passengerId: string,
     body: unknown,
+    review?: { scenario: string; verifiedPhone: string },
+    origin?: string,
   ): Promise<PaymentMethodResponse> {
+    const browserReturn = this.browserReturn(origin);
+    if (
+      review &&
+      (review.scenario !== "retry_once" ||
+        !isSyntheticReviewMobile(review.verifiedPhone) ||
+        !this.runtime.stageReview ||
+        this.runtime.provider.name !== "ecpay" ||
+        this.runtime.provider.sandbox !== true)
+    )
+      invalid();
     if (!body || typeof body !== "object" || Array.isArray(body)) invalid();
     const fields = Object.keys(body);
     const field = fields[0];
@@ -107,11 +130,26 @@ export class PaymentMethodService {
         "payment_unavailable",
         "Payment provider is not configured.",
       );
-    const claim = await this.repository.claimBinding(
-      passengerId,
-      this.runtime.provider.name,
-      credential,
-    );
+    // A tab opened before the dev review switch may still hold fake fields.
+    // Leave ordinary (non-review) provider validation and limits unchanged.
+    if (
+      this.runtime.stageReview &&
+      this.runtime.provider.name === "ecpay" &&
+      credential.startsWith("synthetic_credential_")
+    )
+      invalid();
+    const claim = review
+      ? await this.repository.claimBinding(
+          passengerId,
+          "ecpay",
+          credential,
+          "retry_once",
+        )
+      : await this.repository.claimBinding(
+          passengerId,
+          this.runtime.provider.name,
+          credential,
+        );
     if (claim.completed)
       return { status: "completed", method: claim.completed };
     const existing = await this.repository.list?.(
@@ -138,6 +176,7 @@ export class PaymentMethodService {
       result = this.runtime.provider.capturePassengerContext
         ? await this.runtime.provider.bind(credential, claim.idempotencyKey, {
             passengerId,
+            ...browserReturn,
           })
         : await this.runtime.provider.bind(credential, claim.idempotencyKey);
     } catch {
@@ -303,6 +342,7 @@ export class PaymentMethodService {
       orderResultUrl?: string;
       bindingAuthAmountTwd?: number;
     },
+    origin?: string,
   ): Promise<{
     provider: "ecpay";
     merchantToken: string;
@@ -312,6 +352,7 @@ export class PaymentMethodService {
     sdkScriptUrl: string;
     approvedActionOrigins: readonly string[];
   }> {
+    const browserReturn = this.browserReturn(origin);
     if (
       !this.runtime.provider.available ||
       !this.runtime.cipher ||
@@ -344,10 +385,10 @@ export class PaymentMethodService {
       );
     }
     try {
-      return await this.runtime.provider.createBindingSession(
-        passengerId,
-        options,
-      );
+      return await this.runtime.provider.createBindingSession(passengerId, {
+        ...options,
+        ...browserReturn,
+      });
     } catch {
       throw new ApiRequestError(
         503,

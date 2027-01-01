@@ -1,4 +1,9 @@
 import {
+  bindReviewCard,
+  paymentEvidence,
+  reviewProvider,
+} from "./pax-review-shared-order/payment-binding";
+import {
   expect,
   test,
   type BrowserContext,
@@ -309,6 +314,8 @@ async function freeCardSlots(page: Page, needed: number) {
   // last card backwards, so the next candidate is always `count - 1 - held`.
   let held = 0;
   let count = await remove.count();
+  // Check the active profile before deleting any earlier rehearsal card.
+  if (count > 5 - needed) await reviewProvider(page, PAX);
   while (count > 5 - needed && held < count) {
     await remove.nth(count - 1 - held).click();
     const removed = page.waitForResponse(
@@ -343,19 +350,7 @@ async function freeCardSlots(page: Page, needed: number) {
 }
 
 async function bind(page: Page, scenario: "success" | "retry_once") {
-  await page.goto(`${PAX}/account/payment-methods`);
-  await page
-    .getByLabel("模擬 PSP 結果", { exact: true })
-    .selectOption(scenario);
-  await page.getByRole("button", { name: "新增信用卡", exact: true }).click();
-  const bound = page.waitForResponse(
-    (r) =>
-      r.url().endsWith("/payment-methods") && r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "綁定卡片", exact: true }).click();
-  const result = camel(await (await bound).json()).data;
-  expect(result.status).toBe("completed");
-  return result.method.paymentMethodId as string;
+  return bindReviewCard(page, PAX, scenario);
 }
 
 async function book(
@@ -1060,18 +1055,21 @@ async function assign(
   driverId = "pax-review-driver-a",
   reassign = false,
 ) {
-  const response = ops.waitForResponse(
-    (r) =>
-      r.url().endsWith(reassign ? "/dispatch/reassign" : "/dispatch/assign") &&
-      r.request().method() === "POST",
-  );
-  await ops
-    .getByRole("button", {
-      name: `${reassign ? "改派" : "指派"} ${driverId}`,
-      exact: true,
-    })
-    .click();
-  const result = await response;
+  const [result] = await Promise.all([
+    ops.waitForResponse(
+      (r) =>
+        r
+          .url()
+          .endsWith(reassign ? "/dispatch/reassign" : "/dispatch/assign") &&
+        r.request().method() === "POST",
+    ),
+    ops
+      .getByRole("button", {
+        name: `${reassign ? "改派" : "指派"} ${driverId}`,
+        exact: true,
+      })
+      .click(),
+  ]);
   expect(
     result.status(),
     await dispatchResponseDiagnostic(result, reassign),
@@ -1518,12 +1516,11 @@ const threeRoleJourney =
 // Playwright requires a destructured fixture argument even when only info is used.
 // eslint-disable-next-line no-empty-pattern
 test.beforeEach(async ({}, info) => {
-  // Hosted a75: A/B reached C at 674.9s, leaving only 45.1s of the 720s
-  // total. C cancelled successfully but its post-reload assertion was cut off.
-  // Reserve 150s for C plus 30s for history; retain all per-action deadlines.
-  // The two passing runs on 12-21 took 702s and 780s. The GPS-stale wait grew
-  // from 105s to 150s, so the total grows by the same 45s plus 15s of margin.
-  if (info.title === threeRoleJourney) info.setTimeout(960_000);
+  // Shared runs 53103444823 and 53127901739 entered the cancellation
+  // step at 902.930s and 912.857s, including C's booking. Allow up to the
+  // previous 960s for that work, then 150s for C and 30s for history.
+  if (info.title === threeRoleJourney)
+    info.setTimeout(sharedDev ? 960_000 + 150_000 + 30_000 : 960_000);
 });
 
 // Shared dev only, and first: until this trip ends, driver A cannot take the
@@ -1769,7 +1766,7 @@ test(threeRoleJourney, async ({ browser }, info) => {
     await step("Passenger free card slots for this run", () =>
       freeCardSlots(pax, 2),
     );
-    const firstMethod = await step("A bind successful simulated PSP", () =>
+    const firstMethod = await step("A bind a card for normal capture", () =>
       bind(pax, "success"),
     );
     const normal = await step("A Passenger book", () =>
@@ -1893,8 +1890,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
       });
     });
 
-    const retryMethod = await step("B bind retry-once simulated PSP", () =>
-      bind(pax, "retry_once"),
+    const retryMethod = await step(
+      "B bind a card for the scheduled retry",
+      () => bind(pax, "retry_once"),
     );
     const retry = await step("B Passenger book", () =>
       bookAndCheckPassengerRide(pax, retryMethod),
@@ -2134,7 +2132,46 @@ test(threeRoleJourney, async ({ browser }, info) => {
         );
         expect(noCandidates.status()).toBe(200);
         expect(camel(await noCandidates.json()).data.items).toEqual([]);
-        await ops.getByRole("button", { name: "恢復演練供給" }).click();
+        // Ops posts one work-state change per driver, in sequence, and
+        // releases the controls even if a command fails. Observe both
+        // acknowledgements separately from the page becoming usable.
+        await step("C Ops restore both drivers' supply", async () => {
+          const restored = ["pax-review-driver-a", "pax-review-driver-b"].map(
+            async (driverId) => {
+              const response = await ops.waitForResponse(
+                (r) =>
+                  new URL(r.url()).pathname ===
+                    `/control-plane-proxy/regulatory-registry/drivers/${driverId}/work-state` &&
+                  r.request().method() === "POST",
+                { timeout: 30_000 },
+              );
+              expect(response.status(), `Restore ${driverId} supply`).toBe(201);
+              const driver = camel(await response.json()).data;
+              expect(
+                driver?.driverId === driverId &&
+                  driver.workState === "available",
+                `Restore ${driverId} did not confirm availability`,
+              ).toBe(true);
+            },
+          );
+          await Promise.all([
+            ...restored,
+            ops
+              .getByRole("button", { name: "恢復演練供給", exact: true })
+              .click(),
+          ]);
+        });
+        await step("C Ops enable driver selection and invitation", async () => {
+          await expect(
+            ops.getByLabel("演練司機", { exact: true }),
+          ).toBeEnabled();
+          await expect(
+            ops.getByRole("button", {
+              name: "發出司機裝置啟用連結",
+              exact: true,
+            }),
+          ).toBeEnabled();
+        });
         // B rebound the driver's account on another device. Open the new
         // activation link in a fresh context with no cached session, before
         // the assignment starts the driver's sixty seconds.
@@ -2147,11 +2184,41 @@ test(threeRoleJourney, async ({ browser }, info) => {
           DRIVER,
           step,
         );
-        await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
-        const cancelledAssignment = await assign(ops);
-        expect(
-          (await authority(pax, cancelled)).assignment?.driver.driverId,
-        ).toBe("pax-review-driver-a");
+        await step(
+          "C redispatch and load the same order's candidate",
+          async () => {
+            const [redispatch] = await Promise.all([
+              ops.waitForResponse(
+                (r) =>
+                  r.url().endsWith(`/orders/${cancelled}/redispatch`) &&
+                  r.request().method() === "POST",
+              ),
+              ops.getByRole("button", { name: "依原流程重新派遣" }).click(),
+            ]);
+            expect(redispatch.status()).toBe(201);
+            // Ops load() reads the order, jobs and candidates in sequence.
+            // The button is enabled only after that load finishes. Do not
+            // start an assignment waiter while the list is still empty.
+            await expect(
+              ops.getByRole("button", {
+                name: "指派 pax-review-driver-a",
+                exact: true,
+              }),
+            ).toBeEnabled();
+            await expect(ops.getByTestId("ops-review-order-id")).toHaveText(
+              cancelled,
+            );
+          },
+        );
+        const cancelledAssignment = await step(
+          "C Ops assign the loaded candidate",
+          () => assign(ops),
+        );
+        const assignedRide = await authority(pax, cancelled);
+        expect(assignedRide.order.orderId).toBe(cancelled);
+        expect(assignedRide.assignment?.driver.driverId).toBe(
+          "pax-review-driver-a",
+        );
         await step("C Driver reads assigned task in jobs", () =>
           observeSharedOrderDriverTasks(
             driver,
@@ -2203,7 +2270,11 @@ test(threeRoleJourney, async ({ browser }, info) => {
         expect(cancellation.status()).toBe(201);
         expect(await cancellation.finished()).toBeNull();
         await expect
-          .poll(async () => (await authority(pax, cancelled)).order.status)
+          .poll(async () => {
+            const { order } = await authority(pax, cancelled);
+            expect(order.orderId).toBe(cancelled);
+            return order.status;
+          })
           .toBe("cancelled");
         // The page can still reload just after showing the cancelled text. It
         // handles responses in order, so once it has read this later one, its own
@@ -2221,6 +2292,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
           pax.getByText("此行程已取消", { exact: false }).first(),
         ).toBeVisible();
         await opsRead(ops, cancelled);
+        await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
+          "cancelled",
+        );
         await step("C Driver reload reads the same cancelled task", () =>
           observeSharedOrderDriverTasks(
             driver,
@@ -2262,8 +2336,12 @@ test(threeRoleJourney, async ({ browser }, info) => {
         expect(cancelledFacts.length).toBeGreaterThan(0);
         expect(
           cancelledFacts.every(
-            (r) => r.payment_status !== "captured" && r.rating_id == null,
+            (r) =>
+              r.order_id === cancelled &&
+              r.payment_status !== "captured" &&
+              r.rating_id == null,
           ),
+          "Expected only the cancelled order without capture or rating",
         ).toBe(true);
       },
     );
@@ -2432,8 +2510,9 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
     await step("Wheelchair free one card slot through normal UI", () =>
       freeCardSlots(pax, 1),
     );
-    const method = await step("Wheelchair bind explicitly simulated PSP", () =>
-      bind(pax, "success"),
+    const method = await step(
+      "Wheelchair bind via the active review provider",
+      () => bind(pax, "success"),
     );
     const orderId = await step(
       "Wheelchair Passenger checks requirement, quotes and confirms the original order",
@@ -2575,10 +2654,13 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
             enteredFare,
             enteredTotalMinor: minimum * 100,
             serviceSelection: completed.order.serviceSelection,
+            ...paymentEvidence(pax),
             simulatedExternalFacts: [
               "vehicle equipment and qualifications",
               "SMS",
-              "PSP",
+              ...(paymentEvidence(pax).paymentProvider === "fake"
+                ? ["PSP"]
+                : []),
               "GPS positions",
               "meter fare values",
             ],

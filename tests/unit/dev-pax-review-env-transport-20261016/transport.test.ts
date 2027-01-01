@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { stageBindingFixture } from "../pax-review-shared-order-demo-20261015/stage-binding-fixture";
 import { paymentRuntimeFromEnv } from "../../../apps/api/src/modules/passenger-app/payment/payment-runtime.config";
 import { paymentCapturePolicyFromEnv } from "../../../apps/api/src/modules/passenger-app/payment/payment-capture.config";
 
@@ -73,6 +75,12 @@ function transport(
   options: {
     old?: boolean;
     review?: boolean;
+    provider?: string;
+    missing?: string;
+    sandbox?: string;
+    origin?: string;
+    privatePassenger?: boolean;
+    disabled?: boolean;
     group?: "absent" | "partial" | "complete";
     liveSecrets?: string[];
   } = {},
@@ -113,6 +121,17 @@ function transport(
     `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+if (args[0] === 'secrets' && args[1] === 'versions') {
+  const slot = args.find(arg => arg.startsWith('--secret=drts-dev-psp-'));
+  if (!slot || slot === '--secret=drts-dev-psp-' + process.env.MISSING) process.exit(1);
+  if (args[2] === 'describe' && args[3] === 'latest') {
+    console.log('17 ' + process.env.VERSION_STATE);
+  } else if (args[2] === 'access' && args[3] === '17' && slot === '--secret=drts-dev-psp-sandbox') {
+    if (!args.includes('--format=get(payload.data)')) process.exit(2);
+    console.log(Buffer.from(process.env.SANDBOX).toString('base64'));
+  } else { throw new Error('Unexpected secret access'); }
+  return;
+}
 if (args[0] === 'secrets' && args[1] === 'describe') {
   const present = process.env.TEST_GROUP === 'complete' ||
     (process.env.TEST_GROUP === 'partial' && args[2].endsWith('-psp-merchant-id'));
@@ -127,7 +146,8 @@ const names = (list) => {
 };
 if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe') {
   if (!args.includes('--format=json')) {
-    console.log('https://' + args[3] + '.example.invalid');
+    console.log(args[3] === 'synthetic-passenger' && process.env.PASSENGER_ORIGIN !== undefined
+      ? process.env.PASSENGER_ORIGIN : 'https://' + args[3] + '.example.invalid');
   } else if (fs.existsSync(state)) {
     const env = JSON.parse(fs.readFileSync(state, 'utf8')).map((name) =>
       ({ name, valueFrom: { secretKeyRef: { name: 'synthetic', key: 'latest' } } }));
@@ -200,6 +220,13 @@ if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe') {
     SECRET_PREFIX: "synthetic-dev",
     PROJECT_ID: "synthetic-project",
     DEV_PAX_REVIEW_DEMO_ENABLED: String(options.review ?? true),
+    DEV_PAX_PAYMENT_PROVIDER: options.provider ?? "",
+    MISSING: options.missing ?? "",
+    SANDBOX: options.sandbox ?? "true",
+    VERSION_STATE: options.disabled ? "DISABLED" : "ENABLED",
+    PASSENGER_EXPOSURE: options.privatePassenger
+      ? "--no-allow-unauthenticated"
+      : "--allow-unauthenticated",
     DEV_WORKLOAD_IDENTITY_ISSUER: "synthetic-issuer",
     DEV_WORKLOAD_IDENTITY_AUDIENCE: "synthetic-audience",
     ARTIFACT_PROVIDER_ENV_SUFFIX: "@ARTIFACT_PROVIDER=synthetic",
@@ -221,7 +248,25 @@ if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe') {
       { cwd: directory, env, encoding: "utf8", timeout: 10000 },
     );
     expect(result.error).toBeUndefined();
-    expect(result.status, result.stderr).toBe(0);
+    if (result.status !== 0) {
+      expect(existsSync(env.DEPLOY_LOG!)).toBe(false);
+      throw new Error(
+        `Stopped before deploy at ${outputName}: ${result.stderr}`,
+      );
+    }
+  }
+  if (options.provider === "ecpay") {
+    env.SECRET_PREFIX = "drts-dev";
+    env.PROJECT_ID = "drts-dev-devcc-20260825";
+  }
+  execute(
+    runScalar(step("Validate dev passenger payment selection")),
+    "payment-preflight",
+  );
+  if (existsSync(env.GITHUB_OUTPUT!)) {
+    const mountLine = readFileSync(env.GITHUB_OUTPUT!, "utf8").trim();
+    expect(mountLine).toMatch(/^mounts=/);
+    env.PAYMENT_MOUNTS = mountLine.slice("mounts=".length);
   }
   execute(
     runScalar(step("Resolve passenger app optional secret mounts")),
@@ -234,6 +279,9 @@ if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe') {
     outputs[`steps.passenger_secrets.outputs.${line.slice(0, separator)}`] =
       line.slice(separator + 1);
   }
+  if (options.provider)
+    env.PASSENGER_ORIGIN =
+      options.origin ?? "https://drts-dev-passenger-app-web-test-uc.a.run.app";
   execute(runScalar(step("Build API env vars")), "api-env");
   const payload = readFileSync(env.GITHUB_OUTPUT!, "utf8")
     .trim()
@@ -443,3 +491,228 @@ describe("actual Deploy Dev Bash → argv → original payment readers", () => {
     );
   });
 });
+
+// Frozen from af1a571ec899ae951907826d961d188e0be809ed using this same
+// synthetic gcloud harness. Cover every byte of both final API flags, including
+// ordering, duplicate slots, inline JSON and non-payment settings.
+it.each(
+  [true, false].flatMap((review) =>
+    (["absent", "partial", "complete"] as const).map((group) => ({
+      review,
+      group,
+    })),
+  ),
+)(
+  "unset payment selection preserves review=$review group=$group",
+  ({ review, group }) => {
+    const result = transport({ review, group });
+    const fingerprint = createHash("sha256")
+      .update(
+        JSON.stringify([
+          result.transported,
+          flag(result.args, "--set-secrets"),
+        ]),
+      )
+      .digest("hex");
+    const baseline: Record<string, string> = {
+      "true-absent":
+        "e413f278f904e2fe0f6ca2dcb380cf62c9843b70ee1f7f21a70f4b21580f7e45",
+      "true-partial":
+        "e413f278f904e2fe0f6ca2dcb380cf62c9843b70ee1f7f21a70f4b21580f7e45",
+      "true-complete":
+        "5ffd6d351de5e9ea93e00284dbdc57fcbd1ba8e6b7c80445e25ba597c3b0fb54",
+      "false-absent":
+        "2d16a8c84a4c51b4897a83ed1e026509df5468e07dc1d3cb191ee25b1a5c4002",
+      "false-partial":
+        "2d16a8c84a4c51b4897a83ed1e026509df5468e07dc1d3cb191ee25b1a5c4002",
+      "false-complete":
+        "6c83a3373bd45d53b193554b715c379fa8b5e4f061a02950abed07aea05becdc",
+    };
+    expect(fingerprint).toBe(baseline[`${review}-${group}`]);
+  },
+);
+
+it("selects Stage independently and preserves the rehearsal settings", () => {
+  const origin = "https://drts-dev-passenger-app-web-test-uc.a.run.app";
+  const old = transport({ group: "complete", provider: "fake", origin });
+  const selected = transport({ group: "complete", provider: "ecpay", origin });
+  expect(selected.env.PSP_PROVIDER).toBe("ecpay");
+  const otherSettings = (env: NodeJS.ProcessEnv) =>
+    Object.fromEntries(
+      Object.entries(env).filter(([name]) => !name.startsWith("PSP_")),
+    );
+  expect(otherSettings(selected.env)).toEqual(otherSettings(old.env));
+  expect(selected.env.PSP_TOKEN_ENCRYPTION_KEY_NAME).toBeUndefined();
+  expect(selected.env.PSP_API_KEY).toBeUndefined();
+  expect(selected.env.PSP_RETURN_URL).toBe(
+    origin + "/api/passenger-app/payment-methods/ecpay/callback",
+  );
+  expect(selected.env.PSP_ORDER_RESULT_URL).toBe(
+    origin + "/api/passenger-app/payment-methods/ecpay/order-result",
+  );
+  expect(selected.env.PSP_ORDER_RESULT_ORIGINS).toBe(
+    "https://ride.smarttransport.tw," + origin,
+  );
+  expect(old.env.PSP_ORDER_RESULT_ORIGINS).toBeUndefined();
+  expect(
+    selected.mounts.split(",").filter((ref) => ref.startsWith("PSP_")),
+  ).toEqual([
+    "PSP_MERCHANT_ID=drts-dev-psp-merchant-id:17",
+    "PSP_HASH_KEY=drts-dev-psp-hash-key:17",
+    "PSP_HASH_IV=drts-dev-psp-hash-iv:17",
+    "PSP_TOKEN_ENCRYPTION_KEY_NAME=drts-dev-psp-token-encryption-key-name:17",
+    "PSP_SANDBOX=drts-dev-psp-sandbox:17",
+  ]);
+  expect(flag(selected.args, "--set-secrets")).toEqual(
+    "BASE=synthetic-reference:latest," + selected.mounts,
+  );
+}, 30000);
+
+it("uses the initiating passenger origin for both Stage requests and rejects other origins before a bind claim", async () => {
+  const ride = "https://ride.smarttransport.tw";
+  const run = "https://drts-dev-passenger-app-web-test-uc.a.run.app";
+  const base = "/api/passenger-app/payment-methods/ecpay/";
+  const { env } = transport({ provider: "ecpay", origin: run });
+  const { controller, sent, settings, claimCount } = stageBindingFixture(env);
+  const command = { providerToken: "fixture_opaque_pay_token" };
+  for (const origin of [ride, run]) {
+    const session = await controller.createBindingSession(null, origin);
+    expect(session.data.serverType).toBe("Stage");
+    const bind = await controller.bind(null, command, undefined, origin);
+    expect(bind.data.status).toBe("action_required");
+    expect(sent.slice(-2)).toEqual([
+      [
+        "GetTokenbyBindingCard",
+        run + base + "callback",
+        origin + base + "order-result",
+      ],
+      [
+        "CreateBindCard",
+        run + base + "callback",
+        origin + base + "order-result",
+      ],
+    ]);
+  }
+  for (const origin of [
+    "null",
+    "",
+    "http://ride.smarttransport.tw",
+    ride + ":9443",
+    ride + "/",
+    ride + ".invalid",
+    ride + "@other.invalid",
+    ride + ", " + run,
+    "https://drts-dev-passenger-app-web-another-uc.a.run.app",
+  ]) {
+    const invalid = { code: "validation_error" };
+    await expect(
+      controller.createBindingSession(null, origin),
+    ).rejects.toMatchObject(invalid);
+    await expect(controller.list(null, "1", origin)).rejects.toMatchObject(
+      invalid,
+    );
+    await expect(
+      controller.bind(null, command, undefined, origin),
+    ).rejects.toMatchObject(invalid);
+  }
+  expect(claimCount()).toBe(2);
+  expect(sent).toHaveLength(4);
+  await expect(controller.createBindingSession(null)).rejects.toMatchObject({
+    code: "validation_error",
+  });
+  // Same-origin GET (non-review PM-02) can carry just the Referer. Never
+  // copy its path or query into a PSP request, or override a rejected Origin.
+  const referrer = ride + "/account/payment-methods?ecpay_3ds=completed";
+  for (const [origin, ref] of [
+    ["https://other.invalid", referrer],
+    [undefined, ride + ".invalid/account/payment-methods"],
+    [undefined, "invalid URL"],
+  ] as const) {
+    await expect(controller.list(null, "1", origin, ref)).rejects.toMatchObject(
+      {
+        code: "validation_error",
+      },
+    );
+  }
+  expect(sent).toHaveLength(4);
+  await controller.list(null, "1", undefined, referrer);
+  expect(sent.at(-1)).toEqual([
+    "GetTokenbyBindingCard",
+    run + base + "callback",
+    ride + base + "order-result",
+  ]);
+  // Native clients have no browser Origin. Preserve the configured callback.
+  await controller.list(null, "1");
+  await controller.bind(null, command);
+  expect(sent.slice(-2)).toEqual([
+    [
+      "GetTokenbyBindingCard",
+      run + base + "callback",
+      run + base + "order-result",
+    ],
+    ["CreateBindCard", run + base + "callback", run + base + "order-result"],
+  ]);
+  for (const origins of [
+    ride,
+    ride + "," + run + ",https://other.invalid",
+    ride + ",https://other.invalid",
+  ]) {
+    expect(() =>
+      paymentRuntimeFromEnv({
+        ...settings,
+        PSP_ORDER_RESULT_ORIGINS: origins,
+      }),
+    ).toThrow(/order result/i);
+  }
+}, 30000);
+
+it.each([
+  { provider: "unknown" },
+  { provider: "ECpay" },
+  { provider: "ecpay " },
+  ...[
+    "merchant-id",
+    "hash-key",
+    "hash-iv",
+    "sandbox",
+    "token-encryption-key-name",
+  ].map((missing) => ({ missing })),
+  { disabled: true },
+  { sandbox: "false" },
+  { sandbox: "true\n" },
+  { sandbox: "" },
+  { privatePassenger: true },
+])("preflight rejects %j before migration or service changes", (options) => {
+  expect(
+    workflow.indexOf("Validate dev passenger payment selection"),
+  ).toBeLessThan(workflow.indexOf("\n  migrate:"));
+  expect(() => transport({ provider: "ecpay", ...options })).toThrow(
+    "Stopped before deploy at payment-preflight",
+  );
+});
+
+it.each([
+  "",
+  "https://ride.smarttransport.tw.other.example",
+  "https://drts-dev-passenger-app-web-test.a.run.app.other.example",
+])(
+  "rejects an invalid Cloud Run service discovery result %s before touching the service",
+  (origin) => {
+    expect(() => transport({ provider: "ecpay", origin })).toThrow(
+      "Stopped before deploy at api-env",
+    );
+  },
+  15000,
+);
+
+it("keeps Stage selection independent of OTP and rehearsal configuration", () => {
+  const result = transport({ provider: "ecpay", review: false });
+  expect(result.env.PSP_PROVIDER).toBe("ecpay");
+  expect(result.env.PAX_REVIEW_DEMO_ENABLED).toBe("false");
+  expect(result.env.PASSENGER_OTP_PEPPER).toBeUndefined();
+  expect(result.env.PAX_REVIEW_OPS_URL).toBeUndefined();
+  expect(result.env.PSP_TOKEN_ENCRYPTION_KEY_NAME).toBeUndefined();
+  const rehearsal = transport({ provider: "ecpay" });
+  expect(rehearsal.env.PASSENGER_OTP_PEPPER).toBeTruthy();
+  expect(rehearsal.env.PSP_TOKEN_ENCRYPTION_KEY_NAME).toBeUndefined();
+}, 30000);
