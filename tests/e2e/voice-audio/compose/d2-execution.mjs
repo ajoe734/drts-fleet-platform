@@ -220,7 +220,15 @@ async function launch(sources, control, cancellation) {
       result.planSha256 === planSha256 &&
         conclusions.includes(result.conclusion),
     );
-    return { conclusion: result.conclusion, planSha256 };
+    // A request or acquisition failure cannot establish that a call ran.
+    // Keep the first phase even if provider teardown subsequently fails.
+    const { conclusion, firstFailurePhase } = result;
+    need(
+      conclusion === "success"
+        ? firstFailurePhase === null
+        : ["request", "acquire", "call", "cleanup"].includes(firstFailurePhase),
+    );
+    return { conclusion, firstFailurePhase, planSha256 };
   } finally {
     unsubscribe();
   }
@@ -329,22 +337,30 @@ export async function finalizeD2(sources) {
     verified.settlementVerified &&
     released &&
     outcome?.planSha256 === manifestSha256(ticket(control)) &&
+    (outcome.firstFailurePhase === null ||
+      outcome.firstFailurePhase === "call") &&
     outcome.released === true &&
     outcome.conclusion === originalConclusion &&
     originalConclusion !== null;
   if (complete) {
     // Compare-and-swap the outstanding hold and publish precisely the bytes
     // and independent pin that passed, without a second read of mutable data.
-    const committed = await read(() =>
-      sources.commitOnce(key, {
-        control,
-        record,
-        receiptBytes,
-        pin,
-      }),
-    );
-    if (committed === true)
-      return originalConclusion === "success" ? "passed" : "failed";
+    try {
+      const committed = await sources.commitOnce(
+        key,
+        structuredClone({
+          control,
+          outcome,
+          record,
+          receiptBytes,
+          pin,
+        }),
+      );
+      if (committed === true)
+        return originalConclusion === "success" ? "passed" : "failed";
+    } catch {
+      // Retain only against the same pending lock on an ambiguous write.
+    }
   }
   // No mutation to the v1 row. Preserve all available private evidence and
   // block future reservations until the anomaly is reconciled.

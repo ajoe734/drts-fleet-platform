@@ -289,6 +289,68 @@ controller and must never be copied from the request:
   ([`scopeShape`](../evidence/format.mjs)) that every stage is
   [pinned](./resource-pins.md) to.
 
+### Protected D2 handoff (VOICE-E2E-COMPOSE-001-DEV-53)
+
+F20 uses the same [entry point](../run.mjs) for three separate operations.
+Only `--d2-preflight` is currently bound to hosted sources. Its public JSON
+contains neither an approval snapshot nor permission to launch. The other
+two operations require a controller transport supplied in process. The
+standalone CLI refuses them without that binding. No flag, file, artifact,
+environment variable or candidate module can supply the transport.
+
+1. `--d2-execute` calls [executeD2](d2-execution.mjs). The controller
+   retains the exact private `request` and `preflight` checked by
+   [preflightApprovedD2](../ci/d2-approval.mjs), including the original time,
+   approval history, environment, pricing, materials and historical receipts.
+   It reads the current main run and original job through the controller's
+   read-only GitHub transport. An outstanding prior reservation blocks
+   execution even when enough budget remains.
+2. The store must atomically reserve the approved ceiling once, reject
+   duplicate runs and unresolved anomalies, and persist the private snapshot
+   and independent v1 reservation reference before returning `created: true`.
+   The controller reads that lock back and rechecks the execution window.
+   The isolated transport gets only the run, attempt, job, candidate, selected
+   cases, ten-step smoke digest and 19 resource pins. The launch deadline is
+   the existing provider envelope. Cancellation and expiry both abort the
+   request. The controller requests a billing stop followed by cleanup and
+   saves the original result separately from those acknowledgements.
+3. `--d2-finalize` calls [finalizeD2](d2-execution.mjs) in a separate
+   protected context. It can recover a pending reservation after process
+   death without calling the launcher. Stop and cleanup must be idempotent
+   for that exact run, attempt, job and pair of revisions. The controller
+   checks their confirmations again and independently reads the original
+   GitHub job, publication control, private bundle and upload, bill, record,
+   receipt and pin. Each read is independent so a missing pin cannot hide
+   an overrun.
+4. [verifyD2Settlement](../ci/d2-settlement.md) checks the original inputs
+   and the individual connections. Only a verified result with matching
+   execution, cleanup and terminal evidence can replace the pending row.
+   The store must compare the same pending lock and commit the checked
+   record, receipt bytes and pin together, once. A failed or cancelled job
+   stays unsuccessful even if the cost is verified. A lost outcome, failed
+   acquisition, missing evidence or failed cleanup retains the hold and any
+   higher observed amount. The private store must keep the anomaly and
+   prevent a new reservation while it is unresolved.
+
+The [offline regressions](d2-execution.test.mjs) use synthetic controller
+storage, GitHub responses, executor transport and v2 audio and billing
+materials from CI-001-DEV-30. The child process has an empty environment
+and a separate zero-cost diagnostic scope. It exercises the real harness,
+lifecycle and first three driver branches using synthetic stage resources.
+The remaining seven driver responses are simulated. A diagnostic cannot
+provide D2 billing evidence. These checks give zero live passes.
+
+| Finding on development VM at `a28af71d997d2e85cc78b758b4b62e0e015d0c73`                                                          | Regression and evidence under `.local/VOICE-E2E-COMPOSE-001-DEV-53/`                                                                                                                                                                                     |
+| -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The CLI wrote only the preflight artifact. Unknown D2 options reached ordinary reporting.                                        | `baseline.txt`, `baseline.tap` and `before.tap`. The entry guard at `b96a0525a2` refuses file overrides and unbound commands without a report.                                                                                                           |
+| No formal caller checked the original job or the settlement.                                                                     | `node --test tests/e2e/voice-audio/compose/d2-execution.test.mjs` exercises the two phases, double dispatch, missing connection, mismatched identities, interruption, cleanup failure and overrun. See the SHA-specific test logs in the task directory. |
+| The protected source chain discards the private inputs. The workflow and historical job allowlist accept only the existing jobs. | Pending coordination for the source callback, isolated LIVE harness admission and workflow contract. The manual workflow still performs preflight only. Keep `MISSING_MODULES: COMPOSE` until actual execution is connected.                             |
+
+The parent `VOICE-E2E-COMPOSE-001` retains same-build SIP, provider,
+dispatch and return-audio acceptance. `VOICE-E2E-CI-001` retains hosted
+approval, permissions and storage verification. Independent review, CI and
+merge require the eventual published candidate SHA.
+
 ### Order of a run
 
 1. Select the ten steps with `loadSmokePlan()` and check the request with

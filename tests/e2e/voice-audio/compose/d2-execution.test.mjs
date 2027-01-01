@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { main } from "../run.mjs";
@@ -17,11 +18,11 @@ const builders = (await readFile(url, "utf8"))
     /from "(\.{1,2}\/[^"\n]+)"/gu,
     (_, path) => `from "${new URL(path, url).href}"`,
   );
-const { fixture, sealBill } = await import(
+const { fixture, sealBill, example } = await import(
   "data:text/javascript;base64," +
-    Buffer.from(builders + "\nexport { fixture, sealBill };\n").toString(
-      "base64",
-    )
+    Buffer.from(
+      builders + "\nexport { fixture, sealBill, example };\n",
+    ).toString("base64")
 );
 
 const hold = 4_000_000;
@@ -97,7 +98,11 @@ async function setup(conclusion = "success", options) {
     runIsolated(plan) {
       log.push("launch");
       state.tickets.push(plan);
-      return { conclusion, planSha256: manifestSha256(plan) };
+      return {
+        conclusion,
+        firstFailurePhase: conclusion === "success" ? null : "call",
+        planSha256: manifestSha256(plan),
+      };
     },
     stopBilling(key) {
       log.push("stop");
@@ -466,7 +471,7 @@ for (const [label, change, expected = hold] of [
   });
 }
 
-test("a killed executor cannot turn complete looking readbacks into settlement", async () => {
+test("a missing original outcome prevents settlement on recovery", async () => {
   const s = await setup("cancelled");
   s.d2.runIsolated = denied;
   s.d2.saveOutcome = denied;
@@ -507,4 +512,193 @@ test("first failure survives teardown errors and later recovery", async () => {
   assert.equal(await s.finalize(), 1);
   assert.equal(s.holds[0].accountedUsdMicros, hold);
   assert.equal(s.holds[0].originalConclusion, "timed_out");
+});
+
+// Exercise the process boundary on a separately pinned zero-cost diagnostic.
+// The first three steps use driveCall. Resources, remaining driver responses,
+// GitHub and the private D2 materials are synthetic. A diagnostic itself
+// supplies no grant, usage, pricing, publication or settlement input.
+function isolatedChild(plan, mode) {
+  const { scope } = example({ deterministic: true }).bundle.run;
+  delete scope.executionAuthorization;
+  delete scope.budgetReservation;
+  delete scope.pricingSha256;
+  const harness = new URL("./run-harness.mjs", import.meta.url);
+  const lifecycle = new URL("./lifecycle.mjs", import.meta.url);
+  const driver = new URL("./drive-call.mjs", import.meta.url);
+  const script = `
+    import { readFileSync, writeSync } from "node:fs";
+    import { runHarness, REQUIRED_STAGE_IDS } from "${harness.href}";
+    import { createLifecycleCancellation } from "${lifecycle.href}";
+    import { driveCall } from "${driver.href}";
+    const { ticket, mode, scope } = JSON.parse(readFileSync(0));
+    if (Object.keys(process.env).length || /private|approval|budget|pricing|authorization|token/i.test(JSON.stringify(ticket))) process.exit(9);
+    const { candidateSha } = ticket;
+    const profile = scope.profile;
+    const runId = String(ticket.runId);
+    const trace = (line) => writeSync(2, line + "\\n");
+    const cancellation = createLifecycleCancellation();
+    process.on("SIGTERM", () => cancellation.cancel("SIGTERM"));
+    const provider = {
+      runId, candidateSha,
+      async diagnose(signal) {
+        trace("readonly");
+        if (mode === "killed") process.kill(process.pid, "SIGKILL");
+        if (mode === "cancelled") process.kill(process.pid, "SIGTERM");
+        if (["cancelled", "timed_out"].includes(mode))
+          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        if (mode === "failure") throw new Error("private-sip-diagnostic");
+      },
+      book() { trace("book"); return { status: "passed" }; },
+      dispatch() { trace("readback"); return { status: "passed" }; },
+    };
+    const observed = structuredClone(scope);
+    if (mode === "drift") observed.configSha256 = "f".repeat(64);
+    const stageFactories = Object.fromEntries(REQUIRED_STAGE_IDS.map(id => [id, () => ({
+      timeoutMs: 1000,
+      acquireResource: () => id === "provider" ? provider : id,
+      observeResources: () => observed,
+      releaseResource: () => trace("release:" + id),
+    })]));
+    const result = await runHarness({
+      request: { candidateSha, profile },
+      control: { candidateSha, checkoutSha: candidateSha, event: "workflow_dispatch" },
+      runId, approvedScope: scope, stageFactories, cancellation,
+      timeouts: { acquireMs: 5000, callMs: mode === "timed_out" ? 30 : 3000, drainMs: 100, releaseMs: 1000 },
+      driveCall: ctx => ctx.step.order <= 3 ? driveCall(ctx) : { status: "passed" },
+    });
+    if (result.smokePlanSha256 !== ticket.smokePlanSha256 || result.liveAuthorized || result.livePasses) process.exit(8);
+    const reason = result.firstFailure?.reason;
+    const conclusion = reason === "SIGTERM" ? "cancelled" :
+      reason === "call_deadline_elapsed" ? "timed_out" :
+      result.status === "passed" ? "success" : "failure";
+    writeSync(1, JSON.stringify({ conclusion, firstFailurePhase: result.firstFailure?.phase ?? null, count: result.results.passed.length }));
+  `;
+  return spawnSync(
+    process.execPath,
+    ["--no-warnings", "--input-type=module", "-e", script],
+    {
+      env: {},
+      input: JSON.stringify({ ticket: plan, mode, scope }),
+      encoding: "utf8",
+      timeout: 15_000,
+      killSignal: "SIGKILL",
+    },
+  );
+}
+
+for (const mode of [
+  "success",
+  "failure",
+  "cancelled",
+  "timed_out",
+  "killed",
+  "drift",
+]) {
+  test(`isolated harness ${mode} unwinds before independent recovery`, async () => {
+    const conclusion =
+      mode === "killed" ? "cancelled" : mode === "drift" ? "failure" : mode;
+    const s = await setup(conclusion);
+    let child;
+    s.d2.runIsolated = (plan) => {
+      child = isolatedChild(plan, mode);
+      if (child.status !== 0) denied();
+      return { ...JSON.parse(child.stdout), planSha256: manifestSha256(plan) };
+    };
+    const exit = mode === "success" ? 0 : 1;
+    assert.equal(await s.execute(), exit);
+    assert.equal(child.error, undefined);
+    const events = child.stderr.trim().split("\n");
+    if (mode === "killed") {
+      assert.equal(child.signal, "SIGKILL");
+      assert.deepEqual(events, ["readonly"]);
+    } else {
+      assert.equal(child.status, 0, child.stderr);
+      const report = JSON.parse(child.stdout);
+      assert.equal(report.conclusion, conclusion);
+      assert.equal(report.count, mode === "success" ? 10 : 0);
+      if (mode === "drift")
+        assert.ok(events.every((line) => line.startsWith("release:")));
+      else
+        assert.deepEqual(events, [
+          "readonly",
+          ...(mode === "success" ? ["book", "readback"] : []),
+          "release:provider",
+          "release:worker",
+          "release:asterisk",
+          "release:api_db",
+        ]);
+    }
+    assert.equal(await s.finalize(), exit);
+    if (mode === "killed" || mode === "drift") {
+      assert.equal(s.commits.length, 0);
+      assert.equal(s.holds[0].accountedUsdMicros, hold);
+    } else assert.equal(s.commits.length, 1);
+  });
+}
+
+test("controller cancellation breaks a stuck launch and still stops and cleans up", async () => {
+  const s = await setup("cancelled");
+  let aborted = 0;
+  s.d2.runIsolated = (_, signal) => {
+    signal.addEventListener("abort", () => aborted++);
+    process.emit("SIGTERM", "SIGTERM");
+    process.emit("SIGTERM", "SIGTERM");
+    return new Promise(() => {});
+  };
+  const before = process.listenerCount("SIGTERM");
+  assert.equal(await s.execute(), 1);
+  assert.equal(process.listenerCount("SIGTERM"), before);
+  assert.equal(aborted, 1);
+  assert.equal(s.active.outcome.conclusion, "cancelled");
+  assert.deepEqual(s.log, ["reserve", "stop", "cleanup", "outcome"]);
+  assert.equal(await s.finalize(), 1);
+  assert.equal(s.holds[0].accountedUsdMicros, hold);
+});
+
+test("a different execution plan cannot confirm a successful run", async () => {
+  const s = await setup();
+  const { runIsolated } = s.d2;
+  s.d2.runIsolated = (plan) => runIsolated({ ...plan, jobId: plan.jobId + 1 });
+  assert.equal(await s.execute(), 1);
+  assert.equal(await s.finalize(), 1);
+  assert.equal(s.holds[0].accountedUsdMicros, hold);
+  assert.equal(s.commits.length, 0);
+});
+
+test("changing the private approval after reservation stops before launch", async () => {
+  const s = await setup();
+  const { reserveOnce } = s.d2;
+  s.d2.reserveOnce = (...args) => {
+    const claim = reserveOnce(...args);
+    s.active.control.preflight.approval.history = [];
+    return claim;
+  };
+  assert.equal(await s.execute(), 1);
+  assert.equal(s.tickets.length, 0);
+  assert.equal(await s.finalize(), 1);
+  assert.equal(s.holds[0].accountedUsdMicros, hold);
+});
+
+test("expiry during the reservation stops before launch without updating the original clock", async () => {
+  const s = await setup();
+  const { now } = s.f.control.preflight.hosted.provider;
+  s.d2.clock = () =>
+    s.active ? s.f.control.request.provider.run.validUntil : now;
+  assert.equal(await s.execute(), 1);
+  assert.equal(s.tickets.length, 0);
+  assert.equal(s.active.control.preflight.hosted.provider.now, now);
+  assert.equal(await s.finalize(), 1);
+  assert.equal(s.holds[0].accountedUsdMicros, hold);
+});
+
+test("failed cleanup never turns an executor success into a verified settlement", async () => {
+  const s = await setup();
+  const { cleanup } = s.d2;
+  s.d2.cleanup = denied;
+  assert.equal(await s.execute(), 1);
+  assert.equal(s.active.outcome.conclusion, "success");
+  s.d2.cleanup = cleanup;
+  assert.equal(await s.finalize(), 1);
+  assert.equal(s.holds[0].accountedUsdMicros, hold);
 });
