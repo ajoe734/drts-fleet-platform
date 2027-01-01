@@ -74,36 +74,10 @@ function parseRequest(argv) {
   };
 }
 
-/** Resolves with the exit code once cleanup has finished and the report is out. */
-export async function main(
-  argv,
-  { stageFactories, driveCall, timeouts, d2 } = wiring,
-) {
-  // Only the protected controller checkout runs this command. The scoped
-  // credentials and the untrusted candidate never reach a stage factory.
-  if (protectedMode(argv)) {
-    if (argv[0] !== "--d2-preflight") {
-      const cancellation = createLifecycleCancellation();
-      const stop = (signal) => cancellation.cancel(signal);
-      try {
-        if (argv.length === 1 && d2) {
-          const { executeD2, finalizeD2 } =
-            await import("./compose/d2-execution.mjs");
-          if (argv[0] === "--d2-finalize")
-            return EXIT_CODES[await finalizeD2(d2)];
-          if (argv[0] === "--d2-execute") {
-            for (const name of ["SIGINT", "SIGTERM"]) process.on(name, stop);
-            return EXIT_CODES[await executeD2(d2, cancellation)];
-          }
-        }
-      } catch {
-        // No exception contents, private receipts or job identifiers on stdout.
-      } finally {
-        for (const name of ["SIGINT", "SIGTERM"]) process.off(name, stop);
-      }
-      console.error("D2 control refused: invalid_dispatch");
-      return EXIT_CODES.blocked;
-    }
+// Only the protected controller checkout runs these commands. The CLI has
+// no option to supply the controller transport, credentials or receipt.
+async function protectedCommand(argv, d2, cancellation) {
+  if (argv[0] === "--d2-preflight") {
     let reason = "invalid_dispatch";
     try {
       if (argv.length === 1) {
@@ -126,11 +100,32 @@ export async function main(
     console.error(`D2 preflight refused: ${reason}`);
     return EXIT_CODES.blocked;
   }
+  try {
+    if (argv.length === 1 && d2) {
+      const { executeD2, finalizeD2 } =
+        await import("./compose/d2-execution.mjs");
+      if (argv[0] === "--d2-execute")
+        return EXIT_CODES[await executeD2(d2, cancellation)];
+      if (argv[0] === "--d2-finalize") return EXIT_CODES[await finalizeD2(d2)];
+    }
+  } catch {
+    // Never echo untrusted diagnostics or private data from a failed read.
+  }
+  console.error("D2 control refused: invalid_dispatch");
+  return EXIT_CODES.blocked;
+}
+
+/** Resolves with the exit code once cleanup has finished and the report is out. */
+export async function main(argv, adapters = wiring) {
+  if (argv[0] === "--d2-preflight") return protectedCommand(argv);
   const cancellation = createLifecycleCancellation();
   const stop = (signal) => cancellation.cancel(signal);
   // `on`, not `once`: a repeated signal must not kill the process mid-cleanup.
   for (const name of ["SIGINT", "SIGTERM"]) process.on(name, stop);
   try {
+    if (protectedMode(argv))
+      return await protectedCommand(argv, adapters.d2, cancellation);
+    const { stageFactories, driveCall, timeouts } = adapters;
     let input = {};
     try {
       input = parseRequest(argv);

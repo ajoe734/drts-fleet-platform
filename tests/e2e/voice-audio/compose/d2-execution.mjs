@@ -12,6 +12,7 @@ import {
 } from "../evidence/format.mjs";
 import { verifyArtifactBytes } from "../evidence/store.mjs";
 import { PINNED_FIELDS } from "./resource-pins.mjs";
+import { loadSmokePlan } from "./smoke-plan.mjs";
 
 const jobName = "D2 approval and budget preflight";
 const conclusions = ["success", "failure", "cancelled", "timed_out"];
@@ -22,10 +23,16 @@ const need = (ok) => {
 // Each independent read can fail. Still read the other sources, particularly
 // the bill: an absent upload or pin must never mask an identifiable overrun.
 async function read(operation) {
+  let timer;
   try {
-    return structuredClone(await operation());
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(resolve, 15_000, null);
+    });
+    return structuredClone(await Promise.race([operation(), timeout]));
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -46,6 +53,39 @@ function matches(key, receipt) {
   );
 }
 
+// Use the controller's authenticated read-only transport (d2-sources). The
+// executor cannot select a URL, return a conclusion for GitHub or select a job.
+async function github({ get }, key) {
+  const root =
+    "https://api.github.com/repos/ajoe734/drts-fleet-platform/actions/runs/" +
+    key.runId;
+  async function request(path) {
+    const response = await get(root + path, {
+      method: "GET",
+      redirect: "error",
+      headers: {
+        Accept: "application/vnd.github+json",
+        "Cache-Control": "no-cache",
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    need(
+      response.status === 200 &&
+        !response.redirected &&
+        !response.headers.has("link"),
+    );
+    return response.json();
+  }
+  const run = await request("");
+  const { jobs, total_count } = await request(
+    "/attempts/1/jobs?per_page=100&page=1",
+  );
+  need(Array.isArray(jobs) && jobs.length === total_count);
+  const original = jobs.filter((entry) => entry.name === jobName);
+  need(original.length === 1);
+  return { run, job: original[0] };
+}
+
 function originalJob(key, run, job) {
   return (
     run?.id === key.runId &&
@@ -61,6 +101,16 @@ function originalJob(key, run, job) {
     job.name === jobName &&
     job.head_sha === key.controllerSha
   );
+}
+
+function checkWindow({ request, preflight }, now) {
+  const { hosted } = preflight;
+  const approved = preflightApprovedD2(request, {
+    ...preflight,
+    hosted: { ...hosted, provider: { ...hosted.provider, now } },
+  });
+  need(approved.ok && now >= hosted.provider.now);
+  return approved;
 }
 
 function approve(key, { request, preflight }, now) {
@@ -87,7 +137,7 @@ function approve(key, { request, preflight }, now) {
         spend.receipts.has(row.settlementReceipt.uri),
     );
 
-  need(now >= hosted.provider.now);
+  checkWindow({ request, preflight }, now);
   return {
     ...key,
     request,
@@ -111,7 +161,7 @@ function reservation(control) {
   };
 }
 
-function ticket(control, smokePlanSha256) {
+function ticket(control) {
   const { runId, attempt, jobId, candidateSha, request } = control;
   const { scope, cases } = request.provider.run;
   const pins = Object.fromEntries(
@@ -122,7 +172,7 @@ function ticket(control, smokePlanSha256) {
     attempt,
     jobId,
     candidateSha,
-    smokePlanSha256,
+    smokePlanSha256: manifestSha256(loadSmokePlan()),
     cases,
     pins,
   });
@@ -143,15 +193,9 @@ async function teardown(sources, key) {
 
 async function launch(sources, control, cancellation) {
   // Reservation I/O cannot extend an approval or shorten the priced window.
-  const { request, preflight } = control;
-  const { hosted } = preflight;
-  const now = sources.clock();
-  const approved = preflightApprovedD2(request, {
-    ...preflight,
-    hosted: { ...hosted, provider: { ...hosted.provider, now } },
-  });
-  need(approved.ok && now >= hosted.provider.now);
-  const plan = ticket(control, approved.smokePlanSha256);
+  const approved = checkWindow(control, sources.clock());
+  const plan = ticket(control);
+  need(plan.smokePlanSha256 === approved.smokePlanSha256);
   const planSha256 = manifestSha256(plan);
   const abort = new AbortController();
   const unsubscribe = cancellation.onCancel(() => abort.abort());
@@ -160,7 +204,7 @@ async function launch(sources, control, cancellation) {
   );
   const signal = AbortSignal.any([abort.signal, deadline]);
   try {
-    if (signal.aborted) return { conclusion: "cancelled", confirmed: false };
+    if (signal.aborted) return { conclusion: "cancelled" };
     const interrupted = new Promise((resolve) =>
       signal.addEventListener("abort", () => resolve(null), { once: true }),
     );
@@ -171,13 +215,12 @@ async function launch(sources, control, cancellation) {
     if (signal.aborted)
       return {
         conclusion: deadline.aborted ? "timed_out" : "cancelled",
-        confirmed: false,
       };
     need(
       result.planSha256 === planSha256 &&
         conclusions.includes(result.conclusion),
     );
-    return { conclusion: result.conclusion, confirmed: true };
+    return { conclusion: result.conclusion, planSha256 };
   } finally {
     unsubscribe();
   }
@@ -187,8 +230,20 @@ async function launch(sources, control, cancellation) {
 // executor exit is the original job result, never a settlement verdict.
 export async function executeD2(sources, cancellation) {
   const dispatch = identity(sources.env);
+  for (const method of [
+    "preflight",
+    "get",
+    "clock",
+    "reserveOnce",
+    "pending",
+    "runIsolated",
+    "stopBilling",
+    "cleanup",
+    "saveOutcome",
+  ])
+    need(typeof sources[method] === "function");
   const snapshot = structuredClone(await sources.preflight());
-  const { run, job } = await sources.github(dispatch);
+  const { run, job } = await github(sources, dispatch);
   positive(job.id, "job");
   const key = Object.freeze({ ...dispatch, jobId: job.id });
   need(
@@ -206,9 +261,9 @@ export async function executeD2(sources, cancellation) {
   );
   need(claim?.created === true);
 
-  let result = { conclusion: "failure", confirmed: false };
+  let result = { conclusion: "failure" };
   try {
-    const locked = structuredClone(await sources.pending(dispatch));
+    const locked = await read(() => sources.pending(dispatch));
     const { budgetReservation, ...saved } = locked.control;
     verifyArtifactBytes(budgetReservation, manifestBytes(reservation(control)));
     need(isDeepStrictEqual(saved, control) && !locked.outcome);
@@ -217,11 +272,12 @@ export async function executeD2(sources, cancellation) {
     // A lost executor is a failure, never permission to launch a second one.
   } finally {
     const released = await teardown(sources, key);
-    if (!released && result.conclusion === "success")
-      result.conclusion = "failure";
-    await sources.saveOutcome(key, { ...result, released });
+    result.released = released;
+    await sources.saveOutcome(key, { ...result });
   }
-  return result.conclusion === "success" ? "passed" : "failed";
+  return result.released && result.conclusion === "success"
+    ? "passed"
+    : "failed";
 }
 
 // Run on the protected controller *after* the original job. No launch or
@@ -233,15 +289,16 @@ export async function finalizeD2(sources) {
   need(matches(dispatch, control));
   const key = Object.freeze({ ...dispatch, jobId: control.jobId });
   const released = await teardown(sources, key);
-  const [github, publication, material, bill, ledger, pin] = await Promise.all([
-    read(() => sources.github(key)),
-    read(() => sources.publication(key)),
-    read(() => sources.material(key)),
-    read(() => sources.bill(key)),
-    read(() => sources.ledger(key)),
-    read(() => sources.pin(key)),
-  ]);
-  const { run, job } = github ?? {};
+  const [terminal, publication, material, bill, ledger, pin] =
+    await Promise.all([
+      read(() => github(sources, key)),
+      read(() => sources.publication(key)),
+      read(() => sources.material(key)),
+      read(() => sources.bill(key)),
+      read(() => sources.ledger(key)),
+      read(() => sources.pin(key)),
+    ]);
+  const { run, job } = terminal ?? {};
   const originalConclusion =
     originalJob(key, run, job) &&
     job.status === "completed" &&
@@ -269,12 +326,13 @@ export async function finalizeD2(sources) {
     pin,
   );
   const complete =
+    verified.settlementVerified &&
     released &&
-    outcome?.confirmed === true &&
+    outcome?.planSha256 === manifestSha256(ticket(control)) &&
     outcome.released === true &&
     outcome.conclusion === originalConclusion &&
     originalConclusion !== null;
-  if (complete && verified.settlementVerified) {
+  if (complete) {
     // Compare-and-swap the outstanding hold and publish precisely the bytes
     // and independent pin that passed, without a second read of mutable data.
     const committed = await read(() =>
@@ -301,10 +359,9 @@ export async function finalizeD2(sources) {
     reason:
       verified.reason ??
       (complete ? "commit_unconfirmed" : "execution_unconfirmed"),
-    accountedUsdMicros: Math.max(
-      control.holdUsdMicros,
-      verified.accountedUsdMicros,
-    ),
+    accountedUsdMicros: verified.settlementVerified
+      ? control.holdUsdMicros
+      : verified.accountedUsdMicros,
   });
   return "failed";
 }
