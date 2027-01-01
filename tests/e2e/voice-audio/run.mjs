@@ -77,12 +77,30 @@ function parseRequest(argv) {
 /** Resolves with the exit code once cleanup has finished and the report is out. */
 export async function main(
   argv,
-  { stageFactories, driveCall, timeouts } = wiring,
+  { stageFactories, driveCall, timeouts, d2 } = wiring,
 ) {
   // Only the protected controller checkout runs this command. The scoped
   // credentials and the untrusted candidate never reach a stage factory.
   if (protectedMode(argv)) {
     if (argv[0] !== "--d2-preflight") {
+      const cancellation = createLifecycleCancellation();
+      const stop = (signal) => cancellation.cancel(signal);
+      try {
+        if (argv.length === 1 && d2) {
+          const { executeD2, finalizeD2 } =
+            await import("./compose/d2-execution.mjs");
+          if (argv[0] === "--d2-finalize")
+            return EXIT_CODES[await finalizeD2(d2)];
+          if (argv[0] === "--d2-execute") {
+            for (const name of ["SIGINT", "SIGTERM"]) process.on(name, stop);
+            return EXIT_CODES[await executeD2(d2, cancellation)];
+          }
+        }
+      } catch {
+        // No exception contents, private receipts or job identifiers on stdout.
+      } finally {
+        for (const name of ["SIGINT", "SIGTERM"]) process.off(name, stop);
+      }
       console.error("D2 control refused: invalid_dispatch");
       return EXIT_CODES.blocked;
     }
