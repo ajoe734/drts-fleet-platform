@@ -19,7 +19,9 @@ const stageOrigins = ECPAY_ACTION_ORIGINS.filter((origin) =>
 );
 
 async function fetchStageSession() {
-  const session = await fetchEcpayBindingSession();
+  // Same-origin GET omits Origin. The BFF verifies it on POST before the
+  // server chooses the browser's 3DS return URL for GetTokenbyBindingCard.
+  const session = await fetchEcpayBindingSession(passengerFetch, "POST");
   if (
     session.provider !== "ecpay" ||
     session.sandbox !== true ||

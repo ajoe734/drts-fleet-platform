@@ -125,12 +125,13 @@ export async function bindReviewCard(
     const [session] = await Promise.all([
       page.waitForResponse(
         (r) =>
-          r.url() === origin + methodsPath + "?binding_session=1" &&
-          r.request().method() === "GET",
+          r.url() === origin + methodsPath + "/binding-session" &&
+          r.request().method() === "POST",
       ),
       add.click(),
     ]);
-    expect(session.status()).toBe(200);
+    expect(session.status()).toBe(201);
+    expect(await session.request().headerValue("origin")).toBe(origin);
     const { data } = await session.json();
     expect(data.provider).toBe("ecpay");
     expect(data.sandbox).toBe(true);

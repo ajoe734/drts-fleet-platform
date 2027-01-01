@@ -36,7 +36,8 @@ async function mount(
   const posts: { url: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (url.endsWith("/me")) return apiWireResponse(me);
-    if (url.endsWith("?binding_session=1")) return apiWireResponse(session);
+    if (url === methodsPath + "/binding-session" && init?.method === "POST")
+      return apiWireResponse(session, 201);
     if (init?.method === "POST") {
       posts.push({ url, body: JSON.parse(String(init.body)) });
       return apiWireResponse({

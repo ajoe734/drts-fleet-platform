@@ -132,11 +132,14 @@ export async function fetchEcpayBindingSession(
     url: string,
     init?: RequestInit,
   ) => Promise<Response> = passengerFetch,
+  method: "GET" | "POST" = "GET",
 ): Promise<EcpayBindingSession> {
   const response = await fetchFn(
-    "/api/passenger-app/payment-methods?binding_session=1",
+    method === "POST"
+      ? "/api/passenger-app/payment-methods/binding-session"
+      : "/api/passenger-app/payment-methods?binding_session=1",
     {
-      method: "GET",
+      method,
       headers: { Accept: "application/json" },
     },
   );
