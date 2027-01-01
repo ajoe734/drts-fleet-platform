@@ -478,13 +478,18 @@ export function bookingReadback(run, fixture, store, tools) {
   return Object.freeze({
     async beforeAnswer(channel, armed, evidence) {
       const names = completedTools(tools);
+      const main = structuredClone(tools.events);
+      const binding = structuredClone(armed);
+      const firstPrepare = names.indexOf("prepare_booking");
       requireCheck(
         !pinned &&
           channel &&
           armed?.session &&
           armed.confirmation &&
           names.length >= 3 &&
-          names.slice(0, -2).every((n) => n === "resolve_location") &&
+          firstPrepare >= 1 &&
+          names.slice(0, firstPrepare).every((n) => n === "resolve_location") &&
+          names.slice(firstPrepare, -1).every((n) => n === "prepare_booking") &&
           names.at(-2) === "prepare_booking" &&
           names.at(-1) === "present_confirmation" &&
           tools.events.every(
@@ -494,9 +499,19 @@ export function bookingReadback(run, fixture, store, tools) {
       );
       const recording = pinRecording(channel, armed.session, evidence);
       const slot = await store.readSlot(run, fixture, channel);
-      const presentation = await store.capturePresentation(run, slot, armed);
+      const presentation = structuredClone(
+        await store.capturePresentation(run, slot, armed),
+      );
       await effects(0);
+      requireCheck(
+        !pinned &&
+          !tools.failures.length &&
+          isDeepStrictEqual(main, tools.events) &&
+          isDeepStrictEqual(binding, armed),
+        "changed_presentation",
+      );
       pinned = structuredClone({
+        main,
         channel,
         armed,
         presentation,
@@ -532,7 +547,7 @@ export function bookingReadback(run, fixture, store, tools) {
       });
       requireCheck(result === true, "missing_recording_proof");
     },
-    async booking(answer) {
+    async booking(answer, nativeProof) {
       if (!pinned) {
         await effects(0);
         return { status: "blocked", reason: "missing_booking_playback" };
@@ -550,12 +565,23 @@ export function bookingReadback(run, fixture, store, tools) {
           // authenticated Worker's post-playback utterance proves onset.
           Number.isSafeInteger(answer.inputEpoch) &&
           answer.inputEpoch >= pinned.presentation.armedAtInputEpoch &&
+          isDeepStrictEqual(pinned.main, tools.events.slice(0, -2)),
+        "unconfirmed_booking",
+      );
+      if (nativeProof === undefined) {
+        requireCheck(
           tools.events.every(
             (e) => e.sessionIdHash === tools.events[0].sessionIdHash,
           ),
-        "unconfirmed_booking",
-      );
+          "unconfirmed_booking",
+        );
+      }
       const s = await reread();
+      if (nativeProof !== undefined) {
+        const { consumeNativeProof } =
+          await import("./native-booking-bridge.mjs");
+        consumeNativeProof(nativeProof, tools, pinned, answer, s);
+      }
       requireCheck(s.input_epoch === answer.inputEpoch, "stale_epoch");
       if (answer.decision === "reject") {
         await checkSpokenRefusal(run, s, answer, pinned.armed);

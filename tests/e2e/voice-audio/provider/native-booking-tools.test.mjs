@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { after, mock, test } from "node:test";
+import { after, mock, test as register } from "node:test";
 import { extendProjection } from "../compose/native-readonly.mjs";
 import { judgeNativeBooking } from "./native-booking-tools.mjs";
 import { projectToolExecutionObservation } from "../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
@@ -61,7 +61,19 @@ const proposalRef = "prop_unit",
   confirmation = "test-confirmation",
   source = "synthetic-utterance";
 
-function context(callId, responseId, utterance) {
+const defaults = {
+  sessionId,
+  source,
+  confirmation,
+  proposalRef,
+  generation: 2,
+};
+function context(
+  callId,
+  responseId,
+  utterance,
+  { sessionId, source } = defaults,
+) {
   return trustedExecutionContextSchema.parse({
     voiceSessionId: sessionId,
     resourceScopeId: "synthetic-scope",
@@ -69,7 +81,7 @@ function context(callId, responseId, utterance) {
     controlOwner: "ai",
     leaseEpoch: 0,
     sessionVersion: 1,
-    inputEpoch: 0,
+    inputEpoch: utterance && sessionId === "session" ? 1 : 0,
     lastProcessedInputSequence: 0,
     providerCallId: callId,
     providerResponseId: responseId ?? `resp_${callId}`,
@@ -94,14 +106,30 @@ function execution(exchange) {
     responseBodyText: JSON.stringify({ data: exchange.data }),
     statusCode: exchange.statusCode,
     elapsedMs: 1,
-    sessionId,
+    sessionId: exchange.session_id,
     caseId: "va_b01",
   });
   assert.equal(row.outcome, exchange.data.outcome);
   assert.equal(row.error_code, undefined); // real observer omits absent error_code
   return { ...row, atMs: 2 };
 }
-async function fixture(decision = "confirm", relay = false, mainTools = false) {
+export async function fixture(
+  decision = "confirm",
+  relay = false,
+  mainTools = false,
+  hooks,
+) {
+  const bridge = mainTools === "bridge";
+  const ids = bridge
+    ? {
+        sessionId: "session",
+        source: "caller",
+        confirmation: "id",
+        proposalRef: "ref",
+        generation: 4,
+      }
+    : defaults;
+  const { sessionId, source, confirmation, proposalRef, generation } = ids;
   const events = [],
     sessions = [],
     sockets = [],
@@ -162,12 +190,15 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
     MemorySocket,
     async () => "us-central1",
   );
-  const call = new GeminiLiveDuplexSession(factory, {
-    url: hostedNativeVoiceEndpoint(target),
-    voice: "Aoede",
-    headers: { Authorization: "Bearer synthetic" },
-    model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
-  });
+  const call = new GeminiLiveDuplexSession(
+    hooks ? hooks.wrap(factory) : factory,
+    {
+      url: hostedNativeVoiceEndpoint(target),
+      voice: "Aoede",
+      headers: { Authorization: "Bearer synthetic" },
+      model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+    },
+  );
   call.onEvent((e) => {
     if (e.kind === "tool_proposal") proposals.push(e);
   });
@@ -185,8 +216,9 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
     const parent = await handshake();
     await connecting;
     const mainExchanges = [];
-    const mainNames =
-      mainTools === "booking"
+    const mainNames = bridge
+      ? ["resolve_location", "prepare_booking", "present_confirmation"]
+      : mainTools === "booking"
         ? ["prepare_booking", "present_confirmation"]
         : mainTools
           ? ["search_service_knowledge"]
@@ -255,16 +287,22 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
               id: wireId,
               name,
               args:
-                name === "present_confirmation"
-                  ? { proposal_ref: proposalRef }
-                  : name === "prepare_booking"
-                    ? {
-                        pickup_location_ref: "synthetic-pickup",
-                        dropoff_location_ref: "synthetic-dropoff",
-                        timing: { mode: "on_demand" },
-                        passenger_count: 1,
-                      }
-                    : { query: "synthetic query" },
+                name === "resolve_location"
+                  ? {
+                      mode: "search",
+                      field: "pickup",
+                      description: "synthetic pickup",
+                    }
+                  : name === "present_confirmation"
+                    ? { proposal_ref: proposalRef }
+                    : name === "prepare_booking"
+                      ? {
+                          pickup_location_ref: "synthetic-pickup",
+                          dropoff_location_ref: "synthetic-dropoff",
+                          timing: { mode: "on_demand" },
+                          passenger_count: 1,
+                        }
+                      : { query: "synthetic query" },
             },
           ],
         },
@@ -273,27 +311,34 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
       const main = proposals.find((e) => e.callId === `1:${wireId}`);
       assert.ok(main);
       const result =
-        name === "search_service_knowledge"
+        name === "resolve_location"
           ? {
               tool: name,
-              outcome: "needs_input",
-              data: { missing: ["pickup"] },
+              outcome: "ok",
+              data: { location_ref: "synthetic-pickup" },
               correlation_ref: `exec_${main.callId}`,
             }
-          : {
-              tool: name,
-              outcome: "ok",
-              data: {
-                proposal_ref: proposalRef,
-                authoritative_readback: "synthetic audio",
-                readback_summary: "synthetic summary",
-              },
-              correlation_ref: `exec_${main.callId}`,
-            };
+          : name === "search_service_knowledge"
+            ? {
+                tool: name,
+                outcome: "needs_input",
+                data: { missing: ["pickup"] },
+                correlation_ref: `exec_${main.callId}`,
+              }
+            : {
+                tool: name,
+                outcome: "ok",
+                data: {
+                  proposal_ref: proposalRef,
+                  authoritative_readback: "synthetic audio",
+                  readback_summary: "synthetic summary",
+                },
+                correlation_ref: `exec_${main.callId}`,
+              };
       // NativeVoiceRoute.mainDialogueResult sends only this projection to the
       // main socket. The HTTP observer still records the unprojected result.
       const data = { ...result.data };
-      if (name !== "search_service_knowledge") {
+      if (name !== "search_service_knowledge" && name !== "resolve_location") {
         delete data.authoritative_readback;
         delete data.readback_summary;
         data.readback_instruction =
@@ -308,10 +353,23 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
         name,
         statusCode: 200,
         requestIdHash: h(`http-main-${i}`),
-        context: context(main.callId),
+        context: context(main.callId, undefined, undefined, ids),
         data: result,
       });
     }
+    const readback = {
+      kind: "confirmation_readback",
+      session_id: sessionId,
+      confirmation_id: confirmation,
+      statusCode: 200,
+      requestIdHash: h("http-readback"),
+      data: {
+        armed: true,
+        playback_sequence: 3,
+        playback_generation: generation,
+      },
+    };
+    if (hooks) await hooks.beforeAnswer(readback);
     const judgePrompt = `Synthetic judge for ${proposalRef}`;
     call.requestConfirmationDecision(
       {
@@ -350,7 +408,7 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
       data: { decision_status: decision },
       correlation_ref: `exec_${appId}`,
     };
-    call.submitToolResult(p.callId, result, relay);
+    if (!hooks?.omitOutput) call.submitToolResult(p.callId, result, relay);
     await next();
     const utterance = {
       requestId,
@@ -361,13 +419,14 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
       callerLegId: sessionId,
       confirmationId: confirmation,
       startedAfterPlaybackSeq: 3,
-      playbackGeneration: 2,
+      playbackGeneration: generation,
       echoFiltered: true,
     };
     const trusted = context(
       appId,
       decision === "confirm" ? p.responseId : undefined,
       decision === "confirm" ? utterance : undefined,
+      ids,
     );
     const s = sessions.find((x) => x.instructions_kind === "main_dialogue");
     assert.ok(s);
@@ -378,7 +437,9 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
       model: target.modelId,
       promptSha256: h(VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n")),
       toolSchemaSha256: s.tool_schema_sha256,
-      candidateSha: "ab".repeat(20),
+      candidateSha: bridge
+        ? "b31d3cb8eb0c905a3028c0bf51c71a66f071a16b"
+        : "ab".repeat(20),
     };
     const exchange = {
       kind: "tool_execution",
@@ -389,14 +450,6 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
       context: trusted,
       decision,
       data: result,
-    };
-    const readback = {
-      kind: "confirmation_readback",
-      session_id: sessionId,
-      confirmation_id: confirmation,
-      statusCode: 200,
-      requestIdHash: h("http-readback"),
-      data: { armed: true, playback_sequence: 3, playback_generation: 2 },
     };
     const input = {
       observation: { events, sessions, failures: [] },
@@ -432,7 +485,7 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
         confirmation,
         requestId,
         sourceUtteranceRef: source,
-        generation: 2,
+        generation,
         sequence: 3,
         ack: { ...readback, data: { ...readback.data } },
       },
@@ -440,12 +493,13 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
         voice_session_id: sessionId,
         proposal_ref: proposalRef,
         confirmation_id: confirmation,
-        playback_generation: 2,
+        playback_generation: generation,
         armed_after_playback_seq: "3",
         decision,
         state: decision === "confirm" ? "consumed" : "invalidated",
         receipt_status: decision === "confirm" ? "succeeded" : null,
-        order_id: decision === "confirm" ? "test-order" : null,
+        order_id:
+          decision === "confirm" ? (bridge ? "order" : "test-order") : null,
       },
       judgment: { ...utterance, decision, confirmationId: confirmation },
     };
@@ -453,11 +507,11 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
     // toolResponse for this child call. Its presence changes no count.
     assert.equal(
       parent.sent.filter((x) => x.clientContent).length,
-      relay ? 1 : 0,
+      relay && !hooks?.omitOutput ? 1 : 0,
     );
     assert.equal(
       parent.sent.filter((x) => x.toolResponse).length,
-      mainNames.length + (mainTools === "booking" ? 1 : 0),
+      mainNames.length + (mainNames.includes("prepare_booking") ? 1 : 0),
     );
     return input;
   } finally {
@@ -470,6 +524,12 @@ const rejected = (input, code) =>
     () => judgeNativeBooking(input),
     (error) => error.code === code,
   );
+
+// The bridge imports this file for its fixtures. Keep each case under its
+// own entry point during both offline collection and node:test execution.
+function test(...args) {
+  if (import.meta.main) return register(...args);
+}
 
 test("real Gemini sockets: affirmative/rejection, optional relay, independent API join", async () => {
   for (const d of ["confirm", "reject"])
