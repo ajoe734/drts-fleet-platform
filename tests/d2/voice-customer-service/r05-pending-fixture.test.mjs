@@ -52,6 +52,7 @@ import {
   hashOpaqueId,
   OPENAI_REALTIME_BATCH_PLAN,
   plannedProviderSessionsForCase,
+  reserveRunBudget,
 } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   audibleParts,
@@ -1419,6 +1420,43 @@ test("a run with VA-R05 is reserved for all that its call may take", () => {
     assert.ok(sessions(batch) <= limit, batch.join());
   }
   assert.ok(sessions(D2_CASE_IDS) > limit);
+});
+
+test("R05 shares boot with A01 but the next paid case must fit both caps", () => {
+  const quote = (cases, max_budget_usd) =>
+    reserveRunBudget({
+      cases,
+      provider: "openai_realtime",
+      dry_run: false,
+      includes_tts: true,
+      max_budget_usd,
+    });
+  const solo = quote([CASE_ID]);
+  assert.equal(solo.ok, true);
+  assert.equal(solo.planned_provider_sessions, 7);
+  assert.deepEqual(quote([CASE_ID, "VA-A01"]), solo);
+  const pair = [CASE_ID, "VA-R03"];
+  const full = quote(pair);
+  assert.equal(full.ok, true);
+  assert.equal(full.planned_provider_sessions, 8);
+  assert.equal(full.max_budget_usd, 5);
+  assert.ok(
+    full.breakdown_usd.provider_sessions_usd >
+      solo.breakdown_usd.provider_sessions_usd,
+  );
+  assert.ok(
+    full.breakdown_usd.tts_synthesis_usd > solo.breakdown_usd.tts_synthesis_usd,
+  );
+  assert.equal(quote(pair, full.reserved_usd).ok, true);
+  const short = quote(pair, full.reserved_usd - 0.000001);
+  assert.deepEqual(
+    [short.ok, short.reason, short.detail_code],
+    [false, "budget_exhausted", "worst_case_exceeds_cap"],
+  );
+  assert.equal(
+    quote([...pair, "VA-A04"]).detail_code,
+    "session_count_exceeds_envelope",
+  );
 });
 
 test("a confirmation may be read aloud only at a cost that is reserved", () => {
@@ -4417,6 +4455,23 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         }
         const job = await refused("fixture_database_not_mounted", { h, dir });
         assert.deepEqual([job.synthesized, job.admitted], [0, 0]);
+
+        // A usable login under another service name must not authorize R05.
+        const wrongService = join(dir, "other-service.conf");
+        writeFileSync(
+          wrongService,
+          readFileSync(serviceFile, "utf8").replace(
+            "[voice_d2_r05]",
+            "[voice_d2_r06]",
+          ),
+          { mode: 0o600 },
+        );
+        const other = await refused("fixture_database_unavailable", {
+          h,
+          dir,
+          serviceFile: wrongService,
+        });
+        assert.deepEqual([other.synthesized, other.admitted], [0, 0]);
       }),
   );
   // Both databases are complete, and an API like any other is connected to
