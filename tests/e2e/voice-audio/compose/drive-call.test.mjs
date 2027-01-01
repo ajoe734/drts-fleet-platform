@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test as register } from "node:test";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 import {
   encodeWavPcm16,
@@ -34,6 +34,12 @@ import {
   checkRelease,
   carrierEnded,
 } from "./drive-call.mjs";
+
+// The bridge imports this file for its fixtures. Keep each case under its
+// own entry point during both offline collection and node:test execution.
+function test(...args) {
+  if (import.meta.main) return register(...args);
+}
 
 test("trigger routing refuses a live profile, a smoke step, the original D1 reference and a different run", async () => {
   let calls = 0;
@@ -295,7 +301,7 @@ test("Stasis and both sides of a single ExternalMedia bridge must identify this 
 });
 
 // Synthetic boundary rows. The isolated runner uses C04's own SQL readers.
-function exampleBooking() {
+export function exampleBooking() {
   const slot = {
     voice_session_id: "session",
     input_epoch: 1,
@@ -546,6 +552,8 @@ function exampleBooking() {
     tools,
     counts,
     readback,
+    run,
+    armed,
     store,
     settlement,
     journal,
