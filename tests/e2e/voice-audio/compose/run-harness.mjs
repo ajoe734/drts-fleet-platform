@@ -3,9 +3,8 @@
 // preflight, pinned stages, the call itself, cleanup and one result.
 //
 // This module starts nothing by itself. Every resource and the call come from
-// the functions passed in. It never authorizes live execution: a live request
-// is refused here until VOICE-E2E-COMPOSE-001 adds the real authorization
-// check. See README.md, "The run.mjs entry point".
+// the functions passed in. Ordinary LIVE requests are always refused. Only
+// the protected controller can hand off a reserved, single-use invocation.
 
 import { performance } from "node:perf_hooks";
 import { preflightHostedPlan } from "../ci/hosted-plan.mjs";
@@ -159,20 +158,33 @@ function refusal({ request, control, approvedScope, timeouts }) {
  * in `finally`, return the result. Never rejects for a failed run. The inputs
  * and the factory, call and release contracts are in README.md.
  */
-export async function runHarness({
-  runId,
-  request,
-  control,
-  approvedScope,
-  stageFactories,
-  driveCall,
-  timeouts,
-  scheduler = createMonotonicScheduler(),
-  cancellation = createLifecycleCancellation(),
-}) {
+export async function runHarness(options) {
+  const {
+    runId,
+    request,
+    control,
+    approvedScope,
+    stageFactories,
+    driveCall,
+    timeouts,
+    scheduler = createMonotonicScheduler(),
+    cancellation = createLifecycleCancellation(),
+  } = options;
   const smokePlan = loadSmokePlan();
   const smokePlanSha256 = manifestSha256(smokePlan);
-  const steps = smokePlan.map(({ id }) => ({
+  // Admission is keyed by object identity, consumed before any factory, and
+  // cannot be serialized into the request, scope or public preflight file.
+  const selection =
+    request?.profile === LIVE && options.admission
+      ? (await import("./d2-execution.mjs")).consumeD2Admission(options)
+      : null;
+  const schedule = selection
+    ? [
+        smokePlan[0],
+        ...selection.map((id) => Object.freeze({ id, caseId: id })),
+      ]
+    : smokePlan;
+  const steps = schedule.map(({ id }) => ({
     id,
     status: "not_run",
     reason: null,
@@ -235,7 +247,8 @@ export async function runHarness({
     return result();
   }
 
-  const refused = refusal({ request, control, approvedScope, timeouts });
+  const refused =
+    !selection && refusal({ request, control, approvedScope, timeouts });
   if (refused) return refuse(refused);
 
   const factories = stageFactories ?? {};
@@ -257,7 +270,9 @@ export async function runHarness({
       runId,
       candidateSha,
       profile,
-      approvedScope: structuredClone(approvedScope),
+      approvedScope: structuredClone(
+        selection ? options.admission.pins : approvedScope,
+      ),
     });
     const { timeoutMs, acquireResource, observeResources, releaseResource } =
       spec;
@@ -426,7 +441,7 @@ export async function runHarness({
         fail("call", cancellation.reason, { stepId: row.id });
       if (firstFailure) break;
       const { status, reason, error } = await call(
-        smokePlan[index],
+        schedule[index],
         row.id,
       ).catch((rejected) => ({
         status: "failed",
@@ -434,7 +449,8 @@ export async function runHarness({
         error: rejected,
       }));
       Object.assign(row, { status, reason });
-      if (status === "failed") fail("call", reason, { stepId: row.id, error });
+      if (status === "failed" || (selection && status !== "passed"))
+        fail("call", reason ?? "incomplete_call", { stepId: row.id, error });
     }
     // Supplement the ten unchanged verdicts only on the pinned, zero-cost
     // media profile. Use the unused part of the existing ten-call budget.
