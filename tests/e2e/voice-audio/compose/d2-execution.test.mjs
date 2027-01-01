@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFile, readdir, mkdtemp, rm } from "node:fs/promises";
+import { readFile, readdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { test } from "node:test";
 import { main } from "../run.mjs";
 import {
@@ -184,8 +184,14 @@ async function setup(conclusion = "success", options) {
 }
 
 for (const conclusion of ["success", "failure", "cancelled", "timed_out"]) {
-  test(`only the completed ${conclusion} job can settle the original reservation`, async () => {
-    const s = await setup(conclusion);
+  test(`the CLI and completed job settle an acknowledged ${conclusion} call`, async () => {
+    const job = conclusion === "success" ? "success" : "failure";
+    const s = await setup(job);
+    const { isolated } = s.d2;
+    s.d2.isolated = (command) => ({
+      ...isolated(command),
+      ...(command.action === "case" && { conclusion }),
+    });
     const expected = conclusion === "success" ? 0 : 1;
     assert.equal(await s.execute(), expected);
     assert.deepEqual(s.log, [
@@ -210,6 +216,8 @@ for (const conclusion of ["success", "failure", "cancelled", "timed_out"]) {
     assert.equal(s.holds.length, 0);
     assert.equal(s.commits.length, 1);
     const [saved] = s.commits;
+    assert.equal(saved.outcome.conclusion, conclusion);
+    assert.equal(saved.originalConclusion, job);
     assert.deepEqual(saved.record, s.f.evidence.record);
     assert.equal(saved.record.settledUsdMicros, 1000);
     assert.deepEqual(
@@ -797,7 +805,7 @@ async function privateSources(conclusion) {
   let generation = 1;
   const events = [];
   const journal = () => objects["journal/d2-journal.json"];
-  function respond({ url, method, body, headers }, phase, child) {
+  function respond({ url, method, body, headers, pid }, phase, child) {
     const auth = headers.Authorization;
     const path = new URL(url);
     if (path.hostname === "api.github.com") {
@@ -854,6 +862,15 @@ async function privateSources(conclusion) {
       assert.deepEqual(plan.cases, cases);
       assert.deepEqual(plan.pins, resources);
       assert.equal(journal().pending.row.reservedUsdMicros, hold);
+      if (action === "case" && s.signal) {
+        s.entryIsNode = pid === child.pid;
+        // Only signal the step entry PID. If a shell still owns that PID,
+        // let the call finish normally so the regression leaves no orphan.
+        if (s.entryIsNode) {
+          child.kill(s.signal);
+          return;
+        }
+      }
       if (action === "case" && s.kill) {
         child.kill("SIGKILL");
         return;
@@ -900,20 +917,40 @@ async function privateSources(conclusion) {
         globalThis.fetch=(url,{method,body,headers,redirect,signal,cache})=>{
           if(!url.startsWith("https://") || redirect!=="error" || !signal || cache!=="no-store")throw Error("transport");
           const id=++seq;
-          process.send({id,url,method,body,headers});
+          process.send({id,url,method,body,headers,pid:process.pid});
           return new Promise(resolve=>pending.set(id,resolve));
         };
       `;
       const childEnv = { ...env, RUNNER_TEMP: dir };
       if (phase === "finalize") delete childEnv.D2_LAUNCH_TOKEN;
+      const preload =
+        "--import=data:text/javascript," + encodeURIComponent(intercept);
+      const shell = phase === "execute" && s.signal;
+      let script;
+      if (shell) {
+        const root = new URL("../../../../", import.meta.url);
+        const workflow = await readFile(
+          new URL(".github/workflows/voice-audio-e2e.yml", root),
+          "utf8",
+        );
+        script = workflow
+          .split("      - name: Verify this run's approvals")[1]
+          .split("        run: |\n")[1]
+          .split("      - uses:")[0];
+        await symlink(fileURLToPath(root), join(dir, "controller"));
+        childEnv.PATH = process.env.PATH;
+        childEnv.NODE_OPTIONS = preload;
+      }
       const child = spawn(
-        process.execPath,
-        [
-          "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
-          "--import=data:text/javascript," + encodeURIComponent(intercept),
-          fileURLToPath(new URL("../run.mjs", import.meta.url)),
-          "--d2-" + phase,
-        ],
+        shell ? "bash" : process.execPath,
+        shell
+          ? ["-e", "-c", script]
+          : [
+              "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+              preload,
+              fileURLToPath(new URL("../run.mjs", import.meta.url)),
+              "--d2-" + phase,
+            ],
         {
           cwd: dir,
           env: childEnv,
@@ -949,7 +986,9 @@ async function privateSources(conclusion) {
       if (errors.length) throw errors[0];
       assert.equal(out, "");
       assert.doesNotMatch(err, /private|Bearer|voice-evidence/iu);
-      const files = await readdir(dir);
+      const files = (await readdir(dir)).filter(
+        (name) => name !== "controller",
+      );
       if (files.length) {
         assert.notEqual(phase, "finalize");
         assert.deepEqual(files, ["d2-preflight.json"]);
@@ -1114,7 +1153,7 @@ test("protected CLI keeps its snapshot private across the original job and recov
   assert.equal(s.journal().pending, null);
   assert.deepEqual(s.events, []);
   assert.equal(await s.cli("execute"), 0);
-  const { control } = s.journal().pending;
+  const { control, outcome } = s.journal().pending;
   assert.equal(
     control.preflight.approval.history[0].comment,
     "private-comment",
@@ -1135,6 +1174,8 @@ test("protected CLI keeps its snapshot private across the original job and recov
     pending: null,
     settlements: [
       {
+        outcome,
+        originalConclusion: "success",
         record: s.f.evidence.record,
         receiptBytes: s.f.evidence.receiptBytes.toString("base64"),
         pin: s.f.pin,
@@ -1144,6 +1185,54 @@ test("protected CLI keeps its snapshot private across the original job and recov
   assert.equal(await s.cli("execute"), 2);
   assert.equal(s.events.filter((action) => action === "case").length, 1);
 });
+
+for (const [verdict, job, allowed] of [
+  ["timed_out", "failure", true],
+  ["cancelled", "failure", true],
+  ["failure", "success", false],
+  ["success", "failure", false],
+  ["cancelled", "timed_out", false],
+  ["failure", "cancelled", false],
+]) {
+  test("CLI retains " + verdict + " against GitHub " + job, async () => {
+    const s = await privateSources(job);
+    const { isolated } = s.d2;
+    s.d2.isolated = (command) => ({
+      ...isolated(command),
+      ...(command.action === "case" && { conclusion: verdict }),
+    });
+    assert.equal(await s.cli("execute"), verdict === "success" ? 0 : 1);
+    assert.equal(await s.cli("finalize"), 1);
+    const { pending, settlements } = s.journal();
+    assert.equal(settlements.length, allowed ? 1 : 0);
+    const saved = allowed ? settlements[0] : pending.anomaly;
+    assert.equal(saved.outcome.conclusion, verdict);
+    assert.equal(saved.originalConclusion, job);
+    if (!allowed) assert.equal(saved.accountedUsdMicros, hold);
+  });
+}
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(
+    "workflow step entry receives " +
+      signal +
+      " and records cancellation after stop and cleanup",
+    async () => {
+      const s = await privateSources("cancelled");
+      s.signal = signal;
+      const code = await s.cli("execute");
+      assert.equal(s.entryIsNode, true);
+      assert.equal(code, 1);
+      assert.deepEqual(s.events.slice(-2), ["stop", "cleanup"]);
+      const { outcome } = s.journal().pending;
+      assert.equal(outcome.conclusion, "cancelled");
+      assert.equal(outcome.firstFailureReason, signal);
+      assert.equal(outcome.confirmed, false);
+      assert.equal(await s.cli("finalize"), 1);
+      assert.equal(s.journal().pending.anomaly.accountedUsdMicros, hold);
+    },
+  );
+}
 
 test("SIGKILL during an isolated case leaves only the private lock for the next controller", async () => {
   const s = await privateSources("cancelled");

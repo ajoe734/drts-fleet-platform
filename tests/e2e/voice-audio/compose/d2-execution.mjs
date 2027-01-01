@@ -394,6 +394,15 @@ export async function executeD2(sources, cancellation) {
     : "failed";
 }
 
+// The CLI exits 1 for an acknowledged failure, timeout or cancellation.
+// GitHub can also terminate the job itself with the matching conclusion.
+function matchesConclusion(verdict, job) {
+  return (
+    conclusions.includes(verdict) &&
+    (job === verdict || (job === "failure" && verdict !== "success"))
+  );
+}
+
 // Run on the protected controller *after* the original job. No launch or
 // reservation creation on recovery, even if the executor never reported back.
 export async function finalizeD2(sources) {
@@ -469,8 +478,7 @@ export async function finalizeD2(sources) {
     ) &&
     outcome.disposed === true &&
     outcome.released === true &&
-    outcome.conclusion === originalConclusion &&
-    originalConclusion !== null;
+    matchesConclusion(outcome.conclusion, originalConclusion);
   if (complete) {
     // Compare-and-swap the outstanding hold and publish precisely the bytes
     // and independent pin that passed, without a second read of mutable data.
@@ -480,6 +488,7 @@ export async function finalizeD2(sources) {
         structuredClone({
           control,
           outcome,
+          originalConclusion,
           record,
           receiptBytes,
           pin,

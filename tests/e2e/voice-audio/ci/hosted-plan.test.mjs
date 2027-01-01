@@ -553,7 +553,7 @@ test("manual D2 defaults to preflight and only an explicit opt-in receives launc
   );
   assert.doesNotMatch(d2Job, /D2_CONTROL|NODE_OPTIONS|vars\./u);
   const dispatch = scripts(d2Job)[2];
-  const stub = 'node() { printf "node %s" "$*"; }\n';
+  const stub = 'function exec { printf "%s" "$*"; }\n';
   for (const [value, mode] of [
     ["false", "preflight"],
     ["true", "execute"],
@@ -625,7 +625,7 @@ test("protected cleanup follows the original job even on cancellation and has no
   ]);
   assert.match(
     settle,
-    /^ {4}environment: voice-audio-d2\n {4}permissions:\n {6}contents: read\n {6}actions: read\n {4}runs-on: ubuntu-24.04$/mu,
+    /^ {4}environment: voice-audio-d2-recovery\n {4}permissions:\n {6}contents: read\n {6}actions: read\n {4}runs-on: ubuntu-24.04$/mu,
   );
   assert.equal(
     settle.slice(
@@ -642,7 +642,10 @@ test("protected cleanup follows the original job even on cancellation and has no
     /LAUNCH|D2_CONTROL|NODE_OPTIONS|vars\.|upload-artifact|--d2-execute/u,
   );
   assert.equal(scripts(settle).length, 3);
-  assert.equal(scripts(settle)[2].trim(), protectedCLI + "--d2-finalize");
+  assert.equal(
+    scripts(settle)[2].trim(),
+    "exec " + protectedCLI + "--d2-finalize",
+  );
   const step = settle.split("      - name: Stop billing")[1];
   assert.deepEqual(
     step.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),

@@ -530,7 +530,10 @@ function reservationStore(store) {
       pending.outcome = outcome;
       await replace(entry);
     },
-    async commitOnce(key, { control, outcome, record, receiptBytes, pin }) {
+    async commitOnce(
+      key,
+      { control, outcome, originalConclusion, record, receiptBytes, pin },
+    ) {
       const entry = await locked(key);
       const { pending } = entry.state;
       requireRead(
@@ -539,6 +542,8 @@ function reservationStore(store) {
           isDeepStrictEqual(pending.outcome, outcome),
       );
       entry.state.settlements.push({
+        outcome,
+        originalConclusion,
         record,
         receiptBytes: base64(receiptBytes),
         pin,
