@@ -1659,6 +1659,12 @@ def _sync_pr_draft_state_for_candidate(
         partial.get("cancelled_run_ids")
         if isinstance(partial, dict) and partial.get("key") == trigger_key else None
     )
+    if (approved and not triggered and pending and not cancelled_bridge_ids
+            and entry.get("pr_is_draft") is True):
+        # We checkpointed undo but not ready. Reconcile the failure again:
+        # a sibling may have failed while the promotion was interrupted.
+        if candidate_ci_status(observation, require_dev_checks=True)[0] in {"failure", "merge_conflict"}:
+            return False, False
     cycle = (
         approved and observation["isDraft"] is False
         and _requires_dev_mandatory_checks(config, observation)
@@ -2784,6 +2790,7 @@ def _recover_self_cancelled_bridge_runs(
         or rid in stored["retried_run_ids"]
         or entry.get("full_ci_triggered") == trigger_key
         or _matching_full_ci_trigger(entry, number, head_sha, generation)
+        or candidate_ci_status(observation, require_dev_checks=True, excluded_run_ids=excluded)[0] != "failure"
     ):
         return False, False
     # Drop the bridge *before* supersession: otherwise it can evict a genuine
@@ -2816,7 +2823,10 @@ def _recover_self_cancelled_bridge_runs(
         if isinstance(raw_polls, dict)
         else {}
     )
-    if rid not in retried_run_ids:
+    # After an acknowledged undo, GitHub can briefly return the old ready
+    # state. Use the same bounded propagation wait as a delayed rerun.
+    awaiting_draft = entry.get("pr_is_draft") is True and observation["isDraft"] is False
+    if rid not in retried_run_ids and not awaiting_draft:
         if (
             not _matching_full_ci_attested(entry, number, head_sha, generation)
             and _current_generation_approval_at(task, head_sha=head_sha) is None
