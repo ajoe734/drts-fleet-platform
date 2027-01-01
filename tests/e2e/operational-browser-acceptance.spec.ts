@@ -247,6 +247,7 @@ async function assertReadback(
   resultId: unknown,
   readback: Readback,
   variables: TemplateVariables,
+  expectedQuoteId?: string,
 ) {
   const readbackPath = interpolatePath(readback.url, resultId, variables);
   const readbackUrl = new URL(readbackPath, origin).toString();
@@ -272,6 +273,11 @@ async function assertReadback(
   );
   const readbackBody = (await readbackResponse.json()) as unknown;
   expect(valueAtPath(readbackBody, readback.idPath)).toBe(resultId);
+  if (expectedQuoteId !== undefined)
+    expect(
+      valueAtPath(readbackBody, "data.quote.quoteId") === expectedQuoteId,
+      "History must identify the booking made with this quote",
+    ).toBe(true);
   const readbackState = valueAtPath(readbackBody, readback.statePath);
   expect(readbackState, `${journey.id}/${operationName} readback state`).toBe(
     readback.expectedState,
@@ -290,85 +296,131 @@ async function assertReadback(
 }
 
 async function assertControlAbsent(
-  page: Page, journey: Journey, operation: AbsenceOperation,
+  page: Page,
+  journey: Journey,
+  operation: AbsenceOperation,
 ) {
-        await expect(
-          page.locator(operation.control),
-          `${journey.id}/${operation.name} must not be offered`,
-        ).toHaveCount(0);
-        record({
-          kind: "control-absence",
-          journey: journey.id,
-          surface: journey.surface,
-          actorScope: journey.actorScope,
-          operation: operation.name,
-          control: operation.control,
-        });
+  await expect(
+    page.locator(operation.control),
+    `${journey.id}/${operation.name} must not be offered`,
+  ).toHaveCount(0);
+  record({
+    kind: "control-absence",
+    journey: journey.id,
+    surface: journey.surface,
+    actorScope: journey.actorScope,
+    operation: operation.name,
+    control: operation.control,
+  });
 }
 
 // The trip page already has orderId before cancellation. Only the selected
 // order on the destination screen can establish that navigation has finished.
 function matchesResultPage(
-  url: URL, origin: string, journey: Journey, operation: RequestOperation,
-  resultId: string, variables: TemplateVariables,
+  url: URL,
+  origin: string,
+  journey: Journey,
+  operation: RequestOperation,
+  previousId: unknown,
+  variables: TemplateVariables,
 ) {
+  const ids = url.searchParams.getAll(operation.resultIdQueryParam!);
   const single = (key: string, value: string) =>
-    url.searchParams.getAll(key).length === 1 && url.searchParams.get(key) === value;
-  return url.origin === new URL(origin).origin &&
+    url.searchParams.getAll(key).length === 1 &&
+    url.searchParams.get(key) === value;
+  return (
+    url.origin === new URL(origin).origin &&
     url.pathname === new URL(journey.route, origin).pathname &&
     single("state", "handoff") &&
     single("screen", operation.resultPage!.screen) &&
     single("entryHost", String(variables.referralEntryHost)) &&
-    single(operation.resultIdQueryParam!, resultId);
+    ids.length === 1 &&
+    !!ids[0]?.trim() &&
+    (operation.resultPage!.screen === "trip" || ids[0] === previousId)
+  );
 }
 
 async function runMutation(
-  page: Page, origin: string, journey: Journey, operation: RequestOperation,
-  control: Locator, previousId: unknown, variables: TemplateVariables,
+  page: Page,
+  origin: string,
+  journey: Journey,
+  operation: RequestOperation,
+  control: Locator,
+  previousId: unknown,
+  variables: TemplateVariables,
 ) {
   const label = `${journey.id}/${operation.name}`;
   const timeout = operationalBrowserResponseTimeout(page, interactionTimeoutMs);
-  const path = interpolatePath(operation.requestUrlIncludes, previousId, variables);
+  const path = interpolatePath(
+    operation.requestUrlIncludes,
+    previousId,
+    variables,
+  );
   const destination = operation.resultPage;
-  const cancelling = destination?.screen === "cancelled";
-  if (cancelling) {
-    expect(new URL(page.url()).searchParams.getAll(operation.resultIdQueryParam!),
-      "Cancel the trip just created").toEqual([previousId]);
+  const param = operation.resultIdQueryParam;
+  const source = param ? new URL(page.url()) : undefined;
+  if (param && !destination) throw new Error(`${label} missing result page`);
+  if (param && source && destination?.screen === "cancelled") {
+    expect(source.searchParams.getAll("screen")).toEqual(["trip"]);
+    expect(
+      source.searchParams.getAll(param),
+      "Cancel the trip just created",
+    ).toEqual([previousId]);
   }
   const responsePromise = page.waitForResponse(
-    response => response.request().method() === operation.requestMethod &&
-      (destination ? response.url() === new URL(path, origin).href : response.url().includes(path)),
+    (response) =>
+      response.request().method() === operation.requestMethod &&
+      (destination
+        ? response.url() === new URL(path, origin).href
+        : response.url().includes(path)),
     { timeout },
   );
-  // Start reading at response time. Waiting for the click or redirect first
-  // can detach Chromium's response body. Observe both failures immediately.
-  const [response, body] = await Promise.all([
-    responsePromise.then(response => {
+  // Chromium can discard a fetch body as soon as location.assign commits.
+  // For referral use the resulting page plus authenticated history. For
+  // non-navigating responses keep reading JSON before awaiting the click.
+  const [{ response, body }] = await Promise.all([
+    responsePromise.then(async (response) => {
       expect(response.ok(), `${label} response`).toBeTruthy();
       expectCandidateRevision(response.headers(), `${label} response`);
-      return response;
+      return { response, body: param ? null : await response.json() };
     }),
-    responsePromise.then(response => response.json() as Promise<unknown>),
     control.click({ noWaitAfter: true, timeout: interactionTimeoutMs }),
   ]);
-  const resultId = valueAtPath(body, operation.resultIdPath!);
-  expect(resultId, `${label} result ID`).toBeTruthy();
-  if (operation.resultIdQueryParam) {
-    expect(valueAtPath(body, "ok"), `${label} accepted`).toBe(true);
-    if (!destination || typeof resultId !== "string" || !resultId.trim())
-      throw new Error(`${label} missing result page or order ID`);
-    if (cancelling)
-      expect(resultId === previousId, "Cancellation returned the same order").toBe(true);
+  let resultId: unknown;
+  let quoteId: string | undefined;
+  if (param && destination) {
+    if (destination.screen === "trip") {
+      const submitted = response.request().postDataJSON()?.quoteId;
+      if (typeof submitted !== "string" || !submitted.trim())
+        throw new Error("Booking did not submit a quote ID");
+      quoteId = submitted;
+    }
     const matches = (url: URL) =>
-      matchesResultPage(url, origin, journey, operation, resultId, variables);
+      url.href !== source?.href &&
+      matchesResultPage(url, origin, journey, operation, previousId, variables);
     await page.waitForURL(matches, { timeout, waitUntil: "domcontentloaded" });
     // The cancelled title also renders before history arrives. Require the
     // cancellation-time row, which only a loaded cancelled trip can render.
-    await expect(page.locator(destination.ready), `${label} ready`).toBeVisible({ timeout });
-    expect(matches(new URL(page.url())), `${label} result location`).toBe(true);
+    await expect(page.locator(destination.ready), `${label} ready`).toBeVisible(
+      { timeout },
+    );
+    const target = new URL(page.url());
+    expect(matches(target), `${label} result location`).toBe(true);
+    resultId = target.searchParams.get(param);
+  } else {
+    resultId = valueAtPath(body, operation.resultIdPath!);
   }
+  expect(resultId, `${label} result ID`).toBeTruthy();
   await assertReadback(
-    page, origin, journey, operation.name, response.url(), resultId, operation.readback!, variables,
+    page,
+    origin,
+    journey,
+    operation.name,
+    response.url(),
+    resultId,
+    operation.readback!,
+    variables,
+    quoteId,
   );
   return resultId;
 }
@@ -1376,7 +1428,13 @@ for (const journey of manifest.journeys) {
       }
 
       lastResultId = await runMutation(
-        page, origin, journey, operation, activeControl, lastResultId, variables,
+        page,
+        origin,
+        journey,
+        operation,
+        activeControl,
+        lastResultId,
+        variables,
       );
     }
 
