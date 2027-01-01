@@ -156,8 +156,8 @@ function EnterpriseShellControls({
     healthy: {
       label: tr("shell.health.healthy"),
       fg: t.success,
-      bg: "rgba(20,184,166,.12)",
-      border: "rgba(20,184,166,.28)",
+      bg: t.successBg,
+      border: t.successBd,
     },
     degraded: {
       label: tr("shell.health.degraded"),
