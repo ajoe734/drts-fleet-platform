@@ -1550,7 +1550,12 @@ def convert_pr_to_draft_if_needed(
     entry.pop("full_ci_triggered", None)
     entry.pop("full_ci_trigger", None)
     entry.pop("gate_failure_reruns", None)
-    entry.pop("partial_draft_reruns", None)
+    if revoke_attestation:
+        entry.pop("partial_draft_reruns", None)
+    else:
+        # The first half of a ready cycle succeeded. Keep the cancellation
+        # receipt until promotion, including across a restart before the comment.
+        _checkpoint_ci_action(config, bus_state)
     write_activity_log(
         config,
         {
@@ -1616,22 +1621,17 @@ def _sync_pr_draft_state_for_candidate(
             or _matching_full_ci_trigger(entry, pr_number, candidate_sha, generation) is not None
         ):
             return False, False
-        partial = entry.get("partial_draft_reruns")
-        # A partial/foreign read can hide the cancelled run and leave only the
-        # fast sibling. Wait for reconciliation to verify the actual cancellation.
-        if not cancelled_bridge_ids and (
-            (isinstance(partial, dict) and partial.get("key") == trigger_key and partial.get("cancelled_run_ids"))
-            or any(
-                check.get("name") == TRANSITION_BRIDGE_CHECK_NAME
-                and str(check.get("conclusion") or "").upper() == "CANCELLED"
-                for check in observation.get("statusCheckRollup") or []
-            )
-        ):
-            return False, False
+    partial = entry.get("partial_draft_reruns")
+    pending = (
+        partial.get("cancelled_run_ids")
+        if isinstance(partial, dict) and partial.get("key") == trigger_key else None
+    )
     cycle = (
         approved and observation["isDraft"] is False
         and _requires_dev_mandatory_checks(config, observation)
-        and _observation_has_only_draft_checks(observation, cancelled_bridge_ids=cancelled_bridge_ids)
+        and _observation_has_only_draft_checks(
+            observation, cancelled_bridge_ids=cancelled_bridge_ids, pending_cancellations=pending,
+        )
     )
     if approved and (observation["isDraft"] or cycle):
         pre_existing = sorted(
@@ -3731,6 +3731,7 @@ def _matches_workflow_spec(run: dict[str, Any], expected_wf_name: str, expected_
 
 def _observation_has_only_draft_checks(
     observation: dict[str, Any], *, cancelled_bridge_ids: set[int] | None = None,
+    pending_cancellations: list[int] | None = None,
 ) -> bool:
     """True when an observation's PR workflow runs report only draft fast/checkpoint checks."""
     if observation.get("workflowRunLookupFailed"):
@@ -3738,11 +3739,22 @@ def _observation_has_only_draft_checks(
     checks = observation.get("statusCheckRollup")
     if not isinstance(checks, list) or not checks:
         return False
+    try:
+        resolved_checks, workflow_runs = latest_workflow_checks(observation)
+    except (ValueError, TypeError):
+        return False
+    # Check before filtering by linked PR: a current bridge with a missing PR
+    # link would otherwise leave only the fast sibling. Older superseded runs
+    # in the raw rollup cannot veto a new draft-only cycle.
+    verified = cancelled_bridge_ids or set()
+    if any(
+        isinstance(check, dict) and check.get("name") == TRANSITION_BRIDGE_CHECK_NAME
+        and str(check.get("conclusion") or "").upper() == "CANCELLED"
+        and action_run_id(check) not in verified
+        for check in resolved_checks
+    ):
+        return False
     if "workflowRuns" in observation:
-        try:
-            resolved_checks, workflow_runs = latest_workflow_checks(observation)
-        except (ValueError, TypeError):
-            return False
         pr_number = observation.get("number")
         head_sha = observation.get("headRefOid")
         target_branch = observation.get("headRefName")
@@ -3761,6 +3773,21 @@ def _observation_has_only_draft_checks(
             and any(_matches_workflow_spec(run, wf_name, wf_path) for wf_name, wf_path in mandatory_specs)
         ]
         pr_run_ids = {run["id"] for run in pr_runs}
+        if pending_cancellations:
+            # An omitted run is not proof of supersession. Require its
+            # replacement in the same head, branch, PR and workflow context.
+            if not isinstance(pending_cancellations, list) or not all(map(_is_positive_int, pending_cancellations)):
+                return False
+            contexts = {_workflow_context(run) for run in pr_runs}
+            superseded = {
+                run["id"] for run in observation["workflowRuns"]
+                if run["id"] in pending_cancellations and run["id"] not in pr_run_ids
+                and run.get("head_sha") == head_sha and run.get("head_branch") == target_branch
+                and isinstance(run.get("pull_requests"), list)
+                and _workflow_context(run) in contexts
+            }
+            if set(pending_cancellations) - superseded - verified:
+                return False
         pr_checks = [
             check for check in resolved_checks
             if isinstance(check, dict) and action_run_id(check) in pr_run_ids
@@ -3784,6 +3811,8 @@ def _observation_has_only_draft_checks(
         pr_draft_run_ids.update(pr_run_ids & (cancelled_bridge_ids or set()))
         non_draft_pr_runs = [run for run in pr_runs if run["id"] not in pr_draft_run_ids]
         return bool(pr_draft_run_ids) and not non_draft_pr_runs
+    if pending_cancellations:
+        return False
     check_names = {check.get("name") for check in checks if isinstance(check, dict)}
     has_waiting_bridge = any(_is_waiting_transition_bridge_check(check) for check in checks)
     return (
