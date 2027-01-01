@@ -163,10 +163,16 @@ export async function bindReviewCard(
     ]);
     expect(session.status()).toBe(201);
     expect(await session.request().headerValue("origin")).toBe(origin);
-    const { data } = await session.json();
-    expect(data.provider).toBe("ecpay");
-    expect(data.sandbox).toBe(true);
-    expect(data.server_type).toBe("Stage");
+    const data = await session.json().then(
+      (body) => body?.data,
+      () => null,
+    );
+    if (
+      data?.provider !== "ecpay" ||
+      data.sandbox !== true ||
+      data.server_type !== "Stage"
+    )
+      throw new Error("Expected a verified Stage binding session");
     await expect(
       page.getByTestId("ecpay-hosted-fields-container"),
     ).toBeVisible();
@@ -199,21 +205,20 @@ export async function bindReviewCard(
   let phase = "dispatch";
   let http: number | undefined;
   let timedOut = false;
-  let timer: ReturnType<typeof setTimeout>;
-  // One deadline covers the click, PM-02 account checks, dispatch, headers
-  // and JSON body. No continuation can issue another POST after expiry.
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      reject(new Error("Binding timeout"));
-    }, bindTimeoutMs);
-  });
-  const within = <T>(operation: Promise<T>) =>
-    Promise.race([operation, expired]);
-  let readback = "not-read";
-  let confirmedId: string | undefined;
-  page.on("request", observe);
-  try {
+  async function submit(): Promise<
+    { status: "completed"; id: string } | { status: "verified" }
+  > {
+    let timer: ReturnType<typeof setTimeout>;
+    // One deadline covers the click, PM-02 account checks, dispatch, headers
+    // and JSON body. No continuation can issue another POST after expiry.
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error("Binding timeout"));
+      }, bindTimeoutMs);
+    });
+    const within = <T>(operation: Promise<T>) =>
+      Promise.race([operation, expired]);
     try {
       const [request] = await within(
         Promise.all([
@@ -234,27 +239,36 @@ export async function bindReviewCard(
       if (!bound.ok()) throw new Error("Binding refused");
       phase = "body";
       const result = (await within(bound.json())).data;
-      clearTimeout(timer!);
       if (provider === "ecpay" && result?.status === "action_required") {
+        // Only an acknowledged challenge may enter the existing 3DS flow.
+        clearTimeout(timer!);
         phase = "challenge";
+        if (posts !== 1) throw new Error("Duplicate binding request");
         await verifyStage(page, origin, redactor);
-      } else {
-        phase = "unconfirmed";
-        if (result?.status !== "completed")
-          throw new Error("Binding incomplete");
-        confirmedId = decodePassengerPaymentMethod(
-          result.method,
-        ).paymentMethodId;
+        return { status: "verified" };
       }
-      phase = "readback";
-    } catch {
-      // A browser dispatch is not proof of server receipt. A new list row
-      // without a confirmed response is diagnostic only, even after timeout.
+      phase = "unconfirmed";
+      if (result?.status !== "completed") throw new Error("Binding incomplete");
+      return {
+        status: "completed",
+        id: decodePassengerPaymentMethod(result.method).paymentMethodId,
+      };
     } finally {
       clearTimeout(timer!);
     }
+  }
 
-    readback = "unavailable";
+  let readback = "unavailable";
+  page.on("request", observe);
+  try {
+    // Dispatch alone does not prove receipt. A new row without a confirmed
+    // response is diagnostic only. After failure we only make GET requests.
+    const confirmation = await submit().catch((error: unknown) => {
+      if (error instanceof Error && error.name === "TimeoutError")
+        timedOut = true;
+      return null;
+    });
+    if (confirmation) phase = "readback";
     const after = await ownedCards(page, origin, before.owner);
     const added = after.methods.filter(
       (card) => !before.ids.has(card.paymentMethodId),
@@ -269,9 +283,10 @@ export async function bindReviewCard(
         ? "unchanged"
         : "ambiguous";
     if (
-      phase !== "readback" ||
+      !confirmation ||
       !created ||
-      (confirmedId !== undefined && created.paymentMethodId !== confirmedId) ||
+      (confirmation.status === "completed" &&
+        created.paymentMethodId !== confirmation.id) ||
       (provider === "ecpay" && created.last4 !== STAGE_TEST_CARD.last4)
     )
       throw new Error("Binding not verified");

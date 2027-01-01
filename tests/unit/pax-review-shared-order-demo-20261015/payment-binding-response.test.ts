@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { EventEmitter } from "node:events";
-import { chromium, type Browser } from "@playwright/test";
+import { chromium, type Browser, type Page } from "@playwright/test";
 import {
   afterAll,
   afterEach,
@@ -32,6 +32,57 @@ const testMethod = {
   expiryYear: "2099",
   isDefault: true,
 };
+
+afterEach(() => vi.unstubAllEnvs());
+
+// The default unit job has no installed Chromium. Exercise the real
+// preflight there as well, substituting only the account/list HTTP boundary.
+it.each([
+  ["changed owner", "Payment account changed"],
+  ["duplicate ID", "Ambiguous payment list"],
+  ["inactive", "Active payment owner unavailable"],
+  ["bad list", "Invalid payment list"],
+])("rejects %s before entering the binding UI", async (mode, reason) => {
+  vi.stubEnv("PAX_REVIEW_EXPECTED_PAYMENT_PROVIDER", "fake");
+  let checks = 0;
+  const get = async (url: string) => {
+    let data: unknown;
+    if (url.endsWith("/review-demo/config"))
+      data = { enabled: true, payment_provider: "fake" };
+    else if (url.endsWith("/me")) {
+      checks++;
+      data = {
+        account: {
+          status: mode === "inactive" ? "inactive" : "active",
+          drts_passenger_id:
+            mode === "changed owner" && checks === 2
+              ? "private-other"
+              : "private-first",
+        },
+      };
+    } else {
+      const { data: wire } = await apiWireResponse({
+        methods: [testMethod, testMethod],
+      }).json();
+      data =
+        mode === "bad list"
+          ? { methods: "private" }
+          : mode === "duplicate ID"
+            ? wire
+            : { methods: [] };
+    }
+    return { status: () => 200, json: async () => ({ data }) };
+  };
+  const goto = vi.fn();
+  await expect(
+    bindReviewCard(
+      { request: { get }, goto } as unknown as Page,
+      "http://127.0.0.1",
+      "success",
+    ),
+  ).rejects.toThrow(reason);
+  expect(goto).not.toHaveBeenCalled();
+});
 
 // Bundle the real PM-02 page, provider and passenger client. Replace only
 // Next routing and the external SDK. Chromium cannot resolve external hosts.
@@ -107,7 +158,6 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
     afterAll(async () => {
       await browser?.close();
     });
-    afterEach(() => vi.unstubAllEnvs());
 
     it.each([
       ["immediate", null],
@@ -115,6 +165,9 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
       ["retry_once", null],
       ["stage-trial", null],
       ["stage-retry", null],
+      ["stage-challenge", null],
+      ["stage-refused", "phase=challenge posts=1 http=201 timeout=false"],
+      ["stage-wrong-card", "phase=readback posts=1 http=201 timeout=false"],
       [
         "not sent",
         "phase=dispatch posts=0 http=none timeout=true readback=unchanged",
@@ -161,6 +214,10 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
         vi.stubEnv("PAX_REVIEW_EXPECTED_PAYMENT_PROVIDER", provider);
         vi.stubEnv("PAX_REVIEW_PUBLIC_PASSENGER", "true");
         const posts: string[] = [];
+        const challenge =
+          mode === "stage-challenge" || mode === "stage-refused";
+        const challengeUrl = "https://cc-stage.ecpay.com.tw/ThreeD/Verify";
+        let challenges = 0;
         let credentialMatches = false;
         let sessions = 0,
           uiAccountReads = 0,
@@ -224,6 +281,23 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
               201,
             );
           }
+          if (
+            path === methodsPath + "/ecpay/order-result" &&
+            req.method === "POST"
+          ) {
+            challenges++;
+            if (mode === "stage-refused") {
+              res.writeHead(403);
+              res.end();
+              return;
+            }
+            methods.push(testMethod);
+            res.writeHead(303, {
+              location: paymentPath + "?ecpay_3ds=completed",
+            });
+            res.end();
+            return;
+          }
           if (path === methodsPath && req.method === "GET") {
             if (!req.headers["sec-fetch-mode"]) listReads++;
             return send({ methods });
@@ -239,6 +313,11 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
                 ? command.providerToken === "private_stage_opaque_token"
                 : command.providerToken.startsWith("synthetic_credential_") &&
                   command.providerToken.includes("review_retry_") === retry);
+            if (challenge)
+              return send(
+                { status: "action_required", nextActionUrl: challengeUrl },
+                201,
+              );
             if (mode === "held") return;
             if (mode === "transport") {
               res.destroy();
@@ -254,7 +333,12 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
             if (mode === "pending") return send({ status: "pending" }, 201);
             if (mode === "delayed")
               await new Promise((resolve) => setTimeout(resolve, 15500));
-            if (mode !== "not stored") methods.push(testMethod);
+            if (mode !== "not stored")
+              methods.push(
+                mode === "stage-wrong-card"
+                  ? { ...testMethod, last4: "0000" }
+                  : testMethod,
+              );
             if (mode === "two new")
               methods.push({
                 ...testMethod,
@@ -290,6 +374,15 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
             "http://127.0.0.1:" + (server.address() as AddressInfo).port;
           context.setDefaultTimeout(15000);
           const page = await context.newPage();
+          if (challenge) {
+            await page.route(challengeUrl, (route) =>
+              route.fulfill({
+                contentType: "text/html",
+                body: `<form action="${origin + methodsPath}/ecpay/order-result" method="post">
+              <input name="otp"><button>Confirm</button></form>`,
+              }),
+            );
+          }
           if (trial) {
             await page.addInitScript(() =>
               localStorage.setItem("pax.trial.v1", "1"),
@@ -340,6 +433,7 @@ describe.runIf(process.env.DRTS_ISOLATED_BROWSER === "1")(
           }
           expect(listeners()).toBe(before);
           expect(sessions).toBe(stage ? 1 : 0);
+          expect(challenges).toBe(challenge ? 1 : 0);
           expect(posts).toEqual(
             mode === "not sent"
               ? []

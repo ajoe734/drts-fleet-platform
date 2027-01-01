@@ -378,12 +378,15 @@ async function runMutation(
   // Chromium can discard a fetch body as soon as location.assign commits.
   // For referral use the resulting page plus authenticated history. For
   // non-navigating responses keep reading JSON before awaiting the click.
-  const [{ response, body }] = await Promise.all([
-    responsePromise.then(async (response) => {
+  const [response, body] = await Promise.all([
+    responsePromise.then((response) => {
       expect(response.ok(), `${label} response`).toBeTruthy();
       expectCandidateRevision(response.headers(), `${label} response`);
-      return { response, body: param ? null : await response.json() };
+      return response;
     }),
+    param
+      ? null
+      : responsePromise.then((response) => response.json() as Promise<unknown>),
     control.click({ noWaitAfter: true, timeout: interactionTimeoutMs }),
   ]);
   let resultId: unknown;
