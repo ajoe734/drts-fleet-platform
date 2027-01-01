@@ -158,21 +158,22 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
   }, [demoEntry, localDemo]);
   const review = enabled && !localDemo && !demoEntry;
   const trial = review && (trialFlag || trialEntry);
-  // A client-side transition retains the previous document's CSP. Only the
-  // payment document allows the Stage SDK. Reload once on entry from any
-  // other screen, before mounting the payment client or requesting a session.
-  const needsPaymentDocument =
-    review &&
-    provider === "ecpay" &&
-    pathname === "/account/payment-methods" &&
-    documentPath !== pathname;
+  // Next links and history navigation keep the document CSP. Only PM-02
+  // allows the Stage SDK, and only ordinary pages allow the map scripts.
+  const paymentPath = "/account/payment-methods";
+  const needsNewDocument =
+    documentPath === paymentPath
+      ? pathname !== paymentPath
+      : pathname === paymentPath && review && provider === "ecpay";
   useEffect(() => {
-    if (needsPaymentDocument) window.location.reload();
-  }, [needsPaymentDocument]);
+    if (needsNewDocument) window.location.reload();
+  }, [needsNewDocument]);
+  // Do not mount the destination or run its effects under the old policy.
+  if (needsNewDocument) return null;
   return (
     <ReviewContext.Provider value={review}>
       <ReviewPendingContext.Provider
-        value={needsPaymentDocument || (pending && !localDemo && !demoEntry)}
+        value={pending && !localDemo && !demoEntry}
       >
         <OpsUrlContext.Provider value={opsUrl}>
           <TrialContext.Provider value={trial}>
