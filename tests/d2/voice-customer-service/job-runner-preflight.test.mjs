@@ -16,6 +16,7 @@ import {
   probeUpstreamApiHealth,
   resolveProfileModelVersion,
 } from "../../../tools/voice-d2-live-provider/job-runner.mjs";
+import { R05_PG_SERVICE } from "../../../tools/voice-d2-live-provider/r05-pending-fixture.mjs";
 
 const CANDIDATE_SHA = "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d";
 const API_BASE_URL = "https://drts-dev-api.example.invalid";
@@ -163,6 +164,9 @@ function runJobOffline({
   dryRun,
   cases = "VA-A02",
   workerReady = false,
+  provider = "gemini_live",
+  mountR05 = false,
+  readback = false,
 }) {
   const dir = mkdtempSync(join(tmpdir(), "voice-d2-job-runner-"));
   try {
@@ -170,6 +174,20 @@ function runJobOffline({
     const worker = join(dir, "worker.mjs");
     const fetchLog = join(dir, "fetch.jsonl");
     const workerEnv = join(dir, "worker-env.json");
+    const serviceFile = join(dir, "pg_service.conf");
+    if (mountR05) {
+      // Existence is enough to reach the provider and budget checks. Any
+      // attempt to open the database before those checks is a test failure.
+      writeFileSync(
+        serviceFile,
+        `[${R05_PG_SERVICE}]\npassword=private-fixture\n`,
+      );
+      writeFileSync(
+        join(dir, "psql"),
+        '#!/bin/sh\ntouch "$PGSERVICEFILE.used"\nexit 1\n',
+        { mode: 0o755 },
+      );
+    }
     writeFileSync(
       preload,
       `import { appendFileSync } from "node:fs";
@@ -231,7 +249,16 @@ if (VOICE_API_BASE_URL)
         timeout: 20_000,
         killSignal: "SIGKILL",
         env: {
-          PATH: process.env.PATH ?? "",
+          PATH: `${dir}:${process.env.PATH}`,
+          VOICE_NATIVE_PROVIDER: provider,
+          D2_R05_PGSERVICE_FILE: serviceFile,
+          ...(readback
+            ? {
+                VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
+                VOICE_CONFIRMATION_TTS_URL:
+                  "https://127.0.0.1:8081/private-speech",
+              }
+            : {}),
           CANDIDATE_SHA,
           CASES: cases,
           DRY_RUN: String(dryRun),
@@ -253,6 +280,12 @@ if (VOICE_API_BASE_URL)
       },
     );
     assert.ifError(run.error);
+    assert.equal(run.status, 0);
+    assert.equal(existsSync(serviceFile + ".used"), false);
+    assert.doesNotMatch(
+      run.stdout + run.stderr,
+      /private-fixture|private-speech|pg_service\.conf|fake-(access|oidc)-token/,
+    );
     const bundle = JSON.parse(run.stdout.trim().split("\n").at(-1));
     assert.equal(bundle.d2_harness_channel, "sanitized_bundle");
     return {
@@ -324,6 +357,79 @@ test("live VA-R05 and VA-R06 without fixture pgservice report fixture_unavailabl
     fetched.some(({ url }) => url.includes("texttospeech.googleapis.com")),
     false,
   );
+});
+
+test("a mounted R05 cannot start on unnamed replies, unreserved readback or an unready worker", () => {
+  for (const [provider, readback, sessions, gap] of [
+    ["gemini_live", true, 2, "provider_responses_not_named"],
+    ["openai_realtime", false, 7, "confirmation_readback_not_reserved"],
+    ["openai_realtime", true, 7, "worker_not_ready"],
+  ]) {
+    const { bundle, preflight, fetched } = runJobOffline({
+      audience: API_BASE_URL,
+      dryRun: false,
+      cases: "VA-R05",
+      workerReady: true,
+      mountR05: true,
+      provider,
+      readback,
+    });
+    const boot = preflight.worker_boot;
+    const row = bundle.case_results.case_results.find(
+      (r) => r.case_id === "VA-R05",
+    );
+    assert.deepEqual(
+      [row.status, row.reason],
+      ["not_run", "fixture_unavailable"],
+    );
+    assert.equal(
+      bundle.manifest.budget_reservation.planned_provider_sessions,
+      sessions,
+    );
+    assert.deepEqual(boot.fixture_gaps, { "VA-R05": gap });
+    assert.equal(boot.executed_synthetic_calls, 0);
+    assert.deepEqual(boot.provider_sessions_opened, {});
+    assert.equal(
+      fetched.some(({ url }) =>
+        /admissions|private-speech|texttospeech/.test(url),
+      ),
+      false,
+    );
+  }
+});
+
+test("R05 and R06 on OpenAI exceed the batch cap before worker boot", () => {
+  const { bundle, preflight, fetched, workerEnv } = runJobOffline({
+    audience: API_BASE_URL,
+    dryRun: false,
+    cases: "VA-R05,VA-R06",
+    workerReady: true,
+    provider: "openai_realtime",
+    mountR05: true,
+    readback: true,
+  });
+  const budget = bundle.manifest.budget_reservation;
+  assert.deepEqual(
+    [
+      budget.planned_provider_sessions,
+      budget.max_total_provider_sessions,
+      budget.max_budget_usd,
+    ],
+    [12, 8, 5],
+  );
+  assert.equal(budget.detail_code, "session_count_exceeds_envelope");
+  assert.equal(preflight.worker_boot.spawned, false);
+  assert.equal(workerEnv, null);
+  assert.equal(
+    fetched.some(({ url }) =>
+      /admissions|private-speech|texttospeech/.test(url),
+    ),
+    false,
+  );
+  for (const id of ["VA-R05", "VA-R06"]) {
+    const row = bundle.case_results.case_results.find((r) => r.case_id === id);
+    assert.deepEqual([row.status, row.reason], ["not_run", "budget_exhausted"]);
+  }
 });
 
 test("a live report names every case, each with the reason it did not run", () => {
