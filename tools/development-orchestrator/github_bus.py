@@ -1594,6 +1594,26 @@ def _pr_needs_draft_state_sync(
     return False
 
 
+def _can_restore_ready(observation: dict[str, Any], previous_runs: set[int]) -> bool:
+    """Require completed post-trigger CI before risking another ready event."""
+    try:
+        checks, runs = latest_workflow_checks(observation)
+    except (ValueError, TypeError):
+        return False
+    ignored = previous_runs | _draft_checkpoint_run_ids(checks)
+    current = {run["id"]: run for run in runs if run["id"] not in ignored}
+    resolved = [
+        check for check in latest_check_runs(checks, separate_runs=True)
+        if action_run_id(check) not in ignored
+    ]
+    return (
+        all(_check_run_completed_ok(check) for check in resolved)
+        and not any(_is_inflight_workflow_run(run) or _has_run_failure_evidence(run, resolved)
+                    for run in current.values())
+        and not _missing_mandatory_dev_checks(observation, resolved, current)
+    )
+
+
 def _sync_pr_draft_state_for_candidate(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1613,13 +1633,23 @@ def _sync_pr_draft_state_for_candidate(
     trigger_key = {"pr": pr_number, "head_sha": candidate_sha, "candidate_generation": generation}
     if _should_record_pre_approval_run_ids(task, candidate_sha, observation):
         _record_pre_approval_run_ids(entry, pr_number, candidate_sha, observation)
-    # A stale read can still report the intermediate draft after ready succeeded.
-    # Both receipts survive a restart, including older entries with only the latter.
-    if approved:
-        if (
-            entry.get("full_ci_triggered") == trigger_key
-            or _matching_full_ci_trigger(entry, pr_number, candidate_sha, generation) is not None
-        ):
+    trigger = _matching_full_ci_trigger(entry, pr_number, candidate_sha, generation)
+    triggered = trigger is not None or entry.get("full_ci_triggered") == trigger_key
+    previous_runs = set(trigger["pre_existing_run_ids"]) if trigger else set()
+    # Count consecutive draft observations once per outbound poll, not in
+    # both reconciliation passes. A short read-after-write lag is normal.
+    if approved and triggered and observation["isDraft"]:
+        draft = entry.get("draft_after_ready")
+        if (not isinstance(draft, dict) or draft.get("key") != trigger_key
+                or not _is_positive_int(draft.get("polls"))):
+            draft = entry["draft_after_ready"] = {"key": trigger_key, "polls": 0}
+        draft["polls"] = min(draft["polls"] + 1, MAX_GATE_RERUN_PROPAGATION_POLLS + 1)
+        if (draft["polls"] <= MAX_GATE_RERUN_PROPAGATION_POLLS or draft.get("retried")
+                or not trigger or not _can_restore_ready(observation, previous_runs)):
+            return False, False
+    else:
+        entry.pop("draft_after_ready", None)
+        if approved and triggered:
             return False, False
     partial = entry.get("partial_draft_reruns")
     pending = (
@@ -1635,7 +1665,7 @@ def _sync_pr_draft_state_for_candidate(
     )
     if approved and (observation["isDraft"] or cycle):
         pre_existing = sorted(
-            _pre_approval_run_ids_for(entry, pr_number, candidate_sha)
+            previous_runs | _pre_approval_run_ids_for(entry, pr_number, candidate_sha)
             | _observed_pr_run_ids(observation, head_sha=candidate_sha)
         )
         if cycle:
@@ -1648,6 +1678,8 @@ def _sync_pr_draft_state_for_candidate(
             _post_full_ci_approval_attestation(entry, repo, task, pr_number, candidate_sha)
             _checkpoint_ci_action(config, bus_state)
         run_gh(["pr", "ready", str(pr_number), "--repo", repo])
+        if triggered:
+            entry["draft_after_ready"]["retried"] = True
         entry["pr_is_draft"] = False
         entry["full_ci_triggered"] = trigger_key
         entry["full_ci_trigger"] = {
@@ -5869,6 +5901,12 @@ def reconcile_candidate_lifecycle(
             running_stall = _running_stall_reason(
                 observation, awaiting_review=awaiting_review, waiting_on=waiting_on,
             ) or unchanged_stall
+            draft = entry.get("draft_after_ready")
+            if (observation.get("isDraft") is True and isinstance(draft, dict)
+                    and draft.get("key") == {"pr": number, "head_sha": head_sha,
+                                             "candidate_generation": task.get("candidate_generation")}
+                    and draft.get("polls", 0) > MAX_GATE_RERUN_PROPAGATION_POLLS):
+                running_stall = ("draft_after_ready", "PR is still a draft after full CI was triggered")
         else:
             entry.pop("ci_unchanged", None)
             running_stall = None
