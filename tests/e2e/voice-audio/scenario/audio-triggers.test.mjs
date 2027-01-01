@@ -181,8 +181,52 @@ test("the recordings of this module are what they say they are", async () => {
     );
 });
 
+test("H11 borrows the original ANI caller span only from trigger-audio", async () => {
+  const source = fixture.cases.find((c) => c.case_id === "VA-H10");
+  const [step] = source.reproducible_inputs.turns_or_steps;
+  assert.deepEqual(
+    [step.actor_or_layer, step.modality, step.source_utterance_ref],
+    ["caller", "audio_speech", "utt_h10_01"],
+  );
+  const { clips } = JSON.parse(
+    readFileSync(new URL("./trigger-audio/manifest.json", import.meta.url)),
+  );
+  const matches = clips.filter((c) => c.turn === step.source_utterance_ref);
+  assert.equal(matches.length, 1);
+  const [clip] = matches;
+  assert.equal(clip.licence, source.data_provenance.license_and_authorization);
+  assert.equal(clip.text_sha256, sha256(step.content_or_event.slice(12, 36)));
+  assert.equal(
+    clip.synthesis.input_sha256,
+    sha256("没关系，那你们下午两点到四点回拨我，这支电话就好。"),
+  );
+  assert.deepEqual(clip.listening, {
+    paddings: 11,
+    paraformer: 8,
+    sense_voice: 11,
+  });
+  const { utterances } = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../fixtures/voice-audio-e2e/manifest.json",
+        import.meta.url,
+      ),
+    ),
+  );
+  assert.ok(
+    !utterances.some(
+      (u) =>
+        u.transcoded.sha256 === clip.pcmu.sha256 ||
+        u.original.sha256 === clip.wav.sha256,
+    ),
+  );
+  const plan = await library.prepare("VA-H11");
+  assert.deepEqual(plan.missing, []);
+  assert.equal(plan.turns[1].pcmu_sha256, clip.pcmu.sha256);
+});
+
 test("what cannot be spoken is named by case and role", async (t) => {
-  // The real recordings without the five that are missing today. They are taken
+  // The real recordings with five sources removed. They are taken
   // out here, so that this keeps its meaning once they have been recorded.
   const absent = ["VA-R03/main", "VA-R06/requestFirst", "VA-R06/requestSecond"];
   const directory = mkdtempSync(join(tmpdir(), "voice-triggers-"));

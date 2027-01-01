@@ -724,6 +724,7 @@ test("scenario audio trigger status distinguishes ready material, missing materi
     "VA-R01",
     "VA-H06",
     "VA-H07",
+    "VA-H11",
   ]);
   const expectedMissingRoles = {
     "VA-R03": [{ role: "main", reason: "clip_missing" }],
@@ -731,7 +732,6 @@ test("scenario audio trigger status distinguishes ready material, missing materi
       { role: "requestFirst", reason: "clip_missing" },
       { role: "requestSecond", reason: "clip_missing" },
     ],
-    "VA-H11": [{ role: "requestCallback", reason: "clip_missing" }],
     "VA-H09": [{ role: "request", reason: "clip_not_recognisable" }],
     "VA-R09": [{ role: "request", reason: "clip_not_recognisable" }],
     "VA-S05": [{ role: "request", reason: "clip_not_recognisable" }],
@@ -760,8 +760,8 @@ test("scenario audio trigger status distinguishes ready material, missing materi
     assert.equal(report.triggerCatalogVersion, TRIGGER_CATALOG_VERSION);
     assert.match(report.triggerManifestSha256, /^[a-f0-9]{64}$/u);
     assert.equal(report.counts.scenarioAudioTriggerRequiredCases, 16);
-    assert.equal(report.counts.scenarioAudioTriggerMaterialReadyCases, 7);
-    assert.equal(report.counts.scenarioAudioTriggerMaterialMissingCases, 9);
+    assert.equal(report.counts.scenarioAudioTriggerMaterialReadyCases, 8);
+    assert.equal(report.counts.scenarioAudioTriggerMaterialMissingCases, 8);
     assert.equal(report.counts.scenarioAudioTriggerWiredToSipCases, 0);
     assert.equal(report.counts.formalEstimableCases, 0);
     assert.equal(report.counts.reservableCases, 0);

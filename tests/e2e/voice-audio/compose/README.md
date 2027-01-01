@@ -300,7 +300,7 @@ controller and must never be copied from the request:
    compares all 19 before the first call.
 3. Call the driver once per smoke step, in plan order. The first failure stops
    the run. A `blocked` or `not_run` step does not.
-4. On the isolated zero-cost positive run, verify [event-driven caller audio](./scenario-triggers.md) in the remaining time. These diagnostics keep all ten verdicts and earn zero live passes.
+4. On the isolated zero-cost positive run, verify [event-driven caller audio](./scenario-triggers.md) in the remaining time. H11 uses three separate inbound SIP calls to check takeover, callback replacement and rollback on failed queue withdrawal. Read `receipt.json` → `scenarioTriggers.races` for the final owner, callback count, seat audio and recording manifest per call. No callback is dialed. These diagnostics keep all ten verdicts and earn zero live passes.
 5. Release in reverse order in `finally`, then return the result.
 
 `preflightHostedPlan` always returns `liveAuthorized: false`, so its `ok` is no

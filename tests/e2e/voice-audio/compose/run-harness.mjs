@@ -337,7 +337,7 @@ export async function runHarness({
     return result();
   }
 
-  async function call(step, stepId, limitMs = timeouts.callMs) {
+  async function call(step, stepId, limitMs = timeouts.callMs, race) {
     const controller = new AbortController();
     const deadlineMs = scheduler.now() + limitMs;
     const work = (async () =>
@@ -345,7 +345,7 @@ export async function runHarness({
         runId,
         candidateSha,
         profile,
-        ...(step ? { step } : { scenarioId: stepId }),
+        ...(step ? { step } : { scenarioId: stepId, race }),
         resources: lifecycle.resources,
         signal: controller.signal,
         now: () => scheduler.now(),
@@ -406,6 +406,19 @@ export async function runHarness({
     };
   }
 
+  // A pause between two calls. Cancelling the run ends it early.
+  async function pause(ms) {
+    let unsubscribe;
+    const cancelled = new Promise((resolve) => {
+      unsubscribe = cancellation.onCancel(resolve);
+    });
+    try {
+      await within(cancelled, ms, scheduler);
+    } finally {
+      unsubscribe();
+    }
+  }
+
   try {
     const callBudgetEnd = scheduler.now() + steps.length * timeouts.callMs;
     for (const [index, row] of steps.entries()) {
@@ -440,7 +453,16 @@ export async function runHarness({
         )
     ) {
       const { triggerRows } = await import("../scenario/audio-triggers.mjs");
-      for (const { id } of triggerRows()) {
+      const { diagnostics } = await import("./callback-race.mjs");
+      const provider = lifecycle.resources.get("provider");
+      for (const { id, race } of diagnostics(triggerRows())) {
+        // The API refuses a busy route for minutes. Wait until the next call
+        // has room there, inside the same budget.
+        const wait = Math.min(
+          provider.triggerDelay?.(id) ?? 0,
+          callBudgetEnd - scheduler.now(),
+        );
+        if (wait > 0) await pause(wait);
         const left = callBudgetEnd - scheduler.now();
         if (cancellation.cancelled || left <= 0) {
           fail(
@@ -452,7 +474,12 @@ export async function runHarness({
           );
           break;
         }
-        const result = await call(null, id, Math.min(left, timeouts.callMs));
+        const result = await call(
+          null,
+          id,
+          Math.min(left, timeouts.callMs),
+          race,
+        );
         if (result.status !== "not_run") {
           fail("call", result.reason ?? "invalid_diagnostic_result", {
             stepId: id,

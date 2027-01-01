@@ -627,7 +627,7 @@ function inputs(directory, answer, heard) {
 
 async function run(
   change = () => {},
-  { answer = sound, heard = answer, ...options } = {},
+  { answer = sound, heard = answer, endedMs = 8020, ...options } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "booking-return-"));
   try {
@@ -642,7 +642,7 @@ async function run(
     const b = await judge.afterPlayback();
     if (b.status === "blocked") return b;
     frames.push(
-      { type: "ended", atMs: 8020 + extraMs(answer) },
+      { type: "ended", atMs: endedMs + extraMs(answer) },
       { type: "closed" },
     );
     const close = {
@@ -671,6 +671,16 @@ test("a complete replay exercises the full join but cannot get a case or live pa
   assert.doesNotMatch(
     JSON.stringify(result),
     /private|订单|安排|heard-|@compose/u,
+  );
+});
+test("a BYE captured up to two rounded milliseconds after the UA's end is the same hangup", async () => {
+  // The capture holds the BYE at 8000 ms. 7998 is the lowest whole
+  // millisecond an end after that BYE can be reported as.
+  for (const endedMs of [7998, 7999, 8000])
+    assert.equal((await run(undefined, { endedMs })).reason, "simulation_only");
+  assert.equal(
+    (await run(undefined, { endedMs: 7997 })).reason,
+    "speech_window",
   );
 });
 const blocked = async (change, options, code) => {
