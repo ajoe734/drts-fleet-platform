@@ -1689,3 +1689,158 @@ describe("protected transport retries", { concurrency: 3 }, () => {
     assert.equal(s.journal().settlements.length, 0);
   });
 });
+
+// GitHub assigns fresh job IDs on a recovery run, even to a carried job.
+function priorRecovery(s, runId, count, change) {
+  const started_at = "2026-12-29T11:00:00Z";
+  const completed_at = "2026-12-29T11:20:00Z";
+  const steps = stopped().map((step) => ({
+    ...step,
+    started_at,
+    completed_at,
+    conclusion: "success",
+  }));
+  const original = priorDispatch(s, "success", steps, 1000, runId);
+  s.journal().settlements.push(original);
+  const previous = s.history;
+  const path = (n) =>
+    "actions/runs/" + runId + "/attempts/" + n + "/jobs?per_page=100&page=1";
+  s.history = (api) => {
+    previous(api);
+    const { workflow_runs } =
+      api["actions/workflows/voice-audio-e2e.yml/runs?per_page=100&page=1"];
+    workflow_runs.find((r) => r.id === runId).run_attempt = count + 1;
+    const first = api[path(1)].jobs[0];
+    Object.assign(first, { started_at, completed_at });
+    for (let n = 2; n <= count + 1; n++) {
+      const job = {
+        ...structuredClone(first),
+        run_attempt: n,
+        id: runId * 100 + n,
+      };
+      change?.(job);
+      api[path(n)] = { total_count: 1, jobs: [job] };
+    }
+  };
+  return original;
+}
+
+for (const [label, ids, count, change] of [
+  ["settlement only", [30], 1],
+  [
+    "all jobs with D2 skipped",
+    [30],
+    1,
+    (job) => {
+      job.conclusion = "skipped";
+      job.steps = [];
+    },
+  ],
+  ["four rechecks", [30], 4],
+  ["four runs rechecked once each", [27, 28, 29, 30], 1],
+]) {
+  test(
+    "recovery history charges only original spend for " + label,
+    async () => {
+      const s = await privateSources("success");
+      for (const id of ids) priorRecovery(s, id, count, change);
+      assert.equal(await s.cli("preflight"), 0);
+      assert.equal(s.summary.spentUsdMicros, 1000 * ids.length);
+      assert.equal(await s.cli("execute"), 0);
+      assert.equal(s.summary.spentUsdMicros, 1000 * ids.length);
+      assert.equal(
+        s.summary.remainingUsdMicros,
+        20_000_000 - hold - 1000 * ids.length,
+      );
+      assert.equal(
+        s.journal().pending.control.preflight.spend.records.length,
+        ids.length,
+      );
+      assert.equal(s.events.filter((a) => a === "case").length, 1);
+    },
+  );
+}
+
+for (const [label, change] of [
+  [
+    "new start",
+    (job) => {
+      job.started_at = "2026-12-29T11:05:00Z";
+    },
+  ],
+  [
+    "new end",
+    (job) => {
+      job.completed_at = "2026-12-29T12:20:00Z";
+    },
+  ],
+  [
+    "changed conclusion",
+    (job) => {
+      job.conclusion = "failure";
+    },
+  ],
+  [
+    "changed step",
+    (job) => {
+      job.steps[1].conclusion = "failure";
+    },
+  ],
+  [
+    "skipped with steps",
+    (job) => {
+      job.conclusion = "skipped";
+    },
+  ],
+  [
+    "no steps reported",
+    (job) => {
+      delete job.steps;
+    },
+  ],
+]) {
+  test("recovery history still requires a row for " + label, async () => {
+    const s = await privateSources("success");
+    priorRecovery(s, 30, 1, change);
+    assert.equal(await s.cli("execute"), 2);
+    assert.deepEqual(s.events, []);
+    assert.equal(s.journal().pending, null);
+  });
+}
+
+test("recovery history charges the full row for an actual second job", async () => {
+  const s = await privateSources("success");
+  const { record: first } = priorRecovery(s, 30, 1, (job) => {
+    job.started_at = "2026-12-29T12:00:00Z";
+    job.completed_at = "2026-12-29T12:20:00Z";
+  });
+  const { runId, candidateSha, version, taskId, reservedUsdMicros } = first;
+  const record = {
+    runId,
+    candidateSha,
+    version,
+    taskId,
+    reservedUsdMicros,
+    attempt: 2,
+  };
+  const pin = {
+    runId,
+    attempt: 2,
+    jobId: 3002,
+    recordSha256: manifestSha256(record),
+  };
+  for (const [role, row] of [
+    ["records", record],
+    ["pins", pin],
+  ]) {
+    const inventory = s.objects[role + "/" + role + ".json"];
+    inventory.rows.push(row);
+    inventory.totalCount++;
+  }
+  assert.equal(await s.cli("preflight"), 0);
+  assert.equal(s.summary.spentUsdMicros, hold + 1000);
+  record.settledUsdMicros = 0;
+  pin.recordSha256 = manifestSha256(record);
+  assert.equal(await s.cli("execute"), 2);
+  assert.deepEqual(s.events, []);
+});
