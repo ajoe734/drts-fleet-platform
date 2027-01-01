@@ -12,13 +12,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  buildEcpayEnvelope,
-  decryptEcpayData,
-} from "../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
-import { PaymentMethodController } from "../../../apps/api/src/modules/passenger-app/payment/payment-method.controller";
-import { PaymentMethodService } from "../../../apps/api/src/modules/passenger-app/payment/payment-method.service";
+import { afterEach, describe, expect, it } from "vitest";
+import { stageBindingFixture } from "../pax-review-shared-order-demo-20261015/stage-binding-fixture";
 import { paymentRuntimeFromEnv } from "../../../apps/api/src/modules/passenger-app/payment/payment-runtime.config";
 import { paymentCapturePolicyFromEnv } from "../../../apps/api/src/modules/passenger-app/payment/payment-capture.config";
 
@@ -578,81 +573,7 @@ it("uses the initiating passenger origin for both Stage requests and rejects oth
   const run = "https://drts-dev-passenger-app-web-test-uc.a.run.app";
   const base = "/api/passenger-app/payment-methods/ecpay/";
   const { env } = transport({ provider: "ecpay", origin: run });
-  const merchantId = "test-merchant";
-  const hashKey = "K".repeat(16);
-  const hashIv = "V".repeat(16);
-  const settings = {
-    ...env,
-    PSP_SANDBOX: "true",
-    PSP_MERCHANT_ID: merchantId,
-    PSP_HASH_KEY: hashKey,
-    PSP_HASH_IV: hashIv,
-    PSP_TOKEN_ENCRYPTION_KEY_NAME: JSON.stringify({
-      activeKeyId: "test",
-      keys: { test: Buffer.alloc(32, 1).toString("base64") },
-    }),
-  };
-  const sent: unknown[] = [];
-  const runtime = paymentRuntimeFromEnv(settings, {
-    fetchFn: async (url, init) => {
-      const request = decryptEcpayData(
-        JSON.parse(String(init.body)).Data,
-        hashKey,
-        hashIv,
-      );
-      const operation = new URL(url).pathname.split("/").pop();
-      const order = request.OrderInfo as Record<string, unknown> | undefined;
-      sent.push([
-        operation,
-        order?.ReturnURL ?? request.ReturnURL,
-        request.OrderResultURL,
-      ]);
-      const response = buildEcpayEnvelope({
-        merchantId,
-        hashKey,
-        hashIv,
-        data:
-          operation === "GetTokenbyBindingCard"
-            ? { RtnCode: 1, Token: "fixture_merchant_token" }
-            : {
-                RtnCode: 1,
-                ThreeDInfo: {
-                  ThreeDURL: "https://cc-stage.ecpay.com.tw/ThreeD/Verify",
-                },
-              },
-      });
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          MerchantID: merchantId,
-          RpHeader: response.RqHeader,
-          TransCode: 1,
-          Data: response.Data,
-        }),
-      };
-    },
-  });
-  const claimBinding = vi.fn(async () => ({
-    idempotencyKey: "bind-" + sent.length,
-    methodId: "unused",
-  }));
-  const service = new PaymentMethodService(
-    {
-      list: async () => [],
-      claimBinding,
-      bindingOutcome: vi.fn(),
-    } as unknown as ConstructorParameters<typeof PaymentMethodService>[0],
-    runtime,
-  );
-  const controller = new PaymentMethodController(service, {
-    getMe: async () => ({
-      account: {
-        drtsPassengerId: "test-passenger",
-        verifiedEmail: "pax@example.invalid",
-      },
-    }),
-  } as unknown as ConstructorParameters<typeof PaymentMethodController>[1]);
+  const { controller, sent, settings, claimCount } = stageBindingFixture(env);
   const command = { providerToken: "fixture_opaque_pay_token" };
   for (const origin of [ride, run]) {
     const session = await controller.createBindingSession(null, origin);
@@ -694,7 +615,7 @@ it("uses the initiating passenger origin for both Stage requests and rejects oth
       controller.bind(null, command, undefined, origin),
     ).rejects.toMatchObject(invalid);
   }
-  expect(claimBinding).toHaveBeenCalledTimes(2);
+  expect(claimCount()).toBe(2);
   expect(sent).toHaveLength(4);
   // Native clients have no browser Origin. Preserve the configured callback.
   await controller.list(null, "1");
