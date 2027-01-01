@@ -154,7 +154,7 @@ jobs:
 
   d2:
     name: D2 approval and budget preflight
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && github.run_attempt == '1'
     environment: voice-audio-d2
     concurrency:
       group: voice-audio-d2
@@ -249,7 +249,7 @@ jobs:
   settle:
     name: D2 cleanup and settlement
     needs: d2
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && inputs.execute && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1'
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && inputs.execute && github.ref == 'refs/heads/main' && github.ref_protected
     # Main only, no reviewer or launch capability. Recovery must start on cancellation.
     environment: voice-audio-d2-recovery
     permissions:
@@ -261,13 +261,13 @@ jobs:
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       PROFILE: ${{ inputs.profile }}
     steps:
-      - name: Require protected main and a first attempt
+      - name: Require protected main for original job recovery
         shell: bash
         run: |
           set -euo pipefail
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PROFILE" == D2_sip_audio_live_provider ]]
           [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
-          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && ! "$CANDIDATE_SHA" =~ ^0{40}$ ]]
       - uses: actions/checkout@v4
         with:

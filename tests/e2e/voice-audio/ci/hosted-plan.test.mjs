@@ -512,7 +512,7 @@ const stopBindings = [
 
 test("manual D2 defaults to preflight and only an explicit opt-in receives launch credentials", () => {
   assert.deepEqual(d2Job.match(/^ +(?:- )?if:.+$/gmu), [
-    "    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'",
+    "    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && github.run_attempt == '1'",
   ]);
   assert.match(
     d2Job,
@@ -621,7 +621,7 @@ test("protected cleanup follows the original job even on cancellation and has no
     /^ {4}name: D2 cleanup and settlement\n {4}needs: d2$/mu,
   );
   assert.deepEqual(settle.match(/^ +(?:- )?if:.+$/gmu), [
-    "    if: always() && github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && inputs.execute && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1'",
+    "    if: always() && github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && inputs.execute && github.ref == 'refs/heads/main' && github.ref_protected",
   ]);
   assert.match(
     settle,
@@ -632,10 +632,19 @@ test("protected cleanup follows the original job even on cancellation and has no
       settle.indexOf("    env:"),
       settle.indexOf("      - name: Stop billing"),
     ),
-    d2Job.slice(
-      d2Job.indexOf("    env:"),
-      d2Job.indexOf("      - name: Verify this run"),
-    ),
+    d2Job
+      .slice(
+        d2Job.indexOf("    env:"),
+        d2Job.indexOf("      - name: Verify this run"),
+      )
+      .replace(
+        "Require protected main and a first attempt",
+        "Require protected main for original job recovery",
+      )
+      .replace(
+        '$GITHUB_RUN_ATTEMPT" == 1',
+        '$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$',
+      ),
   );
   assert.doesNotMatch(
     settle,
@@ -671,8 +680,8 @@ test("protected cleanup follows the original job even on cancellation and has no
 });
 
 test("the D2 guard rejects other events, branches, profiles, attempts and malformed candidates before checkout", () => {
-  const validate = (change) =>
-    shell(scripts(d2Job)[0], {
+  const validate = (change, job = d2Job) =>
+    shell(scripts(job)[0], {
       GITHUB_EVENT_NAME: "workflow_dispatch",
       PROFILE: LIVE,
       GITHUB_REF: "refs/heads/main",
@@ -683,6 +692,12 @@ test("the D2 guard rejects other events, branches, profiles, attempts and malfor
       ...change,
     });
   assert.equal(validate().status, 0);
+  for (const attempt of ["1", "2", "3", "01", "0", "", "1/2"]) {
+    assert.equal(
+      validate({ GITHUB_RUN_ATTEMPT: attempt }, settle).status,
+      ["1", "2", "3"].includes(attempt) ? 0 : 1,
+    );
+  }
   for (const change of [
     { GITHUB_EVENT_NAME: "pull_request" },
     { GITHUB_EVENT_NAME: "push" },

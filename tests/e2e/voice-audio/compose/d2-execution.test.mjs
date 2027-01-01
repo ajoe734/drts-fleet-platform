@@ -823,7 +823,12 @@ async function privateSources(conclusion) {
         { ...job, id: 311, name: "D2 cleanup and settlement" },
       ];
       const api = {
-        "actions/runs/31": { ...evidence.run, status: "in_progress" },
+        "actions/runs/31": {
+          ...evidence.run,
+          run_attempt: Number(env.GITHUB_RUN_ATTEMPT),
+          status: "in_progress",
+        },
+        "actions/runs/31/attempts/1": { ...evidence.run, status: "completed" },
         "actions/runs/31/approvals": history,
         "environments/voice-audio-d2": environment.settings,
         "environments/voice-audio-d2/deployment-branch-policies": {
@@ -1232,6 +1237,44 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
       assert.equal(s.journal().pending.anomaly.accountedUsdMicros, hold);
     },
   );
+}
+
+test("rerunning recovery can only close the original run and cannot acquire a second reservation", async () => {
+  const s = await privateSources("success");
+  assert.equal(await s.cli("execute"), 0);
+  s.env.GITHUB_RUN_ATTEMPT = "2";
+  assert.equal(await s.cli("execute"), 2);
+  assert.equal(await s.cli("preflight"), 2);
+  assert.equal(await s.cli("finalize"), 0);
+  s.env.GITHUB_RUN_ATTEMPT = "3";
+  assert.notEqual(await s.cli("finalize"), 0);
+  assert.equal(s.journal().settlements.length, 1);
+  assert.equal(s.journal().settlements[0].record.attempt, 1);
+  assert.equal(s.events.filter((a) => a === "case").length, 1);
+});
+for (const fault of [
+  "current attempt",
+  "original attempt",
+  "approval",
+  "controller",
+]) {
+  test("recovery rechecks " + fault + " before settlement", async () => {
+    const s = await privateSources("success");
+    assert.equal(await s.cli("execute"), 0);
+    s.env.GITHUB_RUN_ATTEMPT = "2";
+    s.history = (api) => {
+      if (fault === "current attempt") api["actions/runs/31"].run_attempt = 1;
+      if (fault === "original attempt")
+        api["actions/runs/31/attempts/1"].run_attempt = 2;
+      if (fault === "approval") api["actions/runs/31/approvals"] = [];
+      if (fault === "controller")
+        api["actions/runs/31/attempts/1"].head_sha = "ef".repeat(20);
+    };
+    assert.notEqual(await s.cli("finalize"), 0);
+    assert.deepEqual(s.events.slice(-2), ["stop", "cleanup"]);
+    assert.equal(s.journal().pending.row.reservedUsdMicros, hold);
+    assert.equal(s.journal().settlements.length, 0);
+  });
 }
 
 test("SIGKILL during an isolated case leaves only the private lock for the next controller", async () => {

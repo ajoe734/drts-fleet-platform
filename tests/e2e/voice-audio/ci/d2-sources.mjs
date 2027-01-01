@@ -20,6 +20,7 @@ import {
   maxStagedBytes,
   preflightD2Control,
   selectD2Workflow,
+  selectD2Recovery,
 } from "./d2-control.mjs";
 
 const github = "https://api.github.com/repos/ajoe734/drts-fleet-platform/";
@@ -189,7 +190,7 @@ function githubReader(workflow, read) {
     const { value: run } = await request(current);
     requireRead(
       run.id === Number(GITHUB_RUN_ID) &&
-        run.run_attempt === 1 &&
+        run.run_attempt === Number(workflow.GITHUB_RUN_ATTEMPT) &&
         run.status === "in_progress" &&
         run.event === "workflow_dispatch" &&
         run.path === ".github/workflows/voice-audio-e2e.yml" &&
@@ -660,7 +661,7 @@ function settlementReaders(stores, workflow) {
 // a stage. No URL, token or command comes from the candidate checkout.
 export function protectedD2Sources(env, finalize, writeSummary) {
   requireRead(env.D2_CONTROL === undefined && env.D2_EXECUTE === "true");
-  const workflow = selectD2Workflow(env);
+  const workflow = finalize ? selectD2Recovery(env) : selectD2Workflow(env);
   const missing = [];
   const stores = bindings(env, missing, [
     "journal",
@@ -715,25 +716,30 @@ export function protectedD2Sources(env, finalize, writeSummary) {
     requireRead(bytes.equals(manifestBytes(result)));
     return result;
   }
+  const journal = reservationStore(stores.journal);
   const common = {
     env: workflow,
-    get,
-    ...reservationStore(stores.journal),
+    pending: journal.pending,
     stopBilling: (key) => broker(stop, { action: "stop", key }),
     cleanup: (key) => broker(stop, { action: "cleanup", key }),
   };
   if (finalize)
     return {
       ...common,
+      commitOnce: journal.commitOnce,
+      retain: journal.retain,
       ...settlementReaders(stores, workflow),
       async get(url, options) {
-        if (!url.includes("/attempts/")) await authorize();
+        if (!url.includes("/jobs?")) await authorize();
         return get(url, options);
       },
     };
   let checkedGrant;
   return {
     ...common,
+    reserveOnce: journal.reserveOnce,
+    saveOutcome: journal.saveOutcome,
+    get,
     clock: io.clock,
     async preflight() {
       let snapshot;

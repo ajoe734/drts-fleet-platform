@@ -103,19 +103,32 @@ const workflowFields = {
     need(typeof token === "string" && /^[!-~]+$/u.test(token)),
 };
 
-function checkWorkflow(env) {
-  shape(workflowFields)(env, "workflow");
+function checkWorkflow(env, fields = workflowFields) {
+  shape(fields)(env, "workflow");
   need(env.CANDIDATE_SHA === env.CHECKOUT_SHA);
   need(![env.CANDIDATE_SHA, env.GITHUB_SHA].includes("0".repeat(40)));
 }
 
 // The protected reader validates the same eleven fields before the first GET.
-export function selectD2Workflow(env) {
+function selectWorkflow(env, fields) {
   const workflow = Object.fromEntries(
-    Object.keys(workflowFields).map((key) => [key, env[key]]),
+    Object.keys(fields).map((key) => [key, env[key]]),
   );
-  checkWorkflow(workflow);
+  checkWorkflow(workflow, fields);
   return workflow;
+}
+
+export function selectD2Workflow(env) {
+  return selectWorkflow(env, workflowFields);
+}
+
+// Recovery can run again, but its subject is always the first attempt.
+// Keep this validator out of all approval, preflight and execution paths.
+export function selectD2Recovery(env) {
+  return selectWorkflow(env, {
+    ...workflowFields,
+    GITHUB_RUN_ATTEMPT: workflowFields.GITHUB_RUN_ID,
+  });
 }
 
 function checkBindings(plan, grant, deployment, rates) {

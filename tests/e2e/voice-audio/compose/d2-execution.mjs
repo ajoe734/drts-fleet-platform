@@ -3,7 +3,7 @@
 // The reservation store owns the cross-job lock, including after SIGKILL.
 import { isDeepStrictEqual } from "node:util";
 import { preflightApprovedD2 } from "../ci/d2-approval.mjs";
-import { selectD2Workflow } from "../ci/d2-control.mjs";
+import { selectD2Workflow, selectD2Recovery } from "../ci/d2-control.mjs";
 import { verifyD2Settlement } from "../ci/d2-settlement.mjs";
 import {
   manifestBytes,
@@ -37,9 +37,9 @@ async function read(operation) {
   }
 }
 
-function identity(env) {
+function identity(env, select = selectD2Workflow) {
   need(env.D2_CONTROL === undefined);
-  const workflow = selectD2Workflow(env);
+  const workflow = select(env);
   return Object.freeze({
     runId: Number(workflow.GITHUB_RUN_ID),
     attempt: 1,
@@ -56,7 +56,7 @@ function matches(key, receipt) {
 
 // Use the controller's authenticated read-only transport (d2-sources). The
 // executor cannot select a URL, return a conclusion for GitHub or select a job.
-async function github({ get }, key) {
+async function github({ get, env }, key) {
   const root =
     "https://api.github.com/repos/ajoe734/drts-fleet-platform/actions/runs/" +
     key.runId;
@@ -77,7 +77,9 @@ async function github({ get }, key) {
     );
     return response.json();
   }
-  const run = await request("");
+  const recheck = env.GITHUB_RUN_ATTEMPT !== "1";
+  const run = await request(recheck ? "/attempts/1" : "");
+  if (recheck) need(run.status === "completed");
   const { jobs, total_count } = await request(
     "/attempts/1/jobs?per_page=100&page=1",
   );
@@ -406,7 +408,7 @@ function matchesConclusion(verdict, job) {
 // Run on the protected controller *after* the original job. No launch or
 // reservation creation on recovery, even if the executor never reported back.
 export async function finalizeD2(sources) {
-  const dispatch = identity(sources.env);
+  const dispatch = identity(sources.env, selectD2Recovery);
   const pending = await read(() => sources.pending(dispatch));
   if (
     !matches(dispatch, pending?.control) ||
