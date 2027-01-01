@@ -1776,3 +1776,95 @@
 
 - **處置決定與下一步**：因 `2027-01-01` 排程 `nightly-publish.yml` 尚未觸發、線上仍停在缺少 `#5032`／`#5036` 的 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，且依規禁止重送部署，故以 **`blocker`** 交回（`waiting_for` 依 `ai-status.sh` 允許值填指定 reviewer `Claude2`，實際等待 `2027-01-01` 夜間發布排程約 `09:56Z–10:58Z` 與自動觸發的 `deploy-dev.yml` 完成，或待 `Supervisor` 裁定）。待新部署成功且確認含 `7fd27e2a888e`、`#5032`、`#5036` 後，再執行十三服務／掃描／遷移讀回、排程匯出、續期 A（全新受控目標）、機關與雙語、九身分（`0900000610`–`0900000618`）、機場與旅行社、四入口與跨 UTC 日續期 B，並重算兩套 G1–G8 共 16 列。
 - **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.17 2027-01-01 Nightly Publish（`53103403336`／`v2027.01.01.0`）、`dev ci-integ`（`53092794374`）與在途 `deploy-dev.yml`（`53103444823`）唯讀查證（進行中，不重送部署、不輪詢）
+
+本小節接續 §10.16，沿用原分支 `gemini/shared-dev-release-workflow-repair-20261123-dev-12` 自 `045fc73bd2ad58bbc44d88febe2669eb3a34f301` 續寫。舊節（第一至九節與 10.1–10.16）零改動。本輪僅執行單次唯讀查證：**未重送部署**、**未手動切版**、**未重新觸發 `nightly-publish.yml`**、**未輪詢／`sleep`／`gh run watch`**、**未在 `53103444823` 執行期間派送任何共享環境工作流程**（`ci-integ` 讀回／排程匯出、續期 A/B、機關雙語、九身分、機場旅行社、四入口）、**未把大型 zip／raw log 複製進 `.local/`**、**未修改其他追蹤檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.17.1 2027-01-01 Nightly Publish（`53103403336`／`v2027.01.01.0`）選版、`dev ci-integ`（`53092794374`）回執與必要修正祖先核對
+
+- **Nightly Publish 執行摘要**：
+  - Workflow：`.github/workflows/nightly-publish.yml`（ID `278232584`）
+  - Run：**`53103403336`**（attempt `1`，event **`workflow_dispatch`**，`head_branch=main`，`head_sha=90dee3b4fe9bb95b72b8e1be9429b745d5bb35f3`），Job **`164441170912`**（`cut`），`2027-01-01T06:54:20Z → 2027-01-01T06:54:48Z`，終態 **`completed / success`**。
+  - 發布結果：**`published=yes`**，版本 **`v2027.01.01.0`**。
+  - 不可變快照分支：`refs/heads/publish/v2027.01.01.0` → **`d7f2704cd12a66277a5bbae52491de5567b720f0`**。
+  - 註記標籤：`refs/tags/release/v2027.01.01.0`（tag object `a8be26bfafc5b1e57d74d14b5a0d1a5a8f7a58db` → `d7f2704cd12a66277a5bbae52491de5567b720f0`）。
+  - 選版日誌依據：當時 `dev HEAD` 為 `af1a571ec899ae951907826d961d188e0be809ed`（`ci-integ = failure`），前次快照為 `publish/v2026.12.31.0 @ 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`；往前選中 **`d7f2704cd12a66277a5bbae52491de5567b720f0`**（`1 commit(s) behind dev HEAD`）。
+  - 交接 `deploy-dev.yml` 方式：步驟 8 `Explicitly dispatch Deploy — Dev for the new snapshot` 為 **`skipped`**（因已設定 `PUBLISH_TOKEN`），由推送 `publish/v2027.01.01.0` 原生觸發 `deploy-dev.yml` 的 `push` 事件。
+- **`dev` `ci-integ` 成功回執（`d7f2704cd12a66277a5bbae52491de5567b720f0`）**：
+  - Run：**`53092794374`**（attempt `1`，event `push`，`head_branch=dev`，`head_sha=d7f2704cd12a66277a5bbae52491de5567b720f0`），`2027-01-01T05:11:09Z → 2027-01-01T05:42:59Z`，終態 **`completed / success`**（`37` jobs：`24` `success`、`13` `skipped`、`0` `failure`）。
+  - Check-run `ci-integ`：ID **`164418153362`**，`status=completed`、`conclusion=success`（`2027-01-01T05:42:57Z → 2027-01-01T05:42:59Z`）。
+- **必要修正祖先核對（目標 `d7f2704cd12a66277a5bbae52491de5567b720f0`）**：
+
+| 必要修正提交 | 說明 | GitHub Compare（`ahead_by` / `behind_by`） | 本機 `git merge-base --is-ancestor` 退出碼 | 結果 |
+| --- | --- | --- | --- | --- |
+| `7fd27e2a888e781340f209a93becb75718246f7d` | PR `#5017` 日報指派 ETA 修正 | `ahead`（`24` / `0`） | `0` | **包含** |
+| `d832f0f60405c947b18d1e69f43ab85f31a54e3c` | PR `#5032` `DEV-FIX-A078FBD48770D2DF` | `ahead`（`13` / `0`） | `0` | **包含** |
+| `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b` | PR `#5036` `DEV-FIX-728DEC031F239D3A` | `ahead`（`8` / `0`） | `0` | **包含** |
+
+（本機僅唯讀執行 `git fetch origin publish/v2027.01.01.0 --quiet`，未合併／rebase 任務分支。）
+
+#### 10.17.2 Live GCP 目標、共享環境占用與線上標頭唯讀核對
+
+- **已讀規範文件**：`.github/workflows/deploy-dev.yml`、`docs/ops/branch-strategy.md`、`docs/03-runbooks/smarttransport-tw-custom-domains.md`、`.github/workflows/nightly-publish.yml`、`AI_COLLABORATION_GUIDE.md`。
+- **Live GitHub 變數（`gh variable list` 唯讀確認）**：
+  - `DEV_GCP_PROJECT_ID`：`drts-dev-devcc-20260825`
+  - `DEV_GCP_REGION`：`us-central1`
+  - `DEV_GCP_CLOUDSQL_INSTANCE`：`drts-dev-devcc-20260825:us-central1:drts-dev-db`
+  - `DEV_ARTIFACT_PROJECT_ID`：`drts-dev-devcc-20260825`、`DEV_ARTIFACT_REGION`：`us-central1`
+  - `DEV_GCP_RUNTIME_SERVICE_ACCOUNT`：`drts-dev-runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com`
+  - `DEV_GCP_MIGRATION_JOB`：`drts-dev-migrate`
+- **磁碟與 API 額度（`2027-01-01T07:30Z–07:31Z`）**：`/` 可用 `25G`（`90%` 已用，高於 20G 門檻）；`gh api rate_limit`：`core 4,439/5,000`、`graphql 4,844/5,000`。
+- **共享環境並行占用**：
+  - **占用中**：`deploy-dev.yml` Run **`53103444823`**（`in_progress`，`publish/v2027.01.01.0` @ `d7f2704cd12a66277a5bbae52491de5567b720f0`）。執行期間不得派送任何共享環境讀回、排程匯出、續期 A/B、機關雙語、九身分、機場旅行社或四入口工作流程。
+  - **隔離 PR 執行（不衝突）**：`ci.yml` `53106787072` 與 `ci-integ.yml` `53106787128`（`codex2/voice-e2e-compose-001-dev-53` `in_progress`），另有 `8` 筆較舊 `pull_request` `ci-integ.yml` 為 `waiting`；`queued=0`、`pending=0`、`requested=0`。
+- **線上公開端點標頭探測（不跟隨重導向）**：
+
+| 端點 | HTTP 狀態 | `x-drts-candidate-sha` | 備註 |
+| --- | --- | --- | --- |
+| `https://api.smarttransport.tw/health` | `200` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | 已回傳新版 SHA |
+| `https://drts-dev-api-r6ykdme3wa-uc.a.run.app/health` | `200` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | 一致 |
+| `https://drts-dev-fleet-partner-portal-web-r6ykdme3wa-uc.a.run.app/api/health` | `307` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | `location: /login?redirect_uri=%2Fapi%2Fhealth`，SHA 一致 |
+| `https://drts-dev-referral-embed-web-r6ykdme3wa-uc.a.run.app/api/health` | `404` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | 預期無該路徑，SHA 一致 |
+
+#### 10.17.3 `deploy-dev.yml` Run `53103444823` Attempt `1` 單次快照（進行中）與首個失敗步驟去識別化根因（Job `164446720306`）
+
+- **基本資訊**：`Deploy — Dev` Run **`53103444823`** attempt `1`，event **`push`**，`head_branch=publish/v2027.01.01.0`，完整候選 SHA **`d7f2704cd12a66277a5bbae52491de5567b720f0`**，建立於 `2027-01-01T06:54:46Z`，`updatedAt=2027-01-01T07:11:42Z`，單次快照狀態 **`in_progress`**（`conclusion=null`）。
+- **工作狀態（已出現 `21` 個 jobs：`19` `completed/success`、`1` `completed/failure`、`1` `in_progress`；`Deploy outcome` 尚未啟動）**：
+
+| 工作名稱 | Job ID | 狀態／結論 | 時間（UTC） | 備註 |
+| --- | --- | --- | --- | --- |
+| `Prepare dev deploy` | `164441296677` | `completed / success` | `06:54:49Z → 06:55:23Z` | — |
+| `Build & push images`（14 個映像） | `164441489638`–`164441489751` | `14/14 completed / success` | `06:55:26Z → 06:59:12Z` | 全數成功 |
+| `DB migration` | `164442635858` | `completed / success` | `06:59:15Z → 07:01:07Z` | — |
+| `Deploy services` | `164443272694` | `completed / success` | `07:01:27Z → 07:08:54Z` | — |
+| `Dev health check` | `164445815946` | `completed / success` | `07:08:58Z → 07:10:50Z` | — |
+| `Fail-closed retired service cleanup` | `164446457910` | `completed / success` | `07:11:10Z → 07:11:37Z` | — |
+| `Candidate SHA quote-expiry acceptance` | **`164446720306`** | **`completed / failure`** | `07:11:41Z → 07:29:37Z` | **首個失敗工作（見下）** |
+| `Candidate SHA operational acceptance` | **`164446720173`** | **`in_progress`** | `07:11:41Z → …` | 步驟 `#27 Exercise three new shared-dev review orders` 執行中；`#28`、`#31`、`#33` `pending` |
+| `Deploy outcome` | — | 尚未啟動 | — | — |
+
+- **首個失敗工作、步驟與去識別化根因（已完成）**：
+  - **工作／步驟**：`Candidate SHA quote-expiry acceptance`（Job **`164446720306`**），步驟 **`#9`** `Exercise real shared-dev quote expiry and recovery`（exit `1`）。
+  - **測試與階段**：`tests/e2e/pax-real-quote-expiry.spec.ts:682:5`（耗時 `1,007,202 ms` = `16.8m`），Stage **`30/30` `Passenger cancels the recovered order and Ops reads the same UUID`**。
+  - **確切錯誤與呼叫鏈**：`TimeoutError: page.waitForResponse: Timeout 14995ms exceeded while waiting for event "response"`，位置 `cancelRecoveredOrder`（`tests/e2e/pax-real-quote-expiry.spec.ts:639:11` ← `L1068:26` ← `L1064:5`）。
+  - **根因判讀（去識別化）**：`ACTION_TIMEOUT_MS = 15_000`（`tests/e2e/pax-real-quote-expiry.spec.ts:257`、`L611`）。`confirmCancelTarget` 先耗去約 `5 ms`（`targetButtonCount=1`、`targetMatch="matched"`、`dialogSeenAtMs=1798788554614`，剩餘預算 `remainingMs = 14,995 ms`）；隨後 `POST /api/passenger-app/rides/a1806d86-439d-4d8e-ad97-8bfbeb97521d/cancel` 於 `1798788554617`（`2027-01-01T07:29:14.617Z`）送出，並於 `1798788569805`（`2027-01-01T07:29:29.805Z`）回傳 HTTP **`201`**（實際耗時 **`15,188 ms`**），於與 `Candidate SHA operational acceptance`（Job `164446720173`）並行執行期間超出 `waitForResponse` 期限 **`193 ms`**。
+  - **清場確認**：附件 `quote-expiry-own-created-order-cleanup` 記錄 `actualCancelHTTPStatus: 409`，`safe-confirmation-progress.json` 之 `cleanup` 為 `["already-cancelled", "close-passed", "close-passed"]`，**`0` 筆遺留訂單**。
+- **日誌與成品雜湊（僅記 ID、位元組數與 SHA-256，未複製原始 zip／log 進 `.local/`）**：
+
+| 項目 | 大小（bytes） | SHA-256 | 摘要 |
+| --- | --- | --- | --- |
+| Job `164446720306` 日誌 | `123,884` | `293ce7528bc15686428bed621914464f555fb672d3473fb109c9e9b05b9032a9` | 步驟 `#9` exit `1` |
+| Artifact `18388149491`（`shared-dev-pax-real-quote-expiry-d7f2704cd12a66277a5bbae52491de5567b720f0`） | `392,009` | `24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66` | Stage `30/30` 逾時 `193 ms`；後端回 `201`，清場 `409 already-cancelled` |
+| Artifact `18388056312`（`operational-browser-evidence-d7f2704cd12a66277a5bbae52491de5567b720f0`） | `34,799` | `323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a` | `role-sessions-cleanup-evidence.json`：`status: "passed"`、7 項撤銷／停用旗標全 `true` |
+
+#### 10.17.4 本機增量證據索引、下一步追蹤計畫與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round15-20270101-nightly-53103403336-deploy-53103444823-check.json` | `20,235` | `8857028be5b7e698aae3a0692c02f70f93092ef63f71ccf835ab5348b2f53d53` |
+
+- **下一步追蹤計畫**：`deploy-dev.yml` Run **`53103444823`** 仍在途（`Candidate SHA operational acceptance` Job `164446720173` 與尚未啟動之 `Deploy outcome`）。本輪以 **`progress`** 落盤後結束，待下次喚醒單次讀回 **`53103444823`** 最終終態（不得重送部署、不得手動切版、不得輪詢），再依終態與 `Supervisor`／既有流程決定後續（讀回十三服務／掃描／遷移、排程匯出、續期 A/B、機關雙語、九身分、機場旅行社、四入口與重算 16 列）。
+- **邊界聲明**：本輪未重送部署、未手動切版、未重新觸發 `nightly-publish.yml`、未派送任何共享環境驗收工作流程、未開 PR。`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
