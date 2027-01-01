@@ -339,9 +339,13 @@ describe.runIf(runPg)(
       await pool?.end();
     }, 30000);
 
-    async function createAccount() {
+    async function createAccount(verifiedPhone?: string) {
       const subject = `qa-f03-${randomUUID()}@example.invalid`;
-      const account = await accounts.findOrCreateByIdentity("email", subject);
+      const account = await accounts.findOrCreateByIdentity(
+        "email",
+        subject,
+        verifiedPhone ? { verifiedPhone } : {},
+      );
       const session = await accounts.issueSession(
         account.drtsPassengerId,
         "QA F03 UA",
@@ -1185,6 +1189,161 @@ describe.runIf(runPg)(
           randomUUID(),
         ),
       ).resolves.toHaveProperty("ride.order.orderId");
+      expect(externalRequests).toBe(0);
+    }, 30000);
+
+    it("limits review B to dev Stage, sends one capture only after its due time, and keeps the Stage receipt on rollback", async () => {
+      const { sim, stage } = makeEnvBases(keyRingJson());
+      const stageRuntime = () =>
+        makeSyntheticEcpayRuntime(
+          paymentRuntimeFromEnv(stage, { fetchFn: denyOutbound }),
+        );
+      const outside = await buildStack(stage, stageRuntime());
+      const verifiedPhone = "+886900000011";
+      const account = await createAccount(verifiedPhone);
+      const credential = ecpayCredential("stage");
+      const command = { providerToken: credential };
+      const retry = { scenario: "retry_once", verifiedPhone };
+      expect(outside.chargeService.reviewPaymentProvider()).toBe("unavailable");
+      await expect(
+        outside.methodService.bind(account.owner, command, retry),
+      ).rejects.toMatchObject({ code: "validation_error" });
+      stage.PAX_REVIEW_DEMO_ENABLED = "true";
+      const runtime = stageRuntime();
+      const current = await buildStack(stage, runtime);
+      expect(current.chargeService.reviewPaymentProvider()).toBe("ecpay");
+      const { app } = await mountMethodHttp(
+        current.methodService,
+        account.accessToken,
+      );
+      const base = (await app.getUrl()) + "/api/passenger-app/payment-methods";
+      const post = (accessToken: string, scenario: string) =>
+        denyOutbound(base + "?review_capture=" + scenario, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + accessToken,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(command),
+        });
+      const ordinary = await createAccount();
+      expect((await post(ordinary.accessToken, "retry_once")).status).toBe(400);
+      expect((await post(account.accessToken, "success")).status).toBe(400);
+      await expect(
+        current.methodService.bind(account.owner, {
+          providerToken: fakeCredential("stale"),
+        }),
+      ).rejects.toMatchObject({ code: "validation_error" });
+      expect(runtime.provider.bind).not.toHaveBeenCalled();
+      const result = await post(account.accessToken, "retry_once");
+      expect(result.status).toBe(201);
+      const { data } = await result.json();
+      expect(data.status).toBe("completed");
+      const methodId = data.method.payment_method_id;
+      expect(methodId).toEqual(expect.any(String));
+      expect(
+        (await (await post(account.accessToken, "retry_once")).json()).data,
+      ).toEqual(data);
+      await expect(
+        current.methodService.bind(account.owner, command),
+      ).rejects.toMatchObject({ code: "invalid_credential" });
+      expect(runtime.provider.bind).toHaveBeenCalledTimes(1);
+      const orderId = (
+        await current.bookingService.createRide(
+          account.owner,
+          await createQuoteCommand(account.identity, methodId),
+          randomUUID(),
+        )
+      ).ride.order.orderId;
+      const read = () =>
+        charges.withOrder(orderId, (session) => session.load());
+      await current.chargeService.onTripCompleted(
+        await completeRide(orderId, 8500),
+      );
+      const first = await read();
+      expect(first).toMatchObject({
+        status: "failed",
+        provider: "ecpay",
+        attemptCount: 1,
+        lastError: "unavailable",
+        nextOperation: "capture",
+        amountMinor: 8500,
+      });
+      expect(runtime.provider.capture).not.toHaveBeenCalled();
+      await expect(
+        current.bookingService.createRide(
+          account.owner,
+          await createQuoteCommand(account.identity, methodId),
+          randomUUID(),
+        ),
+      ).rejects.toMatchObject({ code: "pending_payment_block" });
+      const workerRuntime = stageRuntime();
+      const worker = await buildStack(stage, workerRuntime, peerDatabase);
+      const due = new Date(first!.retryAt!);
+      await worker.chargeService.processOrder(
+        orderId,
+        new Date(due.getTime() - 1),
+      );
+      expect(workerRuntime.provider.capture).not.toHaveBeenCalled();
+      await worker.chargeService.processOrder(orderId, due);
+      await worker.chargeService.processOrder(orderId, due);
+      expect(workerRuntime.provider.capture).toHaveBeenCalledTimes(1);
+      expect(workerRuntime.provider.capture).toHaveBeenCalledWith(
+        expect.objectContaining({
+          idempotencyKey: first!.key,
+          passengerId: account.owner,
+          currency: "TWD",
+          amountMinor: 8500,
+        }),
+      );
+      const completed = await read();
+      expect(completed).toMatchObject({
+        status: "captured",
+        provider: "ecpay",
+        paymentId: first!.paymentId,
+        amountMinor: 8500,
+        attemptCount: 2,
+      });
+      const receipt = await worker.methodService.getReceiptDisplay(
+        account.owner,
+        methodId,
+      );
+      expect(receipt).toBe("VISA ••••" + data.method.last4);
+      const rolledBack = await buildStack(sim, paymentRuntimeFromEnv(sim));
+      expect(rolledBack.chargeService.reviewPaymentProvider()).toBe("fake");
+      expect(
+        (await rolledBack.methodService.list(account.owner)).methods,
+      ).toEqual([]);
+      await expect(
+        rolledBack.bookingService.createRide(
+          account.owner,
+          await createQuoteCommand(account.identity, methodId),
+          randomUUID(),
+        ),
+      ).rejects.toMatchObject({ code: "not_found" });
+      expect(
+        (await rolledBack.bookingService.getRide(account.owner, orderId)).order
+          .orderId,
+      ).toBe(orderId);
+      expect(
+        await rolledBack.methodService.getReceiptDisplay(
+          account.owner,
+          methodId,
+        ),
+      ).toBe(receipt);
+      const card = await bindCard(
+        rolledBack.methodService,
+        account.owner,
+        fakeCredential("return"),
+      );
+      await expect(
+        rolledBack.bookingService.createRide(
+          account.owner,
+          await createQuoteCommand(account.identity, card.paymentMethodId),
+          randomUUID(),
+        ),
+      ).resolves.toHaveProperty("ride.order.orderId");
+      expect(await read()).toEqual(completed);
       expect(externalRequests).toBe(0);
     }, 30000);
 
