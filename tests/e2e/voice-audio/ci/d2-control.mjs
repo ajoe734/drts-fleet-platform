@@ -85,16 +85,18 @@ const ratesShape = shape({
   pricing: shape({ sha256: hash, validFrom: timestamp, validUntil: timestamp }),
 });
 
+function workflowNumber(id) {
+  positive(Number(id), "workflowId");
+  need(String(Number(id)) === id);
+}
+
 const workflowFields = {
   GITHUB_REPOSITORY: oneOf("ajoe734/drts-fleet-platform"),
   GITHUB_EVENT_NAME: oneOf("workflow_dispatch"),
   GITHUB_REF: oneOf("refs/heads/main"),
   GITHUB_REF_PROTECTED: oneOf("true"),
   GITHUB_SHA: commitSha,
-  GITHUB_RUN_ID: (id) => {
-    positive(Number(id), "runId");
-    need(String(Number(id)) === id);
-  },
+  GITHUB_RUN_ID: workflowNumber,
   GITHUB_RUN_ATTEMPT: oneOf("1"),
   CANDIDATE_SHA: commitSha,
   CHECKOUT_SHA: commitSha,
@@ -127,7 +129,7 @@ export function selectD2Workflow(env) {
 export function selectD2Recovery(env) {
   return selectWorkflow(env, {
     ...workflowFields,
-    GITHUB_RUN_ATTEMPT: workflowFields.GITHUB_RUN_ID,
+    GITHUB_RUN_ATTEMPT: workflowNumber,
   });
 }
 

@@ -2,8 +2,8 @@
 // are independent protected-environment bindings, never URLs from a request.
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { verifyArtifactBytes } from "../evidence/store.mjs";
 import { isDeepStrictEqual } from "node:util";
+import { verifyArtifactBytes } from "../evidence/store.mjs";
 import {
   artifactRef,
   controlledArtifact,
@@ -412,7 +412,10 @@ function reservationStore(store) {
     requireRead(/^[1-9][0-9]*$/u.test(generation));
     const state = parse(bytes);
     requireRead(
-      bytes.equals(manifestBytes(state)) && Array.isArray(state.settlements),
+      bytes.equals(manifestBytes(state)) &&
+        Object.keys(state).length === 2 &&
+        Object.hasOwn(state, "pending") &&
+        Array.isArray(state.settlements),
     );
     return { state, generation };
   }
@@ -626,9 +629,10 @@ function settlementReaders(stores) {
   // The archive consists of many objects. Bound each GET separately and
   // limit the entire readback, including backoff, to three minutes.
   const io = transport();
-  const deadline = AbortSignal.timeout(180_000);
+  let deadline;
   const status = { missing: false, invalid: false, observed: {} };
   async function object(role, path, limit) {
+    deadline ??= AbortSignal.timeout(180_000);
     const store = stores[role];
     if (!store) throw new SourceUnavailable();
     for (const wait of [0, 1000, 3000]) {
