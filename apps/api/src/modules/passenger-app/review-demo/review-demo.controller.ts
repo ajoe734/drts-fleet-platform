@@ -1,4 +1,12 @@
-import { Body, Controller, Get, Param, Post, Req } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  Inject,
+  Param,
+  Post,
+  Req,
+} from "@nestjs/common";
 import {
   ApiRequestError,
   toApiSuccessEnvelope,
@@ -18,6 +26,11 @@ import {
   type OtpHttpRequest,
 } from "../otp/passenger-otp.controller";
 import { PaymentChargeService } from "../payment/payment-charge.service";
+import {
+  activePaymentProviderName,
+  PAYMENT_RUNTIME,
+} from "../payment/payment-method.service";
+import type { PaymentRuntime } from "../payment/payment-runtime.config";
 import { assertNoUnpaidPassengerRides } from "../payment/unpaid-payment.guard";
 import { PassengerTrialTripService } from "./passenger-trial-trip.service";
 import { reviewDemoEnabled } from "./review-demo.config";
@@ -61,6 +74,7 @@ export class ReviewDemoController {
     private readonly bookings: PassengerBookingService,
     private readonly charges: PaymentChargeService,
     private readonly database: DatabaseService,
+    @Inject(PAYMENT_RUNTIME) private readonly payment?: PaymentRuntime,
   ) {}
 
   private enabled() {
@@ -71,8 +85,17 @@ export class ReviewDemoController {
   @Get("config")
   @OpenRoute()
   config() {
+    const enabled = reviewDemoEnabled(process.env);
+    const provider = activePaymentProviderName(this.payment);
     return toApiSuccessEnvelope({
-      enabled: reviewDemoEnabled(process.env),
+      enabled,
+      ...(enabled && {
+        paymentProvider:
+          provider === "fake" ||
+          (provider === "ecpay" && this.payment?.stageReview)
+            ? provider
+            : null,
+      }),
       opsUrl: process.env.PAX_REVIEW_OPS_URL || "",
     });
   }
@@ -190,7 +213,8 @@ export class ReviewDemoController {
     );
     const actual = trip.rows[0]?.record;
     return toApiSuccessEnvelope({
-      notice: "演練紀錄・非正式憑證。外部資格、圖資、GPS、付款及通知均為模擬。",
+      notice:
+        "演練紀錄・非正式憑證。車司資格、GPS 及通知為模擬。付款為測試紀錄，未實際扣款。",
       ride,
       trip: actual
         ? {

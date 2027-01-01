@@ -1,7 +1,7 @@
 "use client";
 
 import { usePassengerMessages } from "../../lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { PassengerPaymentClient } from "@drts/passenger-client";
@@ -12,6 +12,7 @@ import { passengerFetch } from "../../lib/runtime-fetch";
 import { setTrialMode } from "../../lib/trial/store";
 import { AuthAlert, AuthScreen, P5, P5Btn } from "../auth/ui";
 import { ConsentGate } from "../auth/consent-gate";
+import { ReviewPaymentContext } from "../payment/review-payment-context";
 import { verifyTrialContact } from "./verify-trial-contact";
 import { requestReviewLoginSms } from "../review-demo/login-sms";
 import {
@@ -54,7 +55,7 @@ async function trialAccountCanBook() {
 
 /**
  * Signs the visitor in with a synthetic phone through the normal OTP login,
- * shows the test terms, verifies the contact phone, binds a test card when the account has none, and
+ * shows the test terms, verifies the contact phone, guides accounts without a card through the active binding flow, and
  * opens booking. Every step uses the ordinary passenger APIs.
  */
 export function TrialEntry() {
@@ -62,6 +63,7 @@ export function TrialEntry() {
 
   const router = useRouter();
   const review = useReviewDemo();
+  const provider = useContext(ReviewPaymentContext);
   const reviewPending = useReviewDemoPending();
   const [client] = useState(createAuthClient);
   const [paymentClient] = useState(
@@ -122,7 +124,7 @@ export function TrialEntry() {
   };
 
   const finishTrial = async () => {
-    if (busy.current || !review || reviewPending) return;
+    if (busy.current || !review || reviewPending || !provider) return;
     busy.current = true;
     setError("");
     const controller = new AbortController();
@@ -146,6 +148,11 @@ export function TrialEntry() {
       const { methods } = await paymentClient.getMethods();
       controller.signal.throwIfAborted();
       if (methods.length === 0) {
+        if (provider === "ecpay") {
+          // A document navigation loads PM-02's CSP for the Stage SDK.
+          window.location.assign("/account/payment-methods");
+          return;
+        }
         const fields = paymentFieldsForRuntime({
           reviewDemo: true,
           captureResult: "success",
@@ -183,7 +190,7 @@ export function TrialEntry() {
       />
     );
 
-  const unavailable = !reviewPending && !review;
+  const unavailable = !reviewPending && (!review || !provider);
   return (
     <AuthScreen title={trialT.title} entry>
       <p style={{ fontSize: 15, lineHeight: 1.7, margin: 0 }}>{trialT.intro}</p>
