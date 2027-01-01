@@ -14365,6 +14365,48 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
                     self.assertFalse(h.rerun_calls or h.merge_calls or h.cancel_calls)
 
+    def test_persistent_draft_after_trigger_recovers_once_and_excludes_old_green_runs(self) -> None:
+        h = self.harness
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        key = {"pr": self.PR, "head_sha": self.SHA1, "candidate_generation": "gen-1"}
+        h.write_tasks([self._approved_receipt_task()])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: {
+            "full_ci_attested": key, "full_ci_trigger": {**key, "pre_existing_run_ids": [8102]},
+        }}})
+        draft = {**obs, "isDraft": True}
+        for _ in range(github_bus.MAX_GATE_RERUN_PROPAGATION_POLLS):
+            card, _ = self._bridge_sync(draft, runs)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+            self.assertFalse(h.ready_calls or h.comment_calls or h.merge_calls)
+
+        card, saved = self._bridge_sync(draft, runs)
+        self.assertEqual(h.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(saved["full_ci_trigger"]["pre_existing_run_ids"], [8102, 9201, 9202])
+        for _ in range(github_bus.MAX_GATE_RERUN_PROPAGATION_POLLS + 1):
+            card, _ = self._bridge_sync(draft, runs)
+        self.assertIn("still a draft", card["next"])
+        card, _ = self._bridge_sync(obs, runs)
+        self.assertNotIn("still a draft", card["next"])
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+        self.assertEqual(len(h.ready_calls), 1)
+        self.assertFalse(h.comment_calls or h.merge_calls or h.cancel_calls or h.rerun_calls)
+
+    def test_persistent_stale_draft_never_repeats_verified_bridge_retry(self) -> None:
+        h = self.harness
+        obs, runs, entry, path, pages = self._cancelled_bridge()
+        h.write_tasks([self._approved_receipt_task()])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+        h.queue_api(path, pages)
+        self._bridge_sync(obs, runs)
+        # No post-trigger runs at all. Report the stall instead of cycling
+        # the same cancelled attempt again, even after a long propagation lag.
+        for _ in range(github_bus.MAX_GATE_RERUN_PROPAGATION_POLLS + 2):
+            card, _ = self._bridge_sync({**obs, "isDraft": True}, runs)
+        self.assertIn("still a draft", card["next"])
+        self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
+        self.assertEqual(len(h.comment_calls), 1)
+        self.assertFalse(h.merge_calls or h.cancel_calls or h.rerun_calls)
+
     def test_self_cancelled_bridge_with_draft_sibling_needs_one_new_ready_event(self) -> None:
         h = self.harness
         obs, runs, entry, path, pages = self._cancelled_bridge()
