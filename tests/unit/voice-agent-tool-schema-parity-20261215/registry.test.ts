@@ -453,7 +453,12 @@ it.each([[""], [null], [[]]])(
     const cases: [VoiceAgentToolName, Args, Args][] = [
       [
         "resolve_location",
-        { ...search, candidate_ref: empty, clue_updates: empty },
+        {
+          ...search,
+          location_task_ref: empty,
+          candidate_ref: empty,
+          clue_updates: empty,
+        },
         search,
       ],
       [
@@ -465,6 +470,7 @@ it.each([[""], [null], [[]]])(
         "resolve_location",
         {
           ...refine,
+          task_ref: empty,
           clue_updates: [
             { op: "remove", clue_ref: "a", field: empty, value: empty },
           ],
@@ -513,6 +519,17 @@ it.each([[""], [null], [[]]])(
     expect(accepts("resolve_location", { ...search, task_ref: empty })).toBe(
       false,
     );
+    for (const args of [select, { ...refine, reject_candidate_refs: ["old"] }])
+      expect(
+        accepts("resolve_location", { ...args, location_task_ref: empty }),
+      ).toBe(false);
+    expect(
+      accepts("prepare_booking", {
+        ...booking,
+        timing: onDemand,
+        task_ref: empty,
+      }),
+    ).toBe(false);
     expect(accepts("resolve_location", { ...search, description: empty })).toBe(
       false,
     );
@@ -528,6 +545,43 @@ it.each([[""], [null], [[]]])(
     ).toBe(false);
   },
 );
+
+it("never strips populated references or lets a booking task stand in for a location task", () => {
+  const task_ref = "task_booking_1";
+  const edits = [select, { ...refine, reject_candidate_refs: ["old"] }];
+  const name = "resolve_location";
+  const lookup = { ...search, task_ref };
+  expect(voiceAgentToolCallSchema.parse({ name, args: lookup }).args).toEqual(
+    lookup,
+  );
+  expect(accepts(name, { ...lookup, location_task_ref: "loc_1" })).toBe(false);
+  for (const args of edits) {
+    for (const value of [task_ref, " ", 0, false, {}, ["ref"]]) {
+      const parsed = voiceAgentToolCallSchema.safeParse({
+        name,
+        args: { ...args, task_ref: value },
+      });
+      expect(parsed.success).toBe(false);
+      if (!parsed.success)
+        expect(parsed.error.issues).toContainEqual(
+          expect.objectContaining({
+            code: "unrecognized_keys",
+            keys: ["task_ref"],
+          }),
+        );
+    }
+    for (const key of [
+      "field",
+      "location_task_ref",
+      "expected_resolution_version",
+    ]) {
+      const missing: Args = { ...args };
+      delete missing[key];
+      expect(accepts(name, missing)).toBe(false);
+      expect(accepts(name, { ...missing, task_ref })).toBe(false);
+    }
+  }
+});
 
 it("rejects invented authority, coordinates, content and invalid discriminators", () => {
   for (const extra of [
