@@ -90,6 +90,7 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
 
   const { locale } = usePassengerLocale();
   const pathname = usePathname();
+  const [documentPath] = useState(pathname);
   const demoEntry =
     pathname === "/demo" || pathname?.startsWith("/demo/") === true;
   const trialEntry =
@@ -157,10 +158,21 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
   }, [demoEntry, localDemo]);
   const review = enabled && !localDemo && !demoEntry;
   const trial = review && (trialFlag || trialEntry);
+  // A client-side transition retains the previous document's CSP. Only the
+  // payment document allows the Stage SDK. Reload once on entry from any
+  // other screen, before mounting the payment client or requesting a session.
+  const needsPaymentDocument =
+    review &&
+    provider === "ecpay" &&
+    pathname === "/account/payment-methods" &&
+    documentPath !== pathname;
+  useEffect(() => {
+    if (needsPaymentDocument) window.location.reload();
+  }, [needsPaymentDocument]);
   return (
     <ReviewContext.Provider value={review}>
       <ReviewPendingContext.Provider
-        value={pending && !localDemo && !demoEntry}
+        value={needsPaymentDocument || (pending && !localDemo && !demoEntry)}
       >
         <OpsUrlContext.Provider value={opsUrl}>
           <TrialContext.Provider value={trial}>
