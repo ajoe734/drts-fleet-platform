@@ -23,7 +23,8 @@ const need = (ok) => {
 
 // Each independent read can fail. Still read the other sources, particularly
 // the bill: an absent upload or pin must never mask an identifiable overrun.
-async function read(operation, timeoutMs = 15_000) {
+// Allow three 15s requests and both short delays at the transport boundary.
+async function read(operation, timeoutMs = 55_000) {
   let timer;
   try {
     const timeout = new Promise((resolve) => {
@@ -79,13 +80,13 @@ async function github({ get, env }, key) {
   }
   const recheck = env.GITHUB_RUN_ATTEMPT !== "1";
   const run = await request(recheck ? "/attempts/1" : "");
-  if (recheck) need(run.status === "completed");
-  const { jobs, total_count } = await request(
-    "/attempts/1/jobs?per_page=100&page=1",
-  );
-  need(Array.isArray(jobs) && jobs.length === total_count);
-  const original = jobs.filter((entry) => entry.name === jobName);
-  need(original.length === 1);
+  // A received but inconsistent listing is different from a failed GET.
+  if (recheck && run?.status !== "completed") return {};
+  const listing = await request("/attempts/1/jobs?per_page=100&page=1");
+  const jobs = listing?.jobs;
+  if (!Array.isArray(jobs) || jobs.length !== listing.total_count) return {};
+  const original = jobs.filter((entry) => entry?.name === jobName);
+  if (original.length !== 1) return {};
   return { run, job: original[0] };
 }
 
@@ -181,12 +182,14 @@ function ticket(control) {
 async function teardown(sources, key) {
   const stopped = await read(() => sources.stopBilling(key));
   const cleaned = await read(() => sources.cleanup(key));
-  return (
-    matches(key, stopped) &&
-    stopped.billingStopped === true &&
-    matches(key, cleaned) &&
-    cleaned.cleanupConclusion === "success"
-  );
+  if (
+    (stopped != null &&
+      (!matches(key, stopped) || stopped.billingStopped !== true)) ||
+    (cleaned != null &&
+      (!matches(key, cleaned) || cleaned.cleanupConclusion !== "success"))
+  )
+    return false;
+  return stopped == null || cleaned == null ? null : true;
 }
 
 // The entire invocation is the capability. Neither its serialized plan nor
@@ -388,7 +391,7 @@ export async function executeD2(sources, cancellation) {
     if (cancellation.cancelled) result.conclusion = "cancelled";
   } finally {
     const released = await teardown(sources, key);
-    result.released = released && result.disposed === true;
+    result.released = released === true && result.disposed === true;
     await sources.saveOutcome(key, { ...result });
   }
   return result.released && result.conclusion === "success"
@@ -432,7 +435,7 @@ export async function finalizeD2(sources) {
   const evidenceRead = (operation) => read(operation, 190_000);
   const [terminal, publication, material, bill, ledger, pin] =
     await Promise.all([
-      read(() => github(sources, key)),
+      evidenceRead(() => github(sources, key)),
       evidenceRead(() => sources.publication(key)),
       evidenceRead(() => sources.material(key)),
       evidenceRead(() => sources.bill(key)),
@@ -466,47 +469,35 @@ export async function finalizeD2(sources) {
     evidence,
     pin,
   );
-  // Only unavailable objects can be retried. Bind every manifest already
-  // observed so a conflicting record or pin cannot be swapped while another
-  // role is late. A retained anomaly always wins, including across reruns.
+  // Keep the first known conclusion and every observed manifest across
+  // outages. An absent read cannot erase a pin or contradict a later read.
   const { missing, invalid, observed = {} } = sources.readStatus?.() ?? {};
   const previous = waiting?.observed ?? {};
+  const priorConclusion = waiting?.originalConclusion;
   const consistent =
-    !waiting ||
-    (waiting.originalConclusion === originalConclusion &&
-      Object.entries(previous).every(
-        ([name, hash]) =>
-          (missing && !Object.hasOwn(observed, name)) ||
-          observed[name] === hash,
-      ));
+    (terminal === null ||
+      (originalConclusion !== null &&
+        (!priorConclusion || priorConclusion === originalConclusion) &&
+        matchesConclusion(outcome?.conclusion, originalConclusion))) &&
+    Object.entries(previous).every(
+      ([name, hash]) =>
+        (missing && !Object.hasOwn(observed, name)) || observed[name] === hash,
+    );
   const acknowledged =
     !retained &&
     !invalid &&
     consistent &&
-    released &&
+    released !== false &&
     outcome?.planSha256 === manifestSha256(ticket(control)) &&
     (outcome.firstFailurePhase === null ||
       outcome.firstFailurePhase === "call") &&
     outcome.confirmed === true &&
     outcome.disposed === true &&
-    outcome.released === true &&
-    matchesConclusion(outcome.conclusion, originalConclusion);
-  if (
-    acknowledged &&
-    missing &&
-    !verified.budgetExceeded &&
-    verified.accountedUsdMicros === control.holdUsdMicros
-  ) {
-    await sources.defer(key, waiting, {
-      originalConclusion,
-      accountedUsdMicros: control.holdUsdMicros,
-      observed: { ...previous, ...observed },
-    });
-    return "failed";
-  }
+    outcome.released === true;
   const complete =
     acknowledged &&
     !missing &&
+    terminal !== null &&
     verified.settlementVerified &&
     isDeepStrictEqual(
       outcome.executedCases,
@@ -514,7 +505,7 @@ export async function finalizeD2(sources) {
         .filter((row) => row.execution)
         .map((row) => row.caseId),
     );
-  if (complete) {
+  if (complete && released) {
     // Compare-and-swap the outstanding hold and publish precisely the bytes
     // and independent pin that passed, without a second read of mutable data.
     try {
@@ -533,8 +524,24 @@ export async function finalizeD2(sources) {
       if (committed === true)
         return originalConclusion === "success" ? "passed" : "failed";
     } catch {
-      // Retain only against the same pending lock on an ambiguous write.
+      // An ambiguous write leaves either the full hold or a completed
+      // settlement. Never turn a failed commit acknowledgement into a lock.
     }
+    return "failed";
+  }
+  if (
+    acknowledged &&
+    !verified.budgetExceeded &&
+    (complete ||
+      ((missing || terminal === null) &&
+        verified.accountedUsdMicros === control.holdUsdMicros))
+  ) {
+    await sources.defer(key, waiting, {
+      originalConclusion: originalConclusion ?? priorConclusion ?? null,
+      accountedUsdMicros: control.holdUsdMicros,
+      observed: { ...previous, ...observed },
+    });
+    return "failed";
   }
   // No mutation to the v1 row. Preserve all available private evidence and
   // block future reservations until the anomaly is reconciled.
@@ -546,9 +553,7 @@ export async function finalizeD2(sources) {
     publication,
     bill,
     pin,
-    reason:
-      verified.reason ??
-      (complete ? "commit_unconfirmed" : "execution_unconfirmed"),
+    reason: verified.reason ?? "execution_unconfirmed",
     accountedUsdMicros: verified.settlementVerified
       ? control.holdUsdMicros
       : verified.accountedUsdMicros,
