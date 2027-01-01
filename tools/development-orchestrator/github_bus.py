@@ -1607,9 +1607,7 @@ def _can_restore_ready(observation: dict[str, Any], previous_runs: set[int]) -> 
         if action_run_id(check) not in ignored
     ]
     return (
-        all(_check_run_completed_ok(check) for check in resolved)
-        and not any(_is_inflight_workflow_run(run) or _has_run_failure_evidence(run, resolved)
-                    for run in current.values())
+        all(_check_run_completed_ok(row) for row in [*resolved, *current.values()])
         and not _missing_mandatory_dev_checks(observation, resolved, current)
     )
 
@@ -1659,12 +1657,14 @@ def _sync_pr_draft_state_for_candidate(
         partial.get("cancelled_run_ids")
         if isinstance(partial, dict) and partial.get("key") == trigger_key else None
     )
-    if (approved and not triggered and pending and not cancelled_bridge_ids
-            and entry.get("pr_is_draft") is True):
-        # We checkpointed undo but not ready. Reconcile the failure again:
-        # a sibling may have failed while the promotion was interrupted.
-        if candidate_ci_status(observation, require_dev_checks=True)[0] in {"failure", "merge_conflict"}:
-            return False, False
+    # We checkpointed undo but not ready. Reconcile the failure again:
+    # a sibling may have failed while the promotion was interrupted.
+    if (
+        approved and not triggered and pending and not cancelled_bridge_ids
+        and entry.get("pr_is_draft") is True
+        and candidate_ci_status(observation, require_dev_checks=True)[0] in {"failure", "merge_conflict"}
+    ):
+        return False, False
     cycle = (
         approved and observation["isDraft"] is False
         and _requires_dev_mandatory_checks(config, observation)
@@ -3842,11 +3842,14 @@ def _observation_has_only_draft_checks(
             if not isinstance(pending_cancellations, list) or not all(map(_is_positive_int, pending_cancellations)):
                 return False
             contexts = {_workflow_context(run) for run in pr_runs}
+            current_ids = {run["id"] for run in workflow_runs}
             superseded = {
                 run["id"] for run in observation["workflowRuns"]
-                if run["id"] in pending_cancellations and run["id"] not in pr_run_ids
+                if run["id"] in pending_cancellations and run["id"] not in current_ids
+                and run.get("event") == "pull_request"
                 and run.get("head_sha") == head_sha and run.get("head_branch") == target_branch
                 and isinstance(run.get("pull_requests"), list)
+                and _matches_dev_pr_link(run["pull_requests"], observation)
                 and _workflow_context(run) in contexts
             }
             if set(pending_cancellations) - superseded - verified:
@@ -5947,19 +5950,22 @@ def reconcile_candidate_lifecycle(
             running_stall = _running_stall_reason(
                 observation, awaiting_review=awaiting_review, waiting_on=waiting_on,
             ) or unchanged_stall
-            draft = entry.get("draft_after_ready")
-            if (observation.get("isDraft") is True and isinstance(draft, dict)
-                    and draft.get("key") == {"pr": number, "head_sha": head_sha,
-                                             "candidate_generation": task.get("candidate_generation")}
-                    and draft.get("polls", 0) > MAX_GATE_RERUN_PROPAGATION_POLLS):
-                running_stall = ("draft_after_ready", "PR is still a draft after full CI was triggered")
         else:
             entry.pop("ci_unchanged", None)
             running_stall = None
+        draft = entry.get("draft_after_ready")
+        if (
+            ci_status in {"queued", "running"} and observation.get("isDraft") is True
+            and isinstance(draft, dict) and draft.get("key") == {
+                "pr": number, "head_sha": head_sha, "candidate_generation": task.get("candidate_generation"),
+            }
+            and draft.get("polls") == MAX_GATE_RERUN_PROPAGATION_POLLS + 1
+        ):
+            running_stall = ("draft_after_ready", "PR is still a draft after full CI was triggered")
         base_message = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
         reconcile_message = (
             f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}; "
-            f"CI remains running: {running_stall[1]}."
+            f"CI remains {ci_status}: {running_stall[1]}."
             if running_stall
             else base_message
         )

@@ -14419,6 +14419,14 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
         self.assertEqual(len(h.comment_calls), 1)
         self.assertFalse(h.merge_calls or h.cancel_calls or h.rerun_calls)
+        # GitHub may temporarily drop all checks. Keep the reason visible
+        # even when the board's CI state changes from running to queued.
+        h.queue_view(self.PR, *([{**obs, "isDraft": True, "statusCheckRollup": []}] * 3))
+        h.sync()
+        card = h.read_task(self.TASK)
+        self.assertEqual(card["ci_status"], "queued")
+        self.assertIn("still a draft", card["next"])
+        self.assertEqual(len(h.ready_calls), 2)
 
     def test_resumed_approved_bridge_waits_for_new_checks_before_restoring_integration(self) -> None:
         h = self.harness
