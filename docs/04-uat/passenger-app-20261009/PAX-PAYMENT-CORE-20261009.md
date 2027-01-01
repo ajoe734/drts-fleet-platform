@@ -397,6 +397,12 @@ node --import tsx tests/e2e/system-remediation/sr-live-finance-001/load-evidence
 | B 的首次失敗與原單排程重試                                      | 5c6c4c8038、1a1604f067 將中斷情境保存於原綁定請求。只接受 dev 展示、Stage、已驗證的保留合成門號及明示 retry_once。先查既有拒付，首次在送出給綠界前中斷。到期後沿用原付款鍵及原金額，須由綠界回覆才可記成功。                   | 997a807fb8 在隔離 PostGIS 16、正式 migration 至 V0153、Nest HTTP 與正式 repository 執行 `pnpm exec vitest run tests/unit/pax-booking-active-payment-provider-20261226 tests/unit/pax-payment-core-20261009/charge-worker.test.ts tests/unit/pax-payment-core-20261009/charge-workflow.test.ts --maxWorkers=1`，76 項通過。綠界連線為測試替身，外連為零。此情境不能抵充綠界拒付後補繳。 |
 | 乘客用錯綁卡入口或看到錯誤提示                                  | ccf88f0214、992ae0a7b9 沿用 PM-02 與現有 SDK、帳戶重查、3DS 導向。f9d0ce294c、997a807fb8 將共用綁卡操作收斂到 `tests/e2e/pax-review-shared-order/payment-binding.ts`，先比對設定，再依原帳戶清單核對唯一新增方法。             | 8 項 jsdom 測試通過。997a807fb8 用 Chromium 147、迴路 HTTP、SDK 與回呼替身驗證 fake 原頁、Stage 元件、試乘、B、3DS POST 回 303 後讀回及設定不符拒絕。**尚缺接線**。即使設定替身回傳 ecpay，現有正式頁仍顯示模擬 PSP。共用 API 也尚未輸出 payment_provider。完整雙模式旅程尚未通過。                                                                                                    |
 
+#### 分批回歸與剩餘限制
+
+- VM 完整根目錄 `pnpm typecheck:root` 兩次逾時。dcc20f740a 的根設定縮至本次改動的 11 支 TypeScript 測試及其相依後通過，乘客網站、API 型別檢查及格式、文件一致性檢查也通過。整批 Vitest 兩次逾時後按檔案分批執行。這些都是開發檢查，不能替代同一候選的必要 CI。
+- 以 dcc20f740a 開始的分批檢查中，部署、切換與 Stage 元件 4 檔 59 項通過。其他 72 檔 964 項通過，51 項未執行，包含託管 PG 與供車案例 44 項及另需建置與瀏覽器開關的原生返回案例 7 項。未修改任何略過條件。
+- 另 6 檔 56 項通過、1 項失敗。原本針對舊頁籤的模擬憑證檢查也攔下非展示的第六張卡，讓既有 409 card_limit_exceeded 變成 400 validation_error。d3855ae6c7 將防護限於 dev 展示的 Stage。重跑原綠界供應商套件、綁卡及正式 PG 切換 4 檔 81 項全過，API 型別及本次修改的 ESLint 通過。各輪範圍有重疊，未累加為同版結果。
+
 尚需同卡補足寫入範圍。API 的 `review-demo.controller.ts` 須將實際供應商交給 config，修正 record 對付款的固定描述。乘客端 `review-context.tsx`、`app/account/payment-methods/page.tsx` 須讀取供應商，待配置確認才掛載對應元件。`trial-entry.tsx` 缺卡時須引導至 Stage 綁定。review-demo 與 trial 各自的 translations.ts 須同步修正中英文的模擬付款與自動綁卡說明。現有本機離線 demo 繼續使用示意資料。
 
 #### 綁卡驗收盤點
@@ -418,7 +424,7 @@ node --import tsx tests/e2e/system-remediation/sr-live-finance-001/load-evidence
 
 1. 同一 SHA 經 Claude2 獨審及必要 CI 通過、合併 dev 後先不切。等供車續約 A、B、同版收證及清場全部結束。由 Supervisor 核對當時 GitHub DEV*GCP*\*、區域與公開乘客服務。2027-01-01 查到的專案為 drts-dev-devcc-20260825，區域為 us-central1。只核對密鑰版本與狀態，不讀出或留存密鑰內容。
 2. 確認舊單可完成、沒有尚待查明的回應或未處理的欠款。保留 DEV_PAX_REVIEW_DEMO_ENABLED=true，由 Supervisor 設 DEV_PAX_PAYMENT_PROVIDER=ecpay，隨下一次正常授權的不可變版本部署生效。核對 API 與乘客網站同版、PSP_PROVIDER、五個已釘版本及 PSP_RETURN_URL、PSP_ORDER_RESULT_URL。兩網址必須分別等於該乘客服務 HTTPS 原點加上 `/api/passenger-app/payment-methods/ecpay/callback` 與 `/api/passenger-app/payment-methods/ecpay/order-result`。逐項回驗模擬簡訊、試乘、車司、派車前置、語音結果簡訊及上表旅程。
-3. 還原前停止新增綠界測試單，等綠界訂單完程、回呼及扣款核對結束。保留展示設定，移除 DEV_PAX_PAYMENT_PROVIDER 或明設 fake，走同一正常部署。確認原公開設定、付款密鑰卸載、原可用卡及歷史收據。若有跨版本綠界單留在待處理，須由原 Stage 設定恢復處理並核對；不可在 fake 改帳或解除拒約。
+3. 還原前停止新增綠界測試單，等綠界訂單完程、回呼及扣款核對結束。保留展示設定，移除 DEV_PAX_PAYMENT_PROVIDER 或明設 fake，走同一正常部署。確認原公開設定、付款密鑰卸載、原可用卡及歷史收據。若有跨版本綠界單留在待處理，須由原 Stage 設定恢復處理並核對。不可在 fake 改帳或解除拒約。
 
 #### 切換後共享站三項實測（均待執行）
 
