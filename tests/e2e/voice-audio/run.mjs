@@ -18,7 +18,8 @@ import {
 } from "./compose/run-harness.mjs";
 import { EvidenceError } from "./evidence/format.mjs";
 
-// The protected CLI never imports the execution adapters or constructs stages.
+// Protected commands never load candidate wiring or local Docker adapters.
+const protectedMode = (argv) => argv.some((arg) => arg.startsWith("--d2-"));
 const self = fileURLToPath(import.meta.url);
 const invoked = process.argv[1] && realpathSync(process.argv[1]) === self;
 async function executionWiring() {
@@ -40,7 +41,7 @@ async function executionWiring() {
   });
 }
 export const wiring =
-  invoked && process.argv.includes("--d2-preflight")
+  invoked && protectedMode(process.argv.slice(2))
     ? {}
     : await executionWiring();
 
@@ -73,14 +74,17 @@ function parseRequest(argv) {
   };
 }
 
-/** Resolves with the exit code once cleanup has finished and the report is out. */
-export async function main(
-  argv,
-  { stageFactories, driveCall, timeouts } = wiring,
-) {
-  // Only the protected controller checkout runs this command. The scoped
-  // credentials and the untrusted candidate never reach a stage factory.
-  if (argv.includes("--d2-preflight")) {
+function writeSummary(json) {
+  writeFileSync(join(process.env.RUNNER_TEMP, "d2-preflight.json"), json, {
+    mode: 0o600,
+    flag: "wx",
+  });
+}
+
+// Only the protected controller checkout runs these commands. The CLI has
+// no option to supply the controller transport, credentials or receipt.
+async function protectedCommand(argv, d2, cancellation) {
+  if (argv[0] === "--d2-preflight") {
     let reason = "invalid_dispatch";
     try {
       if (argv.length === 1) {
@@ -88,11 +92,7 @@ export async function main(
         const result = await preflightProtectedD2(process.env);
         if (result.ok) {
           reason = "summary_unavailable";
-          writeFileSync(
-            join(process.env.RUNNER_TEMP, "d2-preflight.json"),
-            result.json,
-            { mode: 0o600, flag: "wx" },
-          );
+          writeSummary(result.json);
           return EXIT_CODES.passed;
         }
         reason = result.reason;
@@ -103,11 +103,43 @@ export async function main(
     console.error(`D2 preflight refused: ${reason}`);
     return EXIT_CODES.blocked;
   }
+  try {
+    if (
+      argv.length === 1 &&
+      ["--d2-execute", "--d2-finalize"].includes(argv[0])
+    ) {
+      if (!d2) {
+        const { protectedD2Sources } = await import("./ci/d2-sources.mjs");
+        d2 = protectedD2Sources(
+          process.env,
+          argv[0] === "--d2-finalize",
+          writeSummary,
+        );
+      }
+      const { executeD2, finalizeD2 } =
+        await import("./compose/d2-execution.mjs");
+      if (argv[0] === "--d2-execute")
+        return EXIT_CODES[await executeD2(d2, cancellation)];
+      if (argv[0] === "--d2-finalize") return EXIT_CODES[await finalizeD2(d2)];
+    }
+  } catch {
+    // Never echo untrusted diagnostics or private data from a failed read.
+  }
+  console.error("D2 control refused: invalid_dispatch");
+  return EXIT_CODES.blocked;
+}
+
+/** Resolves with the exit code once cleanup has finished and the report is out. */
+export async function main(argv, adapters = wiring) {
+  if (argv[0] === "--d2-preflight") return protectedCommand(argv);
   const cancellation = createLifecycleCancellation();
   const stop = (signal) => cancellation.cancel(signal);
   // `on`, not `once`: a repeated signal must not kill the process mid-cleanup.
   for (const name of ["SIGINT", "SIGTERM"]) process.on(name, stop);
   try {
+    if (protectedMode(argv))
+      return await protectedCommand(argv, adapters.d2, cancellation);
+    const { stageFactories, driveCall, timeouts } = adapters;
     let input = {};
     try {
       input = parseRequest(argv);
