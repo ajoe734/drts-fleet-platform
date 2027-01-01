@@ -14331,13 +14331,14 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
     def test_interrupted_bridge_cycle_resumes_after_undo(self) -> None:
         h = self.harness
         h.config["github_bus"]["offline_backoff_seconds"] = 0
-        for failure in ("comment_502", "ready_502", "stop_before_comment", "stop_before_ready"):
+        for failure in ("comment_502", "ready_502", "stop_before_comment", "stop_before_ready",
+                        "stop_before_ready_stale_read", "stop_before_ready_new_failure"):
             with self.subTest(failure=failure):
                 self._reset_harness()
                 obs, runs, entry, path, pages = self._cancelled_bridge()
                 h.write_tasks([self._approved_receipt_task()])
                 github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
-                h.queue_api(path, pages, pages)
+                h.queue_api(path, pages, pages, pages, pages)
 
                 def interrupt(args, **kwargs):
                     target = ["issue", "comment"] if "comment" in failure else ["pr", "ready"]
@@ -14357,6 +14358,18 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                         h.sync()
                         self.assertIn("HTTP 502", github_bus.load_bus_state(h.config)["last_error"])
                 self.assertEqual(["--undo" in call for call in h.ready_calls], [True])
+                if failure.endswith("new_failure"):
+                    runs[0]["conclusion"] = "failure"
+                    obs["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+                    card, _ = self._bridge_sync({**obs, "isDraft": True}, runs)
+                    self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+                    self.assertEqual(["--undo" in call for call in h.ready_calls], [True])
+                    self.assertFalse(h.rerun_calls or h.merge_calls or h.cancel_calls)
+                    continue
+                if failure.endswith("stale_read"):
+                    card, _ = self._bridge_sync(obs, runs)
+                    self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                    self.assertEqual(["--undo" in call for call in h.ready_calls], [True])
                 for draft in (True, True, False, False):
                     card, saved = self._bridge_sync({**obs, "isDraft": draft}, runs)
                     self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
@@ -14457,7 +14470,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
     def test_retained_bridge_rejects_unrelated_failure_or_superseded_authority(self) -> None:
         h = self.harness
         for case in ("unapproved", "no_receipt", "revoked", "wrong_generation", "other_run",
-                     "external", "real_failure", "new_local_work"):
+                     "external", "real_failure", "merge_conflict", "new_local_work"):
             with self.subTest(case=case):
                 self._reset_harness()
                 obs, runs, entry, path, pages = self._cancelled_bridge()
@@ -14477,6 +14490,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     entry.pop("partial_draft_reruns")
                 elif case == "real_failure":
                     pages[0]["jobs"][-1]["conclusion"] = "failure"
+                elif case == "merge_conflict":
+                    obs["mergeStateStatus"] = "DIRTY"
                 elif case == "new_local_work":
                     subprocess.run(["git", "branch", self.BRANCH, self.SHA2], cwd=h.root, check=True, timeout=5)
                 h.write_tasks([task])
