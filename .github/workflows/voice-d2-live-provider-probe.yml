@@ -252,6 +252,7 @@ jobs:
           PREPARED_LIVE: ${{ steps.inputs.outputs.prepared_live }}
           D2_PREPARED_GRANT_BASE64: ${{ steps.inputs.outputs.prepared_live == 'true' && secrets.VOICE_D2_PREPARED_GRANT_BASE64 || '' }}
           VOICE_D2_PREPARED_GRANT_SECRET_VERSION: ${{ vars.VOICE_D2_PREPARED_GRANT_SECRET_VERSION }}
+          HAS_SYNTHETIC_DNIS: ${{ secrets.VOICE_D2_SYNTHETIC_DNIS != '' }}
           VOICE_CONFIRMATION_READBACK_MODE: ${{ vars.VOICE_CONFIRMATION_READBACK_MODE }}
           VOICE_CONFIRMATION_TTS_URL: ${{ secrets.VOICE_CONFIRMATION_TTS_URL }}
         run: |
@@ -284,44 +285,45 @@ jobs:
                 block provider_unavailable
               fi
             else
+              [[ "$HAS_SYNTHETIC_DNIS" == "true" ]] || block fixture_unavailable
               ref="${VOICE_D2_R05_PGSERVICE_SECRET_VERSION:-}"
               [[ "$ref" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]] || block fixture_unavailable
               # Another version of another fixture's secret is still its identity.
-              for other in "${VOICE_D2_C07_PGSERVICE_SECRET_VERSION:-}" "${VOICE_D2_G08_PGSERVICE_SECRET_VERSION:-}" "${VOICE_D2_R06_PGSERVICE_SECRET_VERSION:-}"; do
+              for other in \
+                "${VOICE_D2_C07_PGSERVICE_SECRET_VERSION:-}" \
+                "${VOICE_D2_G08_PGSERVICE_SECRET_VERSION:-}" \
+                "${VOICE_D2_R06_PGSERVICE_SECRET_VERSION:-}"; do
                 [[ "${ref%:*}" != "${other%%:*}" ]] || block fixture_unavailable
               done
               r05_live=true
             fi
           fi
-          set +e
-          D2_PREPARED_GRANT_BASE64="$D2_PREPARED_GRANT_BASE64" node _harness/tools/voice-d2-live-provider/cli.mjs preflight
-          rc=$?
-          set -e
-          if [[ $rc -ne 0 ]]; then
-            block budget_unverified
-          else
-            if [[ "$r05_live" == "true" ]]; then
-              # The runner reserves only in-Job readback. Check its own per-case
-              # rule before mounting a writable DB, never the batch session count.
-              VOICE_CONFIRMATION_TTS_URL="$VOICE_CONFIRMATION_TTS_URL" node --input-type=module -e '
-                import { plannedProviderSessionsForCase } from "./_harness/tools/voice-d2-live-provider/budget-and-privacy.mjs";
-                import { r05ReservationGap } from "./_harness/tools/voice-d2-live-provider/job-runner.mjs";
-                const env = process.env;
-                const sessions = plannedProviderSessionsForCase("VA-R05", env.VOICE_NATIVE_PROVIDER);
-                const url = env.VOICE_CONFIRMATION_TTS_URL;
-                if (r05ReservationGap(env, sessions) || !/^https?:\/\//.test(url) || /[@\r\n]/.test(url)) process.exit(1);
-              ' || block budget_unverified
-              echo "r05_live=true" >> "$GITHUB_OUTPUT"
-            fi
-            if [[ "$PREPARED_LIVE" == "true" ]]; then
-              # Bind the Job's pinned secret payload to the exact receipt validated here.
-              grant_sha256="$(printf '%s' "$D2_PREPARED_GRANT_BASE64" | sha256sum | cut -d' ' -f1)"
-              echo "grant_sha256=${grant_sha256}" >> "$GITHUB_OUTPUT"
-              echo "grant_secret_version=${VOICE_D2_PREPARED_GRANT_SECRET_VERSION}" >> "$GITHUB_OUTPUT"
-            fi
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-            echo "blocker_reason=" >> "$GITHUB_OUTPUT"
+          D2_PREPARED_GRANT_BASE64="$D2_PREPARED_GRANT_BASE64" \
+            node _harness/tools/voice-d2-live-provider/cli.mjs preflight || block budget_unverified
+          if [[ "$r05_live" == "true" ]]; then
+            # Check the runner's per-case reservation before mounting a writable
+            # DB. Only a local endpoint without credentials or gcloud's @ delimiter
+            # may be forwarded. The Job still checks actual readiness and admission.
+            VOICE_CONFIRMATION_TTS_URL="$VOICE_CONFIRMATION_TTS_URL" node --input-type=module -e '
+              import { plannedProviderSessionsForCase } from "./_harness/tools/voice-d2-live-provider/budget-and-privacy.mjs";
+              import { r05ReservationGap } from "./_harness/tools/voice-d2-live-provider/job-runner.mjs";
+              const env = process.env;
+              const sessions = plannedProviderSessionsForCase("VA-R05", env.VOICE_NATIVE_PROVIDER);
+              const url = env.VOICE_CONFIRMATION_TTS_URL;
+              if (r05ReservationGap(env, sessions) || !/^https?:\/\//i.test(url) || /[@?#\r\n]/.test(url)) {
+                process.exit(1);
+              }
+            ' || block budget_unverified
+            echo "r05_live=true" >> "$GITHUB_OUTPUT"
           fi
+          if [[ "$PREPARED_LIVE" == "true" ]]; then
+            # Bind the Job's pinned secret payload to the exact receipt validated here.
+            grant_sha256="$(printf '%s' "$D2_PREPARED_GRANT_BASE64" | sha256sum | cut -d' ' -f1)"
+            echo "grant_sha256=${grant_sha256}" >> "$GITHUB_OUTPUT"
+            echo "grant_secret_version=${VOICE_D2_PREPARED_GRANT_SECRET_VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          echo "blocker_reason=" >> "$GITHUB_OUTPUT"
 
       - name: Check GCP IAM and service prerequisites (read-only; never grants IAM)
         if: steps.preflight.outputs.ok == 'true'
@@ -372,9 +374,10 @@ jobs:
           if [[ "${R05_LIVE:-}" == "true" ]]; then
             # Metadata only. Never read or log a pg_service.conf payload.
             ref="$VOICE_D2_R05_PGSERVICE_SECRET_VERSION"
-            state="$(gcloud secrets versions describe "${ref##*:}" --secret "${ref%:*}" \
-              --project "$project_id" --format='value(state)' 2>/dev/null || true)"
-            [[ "$state" == "ENABLED" ]] || missing+=("r05_fixture_version_unavailable")
+            if ! state="$(gcloud secrets versions describe "${ref##*:}" --secret "${ref%:*}" \
+              --project "$project_id" --format='value(state)' 2>/dev/null)" || [[ "$state" != "ENABLED" ]]; then
+              missing+=("r05_fixture_version_unavailable")
+            fi
             [[ ",$secret_mounts," == *,VOICE_NATIVE_REALTIME_API_KEY=* ]] || missing+=("r05_provider_unavailable")
           fi
 
@@ -498,10 +501,11 @@ jobs:
             --task-timeout 900 \
             --set-env-vars "$env_vars" \
             "${extra_flags[@]}" \
-            --quiet
+            --quiet >/dev/null 2>&1
           deploy_rc=$?
           set -e
           if [[ $deploy_rc -ne 0 ]]; then
+            echo "::error::Cloud Run Job deployment failed (exit $deploy_rc)."
             echo "execution=" >> "$GITHUB_OUTPUT"
             echo "status=deploy_failed" >> "$GITHUB_OUTPUT"
             echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"

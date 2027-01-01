@@ -454,6 +454,8 @@ function dispatch({
   versions = {},
   pgState = "ENABLED",
   hasOpenAi = true,
+  syntheticDnis = dnis,
+  deployFails = false,
 } = {}) {
   return withTempDir((dir) => {
     const workflow = readFileSync(WORKFLOW_PATH, "utf8");
@@ -475,9 +477,12 @@ case "$1 $2 $3" in
   "secrets versions describe")
     if [[ "$6" == private-r05-service ]]; then
       [[ "$4" == 17 ]] || exit 99
+      if [[ "$PG_STATE" == "unreadable" ]]; then echo "$6" >&2; exit 1; fi
       echo "$PG_STATE"
     else echo ENABLED; fi ;;
-  "run jobs deploy") printf '%s\\n' "$@" > deploy.args ;;
+  "run jobs deploy")
+    if [[ "$DEPLOY_FAILS" == true ]]; then echo "$*" >&2; exit 17; fi
+    printf '%s\\n' "$@" > deploy.args ;;
   "run jobs execute") echo offline-execution ;;
   "run jobs executions") echo '{"status":{"succeededCount":1}}' ;;
   *) exit 99 ;;
@@ -499,7 +504,7 @@ esac
       ...versions,
     };
     const secrets = {
-      VOICE_D2_SYNTHETIC_DNIS: dnis,
+      VOICE_D2_SYNTHETIC_DNIS: syntheticDnis,
       VOICE_CONFIRMATION_TTS_URL: url,
       VOICE_D2_PREPARED_GRANT_BASE64: grant,
     };
@@ -521,6 +526,14 @@ esac
     // binding or substituting another case's reference also fails this test.
     function bindings(block) {
       const env = {};
+      for (const [, key, name] of block.matchAll(
+        /^\s+(\w+):\s*\$\{\{\s*secrets\.(\w+) != ''\s*\}\}/gm,
+      ))
+        env[key] = String(Boolean(secrets[name]));
+      for (const [, key, name, fallback] of block.matchAll(
+        /^\s+(\w+):\s*\$\{\{\s*(?:env|vars)\.(\w+) \|\| '(\w+)'\s*\}\}/gm,
+      ))
+        env[key] = vars[name] || fallback;
       for (const [, key, source, name] of block.matchAll(
         /^\s+(\w+):\s*\$\{\{\s*(vars|secrets|steps\.\w+\.outputs)\.(\w+)\s*\}\}/gm,
       )) {
@@ -556,7 +569,6 @@ esac
             CANDIDATE_SHA: candidate.candidate_sha,
             CASES: cases,
             DRY_RUN: String(dryRun),
-            VOICE_NATIVE_PROVIDER: provider || "gemini_live",
             ...(id === "run_job" || id === "iam_check"
               ? {}
               : { D2_PREPARED_GRANT_BASE64: grant }),
@@ -564,6 +576,7 @@ esac
             D2_PREFLIGHT_OUT: ".artifacts/preflight.json",
             PG_STATE: pgState,
             HAS_OPENAI: String(hasOpenAi),
+            DEPLOY_FAILS: String(deployFails),
             ...jobEnv,
             ...bindings(block),
             ...extra,
@@ -578,6 +591,7 @@ esac
       const raw = readFileSync(output, "utf8");
       for (const value of [
         version,
+        "private-r05-service",
         url,
         runtime,
         dnis,
@@ -649,6 +663,12 @@ esac
     assert.equal(result.iam.status, 0, result.iam.log);
     if (result.iam.outputs.ok !== "true") return result;
     const run = step("run_job");
+    if (deployFails) {
+      assert.equal(run.status, 17);
+      assert.equal(run.outputs.status, "deploy_failed");
+      assert.equal(run.outputs.execution, "");
+      return result;
+    }
     assert.equal(run.status, 0, run.log);
     assert.equal(run.outputs.status, "succeeded");
     const args = readFileSync(join(dir, "deploy.args"), "utf8")
@@ -711,6 +731,7 @@ function expectBlocked(options, reason) {
 }
 
 test("R05 refuses missing, floating, malformed and shared fixture references", () => {
+  expectBlocked({ syntheticDnis: "" }, "fixture_unavailable");
   for (const version of [
     "",
     "private-r05-service",
@@ -726,6 +747,7 @@ test("R05 refuses missing, floating, malformed and shared fixture references", (
     expectBlocked({ version }, "fixture_unavailable");
   for (const options of [
     { pgState: "DISABLED" },
+    { pgState: "unreadable" },
     { pgState: "" },
     { hasOpenAi: false },
   ]) {
@@ -741,6 +763,12 @@ test("R05 refuses missing, floating, malformed and shared fixture references", (
   }
 });
 
+test("a failing SDK cannot echo R05 deployment arguments into the workflow log", () => {
+  const result = dispatch({ deployFails: true });
+  assert.equal(result.iam.outputs.ok, "true");
+  assert.equal(result.mounts, undefined);
+});
+
 test("R05 refuses unnamed responses, unreserved speech and over-budget combinations", () => {
   for (const provider of ["gemini_live", "", "unknown"])
     expectBlocked({ provider }, "provider_unavailable");
@@ -750,6 +778,7 @@ test("R05 refuses unnamed responses, unreserved speech and over-budget combinati
     { url: "" },
     { url: "https://elsewhere.invalid/private-speech" },
     { url: readbackUrl + "@CASES=VA-R06" },
+    { url: readbackUrl + "?secret=private" },
     { cases: "VA-R05,VA-R06" },
     { cases: "VA-R05,VA-R03,VA-A02" },
   ])
