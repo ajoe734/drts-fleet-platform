@@ -2,7 +2,8 @@
 # dev. Two pull requests can each pass and still disagree once both are merged,
 # and a check of the pull request head alone never sees that.
 #
-# Manual D2 only verifies approval and budget. Neither job starts a provider.
+# Manual D2 defaults to preflight. Execution needs a separate opt-in, the
+# protected environment, a matching grant and an exclusive reservation.
 name: Voice audio E2E
 
 "on":
@@ -77,7 +78,12 @@ name: Voice audio E2E
         type: choice
         required: true
         options: [D2_sip_audio_live_provider]
-        description: Check approval and budget only. No calls or spending.
+        description: Protected voice profile
+      execute:
+        type: boolean
+        required: false
+        default: false
+        description: Request isolated execution after approval and a full budget reservation
 
 permissions:
   contents: read
@@ -220,11 +226,97 @@ jobs:
           D2_PINS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_PINS_TOKEN }}
           D2_RECEIPTS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_BUCKET }}
           D2_RECEIPTS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_TOKEN }}
+          D2_EXECUTE: ${{ inputs.execute }}
+          D2_JOURNAL_BUCKET: ${{ inputs.execute && secrets.VOICE_AUDIO_D2_JOURNAL_BUCKET || '' }}
+          D2_JOURNAL_TOKEN: ${{ inputs.execute && secrets.VOICE_AUDIO_D2_JOURNAL_TOKEN || '' }}
+          D2_BROKER_HOST: ${{ inputs.execute && secrets.VOICE_AUDIO_D2_BROKER_HOST || '' }}
+          D2_STOP_TOKEN: ${{ inputs.execute && secrets.VOICE_AUDIO_D2_STOP_TOKEN || '' }}
+          D2_LAUNCH_TOKEN: ${{ inputs.execute && secrets.VOICE_AUDIO_D2_LAUNCH_TOKEN || '' }}
         run: |
-          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs --d2-preflight
+          set -euo pipefail
+          case "$D2_EXECUTE" in
+            false) node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs --d2-preflight ;;
+            true) node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs --d2-execute ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/d2-preflight.json
           if-no-files-found: error
           retention-days: 7
+
+  settle:
+    name: D2 cleanup and settlement
+    needs: d2
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider' && inputs.execute && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1'
+    environment: voice-audio-d2
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      PROFILE: ${{ inputs.profile }}
+    steps:
+      - name: Require protected main and a first attempt
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PROFILE" == D2_sip_audio_live_provider ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && ! "$CANDIDATE_SHA" =~ ^0{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: controller
+          persist-credentials: false
+      # Inspect the candidate separately. Never execute it with controller access.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: 22.23.2 }
+      - name: Measure both clean checkouts
+        id: measured
+        shell: bash
+        run: |
+          set -euo pipefail
+          require_clean_checkout() {
+            local head changes flags
+            head="$(git -C "$1" rev-parse --verify 'HEAD^{commit}')"
+            [[ "$head" == "$2" ]]
+            changes="$(git -C "$1" status --porcelain=v1 --untracked-files=all --ignored=matching)"
+            flags="$(git -C "$1" ls-files -v | sed '/^H /d')"
+            [[ -z "$changes" && -z "$flags" ]]
+            printf '%s=%s\n' "$1" "$head" >> "$GITHUB_OUTPUT"
+          }
+          require_clean_checkout controller "$GITHUB_SHA"
+          require_clean_checkout candidate "$CANDIDATE_SHA"
+      - name: Stop billing, clean up and verify the original job
+        env:
+          CHECKOUT_SHA: ${{ steps.measured.outputs.candidate }}
+          GH_TOKEN: ${{ secrets.VOICE_AUDIO_D2_GITHUB_TOKEN }}
+          D2_EXECUTE: ${{ inputs.execute }}
+          D2_JOURNAL_BUCKET: ${{ secrets.VOICE_AUDIO_D2_JOURNAL_BUCKET }}
+          D2_JOURNAL_TOKEN: ${{ secrets.VOICE_AUDIO_D2_JOURNAL_TOKEN }}
+          D2_BROKER_HOST: ${{ secrets.VOICE_AUDIO_D2_BROKER_HOST }}
+          D2_STOP_TOKEN: ${{ secrets.VOICE_AUDIO_D2_STOP_TOKEN }}
+          D2_PUBLICATION_BUCKET: ${{ secrets.VOICE_AUDIO_D2_PUBLICATION_BUCKET }}
+          D2_PUBLICATION_TOKEN: ${{ secrets.VOICE_AUDIO_D2_PUBLICATION_TOKEN }}
+          D2_ARCHIVE_BUCKET: ${{ secrets.VOICE_AUDIO_D2_ARCHIVE_BUCKET }}
+          D2_ARCHIVE_TOKEN: ${{ secrets.VOICE_AUDIO_D2_ARCHIVE_TOKEN }}
+          D2_BILLING_BUCKET: ${{ secrets.VOICE_AUDIO_D2_BILLING_BUCKET }}
+          D2_BILLING_TOKEN: ${{ secrets.VOICE_AUDIO_D2_BILLING_TOKEN }}
+          D2_RECORDS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_RECORDS_BUCKET }}
+          D2_RECORDS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_RECORDS_TOKEN }}
+          D2_PINS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_PINS_BUCKET }}
+          D2_PINS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_PINS_TOKEN }}
+          D2_RECEIPTS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_BUCKET }}
+          D2_RECEIPTS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_TOKEN }}
+        run: |
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs --d2-finalize
