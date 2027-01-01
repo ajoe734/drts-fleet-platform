@@ -302,7 +302,7 @@ function refused(reason) {
   return { ok: false, reason, liveAuthorized: false, livePasses: 0 };
 }
 
-async function preflight(env, io, capture) {
+async function preflight(env, io, capture, githubAccess) {
   let reason = "invalid_dispatch";
   try {
     const missing = [];
@@ -311,7 +311,7 @@ async function preflight(env, io, capture) {
       return refused("source_configuration_missing " + missing.join(","));
     requireRead(env.D2_CONTROL === undefined);
     const workflow = selectD2Workflow(env);
-    const { authorize, get } = githubReader(workflow, io.read);
+    const { authorize, get } = githubAccess ?? githubReader(workflow, io.read);
     reason = "github_approval_or_main_policy_unverified";
     await authorize();
     let failedSource;
@@ -529,13 +529,16 @@ function reservationStore(store) {
       // usage, actual record and original byte references, never a new pin.
       const { evidence, bill, ...diagnostic } = anomaly;
       const { artifacts, receiptBytes, ...original } = evidence;
+      // A later incomplete read must not erase the original evidence for
+      // a higher charge or permit automatic release of a retained hold.
+      if (pending.anomaly?.accountedUsdMicros >= anomaly.accountedUsdMicros)
+        return;
       pending.anomaly = JSON.parse(
         JSON.stringify({
           ...diagnostic,
           accountedUsdMicros: Math.max(
             anomaly.accountedUsdMicros,
             pending.row.reservedUsdMicros,
-            pending.anomaly?.accountedUsdMicros ?? 0,
           ),
           original,
           artifactUris: artifacts ? [...artifacts.keys()] : [],
@@ -704,10 +707,15 @@ export function protectedD2Sources(env, finalize, writeSummary) {
     clock: io.clock,
     async preflight() {
       let snapshot;
-      const result = await preflight(env, io, (checked, grant) => {
-        snapshot = checked;
-        checkedGrant = grant;
-      });
+      const result = await preflight(
+        env,
+        io,
+        (checked, grant) => {
+          snapshot = checked;
+          checkedGrant = grant;
+        },
+        { authorize, get },
+      );
       requireRead(result.ok && snapshot);
       writeSummary(result.json);
       return snapshot;

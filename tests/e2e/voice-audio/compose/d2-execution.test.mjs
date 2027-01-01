@@ -1048,8 +1048,9 @@ test("a missing pin and excess bill stay locked, including after another finaliz
   assert.equal(anomaly.accountedUsdMicros, hold + 200);
   assert.equal(anomaly.costBytes, evidence.costBytes.toString("base64"));
   s.env.D2_PINS_TOKEN = "private-pins";
+  delete s.env.D2_BILLING_TOKEN;
   assert.equal(await s.cli("finalize"), 1);
-  assert.equal(s.journal().pending.anomaly.accountedUsdMicros, hold + 200);
+  assert.deepEqual(s.journal().pending.anomaly, anomaly);
   assert.equal(await s.cli("execute"), 2);
   assert.equal(s.events.filter((a) => a === "case").length, 1);
 });
