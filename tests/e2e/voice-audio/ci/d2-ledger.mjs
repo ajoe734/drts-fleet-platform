@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   check,
   commitSha,
@@ -123,6 +124,23 @@ async function manualRuns(get) {
 
 const key = ({ runId, attempt }) => `${runId}/${attempt}`;
 
+// Rerunning settlement can list the original D2 job under a new job ID.
+// A matching conclusion alone does not distinguish a copy from a new run.
+function recoveryOnly(job, first) {
+  if (job.status !== "completed" || !Array.isArray(job.steps)) return false;
+  if (job.conclusion === "skipped" && job.steps.length === 0) return true;
+  return (
+    first?.status === "completed" &&
+    typeof job.started_at === "string" &&
+    typeof job.completed_at === "string" &&
+    Date.parse(job.started_at) <= Date.parse(job.completed_at) &&
+    job.started_at === first.started_at &&
+    job.completed_at === first.completed_at &&
+    job.conclusion === first.conclusion &&
+    isDeepStrictEqual(job.steps, first.steps)
+  );
+}
+
 async function d2Jobs(get, runs, current) {
   const jobs = new Map();
   const ids = new Set();
@@ -135,6 +153,7 @@ async function d2Jobs(get, runs, current) {
     }
     for (let attempt = 1; attempt <= run.run_attempt; attempt++) {
       const path = `actions/runs/${runId}/attempts/${attempt}/jobs`;
+      let seenD2 = false;
       for await (const job of pages(get, path, "jobs")) {
         requireEvidence(
           !ids.has(job.id) &&
@@ -150,7 +169,8 @@ async function d2Jobs(get, runs, current) {
         ids.add(job.id);
         if (job.name !== jobName) continue;
         const id = key({ runId, attempt });
-        requireEvidence(!jobs.has(id));
+        requireEvidence(!seenD2);
+        seenD2 = true;
         if (job.status === "completed") {
           requireEvidence(
             id !== key(current) &&
@@ -164,6 +184,11 @@ async function d2Jobs(get, runs, current) {
             ) && job.conclusion === null,
           );
         }
+        if (
+          attempt > 1 &&
+          recoveryOnly(job, jobs.get(key({ runId, attempt: 1 })))
+        )
+          continue;
         jobs.set(id, job);
       }
     }
@@ -258,6 +283,8 @@ async function readSpend(sources, jobs, current, readAt, observe) {
     requireEvidence(job.id === jobId);
     runs.push({ runId, attempt, recordSha256 });
     const { settlementReceipt, settledUsdMicros } = record;
+    // Only the first attempt can produce an authorized settlement.
+    if (attempt > 1) requireEvidence(settledUsdMicros === undefined);
     if (!settlementReceipt) continue;
     controlledArtifact(settlementReceipt, "settlementReceipt");
     const { uri } = settlementReceipt;
