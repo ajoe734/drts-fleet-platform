@@ -1326,14 +1326,10 @@ function argumentGuidance(
     case "prepare_booking":
     case "prepare_booking_change": {
       const change = name === "prepare_booking_change";
-      // A malformed task handle needs its source, not a suggestion to
-      // discard a valid replacement request or bypass a domain refusal.
-      if (
-        !change &&
-        !voiceAgentToolArgsSchemas.prepare_booking.shape.task_ref.safeParse(
-          args.task_ref,
-        ).success
-      )
+      // Explain malformed references here. The API verifies ownership and
+      // the replacement request for every well-formed reference.
+      const taskRef = voiceAgentToolArgsSchemas.prepare_booking.shape.task_ref;
+      if (!change && !taskRef.safeParse(args.task_ref).success)
         return `${fields} task_ref — ${BOOKING_TASK_PARAMETER.description} pickup_location_ref/dropoff_location_ref — ${LOCATION_REF_RULE} ${TIMING_MODE_GUIDANCE}`;
       const source = change ? args.changes : args;
       const timing = isArgumentObject(source) && source.timing;

@@ -107,7 +107,10 @@ describe("prepare_booking / prepare_booking_change teach what pickup/dropoff_loc
       data: { requires_rebooking: true, task_ref },
     });
     expect(await h.preview(`${task_ref}-other`)).toMatchObject(refusal);
+    const orderIds = h.authorized.splice(0);
+    expect(await h.preview(task_ref)).toMatchObject(refusal);
     expect(h.proposals.size).toBe(0);
+    h.authorized.push(...orderIds);
     expect(await h.preview(request.data.task_ref)).toMatchObject({
       outcome: "ok",
       data: { task_ref, proposal_ref: expect.any(String) },

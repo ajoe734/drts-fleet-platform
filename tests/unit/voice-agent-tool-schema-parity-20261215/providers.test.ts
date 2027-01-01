@@ -87,7 +87,13 @@ const locationRules = [
   "Omit location_task_ref for search",
 ];
 
-const flows: [string, object, object, string[]][] = [
+const flows: [
+  name: string,
+  valid: object,
+  invalid: object,
+  expected: string[],
+  correctedWireArgs?: object,
+][] = [
   [
     "get_booking",
     { booking_ref: "booking" },
@@ -97,6 +103,13 @@ const flows: [string, object, object, string[]][] = [
   [
     "resolve_location",
     search,
+    { mode: "search", field: "pickup" },
+    ["search", "field", "description"],
+    { ...search, candidate_ref: null, clue_updates: [], location_task_ref: "" },
+  ],
+  [
+    "resolve_location",
+    { ...search, task_ref: taskRef },
     { mode: "search", field: "pickup", task_ref: "private-task" },
     ["search", "field", "description", ...locationRules],
   ],
@@ -124,6 +137,7 @@ const flows: [string, object, object, string[]][] = [
       "clue_updates",
       "reject_candidate_refs",
     ],
+    { ...refine, task_ref: null },
   ],
   [
     "resolve_location",
@@ -146,6 +160,7 @@ const flows: [string, object, object, string[]][] = [
       "location_task_ref",
       "expected_resolution_version",
     ],
+    { ...select, task_ref: [] },
   ],
   [
     "resolve_location",
@@ -163,6 +178,18 @@ const flows: [string, object, object, string[]][] = [
     select,
     { ...select, location_task_ref: null },
     [...locationRules, "candidate_ref", "expected_resolution_version"],
+  ],
+  [
+    "resolve_location",
+    select,
+    { mode: "select", ...version },
+    [...locationRules, "candidate_ref", "data.candidates"],
+  ],
+  [
+    "resolve_location",
+    refine,
+    { ...refine, location_task_ref: "" },
+    [...locationRules, "clue_updates", "reject_candidate_refs"],
   ],
   [
     "prepare_booking",
@@ -423,7 +450,7 @@ it("rejects malformed Gemini args, invalid filters and unknown fields on list_bo
 describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
   it.each(flows)(
     "validates %s case %# and returns safe guidance once",
-    async (name, valid, invalid, expected) => {
+    async (name, valid, invalid, expected, corrected = valid) => {
       const wire = new Wire();
       const gemini = provider === "Gemini";
       const session = gemini
@@ -624,19 +651,6 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
             response: { id: responseId, status: "in_progress" },
           });
         }
-        const corrected =
-          valid === search
-            ? {
-                ...search,
-                candidate_ref: null,
-                clue_updates: [],
-                location_task_ref: "",
-              }
-            : valid === refine
-              ? { ...refine, task_ref: null }
-              : valid === select
-                ? { ...select, task_ref: [] }
-                : valid;
         if (
           gemini &&
           name === "prepare_booking" &&
