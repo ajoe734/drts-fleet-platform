@@ -86,6 +86,7 @@ async function github({ get, env }, key) {
   const jobs = listing?.jobs;
   if (!Array.isArray(jobs) || jobs.length !== listing.total_count) return {};
   const original = jobs.filter((entry) => entry?.name === jobName);
+  if (!original.length) return null;
   if (original.length !== 1) return {};
   return { run, job: original[0] };
 }
@@ -471,13 +472,19 @@ export async function finalizeD2(sources) {
   );
   // Keep the first known conclusion and every observed manifest across
   // outages. An absent read cannot erase a pin or contradict a later read.
-  const { missing, invalid, observed = {} } = sources.readStatus?.() ?? {};
+  const status = sources.readStatus?.() ?? {};
+  const { invalid, observed = {} } = status;
+  const missing =
+    status.missing ||
+    [terminal, publication, material, bill, ledger, pin, receiptBytes].some(
+      (value) => value == null,
+    );
   const previous = waiting?.observed ?? {};
   const priorConclusion = waiting?.originalConclusion;
   const consistent =
     (terminal === null ||
       (originalConclusion !== null &&
-        (!priorConclusion || priorConclusion === originalConclusion) &&
+        (priorConclusion == null || priorConclusion === originalConclusion) &&
         matchesConclusion(outcome?.conclusion, originalConclusion))) &&
     Object.entries(previous).every(
       ([name, hash]) =>
@@ -497,7 +504,6 @@ export async function finalizeD2(sources) {
   const complete =
     acknowledged &&
     !missing &&
-    terminal !== null &&
     verified.settlementVerified &&
     isDeepStrictEqual(
       outcome.executedCases,
@@ -533,8 +539,7 @@ export async function finalizeD2(sources) {
     acknowledged &&
     !verified.budgetExceeded &&
     (complete ||
-      ((missing || terminal === null) &&
-        verified.accountedUsdMicros === control.holdUsdMicros))
+      (missing && verified.accountedUsdMicros === control.holdUsdMicros))
   ) {
     await sources.defer(key, waiting, {
       originalConclusion: originalConclusion ?? priorConclusion ?? null,

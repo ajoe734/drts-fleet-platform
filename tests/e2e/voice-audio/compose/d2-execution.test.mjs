@@ -430,18 +430,6 @@ for (const [label, change, expected = hold] of [
     },
   ],
   [
-    "missing private bundle",
-    (s) => {
-      s.d2.material = denied;
-    },
-  ],
-  [
-    "missing settlement receipt",
-    (s) => {
-      s.f.evidence.receiptBytes = null;
-    },
-  ],
-  [
     "substituted pin",
     (s) => {
       s.f.pin.recordSha256 = "0".repeat(64);
@@ -482,14 +470,24 @@ for (const [label, change, expected = hold] of [
   });
 }
 
-for (const method of ["get", "stopBilling", "cleanup", "commitOnce"]) {
+for (const method of [
+  "get",
+  "stopBilling",
+  "cleanup",
+  "commitOnce",
+  "material",
+  "ledger",
+]) {
   test(
     "recovery without " + method + " keeps a retryable full hold",
     async () => {
       const s = await setup("failure");
       assert.equal(await s.execute(), 1);
       const original = s.d2[method];
-      s.d2[method] = denied;
+      s.d2[method] =
+        method === "ledger"
+          ? () => ({ ...original(), receiptBytes: null })
+          : denied;
       assert.equal(await s.finalize(), 1);
       assert.equal(s.active.outcome.conclusion, "failure");
       assert.equal(s.row.reservedUsdMicros, hold);
