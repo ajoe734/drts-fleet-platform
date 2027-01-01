@@ -14407,6 +14407,85 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(len(h.comment_calls), 1)
         self.assertFalse(h.merge_calls or h.cancel_calls or h.rerun_calls)
 
+    def test_resumed_approved_bridge_waits_for_new_checks_before_restoring_integration(self) -> None:
+        h = self.harness
+        obs, runs, entry, path, pages = self._cancelled_bridge()
+        task = self._approved_receipt_task(status="in_progress", ci_status="failure", ci_sha=self.SHA1,
+                                           ci_run_url=obs["statusCheckRollup"][4]["detailsUrl"])
+        h.write_tasks([task])
+        github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+        subprocess.run(["git", "branch", self.BRANCH, self.SHA1], cwd=h.root, check=True, timeout=5)
+        # Exercise actual board commands inside the harness's temporary repo.
+        with mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
+            result = github_bus.run_task_board_command(
+                h.config, "blocker", [self.TASK, "CI bridge", task["reviewer"]], environ={"AI_NAME": task["owner"]},
+            )
+            self.assertTrue(result.ok, result.error)
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(
+                h.config, github_bus.load_bus_state(h.config), github_bus.load_status(h.config), self.REPO,
+                runtime_state={},
+            ))
+            self.assertEqual(h.read_task(self.TASK)["status"], "blocked")
+            result = github_bus.run_task_board_command(
+                h.config, "resume-blocked", [self.TASK, "in_progress", "Verified bridge fix installed"],
+                environ={"AI_NAME": "Supervisor"},
+            )
+            self.assertTrue(result.ok, result.error)
+        h.queue_api(path, pages)
+        for _ in range(3):
+            card, saved = self._bridge_sync(obs, runs, reads=2)
+            self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+            self.assertEqual(card["candidate_review_handoff"], task["candidate_review_handoff"])
+            self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
+            self.assertEqual(len(h.comment_calls), 1)
+            self.assertEqual(saved["full_ci_attested"], entry["partial_draft_reruns"]["key"])
+            self.assertFalse(h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+        full, fresh = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        full["statusCheckRollup"].extend(obs["statusCheckRollup"])
+        incomplete = copy.deepcopy(full)
+        incomplete["statusCheckRollup"].pop(3)
+        card, _ = self._bridge_sync(incomplete, runs + fresh, reads=2)
+        self.assertEqual(card["status"], "in_progress")
+        self.assertFalse(h.merge_calls)
+        card, _ = self._bridge_sync(full, runs + fresh, reads=3)
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "success"))
+        self.assertEqual(card["candidate_generation"], task["candidate_generation"])
+        self.assertEqual(card["reviewed_sha"], self.SHA1)
+        self.assertEqual((len(h.comment_calls), len(h.ready_calls), len(h.merge_calls)), (1, 2, 1))
+
+    def test_retained_bridge_rejects_unrelated_failure_or_superseded_authority(self) -> None:
+        h = self.harness
+        for case in ("unapproved", "no_receipt", "revoked", "wrong_generation", "other_run",
+                     "external", "real_failure", "new_local_work"):
+            with self.subTest(case=case):
+                self._reset_harness()
+                obs, runs, entry, path, pages = self._cancelled_bridge()
+                task = self._approved_receipt_task(status="in_progress", ci_status="failure", ci_sha=self.SHA1,
+                                                   ci_run_url=obs["statusCheckRollup"][4]["detailsUrl"])
+                if case == "unapproved":
+                    task.pop("reviewed_sha")
+                elif case == "no_receipt":
+                    task["worker_outcomes"] = {}
+                elif case == "revoked":
+                    task["worker_outcomes"]["reopen"] = {"command": "reopen", "candidate_generation": "gen-1"}
+                elif case == "wrong_generation":
+                    entry["partial_draft_reruns"]["key"]["candidate_generation"] = "older"
+                elif case == "other_run":
+                    task["ci_run_url"] = runs[0]["html_url"]
+                elif case == "external":
+                    entry.pop("partial_draft_reruns")
+                elif case == "real_failure":
+                    pages[0]["jobs"][-1]["conclusion"] = "failure"
+                elif case == "new_local_work":
+                    subprocess.run(["git", "branch", self.BRANCH, self.SHA2], cwd=h.root, check=True, timeout=5)
+                h.write_tasks([task])
+                github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
+                h.queue_api(path, pages, pages)
+                card, _ = self._bridge_sync(obs, runs, reads=2)
+                self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+                self.assertFalse(h.ready_calls or h.comment_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
     def test_self_cancelled_bridge_with_draft_sibling_needs_one_new_ready_event(self) -> None:
         h = self.harness
         obs, runs, entry, path, pages = self._cancelled_bridge()
