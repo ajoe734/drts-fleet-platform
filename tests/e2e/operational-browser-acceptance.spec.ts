@@ -64,6 +64,10 @@ type RequestOperation = {
   before?: JourneyStep[];
   resultIdPath?: string;
   resultIdQueryParam?: string;
+  resultPage?: {
+    screen: "trip" | "cancelled";
+    ready: string;
+  };
   readback?: Readback;
   expectedContentTypeIncludes?: string;
 };
@@ -283,6 +287,90 @@ async function assertReadback(
     readbackUrl: readbackResponse.url(),
     readbackState,
   });
+}
+
+async function assertControlAbsent(
+  page: Page, journey: Journey, operation: AbsenceOperation,
+) {
+        await expect(
+          page.locator(operation.control),
+          `${journey.id}/${operation.name} must not be offered`,
+        ).toHaveCount(0);
+        record({
+          kind: "control-absence",
+          journey: journey.id,
+          surface: journey.surface,
+          actorScope: journey.actorScope,
+          operation: operation.name,
+          control: operation.control,
+        });
+}
+
+// The trip page already has orderId before cancellation. Only the selected
+// order on the destination screen can establish that navigation has finished.
+function matchesResultPage(
+  url: URL, origin: string, journey: Journey, operation: RequestOperation,
+  resultId: string, variables: TemplateVariables,
+) {
+  const single = (key: string, value: string) =>
+    url.searchParams.getAll(key).length === 1 && url.searchParams.get(key) === value;
+  return url.origin === new URL(origin).origin &&
+    url.pathname === new URL(journey.route, origin).pathname &&
+    single("state", "handoff") &&
+    single("screen", operation.resultPage!.screen) &&
+    single("entryHost", String(variables.referralEntryHost)) &&
+    single(operation.resultIdQueryParam!, resultId);
+}
+
+async function runMutation(
+  page: Page, origin: string, journey: Journey, operation: RequestOperation,
+  control: Locator, previousId: unknown, variables: TemplateVariables,
+) {
+  const label = `${journey.id}/${operation.name}`;
+  const timeout = operationalBrowserResponseTimeout(page, interactionTimeoutMs);
+  const path = interpolatePath(operation.requestUrlIncludes, previousId, variables);
+  const destination = operation.resultPage;
+  const cancelling = destination?.screen === "cancelled";
+  if (cancelling) {
+    expect(new URL(page.url()).searchParams.getAll(operation.resultIdQueryParam!),
+      "Cancel the trip just created").toEqual([previousId]);
+  }
+  const responsePromise = page.waitForResponse(
+    response => response.request().method() === operation.requestMethod &&
+      (destination ? response.url() === new URL(path, origin).href : response.url().includes(path)),
+    { timeout },
+  );
+  // Start reading at response time. Waiting for the click or redirect first
+  // can detach Chromium's response body. Observe both failures immediately.
+  const [response, body] = await Promise.all([
+    responsePromise.then(response => {
+      expect(response.ok(), `${label} response`).toBeTruthy();
+      expectCandidateRevision(response.headers(), `${label} response`);
+      return response;
+    }),
+    responsePromise.then(response => response.json() as Promise<unknown>),
+    control.click({ noWaitAfter: true, timeout: interactionTimeoutMs }),
+  ]);
+  const resultId = valueAtPath(body, operation.resultIdPath!);
+  expect(resultId, `${label} result ID`).toBeTruthy();
+  if (operation.resultIdQueryParam) {
+    expect(valueAtPath(body, "ok"), `${label} accepted`).toBe(true);
+    if (!destination || typeof resultId !== "string" || !resultId.trim())
+      throw new Error(`${label} missing result page or order ID`);
+    if (cancelling)
+      expect(resultId === previousId, "Cancellation returned the same order").toBe(true);
+    const matches = (url: URL) =>
+      matchesResultPage(url, origin, journey, operation, resultId, variables);
+    await page.waitForURL(matches, { timeout, waitUntil: "domcontentloaded" });
+    // The cancelled title also renders before history arrives. Require the
+    // cancellation-time row, which only a loaded cancelled trip can render.
+    await expect(page.locator(destination.ready), `${label} ready`).toBeVisible({ timeout });
+    expect(matches(new URL(page.url())), `${label} result location`).toBe(true);
+  }
+  await assertReadback(
+    page, origin, journey, operation.name, response.url(), resultId, operation.readback!, variables,
+  );
+  return resultId;
 }
 
 type FirstReferralVisit = {
@@ -957,9 +1045,15 @@ test("requires a single immutable candidate SHA and complete formal journey mani
         continue;
       }
 
-      expect(
-        operation.resultIdPath || operation.resultIdQueryParam,
-      ).not.toEqual("");
+      expect(operation.resultIdPath).toBeTruthy();
+      if (operation.resultIdQueryParam) {
+        expect(journey.surface).toBe("referral");
+        expect(operation.resultIdQueryParam).toBe("orderId");
+        expect(operation.resultPage?.screen).toBe(
+          operation.name === "create" ? "trip" : "cancelled",
+        );
+        expect(operation.resultPage?.ready).toBeTruthy();
+      }
       expect(operation.readback).toBeDefined();
       expect(operation.readback?.url).not.toEqual("");
       expect(operation.readback?.idPath).not.toEqual("");
@@ -1146,18 +1240,7 @@ for (const journey of manifest.journeys) {
       }
 
       if (operation.kind === "absence") {
-        await expect(
-          page.locator(operation.control),
-          `${journey.id}/${operation.name} must not be offered`,
-        ).toHaveCount(0);
-        record({
-          kind: "control-absence",
-          journey: journey.id,
-          surface: journey.surface,
-          actorScope: journey.actorScope,
-          operation: operation.name,
-          control: operation.control,
-        });
+        await assertControlAbsent(page, journey, operation);
         continue;
       }
 
@@ -1292,84 +1375,8 @@ for (const journey of manifest.journeys) {
         continue;
       }
 
-      const responseTimeoutMs = operationalBrowserResponseTimeout(
-        page,
-        interactionTimeoutMs,
-      );
-      const resultIdLocationPromise = operation.resultIdQueryParam
-        ? page.waitForURL(
-            (url) => url.searchParams.has(operation.resultIdQueryParam!),
-            { timeout: responseTimeoutMs },
-          )
-        : null;
-      const responsePromise = page.waitForResponse(
-        (response) =>
-          response.request().method() === operation.requestMethod &&
-          response
-            .url()
-            .includes(
-              interpolatePath(
-                operation.requestUrlIncludes,
-                lastResultId,
-                variables,
-              ),
-            ),
-        { timeout: responseTimeoutMs },
-      );
-      // Begin reading before a mutation-triggered navigation can detach the
-      // Chromium response body from its request identifier.
-      const responseBodyPromise =
-        operation.responseKind === "json" && !operation.resultIdQueryParam
-          ? responsePromise.then(
-              (response) => response.json() as Promise<unknown>,
-            )
-          : null;
-      const checkedResponsePromise = responsePromise.then((response) => {
-        // Reject HTTP/revision failures immediately, including operations that
-        // would otherwise wait for a navigation which a refused mutation cannot cause.
-        expect(
-          response.ok(),
-          `${journey.id}/${operation.name} response`,
-        ).toBeTruthy();
-        expectCandidateRevision(
-          response.headers(),
-          `${journey.id}/${operation.name} response`,
-        );
-        return response;
-      });
-      // Mutations can navigate the page. Do not wait for that navigation before
-      // reading JSON, otherwise Chromium may discard the response body.
-      // Observe every rejection immediately, including JSON/navigation observers
-      // when clicking fails. UI actionability retains its original 10s budget;
-      // Fleet response delivery shares the relay's existing 30s I/O budget.
-      const [response, responseBody] = await Promise.all([
-        checkedResponsePromise,
-        responseBodyPromise,
-        resultIdLocationPromise,
-        activeControl.click({
-          noWaitAfter: true,
-          timeout: interactionTimeoutMs,
-        }),
-      ]);
-      const resultId = operation.resultIdQueryParam
-        ? await resultIdLocationPromise!.then(() =>
-            new URL(page.url()).searchParams.get(operation.resultIdQueryParam!),
-          )
-        : valueAtPath(responseBody, operation.resultIdPath as string);
-      expect(
-        resultId,
-        `${journey.id}/${operation.name} result ID`,
-      ).toBeTruthy();
-      lastResultId = resultId;
-      await assertReadback(
-        page,
-        origin,
-        journey,
-        operation.name,
-        response.url(),
-        resultId,
-        operation.readback as Readback,
-        variables,
+      lastResultId = await runMutation(
+        page, origin, journey, operation, activeControl, lastResultId, variables,
       );
     }
 
