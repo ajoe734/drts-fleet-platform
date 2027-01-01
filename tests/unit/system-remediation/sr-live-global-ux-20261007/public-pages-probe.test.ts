@@ -8,7 +8,15 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import * as browserChecks from "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks";
 import {
   gate,
@@ -495,18 +503,19 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
     },
   );
 
-  it("runs the signed-in spec and requires separate contrast evidence for partial measurements", async () => {
+  describe("signed-in spec with the strict evidence gate", () => {
     // Exercise the registered Playwright callback and the real gate offline.
     // Only the browser transport, identity response, other page checks and
     // unrelated cases are fixtures. Both probes evaluate the same DOM.
-    const root = mkdtempSync(join(tmpdir(), "ux-contrast-"));
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    let root: string;
     const app = "enterprise-dispatch-web";
     const origin = "https://fixture.run.app";
     const route = "/bookings";
     const role = "tenant_admin";
-    const head = execFileSync("git", ["rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    let binding: { harnessSha: string; runId: string; planHash: string };
     const source = `apps/${app}/app${route}/page.tsx`;
     const inventory: Inventory = {
       runtimeSha: head,
@@ -547,7 +556,7 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
     const file = (name: string) => join(root, name + ".json");
     const response = {
       status: () => 200,
-      headers: () => ({ "x-drts-candidate-sha": head }),
+      headers: () => ({ "x-drts-candidate-sha": inventory.runtimeSha }),
       json: async () => ({
         data: { identity: { actor_id: "fixture", roles: [role] } },
       }),
@@ -560,11 +569,12 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
       browser: { newContext: () => Promise<unknown> };
     }) => Promise<void>;
     let run: Run;
-    try {
+    beforeAll(async () => {
+      root = mkdtempSync(join(tmpdir(), "ux-contrast-"));
       writeJson(file("inventory"), inventory);
       writeJson(file("deployment-before"), { services: [{ app, origin }] });
       writeJson(file("plan"), { recipes: { [recipeKey(first)]: recipe } });
-      const binding = {
+      binding = {
         harnessSha: head,
         runId: "1/1",
         planHash: hash(readFileSync(file("plan"))),
@@ -602,17 +612,32 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
       }));
       await import("../../../e2e/system-remediation/sr-live-global-ux-20261007/global-ux.spec");
 
-      const rows: CaseEvidence[] = all.map((c) => ({
-        ...newCaseRow(c, inventory, binding),
-        status: "passed",
-        checks: [...automatedChecks],
-        sessionKind: "authorized-isolation",
-        screenshot: "fixture.png",
-        screenshotHash: hash(artifact),
-      }));
+      expect(run).toBeTypeOf("function");
+    });
+
+    afterAll(() => {
+      vi.doUnmock("@playwright/test");
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    function evidence(row: CaseEvidence) {
+      const rows: CaseEvidence[] = all.map((c) =>
+        c.id === row.id
+          ? row
+          : {
+              ...newCaseRow(c, inventory, binding),
+              status: "passed",
+              checks: [...automatedChecks],
+              sessionKind: "authorized-isolation",
+              screenshot: "fixture.png",
+              screenshotHash: hash(artifact),
+            },
+      );
       const manual: ManualEvidence[] = all.map(({ id }) => ({
         id,
-        runtimeSha: head,
+        runtimeSha: inventory.runtimeSha,
         ...binding,
         checks: manualChecks.map((check) => ({
           check,
@@ -627,40 +652,56 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
       }));
       const accept = () =>
         gate(inventory, rows, manual, binding, () => artifact);
-      const id = hash(first.id);
-      const exercise = async (body: string, reason?: string) => {
-        const invocation = withPage(body, async (tab) =>
-          run({
-            browser: {
-              newContext: async () => ({
-                request: { get: async () => response },
-                addCookies: async () => {},
-                addInitScript: async () => {},
-                route: async () => {},
-                close: async () => {},
-                newPage: async () => ({
-                  ...tab,
-                  on: () => {},
-                  goto: async () => response,
-                  url: () => origin + route,
-                  locator: () => heading,
-                  screenshot: async () => artifact,
-                }),
-              }),
-            },
-          }),
-        );
-        if (reason) await expect(invocation).rejects.toThrow(reason);
-        else await invocation;
-        rows[0] = readJson<CaseEvidence>(file("cases/" + id));
-        return readJson(file("measurements/" + id));
-      };
+      return { accept, manual };
+    }
 
-      await exercise(gradient + low, "contrast");
-      expect(rows[0]).toMatchObject({ status: "failed", reason: "contrast" });
+    const id = hash(first.id);
+    const exercise = async (body: string, reason?: string) => {
+      const invocation = withPage(body, async (tab) =>
+        run({
+          browser: {
+            newContext: async () => ({
+              request: { get: async () => response },
+              addCookies: async () => {},
+              addInitScript: async () => {},
+              route: async () => {},
+              close: async () => {},
+              newPage: async () => ({
+                ...tab,
+                on: () => {},
+                goto: async () => response,
+                url: () => origin + route,
+                locator: () => heading,
+                screenshot: async () => artifact,
+              }),
+            }),
+          },
+        }),
+      );
+      if (reason) await expect(invocation).rejects.toThrow(reason);
+      else await invocation;
+      const row = readJson<CaseEvidence>(file("cases/" + id));
+      expect(row.id).toBe(first.id);
+      const measurement = readJson(file("measurements/" + id));
+      return { row, measurement, ...evidence(row) };
+    };
+
+    it("rejects low contrast even with full manual evidence", async () => {
+      const { row, measurement, accept } = await exercise(
+        gradient + low,
+        "contrast",
+      );
+      expect(measurement).toMatchObject({
+        contrast: { status: "failed", failed: 1 },
+      });
+      expect(row).toMatchObject({ status: "failed", reason: "contrast" });
       expect(accept).toThrow("case not passed");
-      const missing = "contrast-unmeasured-pixel-or-manual-evidence-missing";
-      expect(await exercise(gradient, missing)).toMatchObject({
+    });
+
+    it("blocks zero samples and retains the screenshot for follow-up", async () => {
+      const reason = "contrast-unmeasured-pixel-or-manual-evidence-missing";
+      const { row, measurement, accept } = await exercise(gradient, reason);
+      expect(measurement).toMatchObject({
         contrast: {
           status: "unmeasured",
           measured: 0,
@@ -668,18 +709,25 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
           followUp: "pixel-or-manual",
         },
       });
-      expect(rows[0]).toMatchObject({
+      expect(row).toMatchObject({
         status: "blocked",
-        reason: missing,
+        reason,
         screenshotHash: hash(artifact),
       });
       expect(accept).toThrow("case not passed");
-      expect(await exercise(good)).toMatchObject({
-        contrast: { status: "passed" },
-      });
-      expect(accept().status).toBe("passed");
+    });
 
-      expect(await exercise(gradient + good)).toMatchObject({
+    it("accepts complete measurements with full evidence", async () => {
+      const { measurement, accept } = await exercise(good);
+      expect(measurement).toMatchObject({ contrast: { status: "passed" } });
+      expect(accept().status).toBe("passed");
+    });
+
+    it("finishes the browser step for partial coverage but requires this case's manual contrast evidence", async () => {
+      const { row, measurement, accept, manual } = await exercise(
+        gradient + good,
+      );
+      expect(measurement).toMatchObject({
         contrast: {
           status: "partial",
           measured: 1,
@@ -690,19 +738,17 @@ describe("solid-text probe through the public batch and signed-in acceptance", (
         },
         manual: "pending",
       });
-      expect(rows[0]!.checks).toContain("contrast-solid-text");
+      expect(row.checks).toContain("contrast-solid-text");
       expect(accept().status).toBe("passed");
       const required = manual[0]!.checks.find((c) => c.check === "contrast")!;
+      required.sha256 = hash("another artifact");
+      expect(accept).toThrow("manual artifact missing/corrupt");
+      required.sha256 = hash(artifact);
       required.status = "failed";
       expect(accept).toThrow("unverified manual/design evidence");
       manual[0]!.checks = manual[0]!.checks.filter((c) => c !== required);
       expect(accept).toThrow("manual gate omitted");
-    } finally {
-      vi.doUnmock("@playwright/test");
-      vi.unstubAllEnvs();
-      vi.resetModules();
-      rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 
   it("rechecks an old zero-sample pass in both sets of totals", async () => {
