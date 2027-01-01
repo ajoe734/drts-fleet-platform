@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   BookingQualification,
   OwnedOrderRecord,
@@ -476,6 +476,66 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
           run("list_bookings", args, "exec-airport"),
       };
     }
+
+    describe("Taipei pickup hints for authorized reservations", () => {
+      beforeEach(() => {
+        const clock = vi
+          .spyOn(Date, "now")
+          .mockReturnValue(Date.parse("2027-01-01T02:20:00Z"));
+        return () => clock.mockRestore();
+      });
+
+      function reservation(orderId: string, requestedAt: string) {
+        return makeOrder({
+          orderId,
+          dispatchSemantics: "reservation",
+          timingMode: "scheduled",
+          serviceProductCode: "taxi_reservation",
+          reservationWindowStart: requestedAt,
+        });
+      }
+
+      function reservations(...trips: OwnedOrderRecord[]) {
+        const orders = new Map(trips.map((trip) => [trip.orderId, trip]));
+        const { run } = makePorts(
+          makeRepoStub({
+            boundOrders: [],
+            grantedOrderRefs: [...orders.keys()],
+          }),
+          orders,
+        );
+        return {
+          orders,
+          list: (args: Record<string, unknown>) =>
+            run("list_bookings", args, "exec-reservations"),
+        };
+      }
+
+      const nine = reservation("morning", "2027-01-02T01:00:00.000Z");
+      it.each([
+        "明天早上九點那張預約單",
+        "明天早上9點",
+        "明天預約單",
+        "明天早上九點",
+        "明天那張預約單",
+        "明天九點",
+        "明天早上",
+      ])("finds the single 09:00 reservation for %s", async (hint) => {
+        const { list } = reservations(nine);
+        expect(await list({ hint })).toMatchObject({
+          outcome: "ok",
+          data: {
+            bookings: [
+              {
+                booking_ref: nine.orderId,
+                timing_mode: "scheduled",
+                requested_at: nine.reservationWindowStart,
+              },
+            ],
+          },
+        });
+      });
+    });
 
     it.each(["明天那一趟", "松山機場"])(
       "does not infer a unique %s trip from a transient read failure",
