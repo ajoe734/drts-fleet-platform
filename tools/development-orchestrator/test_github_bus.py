@@ -80,6 +80,11 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
             "id": task_id, "title": "Original candidate", "status": "integrating",
             "owner": "Codex", "reviewer": "Claude2", "mutates_canonical": True,
             "candidate_sha": sha, "reviewed_sha": sha, "candidate_branch": branch,
+            "candidate_generation": "bound-generation",
+            "candidate_review_handoff": {
+                "owner": "Codex", "reviewer": "Claude2", "candidate_sha": sha,
+                "candidate_branch": branch, "candidate_generation": "bound-generation",
+            },
             "pr_url": f"https://github.com/{self.REPO}/pull/{self.number}",
         }
         self.bound = {
@@ -172,6 +177,19 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                 self.assertEqual(self.calls, [self.view_argv()])
                 self.assertTrue(self.observation["isDraft"])
                 self.assertTrue(self.state["tasks"][self.task["id"]]["pr_is_draft"])
+
+    def test_missing_or_stale_native_handoff_cannot_post_approval(self) -> None:
+        for field, value in (
+            ("candidate_review_handoff", None), ("candidate_generation", ""),
+            ("candidate_generation", "new-generation"), ("reviewer", "Codex"),
+            ("previous_owners", ["Claude2"]),
+            ("worker_outcomes", {"old": {"command": "reopen", "candidate_generation": "bound-generation"}}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.configure_case(self.CASES[0])
+                self.task[field] = value
+                self.upsert()
+                self.assertEqual(self.calls, [self.view_argv()])
 
     def test_already_ready_is_observed_without_mutation_even_with_identical_cache(self) -> None:
         for cache in ("cold", "warm"):
@@ -633,7 +651,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             "depends_on": [],
             "artifacts": ["foo.md"],
             "next": "ready for review",
-            "candidate_sha": "abc123",
+            "candidate_sha": "a" * 40,
             "candidate_branch": "feature/lin-001",
         }
 
@@ -657,7 +675,7 @@ class GitHubBusCommandTests(unittest.TestCase):
                 github_bus, "candidate_pr_observation",
                 return_value={
                     "isDraft": True, "state": "OPEN", "baseRefName": "dev",
-                    "headRefOid": "abc123", "headRefName": "feature/lin-001",
+                    "headRefOid": task["candidate_sha"], "headRefName": "feature/lin-001",
                 },
             ),
         ):
@@ -676,7 +694,14 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertTrue(bus_state["tasks"]["LIN-001"]["pr_is_draft"])
 
         # After same-SHA approval, the next outbound sync promotes draft -> ready.
-        approved_task = {**task, "status": "integrating", "reviewed_sha": "abc123"}
+        approved_task = {
+            **task, "status": "integrating", "reviewed_sha": task["candidate_sha"],
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/12", "candidate_generation": "gen-1",
+            "candidate_review_handoff": {
+                "owner": "Codex", "reviewer": "Claude", "candidate_sha": task["candidate_sha"],
+                "candidate_branch": task["candidate_branch"], "candidate_generation": "gen-1",
+            },
+        }
         with (
             mock.patch.object(github_bus, "branch_exists", return_value=True),
             mock.patch.object(github_bus, "branch_has_diff", return_value=True),
@@ -687,7 +712,8 @@ class GitHubBusCommandTests(unittest.TestCase):
                 github_bus, "candidate_pr_observation",
                 return_value={
                     "isDraft": True, "state": "OPEN", "baseRefName": "dev",
-                    "headRefOid": "abc123", "headRefName": "feature/lin-001",
+                    "headRefOid": task["candidate_sha"], "headRefName": "feature/lin-001",
+                    "number": 12, "url": approved_task["pr_url"],
                 },
             ),
         ):
@@ -5416,6 +5442,10 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             "depends_on": [], "artifacts": [], "acceptance": [],
             "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
             "candidate_generation": "gen-1",
+            "candidate_review_handoff": {
+                "owner": "Claude2", "reviewer": "Codex", "candidate_sha": self.SHA1,
+                "candidate_branch": "claude/t1", "candidate_generation": "gen-1",
+            },
             "candidate_sha": self.SHA1, "candidate_branch": "claude/t1",
             "reviewed_sha": self.SHA1, "pr_url": pr1,
         }
