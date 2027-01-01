@@ -110,8 +110,13 @@ test("public self-serve passenger trial books a ride, follows the test driver an
     const verifying = page
       .getByRole("status")
       .filter({ hasText: "驗證測試聯絡手機" });
+    const entryState = consent.or(verifying).or(feeNotice).or(pickers.first());
+    // A returning verified user with no Stage card goes straight to PM-02.
     await expect(
-      consent.or(verifying).or(feeNotice).or(pickers.first()).first(),
+      (provider === "ecpay"
+        ? entryState.or(page.getByText(/綠界公開測試卡/))
+        : entryState
+      ).first(),
     ).toBeVisible();
     if (await consent.isVisible()) {
       await consent.check();
@@ -132,6 +137,9 @@ test("public self-serve passenger trial books a ride, follows the test driver an
           .getByLabel("線上試用")
           .getByRole("link", { name: "叫車", exact: true })
           .click();
+      } else {
+        // Existing Stage methods must not cause automatic synthetic binding.
+        expect(cardBindings).toBe(0);
       }
     }
     await expect(page).toHaveURL(PAX + "/", { timeout: 100_000 });

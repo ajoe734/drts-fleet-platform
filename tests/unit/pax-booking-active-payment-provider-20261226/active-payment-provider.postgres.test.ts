@@ -1112,85 +1112,111 @@ describe.runIf(runPg)(
       expect(externalRequests).toBe(0);
     }, 30000);
 
-    it("finishes a pre-switch rehearsal trip and its scheduled retry with the original fake profile only", async () => {
-      const { sim, stage } = makeEnvBases(keyRingJson());
-      Object.assign(sim, profile.payment, {
-        PSP_TOKEN_ENCRYPTION_KEY_NAME: JSON.stringify(
-          profile.payment.PSP_TOKEN_ENCRYPTION_KEY_NAME,
-        ),
-      });
-      stage.PAX_REVIEW_DEMO_ENABLED = "true";
-      const original = await buildStack(sim, paymentRuntimeFromEnv(sim));
-      const account = await createAccount();
-      const fake = await bindCard(
-        original.methodService,
-        account.owner,
-        fakeCredential("review_retry_switch"),
-      );
-      const orderId = (
-        await original.bookingService.createRide(
+    it.each(["before", "after"])(
+      "drains the original fake profile when a pre-switch trip completes %s the Stage switch",
+      async (when) => {
+        const { sim, stage } = makeEnvBases(keyRingJson());
+        Object.assign(sim, profile.payment, {
+          PSP_TOKEN_ENCRYPTION_KEY_NAME: JSON.stringify(
+            profile.payment.PSP_TOKEN_ENCRYPTION_KEY_NAME,
+          ),
+        });
+        stage.PAX_REVIEW_DEMO_ENABLED = "true";
+        const original = await buildStack(sim, paymentRuntimeFromEnv(sim));
+        const account = await createAccount();
+        const fake = await bindCard(
+          original.methodService,
           account.owner,
-          await createQuoteCommand(account.identity, fake.paymentMethodId),
-          randomUUID(),
-        )
-      ).ride.order.orderId;
-      const runtime = makeSyntheticEcpayRuntime(
-        paymentRuntimeFromEnv(stage, { fetchFn: denyOutbound }),
-      );
-      const current = await buildStack(stage, runtime, peerDatabase);
-      const read = () =>
-        charges.withOrder(orderId, (session) => session.load());
-      await current.chargeService.onTripCompleted(
-        await completeRide(orderId, 8500),
-      );
-      const first = await read();
-      expect(first).toMatchObject({
-        status: "failed",
-        nextOperation: "capture",
-        attemptCount: 1,
-        amountMinor: 8500,
-        lastError: "unavailable",
-      });
-      const card = await bindCard(
-        current.methodService,
-        account.owner,
-        ecpayCredential("switch"),
-      );
-      await expect(
-        current.bookingService.createRide(
+          fakeCredential("review_retry_switch"),
+        );
+        const orderId = (
+          await original.bookingService.createRide(
+            account.owner,
+            await createQuoteCommand(account.identity, fake.paymentMethodId),
+            randomUUID(),
+          )
+        ).ride.order.orderId;
+        const event = await completeRide(orderId, 8500);
+        if (when === "before")
+          await original.chargeService.onTripCompleted(event);
+        const runtime = makeSyntheticEcpayRuntime(
+          paymentRuntimeFromEnv(stage, { fetchFn: denyOutbound }),
+        );
+        const current = await buildStack(stage, runtime, peerDatabase);
+        const read = () =>
+          charges.withOrder(orderId, (session) => session.load());
+        if (when === "after")
+          await current.chargeService.onTripCompleted(event);
+        const first = await read();
+        expect(first).toMatchObject({
+          status: "failed",
+          nextOperation: "capture",
+          attemptCount: 1,
+          amountMinor: 8500,
+          lastError: "unavailable",
+        });
+        const card = await bindCard(
+          current.methodService,
+          account.owner,
+          ecpayCredential("switch"),
+        );
+        await expect(
+          current.bookingService.createRide(
+            account.owner,
+            await createQuoteCommand(account.identity, card.paymentMethodId),
+            randomUUID(),
+          ),
+        ).rejects.toMatchObject({ code: "pending_payment_block" });
+        const retryAt = new Date(first!.retryAt!);
+        await current.chargeService.processOrder(orderId, retryAt);
+        expect(await read()).toMatchObject({
+          status: "captured",
+          provider: "fake",
+          paymentId: first!.paymentId,
+          amountMinor: 8500,
+          attemptCount: 2,
+          providerCaptureRef: expect.stringMatching(/^synthetic_capture_/),
+        });
+        expect(runtime.provider.capture).not.toHaveBeenCalled();
+        expect(runtime.provider.readCapture).not.toHaveBeenCalled();
+        await expect(
+          current.bookingService.createRide(
+            account.owner,
+            await createQuoteCommand(account.identity, fake.paymentMethodId),
+            randomUUID(),
+          ),
+        ).rejects.toMatchObject({ code: "not_found" });
+        const fresh = await current.bookingService.createRide(
           account.owner,
           await createQuoteCommand(account.identity, card.paymentMethodId),
           randomUUID(),
-        ),
-      ).rejects.toMatchObject({ code: "pending_payment_block" });
-      const retryAt = new Date(first!.retryAt!);
-      await current.chargeService.processOrder(orderId, retryAt);
-      expect(await read()).toMatchObject({
-        status: "captured",
-        provider: "fake",
-        paymentId: first!.paymentId,
-        amountMinor: 8500,
-        attemptCount: 2,
-        providerCaptureRef: expect.stringMatching(/^synthetic_capture_/),
-      });
-      expect(runtime.provider.capture).not.toHaveBeenCalled();
-      expect(runtime.provider.readCapture).not.toHaveBeenCalled();
-      await expect(
-        current.bookingService.createRide(
-          account.owner,
-          await createQuoteCommand(account.identity, fake.paymentMethodId),
-          randomUUID(),
-        ),
-      ).rejects.toMatchObject({ code: "not_found" });
-      await expect(
-        current.bookingService.createRide(
-          account.owner,
-          await createQuoteCommand(account.identity, card.paymentMethodId),
-          randomUUID(),
-        ),
-      ).resolves.toHaveProperty("ride.order.orderId");
-      expect(externalRequests).toBe(0);
-    }, 30000);
+        );
+        const stageOrder = fresh.ride.order.orderId;
+        await current.chargeService.onTripCompleted(
+          await completeRide(stageOrder, 9200),
+        );
+        const captured = await charges.withOrder(stageOrder, (session) =>
+          session.load(),
+        );
+        expect(captured).toMatchObject({
+          provider: "ecpay",
+          status: "captured",
+          attemptCount: 1,
+          amountMinor: 9200,
+        });
+        expect(runtime.provider.capture).toHaveBeenCalledTimes(1);
+        expect(runtime.provider.capture).toHaveBeenCalledWith(
+          expect.objectContaining({
+            idempotencyKey: captured!.key,
+            passengerId: account.owner,
+            currency: "TWD",
+            amountMinor: 9200,
+          }),
+        );
+        expect(externalRequests).toBe(0);
+      },
+      30000,
+    );
 
     it("limits review B to dev Stage, sends one capture only after its due time, and keeps the Stage receipt on rollback", async () => {
       const { sim, stage } = makeEnvBases(keyRingJson());
