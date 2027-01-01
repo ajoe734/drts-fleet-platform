@@ -98,6 +98,15 @@ async function request200(url, options) {
   return response;
 }
 
+// A connection can also fail after the response headers have arrived.
+async function* responseChunks(body) {
+  try {
+    yield* body;
+  } catch {
+    throw new SourceUnavailable();
+  }
+}
+
 // Keep the approval gate, body reads, both preflights and the grant
 // recheck on a single deadline. A new HTTP Date cannot renew an earlier read.
 function transport() {
@@ -152,17 +161,9 @@ function transport() {
       if (size !== null) requireRead(Number(size) <= limit);
       let length = 0;
       const chunks = [];
-      const stream = body.values();
-      for (;;) {
-        const { done, value: chunk } = await stream.next().catch(() => {
-          throw new SourceUnavailable();
-        });
-        if (done) break;
+      for await (const chunk of responseChunks(body)) {
         length += chunk.length;
-        if (length > limit) {
-          await stream.return().catch(() => {});
-          requireRead(false);
-        }
+        requireRead(length <= limit);
         chunks.push(chunk);
       }
       if (size !== null && length < Number(size)) throw new SourceUnavailable();

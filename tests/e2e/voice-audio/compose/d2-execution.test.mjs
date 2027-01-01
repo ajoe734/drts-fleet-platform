@@ -1512,6 +1512,12 @@ describe("protected transport retries", { concurrency: 3 }, () => {
     ["finalize", "journal", journalGet, "timeout"],
     [
       "finalize",
+      "receipt",
+      ({ url }) => url.includes("private-receipts/"),
+      403,
+    ],
+    [
+      "finalize",
       "bill",
       ({ url }) => url.includes("billing.json"),
       "disconnect",
@@ -1606,7 +1612,7 @@ describe("protected transport retries", { concurrency: 3 }, () => {
       const role = approvals(request)
         ? "approvals"
         : request.url.match(
-            /\/b\/private-(publication|archive|billing|pins|records|receipts)\//u,
+            /\/b\/private-(publication|archive|billing|pins|records)\//u,
           )?.[1];
       if (!role) return;
       hits.set(role, (hits.get(role) ?? 0) + 1);
@@ -1614,13 +1620,51 @@ describe("protected transport retries", { concurrency: 3 }, () => {
     };
     assert.equal(await s.cli("finalize"), 1);
     stillPending(s);
-    assert.deepEqual([...hits.values()], Array(7).fill(3));
+    // No receipt can be selected until its record has been read.
+    assert.deepEqual(Object.fromEntries(hits), {
+      approvals: 3,
+      publication: 3,
+      archive: 3,
+      billing: 3,
+      pins: 3,
+      records: 3,
+    });
     assert.deepEqual(s.journal().pending.waiting, first);
     s.httpFault = undefined;
     s.env.GITHUB_RUN_ATTEMPT = "3";
     assert.equal(await s.cli("finalize"), 0);
     settledOnce(s);
   });
+
+  for (const [name, match] of [
+    ["grant", ({ url }) => url.includes("grant.json")],
+    ["cleanup", actionIs("cleanup")],
+    ["verdict", journalPost],
+  ]) {
+    test(
+      "exhausted execution " + name + " reads leave an unconfirmed outcome",
+      async () => {
+        const s = await privateSources("success");
+        let hits = 0;
+        s.httpFault = (request) => {
+          if (s.journal().pending && match(request)) {
+            hits++;
+            return 503;
+          }
+        };
+        assert.notEqual(await s.cli("execute"), 0);
+        assert.equal(hits, 3);
+        s.httpFault = undefined;
+        assert.equal(await s.cli("finalize"), 1);
+        assert.equal(s.journal().pending.anomaly.accountedUsdMicros, hold);
+        assert.equal(s.journal().settlements.length, 0);
+        assert.equal(
+          s.events.filter((a) => a === "case").length,
+          name === "grant" ? 0 : 1,
+        );
+      },
+    );
+  }
 
   test("an overrun outranks a simultaneous GitHub outage even after a clean recheck", async () => {
     const s = await privateSources("success");
