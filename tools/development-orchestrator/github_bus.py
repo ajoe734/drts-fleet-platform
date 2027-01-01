@@ -1478,6 +1478,7 @@ def _approved_for_ci_action(
     if (
         not candidate_approved_for_full_ci(task)
         or observation.get("workflowRunLookupFailed")
+        or _status_check_rollup_malformed(observation.get("statusCheckRollup"))
         or observation.get("state") != "OPEN"
         or observation.get("number") != number
         or observation.get("url") != task.get("pr_url")
@@ -2489,7 +2490,15 @@ def _recover_partial_draft_only_runs(
     # failure path verifies the completed attempt and all sibling results.
     verified = set(cancelled_run_ids) & (cancelled_bridge_ids or set())
     recoverable_run_ids = draft_run_ids | verified
-    has_non_draft_sibling = any(run["id"] not in recoverable_run_ids for run in post_trigger_pr_runs)
+    has_non_draft_sibling = any(
+        run["id"] not in recoverable_run_ids
+        and any(
+            action_run_id(check) == run["id"]
+            and check.get("name") in MANDATORY_SUCCESS_CHECK_NAMES
+            for check in checks
+        )
+        for run in post_trigger_pr_runs
+    )
     if not (trigger_matches or has_non_draft_sibling) or any(
         run["id"] not in verified and _has_run_failure_evidence(run, checks)
         for run in post_trigger_pr_runs
@@ -2523,84 +2532,48 @@ def _recover_partial_draft_only_runs(
                 return False
             _post_full_ci_approval_attestation(entry, repo, task, number, head_sha)
             _checkpoint_ci_action(config, bus_state)
+        action = "rerun" if rerun else "cancel"
+        try:
+            run_gh(["api", "--method", "POST", f"repos/{repo}/actions/runs/{rid}/{action}"])
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            write_activity_log(
+                config,
+                {
+                    "type": f"github_candidate_partial_draft_{action}_failed",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"Failed to {action} partial draft-only workflow for PR #{number} run {rid}: "
+                        f"{classify_candidate_read_error(exc)}"
+                    ),
+                    "github_pr": number,
+                    "github_run": rid,
+                },
+            )
+            continue
         if rerun:
-            try:
-                run_gh(["api", "--method", "POST", f"repos/{repo}/actions/runs/{rid}/rerun"])
-            except GitHubBusOffline:
-                raise
-            except GitHubBusError as exc:
-                write_activity_log(
-                    config,
-                    {
-                        "type": "github_candidate_partial_draft_rerun_failed",
-                        "task_id": task.get("id"),
-                        "message": (
-                            f"Failed to rerun partial draft-only workflow for PR #{number} run {rid}: "
-                            f"{classify_candidate_read_error(exc)}"
-                        ),
-                        "github_pr": number,
-                        "github_run": rid,
-                    },
-                )
-                continue
             retried_run_ids.append(rid)
-            stored["retried_run_ids"] = retried_run_ids
-            stored["cancelled_run_ids"] = cancelled_run_ids
-            entry["partial_draft_reruns"] = stored
-            _checkpoint_ci_action(config, bus_state)
-            write_activity_log(
-                config,
-                {
-                    "type": "github_candidate_partial_draft_rerun_requested",
-                    "task_id": task.get("id"),
-                    "message": (
-                        f"Requested single rerun of partial draft-only workflow on PR #{number} "
-                        f"run {rid} for candidate {head_sha[:12]}."
-                    ),
-                    "github_pr": number,
-                    "github_run": rid,
-                },
-            )
-            changed = True
         else:
-            try:
-                run_gh(["api", "--method", "POST", f"repos/{repo}/actions/runs/{rid}/cancel"])
-            except GitHubBusOffline:
-                raise
-            except GitHubBusError as exc:
-                write_activity_log(
-                    config,
-                    {
-                        "type": "github_candidate_partial_draft_cancel_failed",
-                        "task_id": task.get("id"),
-                        "message": (
-                            f"Failed to cancel waiting partial draft-only workflow for PR #{number} run {rid}: "
-                            f"{classify_candidate_read_error(exc)}"
-                        ),
-                        "github_pr": number,
-                        "github_run": rid,
-                    },
-                )
-                continue
             cancelled_run_ids.append(rid)
-            stored["retried_run_ids"] = retried_run_ids
-            stored["cancelled_run_ids"] = cancelled_run_ids
-            entry["partial_draft_reruns"] = stored
-            _checkpoint_ci_action(config, bus_state)
-            write_activity_log(
-                config,
-                {
-                    "type": "github_candidate_partial_draft_cancel_requested",
-                    "task_id": task.get("id"),
-                    "message": (
-                        f"Requested cancel of waiting partial draft-only workflow on PR #{number} "
-                        f"run {rid} for candidate {head_sha[:12]}."
-                    ),
-                    "github_pr": number,
-                    "github_run": rid,
-                },
-            )
-            changed = True
+        stored["retried_run_ids"] = retried_run_ids
+        stored["cancelled_run_ids"] = cancelled_run_ids
+        entry["partial_draft_reruns"] = stored
+        _checkpoint_ci_action(config, bus_state)
+        write_activity_log(
+            config,
+            {
+                "type": f"github_candidate_partial_draft_{action}_requested",
+                "task_id": task.get("id"),
+                "message": (
+                    f"Requested {action} of partial draft-only workflow on PR #{number} "
+                    f"run {rid} for candidate {head_sha[:12]}."
+                ),
+                "github_pr": number,
+                "github_run": rid,
+            },
+        )
+        changed = True
     return changed
 
 
@@ -2648,7 +2621,8 @@ def _verified_bridge_cancellation(
         return False
     run_url = f"https://github.com/{repo}/actions/runs/{rid}"
     if any(
-        check.get("detailsUrl") != f"{run_url}/job/{_check_run_job_id(check)}"
+        not _is_positive_int(job_id := _merged_rollup_job_id(check))
+        or check.get("detailsUrl") != f"{run_url}/job/{job_id}"
         or check.get("workflowName") != run.get("name")
         for check in checks
     ):
@@ -2683,9 +2657,12 @@ def _verified_bridge_cancellation(
         ):
             return False
     return all(
-        (job := by_id.get(_check_run_job_id(check))) is not None
+        (job := by_id.get(_merged_rollup_job_id(check))) is not None
         and job["name"] == check["name"]
-        and str(job["conclusion"]).upper() == str(check["conclusion"]).upper()
+        and (
+            str(job["conclusion"]).upper() == str(check.get("conclusion") or "").upper()
+            or (job["name"] == "changes" and _is_inflight_workflow_run(check))
+        )
         for check in checks
     )
 
@@ -3791,6 +3768,19 @@ def _observation_has_only_draft_checks(
         pr_draft_run_ids = _draft_checkpoint_run_ids(pr_checks) | _waiting_transition_bridge_run_ids(pr_checks)
         # Only recovery can supply locally attributed cancellations. Never
         # classify an arbitrary CANCELLED row as a draft in CI/merge evidence.
+        if cancelled_bridge_ids and not any(
+            run["id"] in pr_draft_run_ids
+            and _matches_workflow_spec(run, *MANDATORY_DEV_CHECK_WORKFLOWS[FULL_SMOKE_CHECK_NAME])
+            and str(run.get("conclusion") or "").upper() == "SUCCESS"
+            and DRAFT_CI_CHECK_NAMES.issubset({
+                check.get("name") for check in pr_checks
+                if action_run_id(check) == run["id"]
+                and str(check.get("status") or "").upper() == "COMPLETED"
+                and str(check.get("conclusion") or "").upper() == "SUCCESS"
+            })
+            for run in pr_runs
+        ):
+            return False
         pr_draft_run_ids.update(pr_run_ids & (cancelled_bridge_ids or set()))
         non_draft_pr_runs = [run for run in pr_runs if run["id"] not in pr_draft_run_ids]
         return bool(pr_draft_run_ids) and not non_draft_pr_runs

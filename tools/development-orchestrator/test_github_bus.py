@@ -14349,7 +14349,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         h = self.harness
         for case in (
             "external", "wrong_run", "wrong_generation", "wrong_sha", "wrong_pr", "wrong_branch",
-            "wrong_run_branch", "wrong_workflow", "second_attempt", "no_bridge", "no_gate",
+            "wrong_run_branch", "wrong_workflow", "second_attempt", "no_bridge", "no_gate", "missing_sibling",
             "no_approval", "stale_approval", "revoked", "wrong_handoff", "wrong_reviewer",
             "run_failed", "sibling_failed", "fast_check_failed", "other_workflow_failed", "prior_full_failure",
             "job_failed", "job_ran", "job_pending", "job_timed_out", "job_steps", "changes_failed",
@@ -14385,6 +14385,9 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     checks[:] = [row for row in checks if row["name"] != github_bus.TRANSITION_BRIDGE_CHECK_NAME]
                 elif case == "no_gate":
                     checks[:] = [row for row in checks if row["name"] != "candidate"]
+                elif case == "missing_sibling":
+                    runs.pop(0)
+                    del checks[:3]
                 elif case == "no_approval":
                     task["worker_outcomes"] = {}
                 elif case == "stale_approval":
