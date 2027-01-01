@@ -14433,7 +14433,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             self.assertTrue(result.ok, result.error)
         h.queue_api(path, pages)
         for _ in range(3):
-            card, saved = self._bridge_sync(obs, runs, reads=2)
+            card, saved = self._bridge_sync(obs, runs, reads=1)
             self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
             self.assertEqual(card["candidate_review_handoff"], task["candidate_review_handoff"])
             self.assertEqual(["--undo" in call for call in h.ready_calls], [True, False])
@@ -14445,7 +14445,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         full["statusCheckRollup"].extend(obs["statusCheckRollup"])
         incomplete = copy.deepcopy(full)
         incomplete["statusCheckRollup"].pop(3)
-        card, _ = self._bridge_sync(incomplete, runs + fresh, reads=2)
+        card, _ = self._bridge_sync(incomplete, runs + fresh, reads=1)
         self.assertEqual(card["status"], "in_progress")
         self.assertFalse(h.merge_calls)
         card, _ = self._bridge_sync(full, runs + fresh, reads=3)
@@ -14482,7 +14482,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 h.write_tasks([task])
                 github_bus.save_bus_state(h.config, {"tasks": {self.TASK: entry}})
                 h.queue_api(path, pages, pages)
-                card, _ = self._bridge_sync(obs, runs, reads=2)
+                card, _ = self._bridge_sync(obs, runs, reads=1)
                 self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
                 self.assertFalse(h.ready_calls or h.comment_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
 

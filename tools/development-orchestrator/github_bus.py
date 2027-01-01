@@ -1472,12 +1472,11 @@ def _checkpoint_ci_action(config: dict[str, Any], bus_state: dict[str, Any]) -> 
 
 def _approved_for_ci_action(
     config: dict[str, Any], repo: str, task: dict[str, Any], number: int, head_sha: str,
-    observation: dict[str, Any],
+    observation: dict[str, Any], *, retained_retry: bool = False,
 ) -> bool:
     """Check the native handoff and approval before acting on a live PR."""
     if (
-        not candidate_approved_for_full_ci(task)
-        or observation.get("workflowRunLookupFailed")
+        observation.get("workflowRunLookupFailed")
         or _status_check_rollup_malformed(observation.get("statusCheckRollup"))
         or observation.get("state") != "OPEN"
         or observation.get("number") != number
@@ -1489,10 +1488,11 @@ def _approved_for_ci_action(
         return False
     valid, _ = _task_has_valid_independent_approval(
         task, repo=repo, pr_number=number, head_sha=head_sha,
-        head_branch=observation.get("headRefName"), allowed_statuses={"integrating"},
+        head_branch=observation.get("headRefName"),
+        allowed_statuses={"in_progress"} if retained_retry else {"integrating"},
         require_owner_match=True, config=config,
     )
-    return valid
+    return valid and (not retained_retry or _current_generation_approval_at(task, head_sha=head_sha) is not None)
 
 
 def _post_full_ci_revocation_if_attested(entry: dict[str, Any], repo: str, pr_number: int) -> None:
@@ -1625,10 +1625,13 @@ def _sync_pr_draft_state_for_candidate(
     observation: dict[str, Any],
     *,
     cancelled_bridge_ids: set[int] | None = None,
+    retained_retry: bool = False,
 ) -> tuple[bool, bool]:
     """Promote draft->ready, cycle approved synchronize-only ready PRs once, or undo unapproved ready PRs."""
     entry = task_bus_entry(bus_state, str(task["id"]))
-    approved = _approved_for_ci_action(config, repo, task, pr_number, candidate_sha, observation)
+    approved = _approved_for_ci_action(
+        config, repo, task, pr_number, candidate_sha, observation, retained_retry=retained_retry,
+    )
     generation = str(task.get("candidate_generation") or "")
     trigger_key = {"pr": pr_number, "head_sha": candidate_sha, "candidate_generation": generation}
     if _should_record_pre_approval_run_ids(task, candidate_sha, observation):
@@ -2709,19 +2712,22 @@ def _recover_self_cancelled_bridge_runs(
     observation: dict[str, Any],
     *,
     excluded_run_ids: set[int] | None = None,
+    retry_runtime: dict[str, Any] | None = None,
 ) -> tuple[bool, bool]:
     """Recover a waiting transition-bridge run cancelled by this bus on an earlier sync.
 
     Returns ``(deferred_as_running, bus_state_changed)``. Never masks any
     external cancellation, non-cancelled failure, or genuine sibling failure.
     """
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    retained = retry_runtime is not None
     if (
-        not _approved_for_ci_action(config, repo, task, number, head_sha, observation)
-        or observation.get("isDraft") is not False
+        not _approved_for_ci_action(config, repo, task, number, head_sha, observation, retained_retry=retained)
+        or not isinstance(observation.get("isDraft"), bool)
+        or (observation["isDraft"] and entry.get("pr_is_draft") is not True)
         or not _requires_dev_mandatory_checks(config, observation)
     ):
         return False, False
-    entry = task_bus_entry(bus_state, str(task["id"]))
     generation = str(task.get("candidate_generation") or "")
     trigger_key = {"pr": number, "head_sha": head_sha, "candidate_generation": generation}
     stored = entry.get("partial_draft_reruns")
@@ -2773,6 +2779,13 @@ def _recover_self_cancelled_bridge_runs(
         return False, False
     bridge = matching[0]
     rid = bridge["id"]
+    if retained and (
+        rid != github_actions_run_id(task.get("ci_run_url"), pr_url=task["pr_url"])
+        or rid in stored["retried_run_ids"]
+        or entry.get("full_ci_triggered") == trigger_key
+        or _matching_full_ci_trigger(entry, number, head_sha, generation)
+    ):
+        return False, False
     # Drop the bridge *before* supersession: otherwise it can evict a genuine
     # failure in an earlier run of this workflow. Also check draft siblings,
     # whose failures aren't normally candidate CI evidence.
@@ -2814,13 +2827,21 @@ def _recover_self_cancelled_bridge_runs(
         # event and exclude both pre-approval runs from candidate evidence.
         if (
             not _matching_full_ci_trigger(entry, number, head_sha, generation)
-            and _observation_has_only_draft_checks(observation, cancelled_bridge_ids={rid})
+            and _observation_has_only_draft_checks(
+                observation, cancelled_bridge_ids={rid}, pending_cancellations=stored["cancelled_run_ids"],
+            )
         ):
+            if retry_runtime is not None and (
+                _has_active_worker(retry_runtime, task["id"]) or _retry_has_local_work(config, task, retry_runtime)
+            ):
+                return False, False
             triggered, _ = _sync_pr_draft_state_for_candidate(
                 config, bus_state, repo, task, number, target_branch, head_sha, observation,
-                cancelled_bridge_ids={rid},
+                cancelled_bridge_ids={rid}, retained_retry=retained,
             )
             return triggered, triggered
+        if retained:
+            return False, False
         if not _recover_partial_draft_only_runs(
             config, bus_state, repo, task, number, head_sha, observation,
             excluded_run_ids=excluded_run_ids, cancelled_bridge_ids={rid},
@@ -5364,16 +5385,31 @@ def reconcile_candidate_lifecycle(
                     or observation.get("url") != task["pr_url"]
                     or observation.get("headRefName") != task["candidate_branch"]
                     or not _observation_base_matches(config, observation)
-                    or observation.get("number") != number or observation.get("isDraft") is not False
+                    or observation.get("number") != number or not isinstance(observation.get("isDraft"), bool)
                     or observation.get("mergeCommit")):
+                continue
+            excluded_run_ids = _excluded_pre_trigger_run_ids(
+                bus_state, task, observation, config=config, status=status, repo=repo,
+            )
+            # A previous bus may already have sent its own bridge cancellation
+            # back to the owner. After Supervisor resumes the retained handoff,
+            # start the missing CI only. Keep the board's failure until the
+            # ordinary fenced retry below proves success on the new runs.
+            if entry.get("partial_draft_reruns") and failed_run_id not in excluded_run_ids:
+                _, started = _recover_self_cancelled_bridge_runs(
+                    config, bus_state, repo, task, number, head_sha, observation,
+                    excluded_run_ids=excluded_run_ids, retry_runtime=runtime_state,
+                )
+                if started:
+                    changed = True
+                    continue
+            if observation["isDraft"] is not False:
                 continue
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
                 observation,
                 failed_run_id=failed_run_id,
                 require_dev_checks=_requires_dev_mandatory_checks(config, observation),
-                excluded_run_ids=_excluded_pre_trigger_run_ids(
-                    bus_state, task, observation, config=config, status=status, repo=repo,
-                ),
+                excluded_run_ids=excluded_run_ids,
             )
             if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
                 changed = _follow_retry_ci(
