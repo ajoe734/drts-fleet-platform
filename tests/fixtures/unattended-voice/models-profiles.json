@@ -294,7 +294,7 @@
       {
         "type": "function",
         "name": "list_bookings",
-        "description": "List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. If a hint does not identify one trip, ask for a time or place.",
+        "description": "List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. Prefer precise from/to bounds. On needs_input for a hint, clarify or retry without hint using those bounds or read-only list_bookings({}) for authorized trips. Ask the caller to confirm which trip. Never auto-select, change or cancel from a lookup, or use resolve_location to find an existing booking.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -312,7 +312,7 @@
             },
             "hint": {
               "type": "string",
-              "description": "1-600 UTF-16 units after trimming. One trip only. Use an exact booking_ref, pickup/dropoff address fragment or Taipei day (昨天, 今天, 明天, 後天, e.g. 明天那一趟)."
+              "description": "1-600 UTF-16 units after trimming. One trip only. Use an exact booking_ref, a pickup/dropoff address fragment, or a Taipei day (昨天, 今天, 明天, 後天) with optional period and pickup time, e.g. 明天早上九點那張預約單, 明天下午 or 明天09:30. For time plus place use from/to and an address hint."
             }
           },
           "additionalProperties": false
