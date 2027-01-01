@@ -381,13 +381,13 @@ for (const c of cases(inventory)) {
       writeFileSync(destination, bytes);
       row.screenshot = screenshot;
       row.screenshotHash = hash(bytes);
-      if (contrast.status === "unmeasured" || contrast.status === "partial") {
-        // Keep the masked screenshot for follow-up. Unsupported backgrounds
-        // are a gap in the evidence, never a low-contrast finding.
-        stage =
-          "contrast-" + contrast.status + "-pixel-or-manual-evidence-missing";
+      if (contrast.status === "unmeasured") {
+        // Keep the masked screenshot, but zero samples cannot establish a pass.
+        stage = "contrast-unmeasured-pixel-or-manual-evidence-missing";
         throw new Error(stage);
       }
+      // A partial measurement completes only contrast-solid-text. gate() still
+      // requires this case's manual contrast evidence for the remaining text.
       row.checks = [...automatedChecks];
       row.status = "passed";
     } catch {

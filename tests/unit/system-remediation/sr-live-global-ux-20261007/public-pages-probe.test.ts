@@ -4,9 +4,31 @@ import {
   type Page,
 } from "@playwright/test";
 import { JSDOM } from "jsdom";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as browserChecks from "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks";
-import type { Recipe } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/model";
+import {
+  gate,
+  newCaseRow,
+} from "../../../e2e/system-remediation/sr-live-global-ux-20261007/guards";
+import { hash } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/inventory";
+import {
+  automatedChecks,
+  cases,
+  manualChecks,
+  recipeKey,
+  type CaseEvidence,
+  type Inventory,
+  type ManualEvidence,
+  type Recipe,
+} from "../../../e2e/system-remediation/sr-live-global-ux-20261007/model";
+import {
+  readJson,
+  writeJson,
+} from "../../../e2e/system-remediation/sr-live-global-ux-20261007/runner";
 import {
   batchPassed,
   fenceContext,
@@ -389,10 +411,10 @@ describe("measurement", () => {
   );
 });
 
-describe("solid-text probe through the public batch and CLI verdict", () => {
+describe("solid-text probe through the public batch and signed-in acceptance", () => {
   // jsdom supplies CSS values. Supply missing layout and browser defaults,
   // then execute the production evaluate callbacks in the isolated window.
-  async function measure(body: string) {
+  async function withPage<T>(body: string, run: (page: Page) => Promise<T>) {
     const { window } = new JSDOM(
       `<style>
       * { opacity: 1; filter: none; mix-blend-mode: normal; background-image: none }
@@ -412,11 +434,13 @@ describe("solid-text probe through the public batch and CLI verdict", () => {
     vi.resetAllMocks();
     checks.measureKeyboard.mockResolvedValue([]);
     try {
-      return await runChecks(tab, "en-US", [], undefined);
+      return await run(tab);
     } finally {
       window.close();
     }
   }
+  const measure = (body: string) =>
+    withPage(body, (tab) => runChecks(tab, "en-US", [], undefined));
 
   const gradient =
     '<p style="background-image: linear-gradient(white, black)">manual</p>';
@@ -470,6 +494,216 @@ describe("solid-text probe through the public batch and CLI verdict", () => {
       expect(batchPassed(batch.totals!)).toBe(status === "passed");
     },
   );
+
+  it("runs the signed-in spec and requires separate contrast evidence for partial measurements", async () => {
+    // Exercise the registered Playwright callback and the real gate offline.
+    // Only the browser transport, identity response, other page checks and
+    // unrelated cases are fixtures. Both probes evaluate the same DOM.
+    const root = mkdtempSync(join(tmpdir(), "ux-contrast-"));
+    const app = "enterprise-dispatch-web";
+    const origin = "https://fixture.run.app";
+    const route = "/bookings";
+    const role = "tenant_admin";
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const source = `apps/${app}/app${route}/page.tsx`;
+    const inventory: Inventory = {
+      runtimeSha: head,
+      surfaces: [
+        { app, roles: [role], service: "fixture", roleSource: "policy.ts" },
+      ],
+      screens: [
+        {
+          id: app + ":" + route,
+          app,
+          route,
+          roles: [role],
+          source,
+          sourceCommit: head,
+          sourceBlob: sha,
+          design: "unverified",
+        },
+      ],
+      excluded: {},
+    };
+    const all = cases(inventory);
+    const first = all[0]!;
+    const recipe: Recipe = {
+      route,
+      finalPath: route,
+      ready: "h1",
+      expectedStatus: 200,
+      stateProof: {
+        selector: "h1",
+        text: { "zh-TW": "預約", "en-US": "Bookings" },
+        source,
+      },
+      steps: { "zh-TW": [], "en-US": [] },
+      formats: { "zh-TW": [], "en-US": [] },
+      mask: [],
+    };
+    const artifact = Buffer.from("fixture");
+    const file = (name: string) => join(root, name + ".json");
+    const response = {
+      status: () => 200,
+      headers: () => ({ "x-drts-candidate-sha": head }),
+      json: async () => ({
+        data: { identity: { actor_id: "fixture", roles: [role] } },
+      }),
+    };
+    const heading = {
+      toBeVisible: () => {},
+      toHaveText: (text: string) => expect(text).toBe("預約"),
+    };
+    type Run = (fixtures: {
+      browser: { newContext: () => Promise<unknown> };
+    }) => Promise<void>;
+    let run: Run;
+    try {
+      writeJson(file("inventory"), inventory);
+      writeJson(file("deployment-before"), { services: [{ app, origin }] });
+      writeJson(file("plan"), { recipes: { [recipeKey(first)]: recipe } });
+      const binding = {
+        harnessSha: head,
+        runId: "1/1",
+        planHash: hash(readFileSync(file("plan"))),
+      };
+      writeJson(file("binding"), binding);
+      writeJson(file("sessions"), [
+        {
+          app,
+          role,
+          kind: "authorized-isolation",
+          identity: {
+            path: "/api/auth/session",
+            expectedSubject: "fixture",
+            subjectPath: "data.identity.actor_id",
+            rolePath: "data.identity.roles",
+          },
+        },
+      ]);
+      const expiry = Buffer.from(
+        JSON.stringify({ exp: Date.now() / 1000 + 3600 }),
+      ).toString("base64url");
+      writeJson(file("tokens"), { [origin]: `fixture.${expiry}.fixture` });
+      vi.stubEnv("GLOBAL_UX_OUTPUT", root);
+      vi.stubEnv("GLOBAL_UX_ARTIFACT_ROOT", root);
+      vi.stubEnv("GLOBAL_UX_CASE_SET", undefined);
+      for (const name of ["plan", "sessions", "tokens"])
+        vi.stubEnv("GLOBAL_UX_" + name.toUpperCase(), file(name));
+      vi.resetModules();
+      vi.doMock("@playwright/test", () => ({
+        test: (id: string, fn: Run) => {
+          if (id === first.id) run = fn;
+        },
+        expect: (value: unknown) =>
+          value === heading ? heading : expect(value),
+      }));
+      await import("../../../e2e/system-remediation/sr-live-global-ux-20261007/global-ux.spec");
+
+      const rows: CaseEvidence[] = all.map((c) => ({
+        ...newCaseRow(c, inventory, binding),
+        status: "passed",
+        checks: [...automatedChecks],
+        sessionKind: "authorized-isolation",
+        screenshot: "fixture.png",
+        screenshotHash: hash(artifact),
+      }));
+      const manual: ManualEvidence[] = all.map(({ id }) => ({
+        id,
+        runtimeSha: head,
+        ...binding,
+        checks: manualChecks.map((check) => ({
+          check,
+          status: "passed",
+          tester: "tester",
+          tool: "fixture",
+          procedure: "fixture",
+          artifact: "manual.txt",
+          sha256: hash(artifact),
+          sourceRef: source,
+        })),
+      }));
+      const accept = () =>
+        gate(inventory, rows, manual, binding, () => artifact);
+      const id = hash(first.id);
+      const exercise = async (body: string, reason?: string) => {
+        const invocation = withPage(body, async (tab) =>
+          run({
+            browser: {
+              newContext: async () => ({
+                request: { get: async () => response },
+                addCookies: async () => {},
+                addInitScript: async () => {},
+                route: async () => {},
+                close: async () => {},
+                newPage: async () => ({
+                  ...tab,
+                  on: () => {},
+                  goto: async () => response,
+                  url: () => origin + route,
+                  locator: () => heading,
+                  screenshot: async () => artifact,
+                }),
+              }),
+            },
+          }),
+        );
+        if (reason) await expect(invocation).rejects.toThrow(reason);
+        else await invocation;
+        rows[0] = readJson<CaseEvidence>(file("cases/" + id));
+        return readJson(file("measurements/" + id));
+      };
+
+      await exercise(gradient + low, "contrast");
+      expect(rows[0]).toMatchObject({ status: "failed", reason: "contrast" });
+      expect(accept).toThrow("case not passed");
+      const missing = "contrast-unmeasured-pixel-or-manual-evidence-missing";
+      expect(await exercise(gradient, missing)).toMatchObject({
+        contrast: {
+          status: "unmeasured",
+          measured: 0,
+          minimum: null,
+          followUp: "pixel-or-manual",
+        },
+      });
+      expect(rows[0]).toMatchObject({
+        status: "blocked",
+        reason: missing,
+        screenshotHash: hash(artifact),
+      });
+      expect(accept).toThrow("case not passed");
+      expect(await exercise(good)).toMatchObject({
+        contrast: { status: "passed" },
+      });
+      expect(accept().status).toBe("passed");
+
+      expect(await exercise(gradient + good)).toMatchObject({
+        contrast: {
+          status: "partial",
+          measured: 1,
+          unmeasured: 1,
+          failed: 0,
+          reasons: { "background-image": 1 },
+          followUp: "pixel-or-manual",
+        },
+        manual: "pending",
+      });
+      expect(rows[0]!.checks).toContain("contrast-solid-text");
+      expect(accept().status).toBe("passed");
+      const required = manual[0]!.checks.find((c) => c.check === "contrast")!;
+      required.status = "failed";
+      expect(accept).toThrow("unverified manual/design evidence");
+      manual[0]!.checks = manual[0]!.checks.filter((c) => c !== required);
+      expect(accept).toThrow("manual gate omitted");
+    } finally {
+      vi.doUnmock("@playwright/test");
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("rechecks an old zero-sample pass in both sets of totals", async () => {
     const checks = recordFor(probeCases[0]!).checks;
