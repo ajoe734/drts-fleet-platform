@@ -68,10 +68,19 @@ export class PaymentMethodController {
     @CurrentIdentity() identity: RequestIdentity | null,
     @Query("binding_session") bindingSession?: string,
     @Headers("origin") origin?: string,
+    @Headers("referer") referer?: string,
   ) {
     if (bindingSession === "1" || bindingSession === "true") {
+      // The non-review web client also uses this legacy native GET. On a
+      // same-origin GET the browser sends a Referer but no Origin. Extract
+      // only its origin for the same exact lookup. Native sends neither.
+      const browserOrigin =
+        origin ??
+        (referer === undefined
+          ? undefined
+          : (URL.parse(referer)?.origin ?? ""));
       return toApiSuccessEnvelope(
-        await this.ownerBindingSession(identity, origin),
+        await this.ownerBindingSession(identity, browserOrigin),
       );
     }
     return toApiSuccessEnvelope(

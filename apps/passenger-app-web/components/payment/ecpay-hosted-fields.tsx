@@ -140,6 +140,7 @@ export async function fetchEcpayBindingSession(
       : "/api/passenger-app/payment-methods?binding_session=1",
     {
       method,
+      referrerPolicy: "origin",
       headers: { Accept: "application/json" },
     },
   );

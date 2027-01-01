@@ -617,6 +617,30 @@ it("uses the initiating passenger origin for both Stage requests and rejects oth
   }
   expect(claimCount()).toBe(2);
   expect(sent).toHaveLength(4);
+  await expect(controller.createBindingSession(null)).rejects.toMatchObject({
+    code: "validation_error",
+  });
+  // Same-origin GET (non-review PM-02) can carry just the Referer. Never
+  // copy its path or query into a PSP request, or override a rejected Origin.
+  const referrer = ride + "/account/payment-methods?ecpay_3ds=completed";
+  for (const [origin, ref] of [
+    ["https://other.invalid", referrer],
+    [undefined, ride + ".invalid/account/payment-methods"],
+    [undefined, "invalid URL"],
+  ] as const) {
+    await expect(controller.list(null, "1", origin, ref)).rejects.toMatchObject(
+      {
+        code: "validation_error",
+      },
+    );
+  }
+  expect(sent).toHaveLength(4);
+  await controller.list(null, "1", undefined, referrer);
+  expect(sent.at(-1)).toEqual([
+    "GetTokenbyBindingCard",
+    run + base + "callback",
+    ride + base + "order-result",
+  ]);
   // Native clients have no browser Origin. Preserve the configured callback.
   await controller.list(null, "1");
   await controller.bind(null, command);
