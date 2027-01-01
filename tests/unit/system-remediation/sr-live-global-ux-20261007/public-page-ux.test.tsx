@@ -762,6 +762,62 @@ describe("SR-LIVE-GLOBAL-UX-20261007-DEV-11 portal text contrast", () => {
         expect(resolveEffectiveColors(el).ratio).toBeGreaterThanOrEqual(4.5);
     });
 
+    for (const [portal, root, route, href, key] of [
+      [
+        "fleet",
+        fleetRoot,
+        "forgot-password",
+        "/login",
+        "passwordSetup.backToLogin",
+      ],
+      [
+        "fleet",
+        fleetRoot,
+        "account/security/totp",
+        "/account/security",
+        "accountSecurity.title",
+      ],
+      [
+        "tenant",
+        tenantRoot,
+        "account/security/totp",
+        "/account/security",
+        "accountSecurity.title",
+      ],
+    ] as const) {
+      it(`keeps the ${portal} ${route} return link readable (${locale})`, async () => {
+        // Only provide the signed-in page boundary. Never start an enrollment.
+        const { load, renderToStaticMarkup } = createAppModuleLoader(root, {
+          "@/lib/server-locale": { getServerLocale: async () => locale },
+          "@/lib/api-client": { getTenantSession: async () => ({}) },
+          "next/headers": {
+            cookies: async () => ({
+              get: (name: string) =>
+                name === "drts_session" ? { value: "fixture" } : undefined,
+            }),
+          },
+          "next/navigation": {
+            redirect: () => {
+              throw new Error("unexpected redirect");
+            },
+          },
+        });
+        const { default: Page } = load<{
+          default: () => Promise<ReactElement>;
+        }>(resolve(root, "app", route, "page.tsx"));
+        const { t } = load<{ t: (key: string, loc: Locale) => string }>(
+          resolve(root, "lib/translations.ts"),
+        );
+        const doc = mountHtml(renderToStaticMarkup(await Page()));
+        const back = findElementByExactText(
+          doc,
+          `a[href="${href}"]`,
+          t(key, locale),
+        );
+        expect(resolveEffectiveColors(back).ratio).toBeGreaterThanOrEqual(4.5);
+      });
+    }
+
     it(`renders a readable healthy label after the health response (${locale})`, async () => {
       const h = loadEnterpriseHarness(locale);
       const { load, react } = createAppModuleLoader(enterpriseRoot, {
