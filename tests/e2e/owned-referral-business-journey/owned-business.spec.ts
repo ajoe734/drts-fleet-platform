@@ -868,13 +868,8 @@ test(journeyName, async ({ browser, request }) => {
   activeFinalizer = finalizer;
   try {
     // Verify served headers separately from the gcloud metadata revision fence.
-    for (const [role, path] of [
-      ["api", "/health"],
-      ["admin", "/"],
-      ["ops", "/dashboard"],
-      ["referral", `/embed/${ENTRY}`],
-    ] as const) {
-      await tx.call(role, path, { raw: true, expected: [200] });
+    for (const role of ["api", "admin", "ops", "referral"] as const) {
+      await tx.verifyServedRuntime(role, ENTRY);
       evidence.record({ stage: `served-${role}-same-runtime`, status: 200 });
     }
     // A new canonical Admin session; neither an IAM token nor a signed proxy is
