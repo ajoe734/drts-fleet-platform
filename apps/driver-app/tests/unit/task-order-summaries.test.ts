@@ -130,6 +130,49 @@ describe("driver order summary fallback", () => {
     expect(paths.at(-1)).toBe("/api/driver/tasks/offer/order");
   });
 
+  it("fills missing Home fares only when all uncached owned completions fit after the trip and offer", async () => {
+    const scope = getDriverJobsCacheScope();
+    const home = { includeCompletedFares: true };
+    const cached = { "order-past": summary("past") };
+    saveDriverJobsSnapshot([history], cached, new Date().toISOString());
+    const completed = (id: string) => ({
+      ...history,
+      taskId: id,
+      orderId: `order-${id}`,
+    });
+    const rows = [
+      history,
+      completed("one"),
+      completed("two"),
+      { ...completed("absent"), orderSummary: null },
+      { ...completed("foreign"), orderSummary: summary("other") },
+      { ...completed("external"), sourcePlatform: forwarded.sourcePlatform },
+      offer,
+      trip,
+    ];
+    const { client, paths } = clientWithResponses();
+    const result = await loadDriverOrderSummaries(client, rows, scope, home);
+    expect(result[history.orderId]).toEqual(cached["order-past"]);
+    expect(paths).toEqual([
+      "/api/driver/tasks/trip/order",
+      "/api/driver/tasks/offer/order",
+      "/api/driver/tasks/one/order",
+      "/api/driver/tasks/two/order",
+    ]);
+
+    const large = clientWithResponses();
+    await loadDriverOrderSummaries(
+      large.client,
+      [...rows, ...Array.from({ length: 820 }, (_, i) => completed(String(i)))],
+      scope,
+      home,
+    );
+    expect(large.paths).toEqual([
+      "/api/driver/tasks/trip/order",
+      "/api/driver/tasks/offer/order",
+    ]);
+  });
+
   it("uses only a matching session, task, platform and order for history and respects explicit absence", async () => {
     const { client, paths } = clientWithResponses();
     const cached = { "order-past": summary("past") };
