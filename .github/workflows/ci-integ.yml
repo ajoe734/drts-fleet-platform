@@ -2029,6 +2029,8 @@ jobs:
           }
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
+      - name: Check Ops dashboard counts, queue and partial reads
+        run: pnpm exec vitest run --dir apps/ops-console-web/app/dashboard
       - name: Run existing workspace package unit tests
         shell: bash
         run: |
