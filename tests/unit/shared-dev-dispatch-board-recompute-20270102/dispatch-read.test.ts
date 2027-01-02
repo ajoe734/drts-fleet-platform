@@ -155,3 +155,71 @@ it("reconciles the fleet once per synchronous list and releases it even after a 
   registry.getEligibleCandidates("standard_taxi");
   expect(reconcile).toHaveBeenCalledTimes(5);
 });
+
+it("shares fleet reconciliation across authorized orders but checks each operator independently", () => {
+  const { service, auditNotificationService } =
+    buildOwnedMobilityServiceForTest();
+  const base = createTestPassengerOrder(service);
+  const registry = new RegulatoryRegistryService(
+    {} as never,
+    auditNotificationService as never,
+    { findProfileForDriver: () => null } as never,
+  );
+  registry.registerOperatingAuthorizationOperator("bound", "partner-demo-001");
+  registry.registerOperatingAuthorizationOperator("other", "partner-demo-004");
+  const orders = ["bound", "other", "bound"].map(
+    (operatingAuthorizationId, index): OwnedOrderRecord => ({
+      ...base,
+      orderId: `order-${index}`,
+      status: "on_trip",
+      operatingAuthorizationId,
+    }),
+  );
+  const dispatchJobs = orders.map(
+    ({ orderId }): DispatchJobRecord => ({
+      dispatchJobId: `${orderId}-job`,
+      orderId,
+      status: "assigned",
+      mode: "auto",
+      latestEtaMinutes: 61,
+      createdAt: base.createdAt,
+      updatedAt: base.updatedAt,
+    }),
+  );
+  Object.assign(service, {
+    regulatoryRegistryService: registry,
+    orders,
+    dispatchJobs,
+  });
+  const reconcile = vi.spyOn(
+    registry as unknown as { reconcileSupplyLifecycleForAll(): void },
+    "reconcileSupplyLifecycleForAll",
+  );
+  auditNotificationService.recordAuditLog.mockClear();
+
+  expect(service.listDispatchJobs().map((job) => job.latestEtaMinutes)).toEqual(
+    [8, 61, 8],
+  );
+  expect(auditNotificationService.recordAuditLog).toHaveBeenCalledWith(
+    expect.objectContaining({
+      actionName: "refuse_cross_operator_dispatch",
+      resourceId: "veh-demo-001",
+      newValuesSummary: expect.objectContaining({
+        operatingAuthorizationId: "other",
+        reasonCode: "exclusivity_other_operator",
+      }),
+    }),
+  );
+  expect(reconcile).toHaveBeenCalledTimes(1);
+
+  const context = { operatingAuthorizationId: "bound" };
+  expect(
+    registry.getEligibleCandidates("standard_taxi", null, context),
+  ).toHaveLength(1);
+  expect(reconcile).toHaveBeenCalledTimes(2);
+  expect(
+    registry.evaluateVehicleOperatorExclusivity("veh-demo-001", context)
+      .allowed,
+  ).toBe(true);
+  expect(reconcile).toHaveBeenCalledTimes(3);
+});
