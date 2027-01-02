@@ -5,9 +5,9 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import * as ui from "@drts/ui-web";
-import { createUiModuleLoader } from "../../../../../../tests/unit/system-remediation/sr-wire-001/ui-module-loader";
+import { createUiModuleLoader } from "../../../../tests/unit/system-remediation/sr-wire-001/ui-module-loader";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const orders = Array.from({ length: 9 }, (_, index) => ({
   orderId: "order-" + index,
   orderNo: "ORDER-" + index,
