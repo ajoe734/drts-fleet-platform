@@ -1704,7 +1704,7 @@ export class TenantPartnerService
           },
           "module init bootstrap",
         );
-        this.syncIdentityTenantUserRoles("module init bootstrap");
+        await this.syncIdentityTenantUserRoles("module init bootstrap");
         this.tenantStateLoaded = true;
         return;
       }
@@ -1841,7 +1841,7 @@ export class TenantPartnerService
       this.apiKeys = sanitizedState.apiKeys.map((apiKey) =>
         this.cloneStoredApiKey(apiKey),
       );
-      this.syncIdentityTenantUserRoles("module init rehydrate");
+      await this.syncIdentityTenantUserRoles("module init rehydrate");
       if (
         sanitizedState.partnerEntries.length === 0 &&
         !isStrictAuthEnvironment()
@@ -5488,7 +5488,7 @@ export class TenantPartnerService
       );
     }
 
-    this.syncIdentityTenantUserRoles(`bind subject ${trimmedSubject}`);
+    void this.syncIdentityTenantUserRoles(`bind subject ${trimmedSubject}`);
     return this.cloneUserRole(userRole);
   }
 
@@ -18209,7 +18209,7 @@ export class TenantPartnerService
     this.applyMergedApiKeysToCache(changes.apiKeys);
   }
 
-  private syncIdentityTenantUserRoles(context: string) {
+  private syncIdentityTenantUserRoles(context: string): MaybePromise<void> {
     if (!this.identityRepository) return;
 
     const backfill = async () => {
@@ -18227,12 +18227,14 @@ export class TenantPartnerService
 
     // Nest emits listen$ once, after runStartup has checked required loads.
     // Even a single failed backfill checkout inside that boundary is fatal.
-    // Standalone application contexts have no HTTP adapter to wait for.
     if (this.httpAdapterHost?.httpAdapter && !this.httpAdapterHost.listening) {
       this.httpAdapterHost.listen$.subscribe(() => void backfill());
-    } else {
-      void backfill();
+      return;
     }
+
+    // Standalone callers can look up an invitation issuer immediately after
+    // onModuleInit, even when that user is last in the directory.
+    return backfill();
   }
 
   private async issueTenantInvitation(
