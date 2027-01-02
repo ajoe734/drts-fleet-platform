@@ -1670,7 +1670,11 @@ export class NativeTransport {
           requestSignal,
           requestStartedAt,
           options.method ?? "GET",
-          preSessionOpsStartupProbe ? startupRoutes.ops : path === "/" ? "/" : "OTHER",
+          preSessionOpsStartupProbe
+            ? startupRoutes.ops
+            : path === "/"
+              ? "/"
+              : "OTHER",
         ),
       );
     }

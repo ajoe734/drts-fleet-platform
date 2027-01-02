@@ -52,7 +52,9 @@ async function mintMetadataIdentityToken(
   }
 }
 
-export async function getServerOpsClient(signal?: AbortSignal): Promise<ApiClient> {
+export async function getServerOpsClient(
+  signal?: AbortSignal,
+): Promise<ApiClient> {
   const apiUrl = resolveServerApiBaseUrl();
   const requestHeaders = await nextHeaders();
   const strictIapMode = isStrictControlPlaneIapEnvironment();
@@ -91,7 +93,10 @@ export async function getServerOpsClient(signal?: AbortSignal): Promise<ApiClien
   const protectedAudience = process.env.DRTS_API_AUTH_AUDIENCE?.trim();
 
   if (protectedAudience) {
-    const metadataToken = await mintMetadataIdentityToken(protectedAudience, signal);
+    const metadataToken = await mintMetadataIdentityToken(
+      protectedAudience,
+      signal,
+    );
     if (metadataToken) {
       defaultHeaders.authorization = `Bearer ${metadataToken}`;
     }

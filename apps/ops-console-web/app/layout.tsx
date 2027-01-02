@@ -17,7 +17,11 @@ import {
   resolveOpsAssistantIdentity,
   seedOpsAssistantHealth,
 } from "@/lib/ops-assistant-context.server";
-import { CanvasBanner, buildCanvasTheme, normalizeServerRuntimeEnv } from "@drts/ui-web";
+import {
+  CanvasBanner,
+  buildCanvasTheme,
+  normalizeServerRuntimeEnv,
+} from "@drts/ui-web";
 
 import "./globals.css";
 
@@ -86,7 +90,11 @@ export default async function RootLayout({
             >
               {!session && (
                 <CanvasBanner
-                  theme={buildCanvasTheme({ surface: "ops", dark: true, density: "compact" })}
+                  theme={buildCanvasTheme({
+                    surface: "ops",
+                    dark: true,
+                    density: "compact",
+                  })}
                   tone="warn"
                   title={t("opsAssistant.session.title", locale)}
                   body={t("driverEarnings.unavailable", locale)}

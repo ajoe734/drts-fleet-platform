@@ -46,11 +46,12 @@ export const getOpsReadContext = cache(async () => {
     }
   }
 
-  const client = await read("ops-client", () => getServerOpsClient(signal))
-    .catch((error: unknown) => {
-      if (!signal.aborted) throw error; // Preserve authentication failures.
-      return null;
-    });
+  const client = await read("ops-client", () =>
+    getServerOpsClient(signal),
+  ).catch((error: unknown) => {
+    if (!signal.aborted) throw error; // Preserve authentication failures.
+    return null;
+  });
   return { client, signal, read };
 });
 
@@ -325,7 +326,7 @@ export function resolveOpsObservabilityReadState(
   const rawValue = result.value;
   const snapshot = isEnvelopeLike(rawValue) ? rawValue.data : rawValue;
   const rawEnvelopeTimestamp = isEnvelopeLike(rawValue)
-    ? rawValue.meta?.timestamp ?? null
+    ? (rawValue.meta?.timestamp ?? null)
     : null;
 
   const validSourceMs = parseValidOpsTimestamp(snapshot?.generatedAt);
@@ -407,14 +408,15 @@ export function selectOpsActiveAlerts(
 export function buildOpsHealthEnvelope(
   health: OpsLivenessPayload,
   observabilityState: OpsObservabilityReadState,
+  failedSources: UiHealthEnvelope["degradedServices"] = [],
 ): UiHealthEnvelope {
-  const degradedServices: UiHealthEnvelope["degradedServices"] = [];
+  const degradedServices = [...failedSources];
 
   if (health.status !== "healthy") {
     degradedServices.push({
       service: health.service || "api",
       impact:
-        health.status === "down"
+        health.status === "down" || health.status === "unavailable"
           ? "dashboard.section.banner.serviceImpact.unavailable"
           : "dashboard.section.banner.serviceImpact.stale",
       severity: health.status === "down" ? "critical" : "warning",
@@ -523,7 +525,9 @@ export function buildOpsRefreshMetadata(input: {
 
   const generatedMs = parseValidOpsTimestamp(oldestTimestamp);
   const ageMs =
-    generatedMs !== null ? Math.max(0, nowMs - generatedMs) : Number.POSITIVE_INFINITY;
+    generatedMs !== null
+      ? Math.max(0, nowMs - generatedMs)
+      : Number.POSITIVE_INFINITY;
 
   return {
     generatedAt: oldestTimestamp,
@@ -636,16 +640,22 @@ export function buildOpsObservabilitySignals(input: {
   health: OpsLivenessPayload;
   locale: Locale;
 }): OpsSignalItem[] {
-  const {
-    observabilityState,
-    sortedAdapterDetails,
-    identity,
-    health,
-    locale,
-  } = input;
+  const { observabilityState, sortedAdapterDetails, identity, health, locale } =
+    input;
   const snapshot = observabilityState.snapshot;
   const topAdapter = sortedAdapterDetails[0] ?? null;
   const healthSignalAdapters = sortedAdapterDetails.slice(0, 2);
+  const runtimeSignal: OpsSignalItem = {
+    label: t("dashboard.health.identityRuntime", locale),
+    value:
+      identity && health.status !== "unavailable"
+        ? `${identity.realm ?? "ops"} / ${identity.actorType ?? "ops_user"} · ${formatOpsCodeLabel(locale, health.status)}`
+        : t("driverEarnings.unavailable", locale),
+    tone:
+      identity && health.status !== "unavailable"
+        ? getOpsSignalTone(health.status)
+        : "warn",
+  };
 
   if (!snapshot) {
     const unavailableText =
@@ -671,11 +681,7 @@ export function buildOpsObservabilitySignals(input: {
         value: unavailableText,
         tone: "warn",
       },
-      {
-        label: t("dashboard.health.identityRuntime", locale),
-        value: `${identity?.realm ?? "ops"} / ${identity?.actorType ?? "ops_user"} · ${formatOpsCodeLabel(locale, health.status)}`,
-        tone: getOpsSignalTone(health.status),
-      },
+      runtimeSignal,
     ];
   }
 
@@ -693,7 +699,7 @@ export function buildOpsObservabilitySignals(input: {
   const dispatchLagWarn =
     Boolean(
       snapshot.dispatch.oldestReadyOrderLagMinutes &&
-        snapshot.dispatch.oldestReadyOrderLagMinutes > 10,
+      snapshot.dispatch.oldestReadyOrderLagMinutes > 10,
     ) || snapshot.dispatch.laggedOrders > 0;
 
   const webhookRaw =
@@ -713,8 +719,8 @@ export function buildOpsObservabilitySignals(input: {
     : "—";
   const credentialDanger = Boolean(
     topAdapter &&
-      (topAdapter.credentialStatus !== "valid" ||
-        topAdapter.authStatus !== "authenticated"),
+    (topAdapter.credentialStatus !== "valid" ||
+      topAdapter.authStatus !== "authenticated"),
   );
 
   const activeOpsAlerts = selectOpsActiveAlerts(snapshot);
@@ -755,10 +761,6 @@ export function buildOpsObservabilitySignals(input: {
       value: `${credentialRaw}${staleSuffix}`,
       tone: credentialDanger ? "danger" : isStale ? "warn" : "success",
     },
-    {
-      label: t("dashboard.health.identityRuntime", locale),
-      value: `${identity?.realm ?? "ops"} / ${identity?.actorType ?? "ops_user"} · ${formatOpsCodeLabel(locale, health.status)}`,
-      tone: getOpsSignalTone(health.status),
-    },
+    runtimeSignal,
   ];
 }
