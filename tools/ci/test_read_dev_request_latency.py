@@ -80,16 +80,43 @@ class LatencyTest(unittest.TestCase):
                       "drts-dev-ops-console-web", WINDOW["start"], WINDOW["end"], "Starting new instance"):
             self.assertIn(value, args[0][3])
         self.assertNotIn("stdout", args[0][3])
+        group = data[0]["services"]["drts-dev-api"][0]["sourceGroup"]
+        self.assertRegex(group, r"^[0-9a-f]{24}$")
         expected = {"timestamp": TIME, "method": "POST", "path": "/api/passenger-app/review-demo/otp",
-                    "status": 200, "latency": "15.000123456s"}
+                    "status": 200, "latency": "15.000123456s", "sourceGroup": group, "responseBytes": None}
         self.assertEqual(data, [{**WINDOW, "services": {
             "drts-dev-api": [
                 expected, {**expected, "path": "/api/passenger-app/rides/:id/cancel"},
-                {"timestamp": TIME, "method": "OTHER", "path": "OTHER", "status": None, "latency": None},
+                {**expected, "method": "OTHER", "path": "OTHER", "status": None, "latency": None},
                 {**expected, "path": "OTHER", "status": None},
             ],
             "drts-dev-ops-console-web": [{"timestamp": TIME, "instanceStart": "AUTOSCALING"}],
         }}])
+
+    def test_group_only_within_one_invocation_across_services_and_windows(self):
+        other = request(remoteIp="::ffff:192.0.2.42", responseSize=0)
+        other["resource"]["labels"]["service_name"] = "drts-dev-ops-console-web"
+        rows = [request(responseSize="13370000"), other, request(remoteIp="2001:db8::2", responseSize=501),
+                request(remoteIp="2001:0db8:0:0:0:0:0:2")]
+        _, (first, second) = self.invoke(rows, windows=[WINDOW, WINDOW])
+        self.assertEqual(first, second)
+        a, b, c = first["services"]["drts-dev-api"]
+        d, = first["services"]["drts-dev-ops-console-web"]
+        self.assertEqual([r["responseBytes"] for r in (a, b, c, d)], [13370000, 501, None, 0])
+        self.assertEqual(a["sourceGroup"], d["sourceGroup"])
+        self.assertEqual(b["sourceGroup"], c["sourceGroup"])
+        self.assertNotEqual(a["sourceGroup"], b["sourceGroup"])
+        self.assertNotIn("2001:", json.dumps(first))
+        again = self.invoke(rows)[1][0]["services"]["drts-dev-api"]
+        self.assertNotEqual(again[0]["sourceGroup"], a["sourceGroup"])
+
+    def test_unknown_sources_and_invalid_byte_counts_are_not_echoed_or_grouped(self):
+        invalid = [None, True, -1, 2**63, "1.2", "-1", "1\n", "９", PRIVATE, [1], {"a": 1}]
+        rows = [request(remoteIp=value, responseSize=value) for value in invalid]
+        rows.append(request(remoteIp="fe80::1%" + PRIVATE, responseSize="9" * 5000))
+        for result in self.invoke(rows)[1][0]["services"]["drts-dev-api"]:
+            self.assertIsNone(result["responseBytes"])
+            self.assertIsNone(result["sourceGroup"])
 
     def test_all_windows_and_target_validated_before_any_read(self):
         self.invoke(check=True)[0].assert_not_called()

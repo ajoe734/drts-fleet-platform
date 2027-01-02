@@ -55,7 +55,7 @@ on:
         default: false
         type: boolean
       readonly_dev_request_latency:
-        description: "Read Cloud Run request times only. JSON array of up to six {services:[api,passenger,ops,admin],start,end} UTC windows of at most 180s each"
+        description: "Read request times, bytes and anonymous source groups. JSON array of up to six {services:[api,passenger,ops,admin],start,end} UTC windows of at most 180s each"
         required: false
         default: ""
         type: string
