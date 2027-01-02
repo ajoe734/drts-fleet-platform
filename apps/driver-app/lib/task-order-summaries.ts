@@ -24,21 +24,57 @@ export function isTaskReadRateLimited(error: unknown): boolean {
   );
 }
 
-function isPastTask(task: UnifiedDriverTaskView) {
-  switch (task.localStatus) {
-    case "completed":
-    case "rejected":
-    case "cancelled":
-    case "completed_synced":
-    case "lost_race":
-    case "cancelled_by_platform":
-      return true;
-    default:
-      return (
-        task.driverActionState === "completed" ||
-        task.driverActionState === "read_only"
-      );
+// A reassignment can leave multiple tasks for one order. An explicit batch
+// answer (including null) wins, then a live trip, then an offer, then history.
+const priority = { batch: 0, trip: 1, offer: 2, history: 3 };
+
+function summarySource(task: UnifiedDriverTaskView): keyof typeof priority {
+  if (task.orderSummary !== undefined) return "batch";
+  const { localStatus, driverActionState } = task;
+  if (driverActionState === "completed" || driverActionState === "read_only") {
+    return "history";
   }
+  switch (localStatus) {
+    case "accepted":
+    case "enroute_pickup":
+    case "arrived_pickup":
+    case "on_trip":
+    case "proof_pending":
+    case "confirmed_by_platform":
+      return "trip";
+    case "pending_acceptance":
+    case "received":
+    case "broadcasted":
+    case "accept_pending":
+      return "offer";
+    default:
+      // Older producers without status fields retain a bounded lookup.
+      if (!localStatus)
+        return driverActionState === "in_progress" ? "trip" : "offer";
+      return "history";
+  }
+}
+
+function groupOrders(tasks: UnifiedDriverTaskView[]) {
+  const unique = new Map<string, UnifiedDriverTaskView>();
+  for (const task of tasks) {
+    if (!task.orderId) continue;
+    const previous = unique.get(task.orderId);
+    if (
+      !previous ||
+      priority[summarySource(task)] < priority[summarySource(previous)]
+    ) {
+      unique.set(task.orderId, task);
+    }
+  }
+  const groups: Record<keyof typeof priority, UnifiedDriverTaskView[]> = {
+    batch: [],
+    trip: [],
+    offer: [],
+    history: [],
+  };
+  for (const task of unique.values()) groups[summarySource(task)].push(task);
+  return groups;
 }
 
 /** Home and Jobs share the session's backoff, but always consume batch data. */
@@ -47,45 +83,28 @@ export async function loadDriverOrderSummaries(
   tasks: UnifiedDriverTaskView[],
   scope = getDriverJobsCacheScope(),
 ): Promise<Record<string, DriverTaskOrderSummary>> {
-  const result: Record<string, DriverTaskOrderSummary> = {};
-  const supplied = new Set<string>();
-  const trips = new Map<string, UnifiedDriverTaskView>();
-  const offers = new Map<string, UnifiedDriverTaskView>();
-  const past: UnifiedDriverTaskView[] = [];
+  // The client proxy follows the current login. Stop before another request
+  // and discard any response that arrives after sign-out or account change.
+  const isCurrent = () =>
+    getDriverJobsCacheScope().sessionEpoch === scope.sessionEpoch;
+  if (!isCurrent()) return {};
 
-  for (const task of tasks) {
-    const { orderId, orderSummary } = task;
-    if (!orderId) continue;
-    if (orderSummary !== undefined) {
-      // Explicit null is authoritative, even for a duplicate legacy row.
-      supplied.add(orderId);
-      if (orderSummary?.orderId === orderId) result[orderId] = orderSummary;
-    } else if (isPastTask(task)) {
-      past.push(task);
-    } else if (
-      task.driverActionState === "in_progress" ||
-      task.localStatus === "proof_pending"
-    ) {
-      trips.set(orderId, task);
-    } else {
-      offers.set(orderId, task);
-    }
+  const result: Record<string, DriverTaskOrderSummary> = {};
+  const { batch, trip, offer, history } = groupOrders(tasks);
+  for (const { orderId, orderSummary } of batch) {
+    if (orderSummary?.orderId === orderId) result[orderId] = orderSummary;
   }
 
   const cached =
-    past.length && scope.ownerDriverId ? getDriverJobsSnapshot(scope) : null;
+    history.length && scope.ownerDriverId ? getDriverJobsSnapshot(scope) : null;
   if (cached) {
     const byTask = new Map(cached.tasks.map((task) => [task.taskId, task]));
-    for (const task of past) {
-      const { orderId } = task;
-      const previous = byTask.get(task.taskId);
+    for (const { taskId, orderId, sourcePlatform } of history) {
+      const previous = byTask.get(taskId);
       const summary = cached.orderMap[orderId];
       if (
-        !supplied.has(orderId) &&
-        !trips.has(orderId) &&
-        !offers.has(orderId) &&
         previous?.orderId === orderId &&
-        previous.sourcePlatform === task.sourcePlatform &&
+        previous.sourcePlatform === sourcePlatform &&
         summary?.orderId === orderId
       ) {
         result[orderId] = summary;
@@ -93,43 +112,30 @@ export async function loadDriverOrderSummaries(
     }
   }
 
-  for (const id of supplied) {
-    trips.delete(id);
-    offers.delete(id);
-  }
-  for (const id of trips.keys()) offers.delete(id);
-
   // Reserve a slot for an offer even if multiple trips precede it.
-  const queue = [...trips.values()].slice(
-    0,
-    MAX_DETAIL_READS - (offers.size ? 1 : 0),
-  );
-  queue.push(...[...offers.values()].slice(0, MAX_DETAIL_READS - queue.length));
-
+  const queue = trip.slice(0, MAX_DETAIL_READS - (offer.length ? 1 : 0));
+  queue.push(...offer.slice(0, MAX_DETAIL_READS - queue.length));
   for (const task of queue) {
-    // The client proxy follows the current login. Never continue an old
-    // batch with a replacement driver's identity.
-    if (getDriverJobsCacheScope().sessionEpoch !== scope.sessionEpoch)
-      return {};
     if (
       backoff?.sessionEpoch === scope.sessionEpoch &&
       Date.now() < backoff.until
-    )
+    ) {
       break;
+    }
     try {
       const order =
         task.sourcePlatform === "drts"
           ? await client.getDriverTaskOrder(task.taskId)
           : await client.getOrder(task.orderId);
+      if (!isCurrent()) return {};
       if (order.orderId === task.orderId) result[task.orderId] = order;
     } catch (error) {
+      if (!isCurrent()) return {};
       if (isTaskReadRateLimited(error)) {
-        if (getDriverJobsCacheScope().sessionEpoch === scope.sessionEpoch) {
-          backoff = {
-            sessionEpoch: scope.sessionEpoch,
-            until: Date.now() + DETAIL_BACKOFF_MS,
-          };
-        }
+        backoff = {
+          sessionEpoch: scope.sessionEpoch,
+          until: Date.now() + DETAIL_BACKOFF_MS,
+        };
         break;
       }
       // A missing order leaves its existing unavailable label in place.

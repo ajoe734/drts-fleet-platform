@@ -113,6 +113,10 @@ describe("driver order summary fallback", () => {
   it("reserves room for an offer and deduplicates live tasks by order", async () => {
     const { client, paths } = clientWithResponses();
     await loadDriverOrderSummaries(client, [
+      task("blocked", {
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+      }),
       ...Array.from({ length: 8 }, (_, i) =>
         task(`trip-${i}`, {
           localStatus: "accepted",
@@ -209,5 +213,12 @@ describe("driver order summary fallback", () => {
     expect(await loadDriverOrderSummaries(limited.client, [offer])).toEqual({
       "order-offer": summary("offer"),
     });
+  });
+
+  it("discards even the last response when the session changes during a read", async () => {
+    const { client } = clientWithResponses();
+    const pending = loadDriverOrderSummaries(client, [trip]);
+    setDriverJobsCacheSession(null);
+    expect(await pending).toEqual({});
   });
 });
