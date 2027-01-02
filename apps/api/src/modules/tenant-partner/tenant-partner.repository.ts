@@ -943,7 +943,9 @@ export class TenantPartnerRepository {
           ORDER BY refreshed_at DESC
         `,
       ),
-      this.loadRows(
+      // This migrated table is the authority for tenant token issuance.
+      // A missing relation must not look like an empty directory to bootstrap.
+      this.databaseService!.query<JsonRecordRow>(
         `
           SELECT record
           FROM admin.phase1_tenant_user_roles
