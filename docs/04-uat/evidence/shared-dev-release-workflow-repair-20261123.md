@@ -911,3 +911,2162 @@
 | 退修 `33e3b4d3` S2：`05:52:45Z` `origin/dev` 誤寫為 `a9fdc84f`                    | 9.1                                                         | 舊版寫 `a9fdc84f` 且漏 `#4702` → 依 `readback-20261226-r2.json` 改為 `190be84f21bf861261aebf3f309c56c5a733088e`（`05:50:14Z` 推進）並補 `#4702`（郵件驗收先確認重試證據）                                                                                                      | `readback-20261226-r2.json`、`gh api compare/2152c0ca...190be84f`（退出碼 `0`）                                                                                                                                                                                                        | 無                                                                                                           |
 | 退修 `33e3b4d3` S3：第二套 `G8` 遺漏 `SR-ACCEPT-001`                              | 9.6 `G8`                                                    | 舊版漏列仍為 `todo` 之 `SR-ACCEPT-001` 且未寫原因 → 補回 `SR-ACCEPT-001`                                                                                                                                                                                                       | `python3 -I compare-cards.py docs/04-uat/evidence/shared-dev-release-workflow-repair-20261123.md`（退出碼 `0`，`8.4->9.6 G8 dropped: -`）                                                                                                                                              | 其餘 dropped 皆為已封存卡並已註明封存                                                                        |
 | 退修 `33e3b4d3` S4 與建議：同步 `51905003348` 結案及未部署清單補 `#4669`／`#4671` | 9.1、9.1.1、9.3.2、9.3.3、9.4、9.5 `G2`/`G8`、9.6 `G7`、9.7 | 同步 `51905003348`（`160476966142`／`17896191102`，`06:03:50Z` `failure`、`runtimeBinding.ok: true` 前後皆 `a8a8440a`），不採計原因改為整體失敗、PR `#4756` 未合併未獨審及未提供 `expectedSha`；未部署清單補 `fc5921a3d0`（`#4669`）與 `ee2ba3e2f0`（`#4671`）                 | `gh api`、`17896191102` `receipt.json` 讀回與 `git log --oneline 54424d44..2152c0ca`（退出碼 `0`）                                                                                                                                                                                     | 16 列判定不變（1 通過、15 待驗）                                                                             |
+
+## 十、F13／F17 含日報修正過渡部署（`4958a54c57`）、離線前置核對與夜間發布同版收證十六列待填表（2026-12-31 新增）
+
+本節由開發分卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`（Owner：`Gemini`、Reviewer：`Claude2`）新增，對應完成清單 **F13（未走通）** 與 **F17（部分走通）**。本分支建立自 `origin/dev` `c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`（`2026-12-31T07:02Z` 時 `origin/dev` 已推進至 `4ab4ea9198`，差異僅限 `tests/e2e/voice-audio/` 與 `tests/fixtures/voice-audio-e2e/`，對本文件無異動）。
+
+第一至九節（第 1–913 行）逐位元組保留未改。母卡接回位置：`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`（Owner：`Codex2`、Reviewer：`Pi`，保留原狀態 `acceptance`、候選 generation `5c37947141344156a4252bf70492ff4a`）。
+
+> [!IMPORTANT]
+> 本階段為 `[Supervisor 2026-12-31]` 收證時序裁定後之**夜間發布前本機提交（anchor commit）**：
+>
+> - **未重送部署**、**未派送 `ci-integ.yml` 唯讀中繼資料或排程匯出**、**未登入共用身分**、**未派送任何收證流程**。
+> - **未登錄 `gap_g1_g8_evidence`**（`acceptance_judgment_made: false`、`credit_added: false`），最終獨審仍由 `Pi` 保留。
+> - 十六列（10.4、10.5）皆標記為「**待填**」，待今日夜間發布切出新版並由 Supervisor 恢復本卡後，以該單一版本依序完成全套收證再重算。
+
+### 10.1 過渡部署紀錄（`deploy-dev.yml` Run `52916115292` Attempt 1，部署版 `4958a54c57`）與夜間發布裁定
+
+- **選版與祖先驗證**：
+  - 部署目標（`source_ref`）：`4958a54c5736816d2e9c362e1885a9f45980a284`（對應 `dev` `ci-integ.yml` push run `52908043324`，`conclusion=success`）。
+  - `git merge-base --is-ancestor` 驗證：`7fd27e2a888e781340f209a93becb75718246f7d`（PR `#5017` 日報指派 ETA 修正）→ `4958a54c5736816d2e9c362e1885a9f45980a284`（退出碼 `0`），亦含 `#4988` 與 `#4951`（見 `preflight-deploy.json`）。
+  - Live GitHub `DEV_GCP_*` 目標變數（部署前讀回）：`DEV_GCP_PROJECT_ID=drts-dev-devcc-20260825`、`DEV_GCP_REGION=us-central1`、`DEV_ARTIFACT_PROJECT_ID=drts-dev-devcc-20260825`、`DEV_ARTIFACT_REGION=us-central1`、`DEV_ARTIFACT_REPOSITORY=drts`、`DEV_GCP_MIGRATION_JOB=drts-dev-migrate`、`DEV_GCP_CLOUDSQL_INSTANCE=drts-dev-devcc-20260825:us-central1:drts-dev-db`。
+- **單次部署查詢結果（不重送、不輪詢）**：
+  - Run ID／Attempt：`52916115292`／attempt `1`（`workflow_dispatch`，`headBranch=dev`、`headSha=c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`、`source_ref=4958a54c5736816d2e9c362e1885a9f45980a284`）。
+  - 單次查詢時間（UTC）：`2026-12-31T07:02:34Z`（`updatedAt=2026-12-31T06:47:07Z`）。
+  - 當下狀態：**`status=in_progress`**、`conclusion=null`、`first_error=null`（`19` jobs `completed/success`、`2` jobs `in_progress`、`1` 下游 job `Deploy outcome` 尚未啟動，合計 `22` jobs；依裁定不輪詢、不重送）。
+  - **為何不對 `52916115292` 送 `ci-integ.yml` metadata 與排程匯出**：本 run 之 `headSha`（`c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`）與部署版 `source_ref`（`4958a54c5736816d2e9c362e1885a9f45980a284`）不同。現行 `infra/gcp/dev/ops-drill/export_scheduler_restart.py`（L402–409、L602–612）強制檢查 `run_data.get("headSha") == expected_deploy_sha`（否則拋 `deploy_sha_mismatch`）並以 `head_sha` 過濾 Cloud Run revision，故現行工具必定失敗。修正追蹤於 `SR-LIVE-OPS-001-DEV-8`。
+  - **夜間發布狀態（`2026-12-31T07:02:34Z`）**：尚未出現 2026-12-31 之 `nightly-publish.yml` 執行（最新三筆為 `52730516097` `2026-12-30T10:25:43Z` `schedule` `success`、`52695365375` `2026-12-30T06:31:49Z` `workflow_dispatch` `success`、`52614174968` `2026-12-29T21:08:26Z` `workflow_dispatch` `success`）。依歷史紀錄，排程近日約在 `10:25Z`–`10:36Z` 觸發並切出 `publish/v2026.12.31.*`（屆時 `headSha == 部署版`）。
+
+#### 10.1.1 Run `52916115292` Attempt 1 各工作明細（`2026-12-31T07:02:34Z` 單次快照）
+
+| Job ID         | Job 名稱                                           | 狀態          | 結論           | 開始（UTC）            | 完成（UTC）            | 備註                                                                |
+| -------------- | -------------------------------------------------- | ------------- | -------------- | ---------------------- | ---------------------- | ------------------------------------------------------------------- |
+| `163824947620` | `Prepare dev deploy`                               | `completed`   | `success`      | `2026-12-31T06:29:26Z` | `2026-12-31T06:30:03Z` | —                                                                   |
+| `163825233443` | `Build & push images (ops-console-web)`            | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:33:45Z` | —                                                                   |
+| `163825233463` | `Build & push images (migrate)`                    | `completed`   | `success`      | `2026-12-31T06:30:13Z` | `2026-12-31T06:31:00Z` | —                                                                   |
+| `163825233464` | `Build & push images (referral-embed-web)`         | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:17Z` | —                                                                   |
+| `163825233467` | `Build & push images (channel-partner-portal-web)` | `completed`   | `success`      | `2026-12-31T06:31:02Z` | `2026-12-31T06:33:11Z` | —                                                                   |
+| `163825233472` | `Build & push images (tenant-console-web)`         | `completed`   | `success`      | `2026-12-31T06:30:09Z` | `2026-12-31T06:32:07Z` | —                                                                   |
+| `163825233481` | `Build & push images (platform-admin-web)`         | `completed`   | `success`      | `2026-12-31T06:30:11Z` | `2026-12-31T06:33:01Z` | —                                                                   |
+| `163825233487` | `Build & push images (fleet-partner-portal-web)`   | `completed`   | `success`      | `2026-12-31T06:31:15Z` | `2026-12-31T06:33:50Z` | —                                                                   |
+| `163825233513` | `Build & push images (passenger-app-web)`          | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:33:39Z` | —                                                                   |
+| `163825233514` | `Build & push images (bank-console-web)`           | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:30Z` | —                                                                   |
+| `163825233527` | `Build & push images (enterprise-dispatch-web)`    | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:36Z` | —                                                                   |
+| `163825233556` | `Build & push images (api)`                        | `completed`   | `success`      | `2026-12-31T06:31:29Z` | `2026-12-31T06:34:42Z` | —                                                                   |
+| `163825233594` | `Build & push images (partner-booking-web)`        | `completed`   | `success`      | `2026-12-31T06:30:10Z` | `2026-12-31T06:32:47Z` | —                                                                   |
+| `163825233595` | `Build & push images (agency-portal-web)`          | `completed`   | `success`      | `2026-12-31T06:31:06Z` | `2026-12-31T06:33:13Z` | —                                                                   |
+| `163825233628` | `Build & push images (voice-media-worker)`         | `completed`   | `success`      | `2026-12-31T06:30:06Z` | `2026-12-31T06:31:47Z` | —                                                                   |
+| `163827176467` | `DB migration`                                     | `completed`   | `success`      | `2026-12-31T06:34:54Z` | `2026-12-31T06:37:29Z` | —                                                                   |
+| `163828312748` | `Deploy services`                                  | `completed`   | `success`      | `2026-12-31T06:37:37Z` | `2026-12-31T06:44:33Z` | —                                                                   |
+| `163831200470` | `Dev health check`                                 | `completed`   | `success`      | `2026-12-31T06:44:41Z` | `2026-12-31T06:46:25Z` | —                                                                   |
+| `163831972370` | `Fail-closed retired service cleanup`              | `completed`   | `success`      | `2026-12-31T06:46:32Z` | `2026-12-31T06:47:03Z` | —                                                                   |
+| `163832231835` | `Candidate SHA quote-expiry acceptance`            | `in_progress` | `（執行中）`   | `2026-12-31T06:47:06Z` | `（執行中）`           | 執行中：step 9 `Exercise real shared-dev quote expiry and recovery` |
+| `163832231885` | `Candidate SHA operational acceptance`             | `in_progress` | `（執行中）`   | `2026-12-31T06:47:05Z` | `（執行中）`           | 執行中：step 27 `Exercise three new shared-dev review orders`       |
+| —              | `Deploy outcome`                                   | `not_started` | `（尚未啟動）` | —                      | —                      | 待上游 acceptance job 結束                                          |
+
+#### 10.1.2 已上傳成品（`2026-12-31T07:02:34Z`）
+
+| Artifact ID   | 名稱                                                                    | 大小          | 建立（UTC）            |
+| ------------- | ----------------------------------------------------------------------- | ------------- | ---------------------- |
+| `18309619975` | `operational-browser-evidence-4958a54c5736816d2e9c362e1885a9f45980a284` | `35035` bytes | `2026-12-31T06:52:52Z` |
+
+#### 10.1.3 夜間部署後之恢復執行順序（`[Supervisor 2026-12-31]` 裁定）
+
+1. 等待今日夜間發布 `nightly-publish.yml` 切出 `publish/v2026.12.31.*` 並部署成功（若未切出新版，維持 `blocker` 由 Supervisor 決定是否改以 `4958a54c57` 開始）。
+2. 以該單一部署版為唯一收證版，記下 `publish` 分支、完整 SHA、部署 run／attempt，並確認含 `7fd27e2a888e781340f209a93becb75718246f7d`。
+3. 送一次 `ci-integ.yml`（同時開 `readonly_dev_metadata=true` 與 `readonly_scheduler_restart_export=true`），綁該版與該次部署 run。
+4. 固定不可變工具分支於該提交（A、B 共用），依序不並行執行：續期 A（`23:00Z` 前結束）→ 機關（含 `foreignExportJob`）→ 九身分（`0900000610`–`0900000618`）→ 機場與旅行社 → 四入口；每次送出前確認無部署、文件五案、密碼旅程或其他收證在執行或排隊。
+5. 續期 B 只由本卡於 `2027-01-01T00:05Z` 後手動送一次（`03:00Z` 前結束，不設定時器），送出前先查有無既有 B；任何步驟失敗不重跑，附最小重現交回。
+
+### 10.2 離線前置核對結果（四項，未登入共用身分、未派送收證流程）
+
+完整結構化證據存於 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round4-offline-precheck.json`（SHA-256 見 10.6）。
+
+#### 10.2.1 續期 A 新車與司機（不重用 `32d444a60d` 舊供給）
+
+- 前一組受控供給（`32d444a60d`／A run `52778402096`／B run `52867415324`）：`drv_7debd9f9-c59d-4a2e-bbd3-f81f0c1dcb4f`、`veh_c36e06dc-ea43-4b53-ad99-fd58424bbafb`、`SIM-BA02000D` 已續期有效至 `2028-01-01`（`canReuseStageASupply=false`），不可重用。
+- 離線載入 `tests/e2e/owned-referral-business-journey/r14-prior-owned-target.py` 搭配 `.local/bureau-supply-renewal-acceptance-20261223/stage-ab-next/` 既有 JSON 執行 `discover_prior_owned_target`（`current_utc_date="2026-12-31"`）：
+  - 過渡版 `4958a54c5736816d2e9c362e1885a9f45980a284`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`。
+  - 模擬夜間新版 `"f"*40`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`。
+- `tests/e2e/owned-referral-business-journey/owned-business.spec.ts` 確認 `decision === "stageA"`（L1597）會建立全新隨機司機與車輛證號（`SIM-DL-${nonce}` L1312、`SIM-REG-${nonce}` L1314、`SIM-${randomUUID().slice(0, 8).toUpperCase()}` L1464）。
+- `systemctl --user list-timers --all` 核對：`f13-stage-b.timer` **不存在／未啟用**（B 段將手動只送一次）。
+
+#### 10.2.2 九身分合成門號 `0900000610`–`0900000618`（未派送耗用）
+
+- 依 `tests/e2e/pax-bureau-acceptance/shared-runtime-check.py` 規則核對通過：9 個鍵齊全、格式全符 `^0900000[1-9][0-9]{2}$`、9 號互異，且與已占用／保留排除清冊（`000-099`、`100-124`、`130-131`、`180-188`、`198-199`、`206-223`、`311`、`401-407`、`501-511`、`710-718`、`777`、`888`、`913`、`999`）零重疊。
+- 數字邊界掃描（`(^|[^0-9])090000061[0-8]([^0-9]|$)`）：
+  - `git grep -F "090000061" HEAD` 邊界命中：`0`。
+  - `git grep -F "090000061" origin/dev` 邊界命中：`0`。
+  - 主工作區 `ai-status.json`（4 行含 `090000061`）與 `ai-activity-log.jsonl`（4 行含 `090000061`）：**非本卡 `DEV-12` 紀錄之命中皆為 `0`**（既有 4 行皆為本卡自己之規劃／進度紀錄提及擬用區段）。
+- 配號對照（尚未派送）：`consent=0900000610`、`wrong=0900000611`、`resend=0900000612`、`expiry=0900000613`、`returning=0900000614`、`trip=0900000615`、`reliability=0900000616`、`matching=0900000617`、`crossAccount=0900000618`。
+
+#### 10.2.3 機場與旅行社 12 月發票期間重疊核對
+
+- 程式依據：`tests/e2e/shared-dev-noncore-journey/noncore-journey.spec.ts` `invoice()`（L1223）以 `[min(completedAt), Date.now() - 1]` 精確毫秒閉區間開立發票；`apps/api/src/modules/billing-settlement/billing-settlement.service.ts` `generateTenantInvoice`（L1548）呼叫 `assertClosedPeriod`（L1554，定義於 L5872），強制精確 `(tenantId, periodStart, periodEnd)` 相等比對與逐單過濾。
+- 既有 12 月發票核對：
+  - `shared-dev-noncore-journey-acceptance.yml` run `52149259229`（`.local/finish-line-20261226/f07-f08/run-52149259229/shared-dev-noncore-journey-ba93092b80c678c21503dd222744317d03da2e18-52149259229-1/receipt.json`，`38,418` bytes，`sha256:7c682b06ebf6dfcf4f402d657badc2b8680b7054280a69e972eba17170d12130`）：4 張發票皆為 `2026-12-27T18:09:22.078Z`–`2026-12-27T18:21:54.205Z` 之窄窗口（非整月發票）。
+  - `live-document-acceptance.yml` run `52902652342`（見 `docs/04-uat/system-remediation-20260906/SR-LIVE-DOC-001.md` L50）：重用既有 `invoice-7b771541-bdca-4a77-8808-a227b716d09f`，未另開整月 2026-12 發票。
+- 結論：**`no_period_overlap_expected`**（`2026-12-31` 新建 SIM 訂單預期與 2026-12-27 窄窗口無重疊）；實跑若仍發生重疊，依任務要求只採計行程與收據，開帳列為缺項。
+
+#### 10.2.4 機關案例 `foreignExportJob` 離線契約核對
+
+- 來源完整性核對：`.local/shared-dev-release-workflow-repair-20261123-dev-6/readback-20261226-r2.json`（`16,465` bytes，`sha256:4f80e295ac5cc10c3b5c6b4447b65ec0a77041dba3f737f2ed93e196f11acc7d`，與 `agency-fixture-plan.json` 記錄相符）。
+- 第二機關資訊（比照 9.2.3 慣例，完整 `jobId` 僅留存於本機 `.local/shared-dev-release-workflow-repair-20261123-dev-12/agency-fixture-plan.json`）：`DEMO-DEV-AGENCY-2`（`agency_2b2dc61707514550854606d11cfb6490`），匯出工作前綴 `JOB-69be93c9`。
+- 直接以 Node 匯入 `tests/e2e/agency-portal-business/shared-dev-trip-record.mjs` 之 `parseFixtureInput` 離線驗證（退出碼 `0`）：
+  - 正向（主機關 `agency_1f1710fc6d5041e785f9ed529d2fcdd0` + `foreignExportJob`）：通過並回傳 `agency_2b2dc61707514550854606d11cfb6490`／前綴 `JOB-69be93c9`。
+  - 負向（`foreignExportJob.agencyId` 同為主機關）：正確拋出 `foreign-export-agency-must-differ`。
+- `primary` 待夜間發布部署完成後自新版 `shared-dev-pax-review-<SHA>` 成品提取；本輪未試猜任何機關登入，且平台端歸屬讀回仍列為已知註記（同 9.2.3）。
+
+### 10.3 舊版與過渡版收據另列（不計入新版十六列）
+
+| 版本 SHA                                   | 類型                              | 既有 Run／Attempt／成品                                                                                               | 結論／備註                                                                                                                                                      |
+| ------------------------------------------ | --------------------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `4958a54c5736816d2e9c362e1885a9f45980a284` | 本輪過渡部署                      | `deploy-dev.yml` `52916115292`／attempt `1`（`headSha=c79c9d109b`）；成品 `18309619975`、`18310939356`、`18311358354` | `2026-12-31T07:13:06Z` 最終 **`failure`**（`Candidate SHA operational acceptance` 步驟 27 敗在 HTTP `401`，詳見 **10.7**）；不計入新版十六列                    |
+| `4958a54c5736816d2e9c362e1885a9f45980a284` | 他人重送過渡部署（共享 dev 現版） | `deploy-dev.yml` `52920803233`／attempt `1`（`headSha=4ab4ea9198`）；成品 `18312697192`、`18312234669`、`18314380093` | `2026-12-31T07:51:16Z` 最終 **`failure`**（Order B 接單逾時 `dispatch_timeout`，與 `52916115292` **不同因**，詳見 **10.8.1–10.8.2**）；不計入新版十六列         |
+| `4958a54c5736816d2e9c362e1885a9f45980a284` | 續期 A 嘗試（不可採計）           | `ci-integ.yml` `52921831291`／attempt `1`（`f13/stage-ab-4958a54c57-20261231`）；成品 `18311514656`                   | `2026-12-31T07:28:17Z` **`failure`**（`r10` CSV 下載逾時＋**5/5 服務修訂中途遭 `52920803233` 變更**＋`r14StageA: null`，**不可採計、勿送 B**，詳見 **10.8.4**） |
+| `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` | 舊版（不含 `7fd27e2a888e`）       | 部署 `52742985867`；續期 A `52778402096`（`18251919025`）；續期 B `52867415324`（`18289482920`）                      | A 成功、B 敗在日報 `etaSecondsAtAssignment` 為 `null`（及 `dependency-security` 失敗）；供給已續至 `2028-01-01` 不可重用                                        |
+| `ba93092b80c678c21503dd222744317d03da2e18` | 舊版                              | 機場與旅行社 `52149259229`（`17992656683`）                                                                           | 4 張 2026-12-27 窄窗口發票；不計入新版                                                                                                                          |
+| `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef` | 舊版（見第八、九節）              | 唯讀 `51846716282`、四入口 `51846612545`、機關 `51835851409`、四案 `51843935205`                                      | 舊版結果為 `1/16 通過, 15/16 待驗`；不計入新版十六列                                                                                                            |
+
+### 10.4 第一套：Stage 1 Operational Completion Gates（待填骨架，目標版：夜間發布版；目前 `0/8 通過, 8/8 待填`）
+
+| Gate | 名稱                                         | 新版同版收據（Run／Job／成品／SHA-256）                                            | 實跑／待驗／略過／失敗 | 仍缺子項／備註                                                                                                                                                                             | 負責卡                                                                                                                                                                                                                                             | 判定     |
+| ---- | -------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `G1` | Active data truth                            | 待填（夜間發布部署 `operational-browser` 與 `readonly_dev_metadata`）              | 待填                   | 待補同版營運／入口檢查；清單以外介面未逐介面同版核對                                                                                                                                       | `SR-ACCEPT-001`                                                                                                                                                                                                                                    | **待填** |
+| `G2` | Action truth                                 | 待填（夜間發布部署、正式文件五案、帳單郵件）                                       | 待填                   | 正式文件五案與角色負向由 `DOC-LIVE-RUNNER-UPGRADE-20261005` 處理；帳單郵件寄達由 `SR-LIVE-INVOICE-MAIL-20261007` 處理                                                                      | `SR-LIVE-DOC-001`、`SR-LIVE-DOC-001-DEV-9`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`SR-ACCEPT-001`                                                                                                                   | **待填** |
+| `G3` | Lifecycle truth                              | 待填（續期 A［23:00Z 前］與次日 UTC 續期 B［`2027-01-01T00:05Z` 後手動一次］）     | 待填                   | 需同版含 `7fd27e2a888e` 且以新車與司機完成到期拒派、三份續件、同單恢復派車、日報 ETA 有值與清場                                                                                            | `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                                                              | **待填** |
+| `G4` | Cross-surface truth                          | 待填（部署四角色與機關行程 `foreignExportJob`）                                    | 待填                   | 待補同版機關匯出拒絕與雙語；原生司機 App 未驗                                                                                                                                              | `SR-LIVE-DRIVER-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                                                                                                                                | **待填** |
+| `G5` | Native truth                                 | 待填（本卡無實機條件）                                                             | 待填                   | Android／iOS 簽署成品、實機、推播、背景定位與 3DS 返回 App（外部條件）                                                                                                                     | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-STORE-20261009`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`                                                                                | **待填** |
+| `G6` | Runtime truth                                | 待填（夜間發布部署、`readonly_dev_metadata`、`readonly_scheduler_restart_export`） | 待填                   | 須讀回十三服務、掃描服務、遷移工作 revision/digest/流量/對外開放設定與本次部署前後排程匯出；排程重啟與容量判定交 `SR-LIVE-OPS-001`（`deploy_sha_mismatch` 修正在 `SR-LIVE-OPS-001-DEV-8`） | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`                                                                                                                                                                                                             | **待填** |
+| `G7` | Frozen / retired & controlled entry surfaces | 待填（部署清理、四入口 `check_only=false`、續期 A/B 清場）                         | 待填                   | 車隊本人 Google 重邀、邀請真實過期、正式網域入口與真人 Google／IAP 登入（外部條件）                                                                                                        | `ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`SR-LIVE-ENTRY-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                             | **待填** |
+| `G8` | Regression truth                             | 待填（夜間發布 `ci-integ` 與本版全套收證彙總）                                     | 待填                   | 待同一版齊備部署、唯讀讀回與排程匯出、續期 A/B、機關、九身分（`0900000610`–`0900000618`）、機場旅行社與四入口；全角色畫面可及性多語矩陣交 `SR-LIVE-GLOBAL-UX-20261007`                     | `DEV-FIX-3D094BAA964D6B1E`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`SR-LIVE-DOC-001`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` | **待填** |
+
+### 10.5 第二套：Bureau & System Gap Classification（待填骨架，目標版：夜間發布版；目前 `0/8 通過, 8/8 待填`）
+
+| Gap  | 類別                                                                              | 新版同版收據（Run／Job／成品／SHA-256）             | 實跑／待驗／略過／失敗 | 仍缺子項／備註                                                                                                 | 負責卡                                                                                                                                                                                                               | 判定     |
+| ---- | --------------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `G1` | 首次開通、個資授權拒絕 0 建單與每單費用確認閉環 (UC01/UC03/R06/R07)               | 待填（九身分門號 `0900000610`–`0900000618`）        | 待填                   | 尚未派送耗用；實體手機與真實簡訊送達為外部條件                                                                 | `PAX-SMS-PROVIDER-20261009`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                                                                                           | **待填** |
+| `G2` | 五角色同單共單與行程狀態推進 (Passenger / Ops / Driver / Platform Admin / Agency) | 待填（部署四角色 + 機關同單）                       | 待填                   | 機關匯出持久紀錄與平台稽核讀回待核；原生司機 App 履約（外部條件）                                              | `SR-LIVE-DRIVER-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                                                                                                  | **待填** |
+| `G3` | 取消、改派、報價過期與例外負向閉環 (UC05/UC06/C1)                                 | 待填（部署旅程 + 九身分 + 續期 A/B）                | 待填                   | **UC08／UC09 即使在共享環境跑九身分亦為 `executed: false` 不會執行**，須另列追蹤（同 9.3.3）                   | `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                 | **待填** |
+| `G4` | 評價 E-18、低分客訴建案與 R08 電話申訴客服重整讀回 (UC13/UC15/R08)                | 待填（部署同單主旅程 + 續期 A R08）                 | 待填                   | 真實來電、錄音收尾狀態與真人聯絡（外部條件）                                                                   | `UV-EXEC-028`                                                                                                                                                                                                        | **待填** |
+| `G5` | 乘車證明 E-04、重開行程收據下載連結與真實金流/核發來源 (UC12/E-04)                | 待填（部署同單主旅程）                              | 待填                   | 正式收款與退款、正式核發來源（外部條件）                                                                       | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                                   | **待填** |
+| `G6` | 無誤導導流、交通局機關入口查閱匯出 (R10/R11/R12/R13) 與中英雙語介面               | 待填（機關 `foreignExportJob` + 四入口機關頁）      | 待填                   | 須補齊舊版語系 pending／行程 pending 與 `foreignExportJob` 拒絕；全角色多語矩陣交 `SR-LIVE-GLOBAL-UX-20261007` | `SR-LIVE-GLOBAL-UX-20261007`、`SR-LIVE-INVOICE-MAIL-20261007`、`SR-LIVE-MAIL-001`、`SR-ACCEPT-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                                    | **待填** |
+| `G7` | 車隊同 Google 帳號重邀、車隊/租戶登入、供給續期與 GCS/ClamAV 受控文件讀回         | 待填（四入口 + 續期 A/B + 正式文件）                | 待填                   | 車行本人 Google 重邀為外部條件；正式文件五案交 `DOC-LIVE-RUNNER-UPGRADE-20261005`                              | `ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`SR-LIVE-DOC-001`、`DOC-LIVE-RUNNER-UPGRADE-20261005` | **待填** |
+| `G8` | Travel 多點／團務多車／車資展示與機場接送方向契約整合回歸                         | 待填（`shared-dev-noncore-journey-acceptance.yml`） | 待填                   | 已離線核對 `no_period_overlap_expected`（見 10.2.3）；若實跑仍重疊，只採計行程與收據                           | `DEV-FIX-3D094BAA964D6B1E`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`、`SR-ACCEPT-001`                                                                                                                           | **待填** |
+
+### 10.6 本階段交付檢核表與本機證據索引（依 `AI_COLLABORATION_GUIDE.md` §0.7）
+
+- **本機證據目錄**（受 `.gitignore` 排除，只寫本輪增量與雜湊）：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`
+
+| 檔案                                                        | 大小（bytes） | SHA-256                                                            |
+| ----------------------------------------------------------- | ------------- | ------------------------------------------------------------------ |
+| `agency-fixture-plan.json`                                  | `958`         | `c9a3dd406883eeb9bfd5e8e862699fda987d1b02c32ecc0306e6c10d8ea8557a` |
+| `artifact-18311358354-shared-dev-pax-review-4958a54c57.zip` | `7874641`     | `10fef9f7c1ddf65043d5f91c2047884f83f2a36658f4096795777282d9ab456f` |
+| `deploy-dispatch.json`                                      | `713`         | `118833f59a95e384d372342ed9302a7def34617e1497bc38bcbdc2608b2e5257` |
+| `export-scheduler-restart-risk-note.json`                   | `1457`        | `94f41188f59002e00d7f39233879a83c059dd0648ccc6b8129c682e0d1f2241d` |
+| `job-163832231885-operational-acceptance.log`               | `363644`      | `740cd53811452aa149579ea8d586cf15ac7b372b211701edc8fe33a85c98e307` |
+| `noncore-invoice-overlap-precheck.json`                     | `2073`        | `316ce4998022288b1eb3d53ab0acb04f5472371f9ddf77f374a8302c16d4e13a` |
+| `phone-allocation-plan.json`                                | `1556`        | `9d0789d99469545472460cc6dd2552aab6a370354474008e972b0c575934e633` |
+| `preflight-deploy.json`                                     | `5498`        | `480ab98560c090a94a3792904ef547ea97fe49f0a82958550ccdbc1a673ff50f` |
+| `repro-bff-concurrent-refresh-401.out.txt`                  | `698`         | `33988e248a929291ccc23874ce56253b1154501f24992ab969033159538dd8f1` |
+| `repro-bff-concurrent-refresh-401.ts`                       | `11689`       | `59913f9e4acbf9f419e074e6831599ccd6a31a6b02e313d571ef474b92b9cb92` |
+| `round2-deploy-52916115292-check.json`                      | `2944`        | `0fb7aab316d6664c3645e201a6939289dc9e6b4f77d6f717c3f76cdefded3b30` |
+| `round3-deploy-52916115292-check.json`                      | `5542`        | `07db73908268efb3edc63ee8feac7e0fc5048bf0d689d3bc959c89603bca3d37` |
+| `round3-dispatch-runbook.json`                              | `5928`        | `4b7491a1af5950f37055f891d6de6f17edb3925e51afc1f95b78bc63c675a10d` |
+| `round4-deploy-52916115292-check.json`                      | `13629`       | `6aa5d01a8ded5c02e1f06abe20e8228a7d5fbba34cd327eccf676a9440423dc3` |
+| `round4-offline-precheck.json`                              | `6375`        | `446f1926445e0adbd8872b99be1bd428662163ecccf6cf331331066a87fa98a4` |
+| `round5-52916115292-failure-audit.json`                     | `18215`       | `94299065c7b8ed430f1e22ff69dc552156f2bd6d493466857e9412ef3a405320` |
+| `round6-52920803233-52921831291-audit.json`                 | `21209`       | `e1e3562842837560506a1685b747907d15116ca9ab9e6923a47714340bc6fd41` |
+| `suggested-bff-singleflight-refresh.patch`                  | `8305`        | `502e1972a1ba3b9eb0b10314ccfb2b51179dca0c1dab19ed099bc4eb32c11767` |
+
+| Finding／驗收項                                                | 依據與位置                                                                                        | 本階段結果                                                                                                                                                                                         | 命令／收據與執行版本                                                                                             | 未驗項與具體限制                                                                    |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| 查一次 `deploy-dev.yml` `52916115292` 與 `nightly-publish.yml` | 10.1；`round4-deploy-52916115292-check.json`                                                      | `2026-12-31T07:02:34Z`：`in_progress`（19 成功／2 執行中／1 未啟動、`first_error=null`）；夜間發布尚未執行                                                                                         | `gh run view 52916115292`、`gh run list --workflow nightly-publish.yml`（退出碼 `0`）                            | 單次查詢不輪詢、不重送；待最終結果與夜間發布切版                                    |
+| 不對 `52916115292` 送 metadata／排程匯出                       | 10.1；`export_scheduler_restart.py:402-409,602-612`                                               | 未派送（因 `headSha=c79c9d109b != source_ref=4958a54c57` 必回 `deploy_sha_mismatch`）                                                                                                              | 程式碼與 Supervisor 裁定核對                                                                                     | 修正在 `SR-LIVE-OPS-001-DEV-8`；待夜間發布後再送                                    |
+| 四項離線前置核對                                               | 10.2；`round4-offline-precheck.json`                                                              | 4/4 通過：續期 A `stageA/0`＋無 `f13` 計時器；門號 `610`–`618` 0 非本卡命中；12 月發票無重疊預期；機關 `foreignExportJob` 正負向驗證通過                                                           | Python／Node 離線驗證（退出碼 `0`）                                                                              | 未登入共用身分、未派送任何收證流程                                                  |
+| 新增第十節、舊節 1–913 行不改、本機提交                        | 10.1–10.6；本檔第 1–913 行                                                                        | 本機 anchor commit，尚未 push、不開 PR                                                                                                                                                             | `git diff --unified=0`、`git diff --check`、prettier 檢查與正則掃描                                              | 待夜間發布部署完成並由 Supervisor 恢復後補收證重算十六列                            |
+| 不登錄 `gap_g1_g8_evidence`                                    | 本節聲明                                                                                          | `acceptance_judgment_made: false`、`credit_added: false`                                                                                                                                           | 任務邊界聲明                                                                                                     | 最終獨審由 `Pi` 保留，本卡獨審為 `Claude2`                                          |
+| `52916115292` 失敗查證、`18311358354` 與 `Revoke` 略過核對     | 10.7.1–10.7.2；`round5-52916115292-failure-audit.json`                                            | 步驟 27 測試 2 階段 49 於 `07:08:23.775Z` 敗在 `HTTP 401`；`Revoke` 略過因步驟 22 已清理完成（非漏清）；Order C `1e1182ac` 中斷於 `assigned`／`pending_acceptance`                                 | `gh api` 下載 `18311358354`（`sha256` 相符）與 `163832231885` 日誌（退出碼 `0`）                                 | 未直讀 Cloud Run 線上伺服器日誌與 Order C 60 秒後資料庫狀態                         |
+| 最小重現與建議補丁（不改本卡工作樹產品／測試碼）               | 10.7.3、10.7.5；`repro-bff-concurrent-refresh-401.ts`、`suggested-bff-singleflight-refresh.patch` | 實測匯入正式 BFF `GET`、`PassengerAccountService`、`PassengerJwtService`：單請求 `200`、雙並發 `401`＋`refresh_reuse` 撤銷且 `0` 非空 Cookie；補丁 `git apply --check` 通過                        | `./node_modules/.bin/tsx --tsconfig apps/api/tsconfig.json ...`（退出碼 `0`）；`git apply --check`（退出碼 `0`） | 使用記憶體 `PassengerAccountStore` 與本機 fetch 路由；未在線上套用或重跑            |
+| `52920803233` 單次讀取（不取消、不重送、不輪詢）               | 10.7.4；`round5-52916115292-failure-audit.json`                                                   | `2026-12-31T07:26:43Z` 快照：`actor=ajoe734`、`head_sha=4ab4ea9198`、`source_ref`／部署版 `4958a54c57`；目前 `Dev health check`（`163848779749`）`queued`                                          | 單次 `gh api` 讀取（退出碼 `0`）                                                                                 | 尚未跑至 `Candidate SHA operational acceptance`，不判定是否重演同錯                 |
+| `52920803233` 終局與 `52916115292` 同因判定                    | 10.8.1–10.8.3；`round6-52920803233-52921831291-audit.json`                                        | `failure`（Order B `35121503` `TimeoutError`、`662.6s`–`673.7s < 900s`、乘客會話全程 `200`/`#569 cancel -> 201`），**0/3 符合、與 `52916115292` 不同因**；`1e1182ac` 未占用司機                    | 單次 `gh api` 讀取 `163849769604`、`18314380093`、`18312697192`（SHA-256 現場重算相符）                          | 未直讀 Cloud Run `drts-dev-api` `07:43:29Z–07:45:09Z` 伺服器日誌與 Order C DB 現況  |
+| `52921831291` 續期 A 可採計性與五服務修訂對照                  | 10.8.4；`round6-52920803233-52921831291-audit.json`                                               | **`failure`、不可採計（勿送 B）**：5/5 服務修訂中途遭 `52920803233` 變更、步驟 19 `r10` CSV 下載逾時、`r14StageA: null`；清場 9/9 `cleaned`、8/8 訂單 `ownerTerminal: true`                        | 單次 `gh api` 讀取 `163843556537`、`18311514656` 與 `52920803233` `163844921993` 日誌                            | 未重送 A/B；`runtime-after.json` 未產生，後修訂取自 `163844921993` 部署日誌         |
+| 夜間發布、共享 dev 現版與十六列各缺項盤點                      | 10.8.5；`round6-52920803233-52921831291-audit.json`                                               | 今日（`2026-12-31`）尚未執行 `nightly-publish.yml`；現版 `4958a54c57`；下一版須含 `7fd27e2a888e` + `DEV-FIX-E1567CD6E69F070D`（`#5028`）+ `DEV-FIX-DC89659D1BCA4920`（`#5027`）；16 列 `0/16` 通過 | 單次 `gh api` 讀取 `nightly-publish.yml`、`publish/*`、`origin/dev`、`#5027`/`#5028`                             | 未部署、未登錄 `gap_g1_g8_evidence`、未與 `SR-LIVE-DOC-001-DEV-11` 並行操作共享環境 |
+
+### 10.7 部署 Run `52916115292` 失敗查證、`52920803233` 單次讀取與最小重現結論（2026-12-31 補記）
+
+本小節依 `[Supervisor 2026-12-31]` 第五輪唯讀查證裁定補記，釐清過渡部署 `52916115292`（`4958a54c57`）之第一個失敗點、殘留狀態、根本原因分類、是否影響夜間發布版，以及 `52920803233` 單次讀取結果。本輪**未修改任何產品或測試檔案**、**未推送分支**、**未開 PR**、**未取消或重送任何部署**、**未登入共用身分或執行收尾工具**。
+
+#### 10.7.1 Run `52916115292` 最終結果、第一個失敗點與 `Revoke` 步驟略過確認
+
+- **最終結果**：`deploy-dev.yml` Run `52916115292` Attempt `1`（`workflow_dispatch`、`headBranch=dev`、`headSha=c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`、`source_ref=4958a54c5736816d2e9c362e1885a9f45980a284`）於 `2026-12-31T07:13:06Z` 以 **`completed / failure`** 結束。共 22 個 jobs：`21` 個 `success`（含 `Deploy services` `163828312748`、`Dev health check` `163831200470`、`Fail-closed retired service cleanup` `163831972370`、`Candidate SHA quote-expiry acceptance` `163832231835`［`07:06:17Z` 通過，成品 `18310939356`，`706,320` bytes］與 `Deploy outcome` `163842909799`）；`1` 個 `failure`：**`Candidate SHA operational acceptance`（Job `163832231885`，`06:47:05Z → 07:12:54Z`）**。
+- **成品 `18311358354`**（`shared-dev-pax-review-4958a54c5736816d2e9c362e1885a9f45980a284`）：已下載至 `.local/shared-dev-release-workflow-repair-20261123-dev-12/artifact-18311358354-shared-dev-pax-review-4958a54c57.zip`，大小 `7,874,641` bytes，**SHA-256 = `10fef9f7c1ddf65043d5f91c2047884f83f2a36658f4096795777282d9ab456f`**。Job `163832231885` 日誌亦已存於 `.local/`（`363,644` bytes，SHA-256 = `740cd53811452aa149579ea8d586cf15ac7b372b211701edc8fe33a85c98e307`）。
+- **工作流失敗與略過步驟**：步驟 27 `Exercise three new shared-dev review orders`（`06:52:52Z → 07:12:46Z`）退出碼 `1` 失敗；後續步驟 28 `Exercise additional real shared-dev passenger branches`、步驟 31 `Exercise real shared-dev reservation offer timeout and same-order recovery` 與步驟 33 `Exercise real shared-dev Ops declined-command recovery` 因而略過。
+- **第一個失敗案例、步驟、時間與錯誤**：
+  - 測試 1（`tests/e2e/pax-review-shared-order-demo.spec.ts:1534`）：通過（`06:52:55.365Z`，`980 ms`；歷史單 `d982636e` 回報 `already_terminal`）。
+  - **測試 2（第一個失敗）**：`tests/e2e/pax-review-shared-order-demo.spec.ts:1557`（`three new PG orders travel through real Passenger, Ops and Driver UIs, including retry/case, cancellation and exception controls`，`startTime=2026-12-31T06:52:56.462Z`，`duration=943,620 ms` = `15.7 m`）。
+  - **失敗步驟**：第 `49/49` 階段 `C no supply, redispatch and cancellation across roles`（`started=2026-12-31T07:06:58.735Z`，**`failed=2026-12-31T07:08:23.775Z`**）。
+  - **確切錯誤**：`Error: expect(received).toBe(expected) — Expected: 200, Received: 401`，位置為 `authority`（`tests/e2e/pax-review-shared-order-demo.spec.ts:245:29`，由 L2138:12 呼叫 `GET ${PAX}/api/passenger-app/rides/<Order C>`），緊接在 `#790 POST /control-plane-proxy/dispatch/assign -> 201` 之後。同一時間點，瀏覽器端 `ReviewRideControls` 每 10 秒輪詢 `GET /api/passenger-app/review-demo/rides/<Order C>/record` 亦自 `200`（`#785`、`#786`）轉為連續 `401`（`#793`、`#797`、`#799`、`#803`）。
+  - 測試 3（`tests/e2e/pax-review-shared-order-demo.spec.ts:2380`，輪椅單另行 OTP 登入並指派 `pax-review-driver-b`）：通過（`07:08:40.943Z`，`245,620 ms`）。
+- **`Revoke operational role sessions and driver device invitation` 略過查證（已於步驟 22 清理成功，非漏清）**：
+  - `.github/workflows/deploy-dev.yml` L3354（步驟 23）與 L3367（步驟 24）皆設有條件 `if: always() && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'`。
+  - `operations/verification/run-operational-browser-acceptance.sh` L117–133（`trap cleanup_operational_acceptance EXIT`）於步驟 22 結束時已執行 `prepare-operational-role-sessions.ts --teardown` 並寫入 `$GITHUB_ENV`。Job `163832231885` 日誌 L2905–2954（`06:52:51.368Z`）確認 **`DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS: passed`** 及全數 7 項撤銷／停用旗標皆為 `true`（`DRTS_OPERATIONAL_DRIVER_INVITATION_REVOKED`、`DRTS_OPERATIONAL_OPS_NON_REVIEWER_SESSION_REVOKED`、`DRTS_OPERATIONAL_PLATFORM_ADMIN_SESSION_REVOKED`、`DRTS_OPERATIONAL_FOREIGN_FLEET_SESSION_REVOKED`、`DRTS_OPERATIONAL_FOREIGN_FLEET_KEY_REVOKED`、`DRTS_OPERATIONAL_FOREIGN_FLEET_ENTRY_REVOKED`、`DRTS_OPERATIONAL_FOREIGN_FLEET_MASTER_DEACTIVATED`），與先前成功 run `52742985867`（Job `163256517985`）行為一致。
+
+#### 10.7.2 殘留行程與 `409 DISPATCH_RESOURCE_RESERVATION_CONFLICT` 核對（去識別前綴）
+
+- **排除先前遺留之 `on_trip` 行程導致本次失敗**：測試 1 確認歷史單 `d982636e` 為 `already_terminal`；成品 `18311358354` 之 `interrupted-rehearsal-finalization` 顯示 `"startedTripsNotCreatedByThisJourney": []`；本次 3 次 `POST /control-plane-proxy/dispatch/assign`（`#113`、`#531`、`#790`）全數回傳 `201`。故 **`409 DISPATCH_RESOURCE_RESERVATION_CONFLICT` 非本次失敗原因**。
+- **本輪步驟 27 建立之訂單清冊（完整 UUID 僅存於 `.local/round5-52916115292-failure-audit.json`）**：
+
+| 訂單            | 訂單前綴       | 派車／任務前綴                                                                        | 司機                                          | 結束時狀態                                                          | `finalizer` 紀錄                                       |
+| --------------- | -------------- | ------------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------ |
+| Order A         | `66ef2060`     | job `e3130b6c`；舊 task `951dce2d`（`driver-b`）；完單 task `9ab5ab0a`                | `pax-review-driver-a`                         | `completed`（已扣款、高分、失物案結案）                             | `unresolved`（`Owner order read HTTP401`）             |
+| Order B         | `31bb8dea`     | 完單 task `a3ccd20e`（`completed_at=07:04:27.691Z`）                                  | `pax-review-driver-a`                         | `completed`（重試扣款、低分 CRM 案與讀回皆過）                      | `unresolved`（`Owner order read HTTP401`）             |
+| **Order C**     | **`1e1182ac`** | 無供給 job `51bffaa9`；重派 job `03718cad`（`taskId`／`assignmentId` 未及輸出即中止） | `pax-review-driver-a`／`pax-review-vehicle-a` | **未完成：中斷於 `assigned`／`pending_acceptance`（非 `on_trip`）** | `unresolved`（`Owner order read HTTP401`，未執行取消） |
+| Order D（輪椅） | `38c3b3b5`     | job `344e042a`；assign `346eef60`；task `ab2bbe60`（`07:12:26.042Z`）                 | `pax-review-driver-b`／`pax-review-vehicle-b` | `completed`                                                         | 不適用（測試 3 通過）                                  |
+
+- **Order C（`1e1182ac`）對 `pax-review-driver-a` 占用之程式推論與未驗證項**：依 `apps/api/src/modules/owned-mobility/owned-mobility.service.ts` `buildDispatchAssignmentBundle`（L16281–16317）、`runDispatchSchedulerSweep`（L567、L13565–13712）與 `closeSupersededDispatchAssignment`（L8310–8329），手動指派會寫入 `acceptanceDeadline = now + DISPATCH_ACCEPTANCE_TIMEOUT_MS`（預設 `60,000 ms`），並由每 15 秒背景 sweep 到期釋放 `releaseDispatchResourceReservations`。由於測試 3 讓 `drts-dev-api` 維持運作至 `07:12:46Z`（距 `07:08:23Z` 逾 4 分鐘），理論上已觸發逾時釋放；但依唯讀限制**尚未直讀資料庫或 API 確認 Order C 當前狀態**（`assigned` 或已轉為 `redispatch_required`／`dispatch_timeout`）。
+- **建議收尾路徑（本輪尚未動手）**：因 Order C 非 `on_trip`，**不適用 `finishNamedInterruptedTrip`**。若後續仍需確認或清理，應走既有 hosted 工具 `.github/workflows/passenger-interrupted-rehearsal-recovery.yml` + `operations/verification/recover-interrupted-passenger-rehearsals.cjs`（先 `mode=inspect`，若未終態再以明確 manifest 跑 `mode=cancel`，所屬演練門號依 `rehearsalPhones(0, "52916115292")` 為 `0900000092`、`expectedDriverId=pax-review-driver-a`、`expectedVehicleId=pax-review-vehicle-a`），經正式乘客畫面 `/rides/<orderId>`「取消行程」釋放預約；營運端讀回則走正式 Ops Console `/dispatch/<orderId>` 或 `/review`。
+
+#### 10.7.3 對照 `52742985867`（`32d444a60d`）與 `32d444a60d..4958a54c57` 差異之四類判讀
+
+- **`32d444a60d..4958a54c57` 差異**：共 139 檔；排除語音／`voice-media-worker` 後僅 13 檔異動（`reporting.service.ts` `#5017`、`apps/driver-app/app/trip.tsx` `#5009`、`package.json`／`pnpm-lock.yaml` 依賴覆寫及相關測試）。**對 `apps/passenger-app-web/**`、`apps/api/src/modules/passenger-app/**`、`apps/api/src/common/auth/**`與`tests/e2e/pax-review-shared-order\*` 皆為零變更\*\*。
+- **時間軸對照**：
+  - 前次成功 `52742985867`（`32d444a60d`，成品 `18240924654`）：OTP 登入 `12:19:58Z → 12:20:03Z`，測試 2 結束 `12:34:39.592Z`（`884,414 ms`，耗時 **`14m 36s` < `15m 00s`** = `PASSENGER_ACCESS_SECONDS=900s`），Access JWT 未過期，**未觸發 BFF 自動續期**。
+  - 本次失敗 `52916115292`（`4958a54c57`，成品 `18311358354`）：OTP 登入於 `06:53:01.576Z` 核發 `pax_session`／`pax_refresh`（日誌 L3303–3306 `::add-mask::` 空行證實，步驟 `06:53:07.153Z` 結束），Access JWT 於 **`07:08:01Z`**（`+900s`）過期。因 A+B 受延遲影響多耗 ~84 秒，階段 49（`07:06:58Z → 07:08:23Z`）**跨過 15 分鐘門檻**，且 `06:53:07Z → 07:08:40Z` 之間日誌**零筆** `::add-mask::` 空行，證實從未有輪替後的新 Cookie 回到瀏覽器或 `pax.request`。
+
+| 分類             | 判定                                                       | 依據                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 尚缺以達完全線上佐證之資料                                                                                                                                                               |
+| ---------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **產品缺陷**     | **主因（既有潛在缺陷，非 `32d444a60d..4958a54c57` 引入）** | `apps/passenger-app-web/app/api/passenger-app/[...path]/route.ts`（L651–677、L746–765）之 `doRefresh()` 無 per-refresh-token single-flight 鎖或短寬限快取；`apps/api/src/modules/passenger-app/account/passenger-account.service.ts`（L195–212、L406–436）採嚴格單次輪替並在重用時撤銷整組 session family（`refresh_reuse`）且 `authenticateAccessToken` 經 `findLiveFamily` 拒絕新發之 `AT2`。`ReviewRideControls` 每 10 秒輪詢 `/review-demo/rides/:id/record` 與 Playwright `authority()` 併發觸發續期，導致雙雙清 Cookie 並回 `401`（另 `deploy-dev.yml` L2025–2033、L2711 確認 `passenger-app-web` 用 `drts-dev-runtime` `routeScopes: ["* *"]` 且 `--max-instances 1 --concurrency 80`） | `07:08:01Z–07:08:23Z` Cloud Run `drts-dev-api`／`drts-dev-passenger-app-web` 伺服器日誌（直接讀回 `POST /api/passenger-app/auth/refresh` 回應與 DB `revocation_reason='refresh_reuse'`） |
+| **測試工具**     | **次因（脆弱度）**                                         | `tests/e2e/pax-review-shared-order-demo.spec.ts` 以單一乘客 session 連跑 A+B+C（`14.5–16 分鐘`）壓在 15 分鐘 TTL 上；`tests/e2e/pax-review-shared-order/interrupted-rehearsal-finalizer.ts` 直接沿用已 `401` 的 `pax` page，未重登或改走 Ops 讀回，致 Order C 未取消                                                                                                                                                                                                                                                                                                                                                                                                                           | 無（程式路徑已確認）                                                                                                                                                                     |
+| **共享資料殘留** | **排除為本次原因**                                         | 測試 1 確認 `d982636e` `already_terminal`、`startedTripsNotCreatedByThisJourney: []`、3 次 `dispatch/assign` 皆回 `201`。Order C 殘留為**結果**而非原因                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Order C 於 60 秒背景 sweep 後之線上狀態仍待讀回                                                                                                                                          |
+| **暫時性連線**   | **排除**                                                   | 無 `ECONNRESET`、`ETIMEDOUT`、`502`、`503`；在 `+900s` 後連續 5+ 筆請求穩定回 `401`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 無                                                                                                                                                                                       |
+
+- **是否會影響夜間版（`publish/v2026.12.31.*`）**：**會（高間歇失敗風險）**。前次成功已耗 `14m 36s`，只要夜間發布部署後之 `Candidate SHA operational acceptance` 測試 2 因共享環境延遲超過 15 分鐘，併發輪詢就會再次觸發 `refresh_reuse` 整組撤銷並中斷部署驗收。
+
+#### 10.7.4 Run `52920803233` 單次讀取紀錄（不取消、不重送、不輪詢）
+
+- 單次快照時間：`2026-12-31T07:26:43Z`（執行期間未重查）。
+- Run／Attempt：`52920803233`／attempt `1`（`Deploy — Dev`，`workflow_dispatch`，建立 `07:06:25Z`，更新 `07:26:43Z`）。
+- 觸發者（`actor`／`triggering_actor`）：`ajoe734`。
+- 工作流分支／`head_sha`：`dev`／`4ab4ea9198258ddec63f9ae706e40b9a2ccd6fba`。
+- **`source_ref` 與實際部署版**（`Prepare dev deploy` `163842992866` 日誌 L383、L388）：**`4958a54c5736816d2e9c362e1885a9f45980a284`**（與 `52916115292` 同一部署版）。
+- 目前步驟：`Prepare dev deploy`（`163842992866`）、14 × `Build & push images`、`DB migration`（`163843769869`）、`Deploy services`（`163844921993`，完成 `07:26:43Z`）皆 `completed / success`；當前位於 **`Dev health check`（`163848779749`，`queued`）**。
+- 是否已跑至同一步驟：**尚未**（尚未進入 `Candidate SHA operational acceptance`），本輪未取消、未重送、未追蹤後續。
+
+#### 10.7.5 最小重現、建議補丁與待修正確切檔案清單
+
+- **可執行最小重現**（存於 `.local/shared-dev-release-workflow-repair-20261123-dev-12/repro-bff-concurrent-refresh-401.ts`，輸出存於 `repro-bff-concurrent-refresh-401.out.txt`）：先執行 `pnpm --filter @drts/control-plane-auth build`，再以 `./node_modules/.bin/tsx --tsconfig apps/api/tsconfig.json` 直接匯入正式 BFF `GET` handler、`PassengerAccountService` 與 `PassengerJwtService`（僅以記憶體 `PassengerAccountStore` 與本機 fetch 路由取代 DB／網路）：
+  - Case 1（15m 過期後單請求）：HTTP `200`、`refreshCalls=1`、`revocationReason=null`、`rotatedCookiesIssued=true`。
+  - Case 2（15m 過期後雙請求並發 `/review-demo/rides/:id/record` + `/rides/:id`）：`refreshCalls=2`、**`revocationReason="refresh_reuse"`**、**雙回 HTTP `401`**、`pax_session`／`pax_refresh` 皆清除（`maxAge=0`）、**`nonEmptyCookiesEmitted=0`**（退出碼 `0`）。
+- **建議補丁**（僅存於 `.local/shared-dev-release-workflow-repair-20261123-dev-12/suggested-bff-singleflight-refresh.patch`，**未套用至本工作樹**，`git apply --check` 退出碼 `0`）：在 BFF `route.ts` 的 `doRefresh()` 外加 SHA-256 keyed single-flight `inFlightRefreshes` map 與 5 秒 `recentRefreshes` 短寬限快取（並於 `auth/logout` 與 `DELETE /me` 主動清除）；若未來 Cloud Run 擴為多實例（`>1` instance），須改用共用狀態或由 API 端提供短寬限窗。
+- **待 Supervisor 安排獨立修正卡之確切檔案**：
+  1. `apps/passenger-app-web/app/api/passenger-app/[...path]/route.ts`（主修：併發 refresh 去重與短寬限快取，登出／刪帳清除）
+  2. `tests/unit/pax-web-shell-20261009/bff.test.ts`（回歸測試：並發過期 session 僅發送 1 次上游 refresh 且雙雙回 `200`）
+  3. `tests/e2e/pax-review-shared-order/interrupted-rehearsal-finalizer.ts`（選做次修：`401` 時重登或改走 Ops 讀回）
+
+### 10.8 部署 Run `52920803233`、續期 A 嘗試 `52921831291` 與夜間發布唯讀判定（2026-12-31 08:15Z 補記）
+
+本小節依 `[Supervisor 2026-12-31 08:10Z]` 裁定補記，僅做唯讀判定。本輪沿原分支 `gemini/shared-dev-release-workflow-repair-20261123-dev-12` 自本機提交 `835dc5ef9e75d57111debd43c7f4e537083c0ce2` 接續，**不部署**、**不觸發或取消任何工作流程**、**不重跑**、**不取消任何訂單**、**不改產品或測試碼**、**不推送分支或開 PR**、**不登錄 `gap_g1_g8_evidence`**，亦不與 `SR-LIVE-DOC-001-DEV-11` 同時操作共享環境。修正已分流至 `DEV-FIX-E1567CD6E69F070D`（PR `#5028`，乘客網頁同時續期，`Claude2` 實作／`Gemini2` 獨審）與 `DEV-FIX-DC89659D1BCA4920`（PR `#5027`，夥伴首次同時進站回 500，已獨審、CI 執行中）。所有 GitHub API 資料於 `2026-12-31T08:14Z–08:17Z` 每筆執行各讀一次，不輪詢。
+
+#### 10.8.1 Run `52920803233` Attempt 1 查證、日誌／成品雜湊與與 `52916115292` 並排比較
+
+- **基本與 `source_ref` 確認**：`deploy-dev.yml` Run `52920803233` Attempt `1`（`workflow_dispatch`、`head_branch=dev`、`head_sha=4ab4ea9198258ddec63f9ae706e40b9a2ccd6fba`），建立於 `2026-12-31T07:06:25Z`，完成於 `2026-12-31T07:51:16Z`，終態 **`completed / failure`**（共 22 jobs：`21` `success`、`1` `failure`：`Candidate SHA operational acceptance` Job `163849769604`，`07:29:09Z → 07:51:05Z`）。
+  - 關鍵成功 jobs：`Prepare dev deploy` `163842992866`（`07:13:15Z → 07:13:49Z`）、14 × `Build & push images`、`DB migration` `163843769869`（`07:15:02Z → 07:17:34Z`）、`Deploy services` `163844921993`（`07:17:56Z → 07:26:43Z`）、`Dev health check` `163848779749`（`07:27:01Z → 07:28:33Z`）、`Fail-closed retired service cleanup` `163849547872`（`07:28:36Z → 07:29:06Z`）、`Candidate SHA quote-expiry acceptance` `163849769689`（`07:29:09Z → 07:47:33Z`）、`Deploy outcome` `163858904468`（`07:51:13Z → 07:51:15Z`）。
+  - **`source_ref` 確認為 `4958a54c5736816d2e9c362e1885a9f45980a284`**：經 Job `163842992866` 日誌 L383（`INPUT_SOURCE_REF`）、L388（`Dev deploy source_ref resolved to 4958a54c5736816d2e9c362e1885a9f45980a284`）以及成品 `18312697192` 之 `operational-browser/report.json` `gitCommit.hash` 與 `role-sessions-cleanup-evidence.json` `candidate_sha` 交叉確認一致。
+
+| 項目                                                                                                  | 類型               | 大小（bytes） | SHA-256（現場下載位元組重算／API digest 核對）                     | 備註                                                                               |
+| ----------------------------------------------------------------------------------------------------- | ------------------ | ------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| Job `163849769604`（`Candidate SHA operational acceptance`）日誌                                      | job log            | `359,833`     | `953858b026cecd768d8c656cbb1b8b4b9272e163e128115e858d81ef719a0e02` | 步驟 27 exit 1；步驟 28/31/33 略過                                                 |
+| Artifact `18314380093`（`shared-dev-pax-review-4958a54c5736816d2e9c362e1885a9f45980a284`）            | zip（與 API 相符） | `6,554,293`   | `87742056d2b19e0d0faea660d6b625b20c6eca3911e987fb916c41564c6ddbfc` | 含 `report.json`、`safe-progress.json`、`error-context.md` 與 `finalization`       |
+| Artifact `18312697192`（`operational-browser-evidence-4958a54c5736816d2e9c362e1885a9f45980a284`）     | zip（與 API 相符） | `34,281`      | `126d68a5feeb5299cf5463cfe6ed2a5a666e4f7d67f819efaef0e1291bca6494` | `operational-browser` 17 passed；`role-sessions-cleanup` `passed`、7 撤銷全 `true` |
+| Job `163842992866`（`Prepare dev deploy`）日誌（佐證 `source_ref`）                                   | job log            | `85,625`      | `a333f1477ba5b569712a77386855fb6c8e45c8a93bff521dbb123498c63078e0` | 僅讀取驗證                                                                         |
+| Job `163844921993`（`Deploy services`）日誌（對照 `52921831291` 修訂時間）                            | job log            | `442,312`     | `9f65d4b30eaa60f9f5e4c3e0671b2fdc649d0a7e3f35ba1905d3356b872b5329` | 僅讀取驗證                                                                         |
+| Artifact `18312234669`（`shared-dev-pax-real-quote-expiry-4958a54c5736816d2e9c362e1885a9f45980a284`） | zip（API digest）  | `707,702`     | `f0f3a16f80f18daa16072bfee5eda7ed5dd73aa854aa68a687be495afd6333ee` | 報價過期 job 通過                                                                  |
+
+- **與 `52916115292` 並排比較（兩次皆部署 `source_ref=4958a54c5736816d2e9c362e1885a9f45980a284`）**：
+
+| 比較項目               | `52916115292`（Attempt 1，Job `163832231885`）                                                             | `52920803233`（Attempt 1，Job `163849769604`）                                                                                                                                                               |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 工作流 `head_sha`      | `c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`                                                                 | `4ab4ea9198258ddec63f9ae706e40b9a2ccd6fba`                                                                                                                                                                   |
+| 部署版 `source_ref`    | `4958a54c5736816d2e9c362e1885a9f45980a284`                                                                 | `4958a54c5736816d2e9c362e1885a9f45980a284`                                                                                                                                                                   |
+| 終態與失敗步驟         | `failure`；步驟 27 exit 1（步驟 28/31/33 略過）                                                            | `failure`；步驟 27 exit 1（步驟 28/31/33 略過）                                                                                                                                                              |
+| 測試 1／測試 3         | 測試 1 `passed`（`d982636e` `already_terminal`）；測試 3 `passed`                                          | 測試 1 `passed`（`d982636e` `already_terminal`, `940ms`）；測試 3 輪椅單 `passed`（`57fd2f10`, `323,988ms` / `5.4m`）                                                                                        |
+| 第一個錯誤測試         | 測試 2 `pax-review-shared-order-demo.spec.ts:1557`（`start=06:52:56.462Z`, `dur=943,620ms` / `15.7m`）     | 測試 2 `pax-review-shared-order-demo.spec.ts:1557:5`（`start=07:33:53.583Z`, `dur=698,368ms` / `11.6m`）                                                                                                     |
+| 失敗階段與對象         | 第 `49/49` 階段：Order C `1e1182ac` `C no supply, redispatch and cancellation across roles`                | 第 `34/38` & `38/38` 階段：Order B `35121503`（`assignment=036dedfa`, `task=4662a03d`）`Driver submit acceptance and receive authority response`（`readAssignedTripAndAccept` L1108–1127，`finish()` L1916） |
+| 預期值 vs 實得值       | 預期 HTTP `200`（`GET /api/passenger-app/rides/<Order C>`）；實得 **HTTP `401`**（`authority` L245/L2138） | 預期點擊「接受任務」後 30s 內收到 `POST /driver/tasks/<taskId>/accept`（`< 300`）；實得 **`TimeoutError: page.waitForResponse: Timeout 30000ms exceeded`**（L1114:16，`07:44:39.562Z → 07:45:09.580Z`）      |
+| 上游網路觀察           | `assign -> 201` 後 `pax` 輪詢 `/record` 與 `authority` 連回 `401`（零筆續期 `::add-mask::` 空行）          | `safe-progress.json`（581 筆）中**零筆 `POST /driver/tasks/.../accept` 送出**；`GET tasks`/`task-views`/`order` 皆 `200`（重掛時 `#526`/`#529` `driver GET /task-views -> 401`，緊接 `#530` 即 `200`）       |
+| 乘客登入至失敗經過時間 | `06:53:01.576Z → 07:08:23.775Z` = **`922.2 s`（`15m 22s` > `900s`）**                                      | 登入完成 `07:34:06.937Z`（起 `07:33:55.915Z`、首個 OTP mask `07:33:58.472Z`）→ 失敗 `07:45:09.580Z` = **`662.6s`–`673.7s`（`11m 03s`–`11m 14s` < `900s`）**                                                  |
+| 失敗後乘客會話狀態     | 整組撤銷失效（後續連串 `401`，`finalizer` 亦遇 `401` `unresolved`）                                        | **全程有效**：失敗前後 `pax` 輪詢 `/record` 全回 `200`（`#528`、`#532`、`#536`、`#540`、`#547`、`#552`、`#555`、`#567`、`#578`），`finalizer` 成功呼叫 `#569 POST .../cancel -> 201`                         |
+
+#### 10.8.2 兩次部署失敗是否同因判定（三項門檻逐項檢核）與最小重現／尚缺日誌
+
+- **判定結論：兩次部署失敗「不同因」（0/3 符合）**。乘客網頁同時續期缺陷（`DEV-FIX-E1567CD6E69F070D`／PR `#5028`）**不能解釋** `52920803233` 的失敗：
+  1. 實得 `401`？**否** — 實得為 `TimeoutError`（等待 `POST /driver/tasks/.../accept` 回應逾時 30 秒，且零筆請求送出）。
+  2. 距乘客登入超過 `900` 秒？**否** — 僅 `662.6 s`（自登入完成）／`671.1 s`（自首個 OTP mask）／`673.7 s`（自登入開始），遠低於 `900 s`。
+  3. 之後整組乘客工作階段失效？**否** — 乘客會話全程有效（`/record` 持續 `200`，且 `finalizer` `#569 POST .../cancel` 成功回 `201`）。
+- **`52920803233` 實際原因判讀**：
+  - Order B（`35121503`）於 `07:43:29.371Z` 完成指派（`B Ops create dispatch and assign: passed`，啟動預設 `60,000 ms` `DISPATCH_ACCEPTANCE_TIMEOUT_MS`，截止約 `07:44:29Z`）。
+  - `tests/e2e/pax-review-shared-order-demo.spec.ts` L1903–1916 在 `assign(ops)` **之後**才建立第二個 Driver context 並呼叫 `registerDriver(ops, mountedDriver, ...)`。本次光是 `Ops invite driver device` 即耗 `29.8 s`（`07:43:29.462Z → 07:43:59.200Z`），加計啟用（`07:44:01.596Z`）、`/jobs`（`07:44:13.675Z`）、開行程（`07:44:24.346Z`）與驗 UUID（`07:44:39.562Z`），至點擊「接受任務」前已累積 **`70.2 s > 60 s`**。
+  - 成品 `18314380093` 之 `interrupted-rehearsal-finalization` 直接證實 Order B 在失敗當下已為 **`before.status: "dispatch_timeout"`**（背景 15 秒 sweep 已逾時釋放 offer，致未發出 `POST /driver/tasks/.../accept`）。
+- **最小重現條件**：依 L1903–1916 順序，於 `assign(ops)` 完成後至點擊「接受任務」前施加 `>60 s` 累積延遲（例如共享 dev 延遲下緩慢之 `Ops invite driver device` + `/jobs` + `/trip` 載入），`60 s` `DISPATCH_ACCEPTANCE_TIMEOUT_MS` sweep 便會先將訂單轉為 `dispatch_timeout`。
+- **尚缺日誌**：Cloud Run `drts-dev-api` 伺服器日誌（`2026-12-31T07:43:29Z–07:45:09Z`，確認 `runDispatchSchedulerSweep` 精確轉態時刻與 `Ops invite driver device` `29.8 s` 延遲組成），以及 `error-context.md` 尾端完整 ARIA DOM 快照（未直讀線上 Cloud Run）。
+
+#### 10.8.3 前次中斷單 `1e1182ac` 影響查核與兩次執行未完成訂單清冊（只列出、不取消）
+
+- **`1e1182ac` 未占用司機、未影響 `52920803233` 派車**：
+  - 掃描成品 `18314380093` 全部 JSON／文字檔：`1e1182ac` 出現 **`0` 次**。
+  - 測試 1 回報 `d982636e` `already_terminal`；測試 2 `interrupted-rehearsal-finalization` 顯示 `"startedTripsNotCreatedByThisJourney": []`。
+  - `pax-review-driver-a` 在 `52920803233` 兩度被成功指派（無 `409`）：Order A `8270814a`（改派予 `pax-review-driver-a`，已完單）與 Order B `35121503`（指派 HTTP `201`），證實 `1e1182ac` 之司機預約已由 60s sweep 釋放。
+- **兩次執行留下的未完成訂單清冊（只列出，不取消）**：
+
+| 執行 Run      | 訂單 Label／前綴                               | 司機／車輛                                    | 狀態與說明                                                                                                                                                                                                                                                                   | 處理方式       |
+| ------------- | ---------------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `52916115292` | Order C `1e1182ac`                             | `pax-review-driver-a`／`pax-review-vehicle-a` | **1 筆未完成**（job `51bffaa9`／`03718cad`，門號 `0900000092`）：中斷於 `assigned`／`pending_acceptance`，`finalizer` `unresolved`（`Owner order read HTTP401`）；司機預約推論已隨 60s sweep 釋放，但訂單列未直讀 DB（推測非終態 `dispatch_timeout`／`redispatch_required`） | 僅列出、未取消 |
+| `52916115292` | Order A `66ef2060`／B `31bb8dea`／D `38c3b3b5` | —                                             | 皆已 `completed`                                                                                                                                                                                                                                                             | 無須處理       |
+| `52920803233` | （無未完成訂單）                               | —                                             | **0 筆未完成**：Order A `8270814a` `completed`；Order B `35121503` 由 `before: dispatch_timeout` 經 `#569 POST .../cancel (201)` 轉 `after: cancelled`（`cancelled_through_original_passenger_flow`）；Order C 未建立；Order D（輪椅）`57fd2f10` `completed`                 | 無須處理       |
+
+（另註：`52921831291` 所建 8 筆合成轉介訂單 `0004aa4d`、`63422dc4`、`f69c2cc7`、`3637be24`、`1b261ee9`、`1d25248b`、`fc195593`、`ffe5be7c` 依 `run-finalization-facts.json` 皆為 `ownerTerminal: true`。）
+
+#### 10.8.4 Run `52921831291`（`owned-referral-business-journey`）核對與五服務修訂對照（A 段不可採計）
+
+- **基本與時間軸**：`ci-integ.yml` Run `52921831291` Attempt `1`（`workflow_dispatch`），分支 **`f13/stage-ab-4958a54c57-20261231`**，工具提交（`head_sha`／`EXPECTED_DEFINITION_SHA`／`EXPECTED_RUNTIME_SHA`）：**`4958a54c5736816d2e9c362e1885a9f45980a284`**。整體執行 `2026-12-31T07:14:23Z → 07:46:16Z`，終態 **`completed / failure`**。
+- **目標工作**：`owned-referral-business-journey` Job `163843556537`（`07:14:37Z → 07:28:17Z`，**`completed / failure`**）：
+  - 步驟 7 `Discover and validate prior official owned R14 supply target`（`07:14:47Z → 07:15:09Z`）：`success` → `{"r14PriorTargetVerified": true, "decision": "stageA", "candidateCount": 0, "evaluatedUtcDate": "2026-12-31"}`（確認以續期 **A 段**啟動，但**未執行到 Stage A 步驟**）。
+  - 步驟 10 `Bind the five existing live services before any data operation`（`07:15:28Z → 07:15:33Z`）：`success`（寫出 `runtime-before.json`）。
+  - 步驟 19 `Execute one owned synthetic same-order business lifecycle`（`07:16:22Z → 07:28:06Z`）：**`failure`** — `Error: r10-operations-artifact-download-csv:timeout`（`r10-operations-downloads.ts:2093`, `07:28:06.657Z`）。
+  - 步驟 20 `Verify all five runtime revisions stayed unchanged`（`07:28:06Z → 07:28:11Z`）：**`failure`** — `RuntimeError: runtime revisions changed during this journey`（`runtime-check.py:86`, `07:28:11.340Z`）。
+- **成品與日誌雜湊**：
+  - Artifact `18311514656`（`owned-referral-business-4958a54c5736816d2e9c362e1885a9f45980a284-52921831291`）：`2,219,171` bytes，**SHA-256 = `94c8798f8eb7977959b0bffe6480be8965cf91179ccc06cf07ce1919d7944067`**。
+  - Job `163843556537` 日誌：`104,882` bytes，**SHA-256 = `bc891b87cf5f70d3db387f899f370d5a6521ed1634422cef075334851d9de7e3`**。
+- **旅程結論、受控供給、目標綁定與清場結果**（`journey-evidence.json`／`run-finalization-facts.json`）：
+  - 結論：`wholeRunPassed: false`、`completed: false`、`mainOrderCompleted: true`、**`r14StageA: null`**、`r14StageB: null`、`r08: null`、`dailyReportDownloads: null`、`sixMonthOperationsDownloads: null`。
+  - 目標綁定：`definitionSha=4958a54c5736816d2e9c362e1885a9f45980a284`、`runtimeSha=4958a54c5736816d2e9c362e1885a9f45980a284`、`entrySlug=yuhe-residence`、`subject=referral-demo-yuhe-residence`、`r14PriorTargetVerified=true`、`decision=stageA`、`candidateCount=0`。
+  - 本次建立但**未續期**之受控車與司機：
+    - 第 1 組：`driverId=drv_be175e07-d6fe-4581-905c-a82fe6beaa25`、`vehicleId=veh_67ab160b-85bf-4c45-be9d-5b7454259836`（`SIM-E4D41204`）、`bindingId=drvbind_4b05bba5299840219beb011b5e40f914`。
+    - 第 2 組：`driverId=drv_a9b5cb62-02fd-4083-9f45-b6f434c4c2fd`、`vehicleId=veh_3ba37b83-2dd5-4bda-a7eb-558e3092df07`（`SIM-A92070F2`）、`bindingId=drvbind_76ba1fe709dc4e53b8f6997d7f36d255`。
+  - 清場結果：`cleanupErrors: []`、**9/9** `finalization.steps` 皆 `outcome: "cleaned"`（雙司機離線並撤銷 binding、Fleet／Referral／Ops／Admin 工作階段撤銷、瀏覽器 context 關閉）、8/8 訂單 `ownerTerminal: true`、`unresolved: ["run-failed"]`。
+- **五個服務修訂前後對照 `52920803233` `Deploy services`（`163844921993`, `07:17:56Z → 07:26:43Z`）** — **旅程途中（`07:16:22Z → 07:28:06Z`）5/5 全數變更**（因 `runtime-check.py` 拋出 `RuntimeError` 未產出 `runtime-after.json`，後修訂取自 `52920803233` Job `163844921993` 部署日誌）：
+
+| 服務名稱                            | 執行前修訂（`runtime-before.json`）           | 途中／執行後修訂（`52920803233` `163844921993`）                                     | 部署時間（UTC）         | 是否改變 |
+| ----------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------- | -------- |
+| `drts-dev-api`                      | `drts-dev-api-00430-h7m`                      | `00431-8pd`（`07:20:18Z`）→ `00432-z9q`（`07:20:58Z`）→ **`drts-dev-api-00433-msn`** | `07:24:25Z → 07:26:22Z` | **是**   |
+| `drts-dev-platform-admin-web`       | `drts-dev-platform-admin-web-00269-bxd`       | **`drts-dev-platform-admin-web-00270-2jw`**                                          | `07:21:01Z → 07:21:08Z` | **是**   |
+| `drts-dev-ops-console-web`          | `drts-dev-ops-console-web-00270-mr4`          | **`drts-dev-ops-console-web-00271-jj2`**                                             | `07:21:10Z → 07:21:16Z` | **是**   |
+| `drts-dev-fleet-partner-portal-web` | `drts-dev-fleet-partner-portal-web-00269-dfh` | **`drts-dev-fleet-partner-portal-web-00270-n55`**                                    | `07:21:18Z → 07:21:23Z` | **是**   |
+| `drts-dev-referral-embed-web`       | `drts-dev-referral-embed-web-00269-kgm`       | **`drts-dev-referral-embed-web-00270-fh6`**                                          | `07:21:42Z → 07:21:57Z` | **是**   |
+
+- **A 段判定：不可採計（禁止送出 B 段）**。理由：5/5 綁定服務修訂在旅程途中遭並行部署 `52920803233` 變更、步驟 19 `r10-operations-artifact-download-csv:timeout` 失敗、步驟 20 `runtime revisions changed` 失敗，且 `r14StageA: null`。
+
+#### 10.8.5 夜間發布與共享 dev 現版查核、下一部署版必要條件與十六列目前各缺項總表
+
+- **夜間發布與最新 `publish/*` 分支（`2026-12-31T08:14Z` 單次快照）**：
+  - 今日（`2026-12-31`）是否已發布：**否**。最新 `nightly-publish.yml` 仍為昨日 `52730516097`（`2026-12-30T10:25:43Z → 10:27:13Z`, `success`）。
+  - 最新 `publish/*` 分支：`refs/heads/publish/v2026.12.30.1`，完整 SHA **`e6a6264020bd473aa62bb5c4537b04d2327eb408`**（尚無 `publish/v2026.12.31.*`）。
+  - `origin/dev` 目前 HEAD：`db78d580db24c2201f40818f6f223c15d612fcc9`。
+  - **共享 dev 目前部署版**：**`4958a54c5736816d2e9c362e1885a9f45980a284`**（由 `52920803233` `Deploy services` `163844921993` 於 `07:17:56Z → 07:26:43Z` 部署；健康檢查、退役清理與報價過期通過，營運驗收敗於 Order B 接單逾時，整體 `failure`）。
+- **下一個部署版必要條件**（因 A 段不可採計）：須為 `ci-integ` `success` 之 `dev`（或 `publish/v2026.12.31.*`）合併提交，且同時包含：
+  1. `7fd27e2a888e781340f209a93becb75718246f7d`（PR `#5017`，已在 `dev`）
+  2. `DEV-FIX-E1567CD6E69F070D`（目前 PR `#5028`，候選 `30c0735821a2318dc3e7a852a321324e72b015ed`，`integrating`／CI 執行中）
+  3. `DEV-FIX-DC89659D1BCA4920`（PR `#5027`，候選 `f8e5c3baf497884d6322633cb763e9651aa818bb`，已獨審／CI 執行中）
+  - 合併且單次部署成功後，**從新的 A 段開始**，並於同一版收齊其餘全部證據；不混用舊版或過渡版 `4958a54c57` 收據。
+- **兩套 G1–G8 共 16 列目前各缺項目（舊版與 `4958a54c57` 過渡版不計入；目前 `0/16` 通過、`16/16` 待驗）**。共同前置：完成上述合併目標版之單次乾淨部署（`ci-integ` 綠燈＋`Candidate SHA operational acceptance` 通過）。
+
+| 套別   | 列   | 目前仍缺項目（同版必要證據／外部條件）                                                                                                       | 負責卡                                                                                                                   |
+| ------ | ---- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 第一套 | `G1` | 同版 `operational-browser` + `readonly_dev_metadata`（及非清單介面同版對齊）                                                                 | `SR-ACCEPT-001`                                                                                                          |
+| 第一套 | `G2` | 同版完整部署營運驗收（步驟 27/28/31/33）+ 正式文件五案 + 帳單郵件寄達                                                                        | `SR-LIVE-DOC-001`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`SR-ACCEPT-001`                  |
+| 第一套 | `G3` | 同版全新續期 A（`52921831291` 退回不採計）+ 次日 UTC 續期 B（到期拒派、三份續件、同單恢復派車、日報 ETA 有值、清場）                         | `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                    |
+| 第一套 | `G4` | 同版四角色部署旅程 + 機關查詢匯出（`foreignExportJob` 拒絕＋雙語）+ 原生司機 App（外部條件）                                                 | `SR-LIVE-DRIVER-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                      |
+| 第一套 | `G5` | 外部條件：Android／iOS 簽署成品、實機、推播、背景定位、3DS 返回 App                                                                          | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-STORE-20261009`           |
+| 第一套 | `G6` | 同版部署 + `readonly_dev_metadata`（13 服務、掃描、遷移 job revision/digest/流量/開放設定）+ `readonly_scheduler_restart_export`（前後排程） | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`                                                                                   |
+| 第一套 | `G7` | 同版退役服務清理 + 四入口 `check_only=false` + 續期 A/B 清場 + 外部條件（車隊本人 Google 重邀、邀請真實過期、正式網域真人 Google／IAP 登入） | `ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`SR-LIVE-ENTRY-001`                          |
+| 第一套 | `G8` | 同版 `ci-integ` + 全套同版收證（部署、唯讀／排程、續期 A/B、機關、九身分 `610–618`、機場旅行社、四入口）+ 全角色可及性多語矩陣               | `DEV-FIX-3D094BAA964D6B1E`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` |
+| 第二套 | `G1` | 同版九身分（`0900000610`–`0900000618`，未耗用）+ 實體手機與真實簡訊（外部條件）                                                              | `PAX-SMS-PROVIDER-20261009`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                               |
+| 第二套 | `G2` | 同版四角色部署旅程 + 機關同單／匯出稽核讀回 + 原生司機 App 履約（外部條件）                                                                  | `SR-LIVE-DRIVER-001`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`                                                      |
+| 第二套 | `G3` | 同版部署旅程（報價過期／取消／改派／逾時）+ 九身分（UC08／UC09 `executed: false`）+ 續期 A/B                                                 | `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                    |
+| 第二套 | `G4` | 同版部署主旅程（E-18 評價、低分 CRM）+ 續期 A R08 + 真實來電／錄音／真人聯絡（外部條件）                                                     | `UV-EXEC-028`                                                                                                            |
+| 第二套 | `G5` | 同版部署主旅程（E-04 收據／證明下載）+ 正式收款退款與正式核發來源（外部條件）                                                                | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                       |
+| 第二套 | `G6` | 同版機關 `foreignExportJob` 拒絕與雙語（補舊版 38 語系／4 行程 pending）+ 四入口機關頁 + 全角色多語矩陣                                      | `SR-LIVE-GLOBAL-UX-20261007`、`SR-LIVE-INVOICE-MAIL-20261007`、`SR-LIVE-MAIL-001`、`SR-ACCEPT-001`                       |
+| 第二套 | `G7` | 同版四入口 + 續期 A/B + 正式文件五案 + 車隊本人 Google 重邀（外部條件）                                                                      | `ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-DOC-001`            |
+| 第二套 | `G8` | 同版機場與旅行社旅程（`shared-dev-noncore-journey-acceptance.yml`）                                                                          | `DEV-FIX-3D094BAA964D6B1E`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`、`SR-ACCEPT-001`                               |
+
+### 10.9 2026-12-31 夜間發布（`52947484565`／`v2026.12.31.0`）與部署 Run `52947550071` 唯讀追蹤（進行中，不輪詢、不另送）
+
+本小節依 `[Supervisor 2026-12-31]` 裁定補記，沿用原分支 `gemini/shared-dev-release-workflow-repair-20261123-dev-12` 自本機提交 `e67339e09486a5dcd64994669a4207bc8cca2eb1` 接續，並正常併入最新 `origin/dev`（`d8cb3d57cae7afd56890c15a7fa01833a627afe1`，合併提交 `f1c325153f40579e98604f9dd98057ea01c522b5`）。舊節（第一至九節與 10.1–10.8）未更動。本輪僅執行第一步「只讀不送」：**不另送部署或任何工作流程**、**不輪詢**、**不取消任何訂單或執行**、**不推送分支或開 PR**、**不登錄原卡 `gap_g1_g8_evidence`**。所有 GitHub API 狀態於 `2026-12-31T10:52:55Z` 單次讀取。
+
+#### 10.9.1 Nightly Publish Run `52947484565`（Job `163928565136`）摘要核對
+
+- **執行結果**：`Nightly publish (cut snapshot)` Run `52947484565`（Job `163928565136` `cut`），事件 `schedule`、`head_branch=main`、`head_sha=90dee3b4fe9bb95b72b8e1be9429b745d5bb35f3`，建立於 `2026-12-31T10:23:45Z`，開始於 `10:23:52Z`，完成於 `10:24:15Z`，終態 **`completed / success`**。
+- **是否已發布（以日誌與 `Summarise` 環境變數為準）**：**`published=yes`**（notice：`published=yes; v2026.12.31.0 cut and Deploy — Dev dispatched`；`GREEN_SKIP=false`、`DELTA_SKIP=false`、`PUBLISH_TOKEN_SET=true`）。
+- **版本名稱與完整 SHA**：
+  - 版本名稱：**`v2026.12.31.0`**
+  - 不可變分支：`refs/heads/publish/v2026.12.31.0`
+  - 註記標籤：`refs/tags/release/v2026.12.31.0`（tag object `5c774ed2d11e655623d4e31da1417d2b41b6a5a3`）
+  - 完整 SHA：**`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**
+  - 選版依據：發布當下 `dev` HEAD 為 `e0150d03340ffff43dc20fac0efa37d8f11247a2`（`ci-integ = missing`），因此往前取最近一個 `ci-integ` 綠燈提交 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`（`BEHIND=1`）。
+- **觸發部署方式**：步驟 8 `Explicitly dispatch Deploy — Dev for the new snapshot` 顯示 `skipped`，因 `PUBLISH_TOKEN_SET=true`，由推送 `publish/v2026.12.31.0` 自動觸發 `deploy-dev.yml`。
+
+#### 10.9.2 目標 SHA `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` 三項必要修正 `git merge-base --is-ancestor` 逐項核對
+
+| 必要修正提交 | 提交摘要 | 核對命令 | 退出碼 | 結果 |
+| --- | --- | --- | --- | --- |
+| `7fd27e2a888e781340f209a93becb75718246f7d` | `fix(DEV-FIX-85296C42375ED1CF): 日報指派 ETA 改取首次指派所屬的派車工作 (#5017)` | `git merge-base --is-ancestor 7fd27e2a888e781340f209a93becb75718246f7d 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `0` | **包含** |
+| `7caa6a7ba8fb577feab36cf78d0f7ac7d16383e9` | `[ReviewBus] DEV-FIX-E1567CD6E69F070D F01、F02 修復乘客網頁多個請求同時續期時被登出，並排除部署驗收的偶發 401 (#5028)` | `git merge-base --is-ancestor 7caa6a7ba8fb577feab36cf78d0f7ac7d16383e9 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `0` | **包含** |
+| `b7a31b5f2704947fd37657c3828a6928b5c8e96e` | `fix(DEV-FIX-DC89659D1BCA4920): 修復夥伴使用者首次同時連結讀不到資料的 500 競態 (#5027)` | `git merge-base --is-ancestor b7a31b5f2704947fd37657c3828a6928b5c8e96e 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `0` | **包含** |
+
+（三項必要修正全數包含於 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`。）
+
+#### 10.9.3 `deploy-dev.yml` Run `52947550071` Attempt `1` 單次快照（進行中）
+
+- **基本資訊**：`Deploy — Dev` Run `52947550071` Attempt `1`，事件 `push`，`head_branch=publish/v2026.12.31.0`，完整 SHA **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**，建立於 `2026-12-31T10:24:14Z`，`updated_at=2026-12-31T10:41:30Z`，單次快照時間 **`2026-12-31T10:52:55Z`**，狀態 **`in_progress`**（`conclusion=null`）。
+- **目前各工作狀態（已出現 21 個 jobs：`19` `completed/success`、`2` `in_progress`；`Deploy outcome` 尚未啟動）**：
+
+| 工作名稱 | Job ID | 狀態／結論 | 時間（UTC） | 目前執行中步驟 |
+| --- | --- | --- | --- | --- |
+| `Prepare dev deploy` | `163928787361` | `completed / success` | `10:24:21Z → 10:24:52Z` | — |
+| `Build & push images`（14 個映像：`api`、`migrate`、`voice-media-worker` 及 11 個 web） | `163929086983`–`163929087093` | `14/14 completed / success` | `10:24:58Z → 10:28:37Z` | — |
+| `DB migration` | `163930830542` | `completed / success` | `10:28:43Z → 10:31:02Z` | — |
+| `Deploy services` | `163931957737` | `completed / success` | `10:31:09Z → 10:38:33Z` | — |
+| `Dev health check` | `163935456171` | `completed / success` | `10:38:40Z → 10:40:19Z` | — |
+| `Fail-closed retired service cleanup` | `163936274151` | `completed / success` | `10:40:49Z → 10:41:19Z` | — |
+| `Candidate SHA quote-expiry acceptance` | `163936743616` | **`in_progress`** | `10:41:26Z → …` | `Exercise real shared-dev quote expiry and recovery` |
+| `Candidate SHA operational acceptance` | `163936743709` | **`in_progress`** | `10:41:29Z → …` | `Exercise three new shared-dev review orders` |
+| `Deploy outcome` | — | 尚未啟動 | — | — |
+
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round7-nightly-52947484565-deploy-52947550071-check.json`（含 `SHA256SUMS` 登錄；雜湊值見 `SHA256SUMS` 與進度紀錄）。
+- **下一輪接續分支**：單次讀回 Run `52947550071` 最終結果（不重送、不輪詢）：
+  - **若為結果甲**（部署與營運驗收全部 `success`，且三張審查訂單、其他乘客分支與預約逾時步驟均實際執行；三項必要修正已全數包含）：以 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` 為本卡唯一收證版本（本卡不再部署），送一次 `ci-integ.yml`（同時開 `readonly_dev_metadata` 與 `readonly_scheduler_restart_export`），並於 `23:00Z` 前以全新受控車／司機與新工具分支啟動續期 A。
+  - **若為結果乙**（部署或營運驗收失敗）：不重跑、不採用此版收證；記下第一個失敗步驟、錯誤、成品編號與 SHA-256（若屬指派後才啟用司機裝置逾時，註明與 `52920803233` 同因），並查核 `DEV-FIX-A078FBD48770D2DF`（截至 `2026-12-31T10:52Z` 為 `in_progress`，PR `#5032` `OPEN`／`claude/dev-fix-a078fbd48770d2df`，尚未合併）。
+
+### 10.10 2026-12-31 部署 Run `52947550071` 最終失敗查證（結果乙）、兩項新失敗最小重現與 `DEV-FIX-A078FBD48770D2DF` 核對（2026-12-31 11:10Z 補記）
+
+本小節接續 §10.9，依單次唯讀讀回結果補記 `deploy-dev.yml` Run `52947550071` Attempt `1` 之終態（**結果乙：`completed / failure`**）。舊節（第一至九節與 10.1–10.9）零改動。本輪**未重送或重跑任何部署或工作流程**（未送 `ci-integ.yml` 唯讀／排程匯出、未啟動續期 A）、**未修改產品或測試碼**、**未推送分支或開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**、亦**未把大型 zip／raw log 複製進 `.local/`**（僅記 ID、位元組數與 SHA-256）。查核時（`2026-12-31T11:10:27Z`）GitHub 上無其他 `in_progress` 或 `queued` 執行。
+
+#### 10.10.1 Run `52947550071` 最終結果、成品與日誌雜湊
+
+- **基本資訊**：`Deploy — Dev` Run `52947550071` Attempt `1`，事件 `push`，`head_branch=publish/v2026.12.31.0`，完整 SHA **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**（含 `#5017`、`#5028`、`#5027`），建立於 `2026-12-31T10:24:14Z`，更新／完成於 `2026-12-31T11:04:14Z`，終態 **`completed / failure`**（共 22 個 jobs：**`20` `success`**、**`2` `failure`**）。
+  - 成功關鍵 jobs：`Prepare dev deploy`（`163928787361`）、14 × `Build & push images`（`163929086983`–`163929087093`）、`DB migration`（`163930830542`）、`Deploy services`（`163931957737`）、`Dev health check`（`163935456171`）、`Fail-closed retired service cleanup`（`163936274151`）、`Deploy outcome`（`163947091289`，`11:04:11Z → 11:04:13Z`）。
+  - 失敗 job 1：**`Candidate SHA quote-expiry acceptance`**（Job `163936743616`，`10:41:26Z → 10:59:35Z`；步驟 9 `Exercise real shared-dev quote expiry and recovery` `10:42:24Z → 10:59:29Z` 失敗）。
+  - 失敗 job 2：**`Candidate SHA operational acceptance`**（Job `163936743709`，`10:41:29Z → 11:04:05Z`；步驟 27 `Exercise three new shared-dev review orders` `10:47:02Z → 11:03:55Z` 失敗，步驟 28、31、33 略過）。
+
+| 項目 | 類型 | 大小（bytes） | SHA-256 | 摘要 |
+| --- | --- | --- | --- | --- |
+| Artifact `18324886993`（`shared-dev-pax-real-quote-expiry-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`） | zip（API digest／實算相符） | `389,864` | `9e05dc75d72a676069471a6f4053836a3df00b428d915ccde8b8c9fe0dec2ba4` | Stage `30/30` 敗於 `GET: Request timed out` |
+| Artifact `18324773140`（`shared-dev-pax-review-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`） | zip（API digest／實算相符） | `7,326,535` | `020f2fce0c55fbf7e2486e801cbd5bfddb24ff7581475d9b885f6d26d97d56c4` | 測試 1/3 過；測試 2 Stage `45/45` 敗於 `UC11` |
+| Artifact `18323409118`（`operational-browser-evidence-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`） | zip（API digest） | `34,953` | `fd7417eb3f82e4b56057030052d539568c0cd3a6a36a522940c1c6ec3303d08e` | `operational-browser` **`17/17` 通過**；`role-sessions-cleanup-evidence.json` **`status: "passed"`**、7 項撤銷／停用旗標全 `true` |
+| Job `163936743616`（`Candidate SHA quote-expiry acceptance`）日誌 | job log | `125,388` | `dfa8a28ff64b533f06742687c1832b5b007267151afadbec199d97f137343c92` | 步驟 9 exit 1 |
+| Job `163936743709`（`Candidate SHA operational acceptance`）日誌 | job log | `360,687` | `863ea55899ea8549d7f14d46f01cca2dff6c1c920eaacb4019be250fa9c8cf2c` | 步驟 27 exit 1；步驟 28/31/33 略過；`DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS: passed` |
+
+#### 10.10.2 失敗一：`Candidate SHA quote-expiry acceptance`（Job `163936743616`，Stage `30/30`）
+
+- **測試與錯誤**：`tests/e2e/pax-real-quote-expiry.spec.ts:682:5`（耗時 `1,022,461 ms` = `17.0m`），Stage **`30/30` `Passenger cancels the recovered order and Ops reads the same UUID`**，拋出 **`Error: GET: Request timed out`**。
+- **呼叫鏈與逾時端點**：`tests/e2e/pax-review-shared-order/safe-request.ts:66:29` ← `recordOrderEvidence`（`tests/e2e/pax-review-shared-order/evidence.ts:20:22`）← `tests/e2e/pax-real-quote-expiry.spec.ts:1083:22`，端點為 `GET /api/passenger-app/review-demo/rides/a902c040-6dbb-4993-9365-951354ffa9ed/record`（Playwright `APIRequestContext` 預設 30 秒逾時）。
+- **取消狀態與原因判讀**：恢復訂單 `a902c040-6dbb-4993-9365-951354ffa9ed` **已完成取消** — `#53 POST /api/passenger-app/rides/a902c040-.../cancel -> 201`（`10:58:55.113Z → 10:59:06.984Z`，單次延遲 **`11.871 s`**）；Ops `#61 GET /control-plane-proxy/orders/a902c040-... -> 200` 已確認 `cancelled`；回應 `#53–#62` 全為 `200`/`201`（無 `401`）。判讀為 `quote-expiry` 與 `operational acceptance` 並行期間（`10:58:40Z–10:59:30Z`）之共享開發環境延遲尖峰，**非 `#5028` 續期 `401` 問題**。
+
+#### 10.10.3 失敗二：`Candidate SHA operational acceptance`（Job `163936743709`，Test 2 Stage `45/45`）
+
+- **各測試結果**：測試 1（`L1534`）`passed`（`1,464 ms`）；測試 3 輪椅單（`L2380`）`passed`（`308,786 ms`）；**測試 2（`tests/e2e/pax-review-shared-order-demo.spec.ts:1557:5`，`10:47:06.336Z → 10:58:45.634Z`，`699,226 ms` = `11.7m`）於 Stage `45/45` `B failed payment, same-payment retry, low-rating CRM and document` 失敗**。
+- **確切錯誤與呼叫鏈**：**`Error: UC11: payment not confirmed with the rating`**，位置 `tests/e2e/pax-bureau-acceptance/uc11-rating-evidence.ts:196`（`verifyRatingEvidence`）← `tests/e2e/pax-review-shared-order-demo.spec.ts:2023:29`。
+- **成品證據（`B-rating-submission` 與後端讀回）**：
+  - 訂單 `bac7885e-0f34-4813-a340-5266f9dc6509`：`click.text: "付款完成"`、`POST /api/passenger-app/rides/bac7885e-0f34-4813-a340-5266f9dc6509/ratings -> 201`（`count=1`, `otherRidePost=false`）、**`confirmation.text: "正在確認付款狀態"`**（斷言預期 `"付款完成"`）。
+  - 後端讀回確認交易已成立：`payment_status: "captured"`、`attempt_count: 2`、`score: 1`、`complaint_case_no: "PAX-ae088c24-a753-46ae-b8d2-29ddd51bc136"`。
+- **與前兩次部署失敗之同因判定（皆不同因）**：
+  - 與 `52916115292`（`#5028` 同時續期 `401`）：**不同因** — 全部 `609` 筆回應中 **`0` 筆 `401`**，`#5028` 修復已生效。
+  - 與 `52920803233`（`DEV-FIX-A078FBD48770D2DF` Order B 指派後啟用裝置導致 `60 s` `dispatch_timeout`）：**不同因** — 本次 Order B 司機已成功接單並於 `10:57:30.868Z` 完單，無 `dispatch_timeout`。
+- **程式根因與最小重現條件**：
+  - 位置：`apps/passenger-app-web/components/review-demo/ride-controls.tsx` L23（`REVIEW_RATING_CONFIRM_SYNC_TIMEOUT_MS = 5_000`）與 L150–208（`syncPaymentAuthority("confirmation")`）。
+  - 機制：送出評分時呼叫 `readAuthority({ showChecking: true, invalidateCapturedOnFailure: true })`，先把 `<p role="status">` 切成 `"正在確認付款狀態"`；在共享開發環境延遲下，`GET /api/passenger-app/review-demo/rides/<orderId>/record` 若耗時超過 `5,000 ms`，`setTimeout(finish, 5_000)` 會先解除等待，使畫面在 `checking === true` 時渲染 `"評分已送出"`，`observeRatingClick` 的 `MutationObserver` 即鎖定 `confirmation.text = "正在確認付款狀態"`，導致 `verifyRatingEvidence` 拋錯。
+  - 最小重現：在已 `captured` 訂單點擊「送出評分」時，對 `GET /api/passenger-app/review-demo/rides/<orderId>/record` 施加 `> 5,000 ms` 延遲即可重現。
+  - 候選修正檔案（本卡依規定**未修改**）：`apps/passenger-app-web/components/review-demo/ride-controls.tsx`、`apps/passenger-app-web/components/ride/passenger-ride-page.tsx`、`tests/unit/pax-bureau-journey-coverage-20261018/ride-controls-payment-feedback.test.tsx`。
+- **未完成訂單清冊**：**`0` 筆未完成** — Order A `62f0cc4a-6054-413f-b631-d44645ba1f77` `completed`（`already_terminal`）、Order B `bac7885e-0f34-4813-a340-5266f9dc6509` `completed`（`already_terminal`）、輪椅單 `completed`（測試 3 通過）、`quote-expiry` 恢復單 `a902c040-6dbb-4993-9365-951354ffa9ed` `cancelled`；`startedTripsNotCreatedByThisJourney: []`。
+
+#### 10.10.4 `DEV-FIX-A078FBD48770D2DF` 核對、處置決定與本機證據索引
+
+- **`DEV-FIX-A078FBD48770D2DF` 最新狀態**：**`review`**（Owner `Claude`／Reviewer `Gemini2`），草稿 PR **`#5032`**（`OPEN`），候選 SHA **`607f4da98e1ab58e0cc1fcb387b4e41e854f4d45`**；`ci-integ` Run **`52949382723`** 已 **`completed / success`**（`37/37` jobs 通過，`updatedAt: 2026-12-31T11:10:26Z`）；**尚未合併至 `dev`**（`origin/dev` 仍為 `d8cb3d57cae7afd56890c15a7fa01833a627afe1`）。
+- **處置與接回**：共享 dev 當前雖已部署 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，但兩個驗收工作皆失敗，依 §10.9.3 結果乙與任務限制**不採用 `684f24d8be` 收證、不重跑、不另送 `ci-integ` 唯讀／排程匯出或續期 A**；已以 `blocker` 交回 `Supervisor` 裁定新修正卡（`ride-controls.tsx` `5 s` 確認同步逾時／並行驗收延遲與 `quote-expiry` `30 s` `recordOrderEvidence` 讀取逾時）及等待 `DEV-FIX-A078FBD48770D2DF`（PR `#5032`）合併後之下一版部署。
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round8-deploy-52947550071-failure-audit.json`（雜湊已登錄於同目錄 `SHA256SUMS`）。
+
+### 10.11 2026-12-31 線上版 684f24d8be 續期 A 前置核對與單次派送紀錄（依 Supervisor 裁定，供 BUREAU／R14 共用）
+
+本小節接續 §10.10，依最新裁定執行線上版 **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`** 之續期 A 前置核對、固定不可變工具分支與單次派送。舊節（第一至九節與 10.1–10.10）零改動。本輪**未修改任何產品、測試或工作流程檔案**、**未部署或重跑 `52947550071`**、**未開 PR**、**未設定時器或輪詢**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.11.1 裁定摘要與後續收證邊界
+
+- **失敗項分流**：§10.10 所述之報價過期逾時（Job `163936743616` Stage `30/30`）與評分付款確認逾時（Job `163936743709` Stage `45/45`）兩項失敗，交共用修正處理；本卡不改產品、測試或工作流程，亦不重跑 `52947550071`。
+- **續期 A 與 B 目標版本**：改用目前已上線之 **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**，不另外部署；A 與 B 之收據標明版本為 `684f24d8`，供 `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025` 與 `R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` 兩卡共用。
+- **留待下一版整筆成功部署之項目**：因 `infra/gcp/dev/ops-drill/export_scheduler_restart.py` 第 398 行要求整筆部署成功，`52947550071` 不能用於排程匯出。雲端唯讀讀回（`readonly_dev_metadata`）、排程匯出（`readonly_scheduler_restart_export`）、機關、九身分（合成門號 `0900000610`–`0900000618` **本版保留未耗用**）、機場與旅行社、四入口與兩套 G1–G8 共 16 列重算，皆留待下一次整筆成功的部署後依序執行。屆時重算 16 列，本版續期 A／B 另列，不寫成下一版的結果。
+
+#### 10.11.2 續期 A 送出前唯讀前置核對結果（`2026-12-31T11:30:47Z`，全數通過）
+
+| 核對項目 | 結果 | 依據／明細 |
+| --- | --- | --- |
+| UTC 時間窗（`< 2026-12-31T23:00:00Z`） | **通過** | `2026-12-31T11:30:47+00:00` |
+| 最新 `deploy-dev.yml` 仍為 `52947550071` | **通過** | `id=52947550071`、`head_sha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`；`DB migration`（`163930830542`）、`Deploy services`（`163931957737`）、`Dev health check`（`163935456171`）、`Fail-closed retired service cleanup`（`163936274151`）均為 `completed / success` |
+| 無並行部署／夜間發布／其他共用驗收 | **通過** | `deploy-dev.yml`、`nightly-publish.yml`、`ci-integ.yml`（`workflow_dispatch`）及 10 個共用驗收工作流程在 `in_progress`/`queued`/`waiting`/`pending` 皆為 **`0`** 筆（另有 9 筆隔離 `pull_request` `ci-integ.yml`，不衝突） |
+| `ci-integ` 成功 run（`684f24d8`） | **通過** | Run **`52937472051`** Attempt `1`（`push`、`dev`、`head_sha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`、`2026-12-31T09:12:17Z → 09:49:03Z`）：`completed / success`、`37/37` jobs 通過、`0` 失敗 |
+| 含 `7fd27e2a888e`（`#5017`）祖先檢查 | **通過** | `git merge-base --is-ancestor 7fd27e2a888e781340f209a93becb75718246f7d 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` 退出碼 **`0`** |
+| GitHub compare 祖先確認（`#5017`／`#4988`／`#3022`／`#4951`） | **通過** | `#5017`（`7fd27e2a888e`）：`ahead`, `behind_by=0`；`#4988`（`15cbfa9f8d`）：`ahead`, `behind_by=0`；`#3022`（`aa1b38d988`）：`ahead`, `behind_by=0`；`#4951`（`bd2ad7d65c`）：`ahead`, `behind_by=0` |
+| 工具分支原本不存在／無本機鎖檔／無 B 計時器 | **通過** | `origin` 上無 `refs/heads/f13/stage-ab-684f24d8be-20261231`；本機無 `stage-a-dispatch-684f24d8.json`；`systemctl --user list-timers --all` 無 `stage`/`f13`/`renewal` 計時器 |
+| R14 目標選取離線預演（全新受控車與司機） | **通過** | `discover_prior_owned_target`（`current_utc_date=2026-12-31`，掃描 `76` runs）：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`（確認建立全新受控車與司機，不重用 `32d444a60d` 舊組） |
+
+五個服務修訂（取自 `52947550071` Job `163931957737` 日誌）與即時無憑證 HTTP 探測（不跟隨重導向）：
+
+| 服務名稱 | 目前修訂（`52947550071`） | 即時 HTTP 探測 | `x-drts-candidate-sha` | 備註 |
+| --- | --- | --- | --- | --- |
+| `drts-dev-api` | **`drts-dev-api-00436-hd4`**（rollout：`00434-fq4` → `00435-ktw` → `00436-hd4`） | `/health` `200`、`/api/health` `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `drts-dev-fleet-partner-portal-web` | **`drts-dev-fleet-partner-portal-web-00271-9zp`** | `/api/health` `307`（預期轉登入） | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `drts-dev-referral-embed-web` | **`drts-dev-referral-embed-web-00271-2pj`** | `/api/health` `404`（預期無該路徑） | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `drts-dev-ops-console-web` | **`drts-dev-ops-console-web-00272-ssv`** | `/api/health` `403`（私有服務） | （私有無標頭） | 由 `52947550071` 部署，且由 hosted `runtime-check.py --phase before` 以 WIF 強制核對 |
+| `drts-dev-platform-admin-web` | **`drts-dev-platform-admin-web-00271-m8h`** | `/api/health` `403`（私有服務） | （私有無標頭） | 由 `52947550071` 部署，且由 hosted `runtime-check.py --phase before` 以 WIF 強制核對 |
+
+#### 10.11.3 固定工具分支與續期 A 單次派送紀錄
+
+- **固定工具分支（A 與 B 共用，B 結束前不刪不移）**：`refs/heads/f13/stage-ab-684f24d8be-20261231` → **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**（推送後經 `git ls-remote` 確認一致）。
+- **單次派送 Run**：`ci-integ.yml` Run **`52956880846`**（`https://github.com/ajoe734/drts-fleet-platform/actions/runs/52956880846`）
+- **派送時間（UTC）**：`2026-12-31T11:31:46Z`（run `createdAt`: `2026-12-31T11:31:47Z`，早於 `23:00Z` 截止線）
+- **精確命令**：
+  `gh workflow run ci-integ.yml --repo ajoe734/drts-fleet-platform --ref f13/stage-ab-684f24d8be-20261231 -f ref=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f -f owned_referral_business=true -f expected_runtime_sha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`
+- **派送當下狀態**：`queued`（未設定時器、未輪詢等待完成）。
+- **下一輪讀回計畫（只讀一次，不重跑）**：
+  - 若遇上傳暫時性 `503` 但重試成功，逐筆列出，不當成步驟失敗。
+  - 若 **A 失敗**：不重跑，記錄第一個錯誤與清場結果，以 `blocker` 交回 `Supervisor`。
+  - 若 **A 成功**：核對成品 SHA-256、全新車輛與司機目標綁定、五服務修訂前後不變與清場結果，補記本節並寫入進度，再以 `blocker` 註明等待 `2027-01-01T00:05Z` 送出續期 B（`03:00Z` 夜間發布前結束，不設定時器、不輪詢等待）。
+
+#### 10.11.4 本機增量證據索引與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round9-stage-a-preflight-684f24d8.json` | `11,910` | `aaeafd6205d006bc107ab479ac1e3ec226c917d37a393d24c3fba41d395081d4` |
+| `stage-a-dispatch-684f24d8.json` | `1,212` | `431ce20854453c95ebe9cf515387c20f79b4f3f90e0a82b6d2411fdd1b8ca09d` |
+
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.12 2026-12-31 續期 A Run `52956880846` 失敗查證、最小重現與清場結果（不重跑，以 blocker 交回）
+
+本小節接續 §10.11，依單次唯讀讀回結果補記續期 A Run **`52956880846`**（工具分支 `f13/stage-ab-684f24d8be-20261231`，`definitionSha=runtimeSha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`）之終態（`owned-referral-business-journey` **`completed / failure`**）。舊節（第一至九節與 10.1–10.11）零改動。本輪**未重跑或重送續期 A**、**未執行部署或任何工作流程**、**未修改產品、測試或工作流程檔案**、**未刪改工具分支 `f13/stage-ab-684f24d8be-20261231` 或 `stage-a-dispatch-684f24d8.json`**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**、亦**未將 2.2 MB zip 成品或 raw log 複製進 `.local/`**。
+
+#### 10.12.1 額度核對、Run `52956880846` 終態與成品／日誌雜湊
+
+- **GitHub API 額度（讀回當下）**：`core: 4622/5000`（`used: 378`, `reset: 1798721145`）、`graphql: 4498/5000`（`used: 502`, `reset: 1798718802`），未耗盡。
+- **整體 Run 終態**：`ci-integ.yml` Run **`52956880846`**（`https://github.com/ajoe734/drts-fleet-platform/actions/runs/52956880846`），`createdAt: 2026-12-31T11:31:47Z`、`updatedAt: 2026-12-31T12:06:43Z`，整體終態 **`completed / failure`**。
+- **目標工作 `owned-referral-business-journey`（Job `163959952390`，`11:31:52Z → 11:39:37Z`）**：
+  - 步驟 1–18 均為 **`success`**（含 `r14PriorTargetVerified: true`、`decision: "stageA"`、`candidateCount: 0`、`evaluatedUtcDate: "2026-12-31"`、`runtime-check.py --phase before`）。
+  - 步驟 19 `Execute one owned synthetic same-order business lifecycle`：**`failure`**（`11:33:30Z → 11:39:27Z`，耗時 `5.9m`，exit code `1`）。
+  - 步驟 20 `Verify all five runtime revisions stayed unchanged`（`runtime-check.py --phase after`）：**`success`**（`11:39:27Z → 11:39:30Z`）。
+  - 步驟 21 `Preserve only this consumer's allowlisted evidence`：**`success`**（`11:39:30Z → 11:39:32Z`）。
+- **其他無關失敗工作（月底 `11:00Z–13:00Z` 已知時段）**：同 run 之 `integration`（`163960671200`）、`Unit tests (shard 1/4)`（`163963647247`）、`Unit tests (shard 3/4)`（`163963647265`）、`Unit tests`（`163971694228`）與彙整 `ci-integ`（`163975482089`）落於已知 `11:00Z–13:00Z` 月底測試時段（`tenant-booking-lifecycle`），與續期 A 失敗無關。
+- **暫時性 `503` 上傳重試**：**`0` 筆**（首組供給 5 份文件上傳皆一次成功，無 503 重試）。
+
+| 項目 | 類型 | 大小（bytes） | SHA-256 | 摘要 |
+| --- | --- | --- | --- | --- |
+| Artifact `18326582443`（`owned-referral-business-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f-52956880846`） | zip（API digest 與實算相符；未留存本地） | `2,208,009` | `59cfed68125bda0cf1e6bdb66c3bd1731cceefa7fc1144865f50b2ab6254b254` | 含 `runtime-before/after.json`、`journey-evidence.json`、`TEN03-06-custody.json`、`cancellations/*` |
+| Job `163959952390`（`owned-referral-business-journey`）日誌 | job log（未留存本地） | `102,387` | `11cc1524864016e4106b852df000b6d95ea02895e2ea755503761a07f410a304` | 步驟 19 exit 1（`daily-report-empty-preview-get:timeout`）；步驟 20–21 `success` |
+
+#### 10.12.2 第一個錯誤、呼叫鏈、根因與最小重現
+
+- **確切錯誤**：**`Error: daily-report-empty-preview-get:timeout`**（測試 `tests/e2e/owned-referral-business-journey/owned-business.spec.ts:452:5`）。
+- **拋錯位置與呼叫鏈**：
+  1. `tests/e2e/owned-referral-business-journey/owned-business.spec.ts:4403`（`reportCase` → `runOwnedDailyReportDownloads`，針對未指派／已取消訂單 `0a2eb8e1-814e-4ade-b58d-00a6f7a7a0c0` 執行 TEN03 補充日報驗證）
+  2. `tests/e2e/owned-referral-business-journey/daily-report-downloads.ts:3428–3446`（`emptyPreview("preview")`，等待相鄰空日預覽 `GET /control-plane-proxy/reports/daily-dispatch-records`）
+  3. `tests/e2e/owned-referral-business-journey/daily-report-downloads.ts:2605–2620`（`waitForOpsExchange` 預設 `timeoutMs = 15_000`，第 `2620` 行拋出 `JourneyFailure(`${stage}:timeout`)`）
+- **同段先前已通過項目**：正向預覽 `200`（`daily-report-preview-own-order-verified`）、CSV（`4,341` B，`JOB-925a2d13-4411-4151-b651-a746663271d9`，SHA-256 `f49cbbc25f4255f9cf8498390e697c64dfb873af4e6c616ac70f955542daf1b0`）、XLSX（`8,731` B，`JOB-435cf25a-4f26-420b-b45e-d94cf6a2b63d`，SHA-256 `597f4e2dcace6fa1db1bf18d86fa44ef2dbee3632cbe1a6cbf04c01aaebd4a8b`）、PDF（`75,725` B，`JOB-da9eb188-1bd2-4fa0-b65e-bd2fa4c64466`，SHA-256 `9ae8a6de455ca5b9c9bdf1248a1d69c32fb602be39c01d484219ffc9932abddc`），以及 `daily-report-empty-source-before-zero-positive-own`（`observed`）。
+- **連續 15 秒原生逾時紀錄（`journey-evidence.json`）**：均命中 `routeHandler` 硬編碼之 `route.fetch({ ..., maxRedirects: 0, maxRetries: 0, timeout: 15_000 })`（`daily-report-downloads.ts:2671–2679`）：
+  1. `daily-report-ops-get-other-fetch-native`（`GET`，`15,003 ms`，`TimeoutError`，`UNKNOWN`）
+  2. `daily-report-empty-preview-get:timeout`（`waitForOpsExchange` `15,000 ms` 計時器）
+  3. `daily-report-ops-get-daily-dispatch-records-fetch-native`（`GET`，`15,001 ms`，`TimeoutError`，`UNKNOWN`）
+  4. `daily-report-ops-get-other-fetch-native`（`GET`，`15,003 ms`，`TimeoutError`，`UNKNOWN`）
+  5. `daily-report-ops-get-other-fetch-native`（`GET`，`15,007 ms`，`TimeoutError`，`UNKNOWN`）
+- **最小重現**：在 `runOwnedDailyReportDownloads`（`daily-report-downloads.ts:2605–2680`、`3427–3446`）於點擊相鄰空日預覽按鈕時，對 `GET /control-plane-proxy/reports/daily-dispatch-records`（`ops-console-web` BFF 或上游 `drts-dev-api`）施加 `> 15,000 ms` 延遲；`waitForOpsExchange`（`15 s`）與 `route.fetch`（`timeout: 15_000`、`maxRetries: 0`）即觸發 `TimeoutError` 並拋出 `JourneyFailure("daily-report-empty-preview-get:timeout")`。與 §10.10 在 `684f24d8` 觀察到的共享 dev 延遲逾時屬同類逾時現象（不同端點與不同閾值，均非程式碼 401 或資料錯誤）。
+- **對續期 A／B 之影響**：首組供給雖已通過 `r14-stage-a-today-expiry-supply-approved`（`retained`），但因失敗發生於 `sixMonthOperationsDownloads`、`final-daily-report-readback` 與 `r08` 之前，`run-finalization-facts.json` 為 `wholeRunPassed: false`；依 `owned-business.spec.ts:6176`，輸出 `r14StageA: null`、`r14StageB: null`、`dailyReportDownloads: null`、`sixMonthOperationsDownloads: null`、`r08: null`，因此 **`discover_prior_owned_target` 不會將 `52956880846` 視為有效 Stage A 候選，不可用於送出 Stage B**。
+
+#### 10.12.3 清場結果與五服務修訂前後不變核對
+
+- **最終化與清場**：`run-finalization-facts.json` 狀態 **`finalized`**、`finalization.reason: "failed"`、`cleanupErrors: []`、`wholeRunPassed: false`。
+  - 全部 **5 筆**自有訂單皆達終態（`ownerTerminal: true`）：
+    - `main`：`78220d9f-f6a6-4c7b-a029-b4da7cf6267b`（`mainOrderCompleted: true`）
+    - `unassigned`：`0a2eb8e1-814e-4ade-b58d-00a6f7a7a0c0`（`already-terminal`）
+    - `assigned-not-arrived`：`cff65373-4277-4e66-b6ea-62ff7f7d8c3e`（`normal-driver-completion`）
+    - `arrived-not-started`：`31214026-0d05-456e-b4d2-9f684f81b614`（`normal-driver-completion`）
+    - `on-trip`：`15ae0b43-fcfb-4f09-b704-ebc5bd70d352`（`normal-driver-completion`）
+  - 全部 **7 項**最終化步驟皆為 **`cleaned`**：`own-synthetic-driver-offline`、`own-Driver-binding-revoked`、`own-Fleet-session-key-entry-cleanup`、`own-Referral-session-self-revoked`、`own-Ops-session-self-revoked`、`own-Admin-session-revoked`、`browser-context-closed`。
+  - 首組供給 ID（已離線且綁定已撤銷，不可作 B 候選）：司機 `drv_c3407ce2-9055-489b-88ae-302c4fe71787`（提交 `eaa9cc2d-4e62-40af-87e8-9c679f176119`）、車輛 `veh_a554577e-714e-4ee4-914c-b94ca1192495`（提交 `ac12176c-e378-44a0-8d88-8d33832a11bd`）、裝置 `owned-referral-52956880846-b9560bca-a597-4c74-99a5-34736e904027-device`、綁定 `drvbind_8471c08546a64ac18856a4cce8a87c3d`。
+  - 第二組供給與補充託管：`TEN03-06-custody.json` `bookings: []`、`exactOwnedOrderIds: []`、`secondSupply.retainedApprovedSupplyAndDocuments: false`（未建立第二組供給）。
+  - 合成門號 **`0900000610`–`0900000618`**：**仍未使用**，繼續保留。
+- **五服務修訂前後不變（`runtime-before.json` = `runtime-after.json`，且即時探測一致）**：
+
+| 服務名稱 | 前／後修訂（100% 流量） | SHA | 即時無憑證探測 |
+| --- | --- | --- | --- |
+| `drts-dev-api` | `drts-dev-api-00436-hd4` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `200` |
+| `drts-dev-platform-admin-web` | `drts-dev-platform-admin-web-00271-m8h` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `403`（私有） |
+| `drts-dev-ops-console-web` | `drts-dev-ops-console-web-00272-ssv` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `403`（私有） |
+| `drts-dev-fleet-partner-portal-web` | `drts-dev-fleet-partner-portal-web-00271-9zp` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `307` |
+| `drts-dev-referral-embed-web` | `drts-dev-referral-embed-web-00271-2pj` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `404` |
+
+#### 10.12.4 `DEV-FIX-A078FBD48770D2DF`（PR `#5032`）狀態、本機增量證據與處置決定
+
+- **`DEV-FIX-A078FBD48770D2DF`（PR `#5032`）**：截至 `2026-12-31T12:09Z` 仍為 **`OPEN`**（`headRefOid: 607f4da98e1ab58e0cc1fcb387b4e41e854f4d45`，`mergedAt: null`），等待 `13:00Z` 之後避開月底 `tenant-booking-lifecycle` 測試時段重跑 CI，尚未合併至 `dev`。
+- **處置與接回**：依規則**不重跑 `52956880846`、不另派送續期 A、不執行部署、不開 PR**，以 `blocker` 交回 `Supervisor` 裁定：
+  1. 是否為 `daily-report-downloads.ts` 硬編碼 `15,000 ms`／`maxRetries: 0`（及共享 dev 延遲尖峰）另開或併入共用修正。
+  2. 是否在 `23:00Z` 前於 `684f24d8` 以新工具分支重派一次續期 A，或改等 `#5032` 合併且下一版整筆部署成功後再統一從 A 重收。
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round10-stage-a-52956880846-failure-audit.json`（`11,666` bytes，SHA-256 `234688a9d562e69c07e3c5e75ac06819d676a5b1f9eb7e3438dc441e07a04657`，已登錄於同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）。
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.13 2026-12-31 續期 A Run `52956880846` 日報逾時唯讀根因查證（確認 `drts-dev-api` `512 MiB` OOM 重啟，48 小時 3 次重現，以 blocker 交回）
+
+本小節接續 §10.12，依 2026-12-31 12:35Z 裁定完成續期 A Run **`52956880846`**（成品 `18326582443`、`runtimeSha=684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`）四筆 15 秒日報逾時之唯讀根因查證。舊節（第一至九節與 10.1–10.12）零改動。本輪**未修改任何產品、測試或工作流程檔案**、**未延長 15 秒或加入重試**、**未部署或重跑任何 CI**、**未讀取憑證連線資料庫**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**、亦**未將成品 zip 或 raw log 複製進 `.local/`**。
+
+#### 10.13.1 成品 `18326582443` 四筆逾時明細、並行判定與先前成功日報請求耗時
+
+> 註：`journey-evidence.json` 的 `events[]` 結構僅記錄 `requestMethod`、`requestDurationMs`、`nativeFailureClass`、`nativeCauseCode`、`result`，未記錄單筆 UTC 時間戳、完整 URL 或 trace ID；下表之精確開始／接收時間係以 `finalization.startedAtMs = 1798717161197`（`2026-12-31T11:39:21.197Z`）對齊 `drts-dev-ops-console-web-00272-ssv` 與 `drts-dev-api-00436-hd4` 唯讀請求紀錄及 Cloud Trace ID 取得。`events[102]` 與 `events[103]` 皆為同刻併發之 `GET /control-plane-proxy/health`（間隔 `0.412 ms`、逾時間隔 `4 ms`），故成對對應兩筆 `health` trace（`e622c9c901a1`／`29f88b2962a5`）。
+
+| `events[]` | Stage | 方法／路由類別 | 對應 OPS 路徑／Trace | OPS 開始時間（UTC） | 用戶端耗時／推估逾時時刻 | OPS 終態／耗時（`recv`） | API 終態／耗時（`recv`，實例） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `[99]` | `daily-report-ops-get-other-fetch-native` | `GET` / `other` | `/control-plane-proxy/incidents`（`d54b03490d02`） | `11:39:03.583959Z` | `15,003 ms`（~`11:39:18.587Z`，`TimeoutError`/`UNKNOWN`） | `200` / `21.875s`（`11:39:25.646Z`） | `200` / `21.158s`（`11:39:25.464Z`，`00589257eb52`，觸發冷啟動） |
+| `[100]` | `daily-report-empty-preview-get:timeout` | `GET` / `waitForOpsExchange` | （計時器：`daily-report-downloads.ts:2620`） | — | `15,000 ms`（`finalization` 始於 `11:39:21.197Z`） | — | — |
+| `[101]` | `daily-report-ops-get-daily-dispatch-records-fetch-native` | `GET` / `daily-dispatch-records` | `/control-plane-proxy/reports/daily-dispatch-records?serviceDateFrom=2027-01-04&serviceDateTo=2027-01-04&orderSource=tenant_portal&tenantId=tenant-demo-001&partnerId=partner_ead6bf3d-e858-47cc-bfe1-5a3742524118&serviceProductCode=enterprise_dispatch&finalStatus=cancelled`（`31401ca9c213`） | `11:39:06.246196Z` | `15,001 ms`（~`11:39:21.247Z`，`TimeoutError`/`UNKNOWN`） | `200` / `20.077s`（`11:39:26.644Z`） | `200` / `1.031s`（`11:39:26.461Z`，`00589257eb52`，`539` B） |
+| `[102]` | `daily-report-ops-get-other-fetch-native` | `GET` / `other` | `/control-plane-proxy/health`（`e622c9c901a1` / `29f88b2962a5`） | `11:39:08.586720Z` | `15,003 ms`（~`11:39:23.590Z`，`TimeoutError`/`UNKNOWN`） | `200` / `17.038s`（`11:39:25.646Z`） | `200` / `0.333s`（`11:39:25.793Z`，`00589257eb52`） |
+| `[103]` | `daily-report-ops-get-other-fetch-native` | `GET` / `other` | `/control-plane-proxy/health`（`29f88b2962a5` / `e622c9c901a1`） | `11:39:08.587132Z` | `15,007 ms`（~`11:39:23.594Z`，`TimeoutError`/`UNKNOWN`） | `200` / `16.906s`（`11:39:25.646Z`） | `200` / `0.201s`（`11:39:25.793Z`，`00589257eb52`） |
+
+- **發生順序判定**：**同時在途交疊發生（overlapping concurrent）**，非依序（若依序需 `4 × 15s = 60s`）。四筆請求全數在 `11:39:03.584Z`–`11:39:08.587Z` 的 **`5.003` 秒內**發出（均早於第一筆 `~11:39:18.587Z` 逾時），並同時卡在同一次單實例 API 冷啟動（`11:39:03.656Z → 11:39:25.197Z`）佇列中。另 Playwright 在 `11:39:21.247Z` 與 `11:39:23.590Z` 逾時後拆除注入標頭的 route handler，隨即於 OPS 留下未驗證 `403`（`11:39:21.252Z–11:39:21.338Z` 與 `11:39:23.592Z–11:39:23.605Z`），從毫秒級證實用戶端逾時時刻。
+- **同次執行中先前成功的日報相關請求耗時**（`journey-evidence.json` 對成功事件未記錄 `requestDurationMs`，以下均取自 Cloud Run 請求日誌）：
+  - 第 1 次 `GET daily-dispatch-records`（`2026-12-31`，trace `ec06b720a455`）：OPS `11:38:39.577Z` `200` **`1.509s`**；API `11:38:39.633Z` `200` **`1.444s`**（`8,703` B）。
+  - `POST daily-dispatch-records/rebuild`（trace `62ff1220b8f8`）：OPS `11:38:41.176Z` `201` **`2.215s`**；API `11:38:41.264Z` `201` **`2.141s`**（`8,696` B）。
+  - 第 2 次 `GET daily-dispatch-records`（`2026-12-31`，trace `a0ef0c6f5472`）：OPS `11:38:43.453Z` `200` **`1.971s`**；API `11:38:43.488Z` `200` **`1.929s`**（`8,703` B）。
+  - 3× `POST /api/reports/jobs`（CSV／XLSX／PDF）：API `11:38:45.553Z` `0.048s`、`11:38:45.736Z` `1.703s`、`11:38:47.581Z` `0.224s`。
+  - 2× `GET /api/reports/jobs`：API `11:38:48.545Z` `0.763s`、`11:38:53.672Z` `1.211s`（**`10,363,091` B ≈ 10.36 MB** JSON）。
+  - PDF 成品（`JOB-da9eb188-1bd2-4fa0-b65e-bd2fa4c64466`）：API `11:38:58.441Z` `1.973s`（`76,129` B）。
+  - `GET /api/orders`（空日預覽前之全量訂單讀取，trace `214cf30095b8`）：OPS `11:39:01.057Z` `200` `4.298s`；API `11:39:01.091Z` `200` `2.525s`（**`19,103,265` B ≈ 19.10 MB** JSON）。
+
+#### 10.13.2 Cloud Run（`api-00436-hd4`／`ops-00272-ssv`）與 Cloud SQL 唯讀日誌查證
+
+- **`drts-dev-api-00436-hd4`**（規格：`minScale=1`、`maxScale=1`、`cpu=1000m`、`memory=512Mi`〔`.github/workflows/deploy-dev.yml:2232`〕、`concurrency=80`、`timeoutSeconds=300`）：
+  - 該時段共 **`2`** 個實例：
+    1. 舊實例 `00589257eb31` 於 **`2026-12-31T11:39:03.250798Z`**（`GET /api/orders` 回傳 `19.10 MB` 後 **`2.16s`**）觸發 `run.googleapis.com/varlog/system` `ERROR`：**`Memory limit of 512 MiB exceeded with 513 MiB used.`**，於 `11:39:03.658747Z` 關閉 Postgres 連線池。
+    2. 新實例 `00589257eb52` 於 `11:39:03.656354Z` 啟動（`Starting new instance. Reason: AUTOSCALING`），`11:39:12.606147Z` 開始 Nest 啟動，啟動期於 `11:39:21.480941Z` 執行 `ops.phase1_dispatch_trace_logs` 全表查詢（產生 `3,727,360` B temp file），`11:39:25.186743Z` 完成啟動，`11:39:25.197310Z` 通過 TCP 啟動探測，冷重啟總耗時 **`21.54s`**（大於用戶端 `15s` 上限）。
+- **`drts-dev-ops-console-web-00272-ssv`**（規格：`maxScale=1`、`cpu=1`、`memory=512Mi`、`concurrency=80`、`timeoutSeconds=300`）：
+  - 僅 **`1`** 個實例（`00589257eb31`，啟動於 `11:33:40.392Z`），**`0` 次 OOM、`0` 次重啟、`0` 筆代理錯誤**。
+- **Cloud SQL（`drts-dev-db`，`11:31Z–11:41Z`）**：
+  - `WARNING`／`ERROR`／`CRITICAL`：**`0` 筆**（無連線中斷、鎖等待或崩潰紀錄）。
+  - `INFO` temp-file 溢出：`11:38:40Z–11:39:25Z` 共 **`8` 次**，全部來自 `SELECT record FROM ops.phase1_dispatch_trace_logs ORDER BY created_at DESC`（大小 **`3,727,360`–`5,251,072` B**；其中 6 次來自日報預覽／重建／匯出工作，1 次為 `00589257eb52` 冷啟動載入 `11:39:21.481Z`，1 次為重啟後空日預覽 `11:39:25.709Z`）。
+  - **資料筆數說明**：**未知**（遵守規則不讀取憑證連線資料庫）；改以實測 HTTP 回應體積（`GET /api/reports/jobs` **`10.36 MB`**、`GET /api/orders` **`19.10 MB`**）與 PostgreSQL 排序暫存檔大小（**`3.73–5.25 MB`**）佐證資料規模。
+
+#### 10.13.3 三項假設逐一檢驗、`684f24d8` 程式核對與 48 小時 3 次 OOM 重現對照
+
+- **`684f24d8` 相關程式位置**：
+  - `apps/api/src/modules/reporting/reporting.repository.ts:686–788`：`loadDailyDispatchRecordSource()` 同時完整讀取 `ops.phase1_owned_orders`、`ops.phase1_dispatch_jobs`、`ops.phase1_dispatch_assignments`、`ops.phase1_driver_tasks`、`ops.phase1_dispatch_trace_logs`、`crm.phase1_complaint_cases` 六張表，**無任何日期條件**。
+  - `apps/api/src/modules/reporting/reporting.service.ts:355–385`：`listDailyDispatchRecords()` 每次 `GET` 都呼叫 `rebuildDailyDispatchRecords(query, stored)` → `loadDailyDispatchRecordSource()`。
+  - `apps/api/src/modules/reporting-filing/reporting-filing.module.ts:83–85`：每筆 `POST /api/reports/jobs` 再次呼叫 `listDailyDispatchRecords()`，導致 **12 秒內連做 6 次全表載入**。
+  - `apps/api/src/modules/owned-mobility/owned-mobility.controller.ts:505–520`：`GET /api/orders` 無分頁或時間範圍限制，一次回傳 **`19.10 MB`** JSON。
+  - `apps/api/src/modules/owned-mobility/owned-mobility.repository.ts:1380–1433`：啟動時完整重載 `ops.phase1_dispatch_trace_logs`，拉長冷重啟至 **`21.54s`**。
+  - `.github/workflows/deploy-dev.yml:2232`：`drts-dev-api` 記憶體上限設為 **`512Mi`** 且 `maxScale=1`。
+- **三項假設結論**：
+  1. **假設一（API 查詢本身太慢／超過 15 秒）**：**單次查詢耗時未超過 15 秒（實測 `1.031s–2.141s`）**，但上述無邊界全表載入（`loadDailyDispatchRecordSource` ×6 + `GET /api/reports/jobs` `10.36 MB` ×2 + `GET /api/orders` `19.10 MB`）確定性地將 `drts-dev-api` 推超過 `512 MiB` 上限並 **OOM 殺死唯一實例**，加上啟動期全表重載使冷重啟耗時 **`21.54s > 15s`**，構成**可穩定重現的產品／資源配置缺陷**。
+  2. **假設二（實例或 DB 短暫停頓）**：**同時段確有多條路由同步變慢**（`incidents` `21.88s`、`daily-dispatch-records` `20.08s`、`health` `17.04s`／`16.91s`），但 DB 無錯誤；**非隨機短暫停頓**，而是 48 小時內已重現 **3 次** 的確定性 OOM-kill + `21.54s` 單實例冷重啟。
+  3. **假設三（Ops 代理層停頓）**：**已排除**。`ops-00272-ssv` 零重啟／零錯誤，四筆請求均在 **`25–58 ms`** 內轉發至 API（Cloud Trace ID 完全一致）。第 2–4 筆 API 端 `httpRequest.latency` 較短（`1.031s`／`0.333s`／`0.201s`）是因為前段時間排隊在 Cloud Run 入口等候新實例就緒（`receiveTimestamp` 為 `11:39:25.79Z–11:39:26.46Z`）。
+- **48 小時內 3 次可重現 OOM 紀錄（完全相同觸發序列）**：
+
+| 時間（UTC） | Revision（Instance） | 記憶體峰值 | 觸發序列與 OPS 現象 |
+| --- | --- | --- | --- |
+| `2026-12-29T06:08:41.613187Z` | `drts-dev-api-00412-27g`（`00589257ebbf`） | `520 MiB / 512 MiB` | `3× POST /api/reports/jobs` + `GET /api/reports/jobs`（`7,483,364` B）+ PDF 後 `GET /api/orders`（`17,421,133` B）後 **`2.24s`** OOM |
+| `2026-12-31T08:08:25.155366Z` | `drts-dev-api-00433-msn`（`00589257eb2d`） | `519 MiB / 512 MiB` | 日報 ×2 + rebuild + `3× jobs` + PDF 後 `GET /api/orders` 後 **`2.68s`** OOM；OPS 同步卡頓：`incidents` `22.946s`、`daily-dispatch-records` `20.978s`、`health` `17.954s`／`17.931s` |
+| `2026-12-31T11:39:03.250798Z` | `drts-dev-api-00436-hd4`（`00589257eb31`） | `513 MiB / 512 MiB` | Run **`52956880846`**：日報 ×2 + rebuild + `3× jobs` + `GET /api/reports/jobs`（`10,363,091` B）+ PDF 後 `GET /api/orders`（`19,103,265` B）後 **`2.16s`** OOM；OPS 同步卡頓：`incidents` `21.875s`、`daily-dispatch-records` `20.077s`、`health` `17.038s`／`16.906s` |
+
+#### 10.13.4 處置決定（`blocker` 交回 `Supervisor`）、`#5032` 狀態與本機增量證據索引
+
+- **`origin/dev` 差異檢查**：`origin/dev`（`d8cb3d57cae7afd56890c15a7fa01833a627afe1`）與 `684f24d8` 在 `apps/api/src/modules/reporting/`、`apps/api/src/modules/owned-mobility/`、`.github/workflows/deploy-dev.yml` 上均為 **0 筆變更**。
+- **`DEV-FIX-A078FBD48770D2DF`（PR `#5032`）**：仍為 **`OPEN`**（`headRefOid: 607f4da98e1ab58e0cc1fcb387b4e41e854f4d45`，`mergedAt: null`），待 `13:00Z` 後由其 owner（`Claude`）重跑 CI（本卡未代跑）。**重要風險**：單獨合併 `#5032` 並不會修復上述 `512 MiB` OOM 與無邊界全表載入問題，若未先修產品或資源限制，下一版在續期 A 同一步驟仍會重演 OOM。
+- **處置**：依裁定第一段之交回條件（確認為 API／資源上限導致穩定重現的 `> 15s` 中斷），停在此處並以 **`blocker`** 交回 **`Supervisor`** 派發修正，再決定是否等待修正後部署與執行第二段。本卡不改產品碼、不延長 15 秒、不加重試、不部署、不重跑 `52956880846`。
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round11-daily-report-timeout-root-cause-audit.json`（`14,596` bytes，SHA-256 `d72fd87fb090c43bc3463b6f69bc9b0f3395b13759ec155b6a5a4e2a491b435b`，已登錄於同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）。
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.14 2026-12-31 `9090f47333` 合併、`ci-integ` `53032751477` 失敗查證與下一版四項前置準備完成（不部署、不送 A，以 blocker 交回）
+
+本小節接續 §10.13，依復工裁定完成 `origin/dev`（**`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**）一般合併、祖先驗證、`dev` 整合檢查 **`53032751477`** 單次快照查證、部署耗時反推與四項前置準備。舊節（第一至九節與 10.1–10.13）零改動。本輪**未執行部署**、**未建立工具分支**、**未送出續期 A**、**未重跑 `53032751477`**、**未修改任何產品／測試／工作流程檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.14.1 分支合併與候選版本祖先核對
+
+- **沿用原分支與一般合併（不改寫歷史）**：
+  - 合併前工作樹乾淨（`git status --porcelain` 為空），原分支 `gemini/shared-dev-release-workflow-repair-20261123-dev-12` 指向 `69af5f211d56e942d8cfdfb63f76c6367fdc5ea3`。
+  - 已以 `git merge --no-ff origin/dev` 併入 **`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**（PR `#5036` `DEV-FIX-728DEC031F239D3A`），無衝突；**合併提交 SHA：`8645ffa322280895da3dee4af1a6f1cf9ecb5173`**（parents：`69af5f211d56e942d8cfdfb63f76c6367fdc5ea3`、`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`）。
+- **祖先檢查（`git merge-base --is-ancestor`）**：
+  - `7fd27e2a888e781340f209a93becb75718246f7d` ∈ `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`：退出碼 **`0`**（通過）
+  - `d832f0f60405c947b18d1e69f43ab85f31a54e3c` ∈ `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`：退出碼 **`0`**（通過）
+
+#### 10.14.2 `dev` 整合檢查 Run `53032751477` 失敗查證與夜間發布風險
+
+- **單次快照（`2026-12-31T20:34:50Z`，未輪詢、未 `gh run watch`）**：
+  - Run：`ci-integ.yml` **`53032751477`**（`headBranch=dev`、`headSha=9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`、`createdAt=2026-12-31T20:23:20Z`、`updatedAt=2026-12-31T20:29:41Z`），狀態 **`in_progress`**。
+  - 共 `34` 個 jobs：**`11`** `completed/success`、**`13`** `completed/skipped`、**`1`** `completed/failure`、**`9`** `in_progress`（`integration`、四項 `ui-*-e2e`、`Unit tests (shard 1/4..4/4)`）。
+- **第一個失敗工作、步驟與錯誤**：
+  - **工作**：**`orchestrator-tests`**（Job **`164213770670`**，`2026-12-31T20:25:15Z → 2026-12-31T20:27:00Z`，`conclusion=failure`）。
+  - **失敗步驟**：步驟 **`4`** `Run orchestrator unit tests`（`2026-12-31T20:25:27Z → 2026-12-31T20:26:58Z`，退出碼 **`1`**；`Ran 2336 tests in 90.056s`、`FAILED (failures=1, skipped=1)`）。
+  - **失敗測試**：`test_run_once_re_stamps_current_pid_after_watch_reload`（`tools/development-orchestrator/test_supervisor.py:2400`）
+  - **確切錯誤**：**`AssertionError: '2026-12-31T20:26:40Z' != '2026-12-31T20:26:41Z'`**（`started_at` 與 `last_heartbeat_at` 跨過 1 秒牆鐘邊界的競態）。
+  - **彙總門檻影響**：因 `needs.changes.outputs.orchestrator == 'true'`，`.github/workflows/ci-integ.yml:3783-3784` 會強制讓 `ci-integ` Aggregate 失敗（`Orchestrator tests failed`）。依裁定結論不為 `success` 則**不部署**。
+- **夜間發布（`2027-01-01T03:00Z`）風險提示**：
+  - 依 `docs/ops/branch-strategy.md` §5 Gate 2，`nightly-publish.yml` 會選取最新具備 **`ci-integ` 綠燈** 的 `dev` 提交切版。
+  - 若 `53032751477` 的 `orchestrator-tests` 未在 `03:00Z` 前重跑轉綠（或未有含 `9090f47333` 之更新 `dev` 提交取得 `ci-integ` 綠燈），夜間發布將會退回切出 **`2f51c45404e84e5b2b8552674c61880a12d16138`**（Run **`53029189973`**，`completed / success`，`updatedAt: 2026-12-31T20:30:58Z`），**漏掉 `DEV-FIX-728DEC031F239D3A`（`9090f47333`）的日報與 API 記憶體修正**。
+
+#### 10.14.3 今日時間窗反推與改期計畫（不部署、不送 A）
+
+| 最近三次成功 `deploy-dev.yml` | 提交 SHA | 建立 → 完成（UTC） | 實際耗時 |
+| --- | --- | --- | --- |
+| **`52742985867`**（最新成功） | `32d444a60dc1db331bd2e1295c9a88a9146f6d7a` | `2026-12-30T11:44:11Z → 2026-12-30T12:59:24Z` | **`4,513 s`（`75m 13s`）** |
+| `52695754738` | `15cbfa9f8de0a519fb43342abc077418be7ed1d4` | `2026-12-30T06:34:42Z → 2026-12-30T08:00:33Z` | `5,151 s`（`85m 51s`） |
+| `52614251604` | `1c8ec53cdcfb79cd9a149f439d9d5eebfcc784e1` | `2026-12-29T21:08:53Z → 2026-12-29T22:17:00Z` | `4,087 s`（`68m 07s`） |
+
+- **反推結論：趕不上今日 `22:20Z` 送出 A 之截止線**。`53032751477` 已確認 `orchestrator-tests` 失敗且其餘工作仍在執行，疊加重跑或新提交時間、最近一次成功部署耗時（**`75m 13s`**）以及部署後唯讀讀回與排程匯出（約 `5–10m`），無法在 `22:20Z` 前送出 A 並於 `23:00Z` 前完成。
+- **處置**：今日**不部署、不建立工具分支、不送出續期 A**；改等 **`2027-01-01T03:00Z`** 夜間發布部署完成。屆時須先確認夜間版**包含 `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**，A 與全部收證皆使用該同一版，B 改為 **`2027-01-02T00:05Z`** 後只送一次（`03:00Z` 前結束）。
+
+#### 10.14.4 四項前置準備完成紀錄與歷史不採計清冊
+
+1. **並行工作流程唯讀核對（`2026-12-31T20:34:18Z`）**：
+   - `deploy-dev.yml`：`0`、`nightly-publish.yml`：`0`、`ci-integ.yml`（`workflow_dispatch`）：`0`、`shared-dev-noncore-journey-acceptance.yml`：`0`、`shared-dev-password-journey.yml`：`0`、`shared-dev-demo-supply-renewal.yml`：`0`、`shared-dev-finish-line-acceptance.yml`：`0`、`live-document-acceptance.yml`：`0`、`passenger-interrupted-rehearsal-recovery.yml`：`0`（僅有 `ci-integ.yml` `push/dev` `53032751477` `in_progress`）。
+2. **受控車／司機確認與 `52956880846` 清場核實**：
+   - `52956880846`（`684f24d8`）已於 §10.12 確認完全清場：`5/5` 訂單 `ownerTerminal: true`、`7/7` 最終化步驟 `cleaned`、`cleanupErrors: []`、`wholeRunPassed: false`、`r14StageA: null`；該組 `drv_c3407ce2-9055-489b-88ae-302c4fe71787`／`veh_a554577e-714e-4ee4-914c-b94ca1192495`／`drvbind_8471c08546a64ac18856a4cce8a87c3d` 已離線並撤銷綁定，不可作 B 候選。原本續至 `2028-01-01` 的 `32d444a60d` 舊組亦排除不可再用。
+   - 以 `tests/e2e/owned-referral-business-journey/r14-prior-owned-target.py` 之 `discover_prior_owned_target` 唯讀預演（目標 `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`，僅於第 1 頁注入虛擬 `current_run_id` 以滿足 `r14-run-listing-incomplete` 檢核，未跳過任何真實 run）：
+     - `2026-12-31`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`（`seenRealRuns=80`、`apiTotalCount=80`）
+     - `2027-01-01`：`decision="stageA"`、`candidateCount=0`、`officialArtifact=null`（`seenRealRuns=79`、`apiTotalCount=79`）
+     - 確認下一次續期 A 將建立全新受控車與司機。
+3. **未用合成門號重新盤點（`0900000610`–`0900000618`）**：
+   - 已排除 `000–099`、`100–124`、`130–131`、`180–188`、`198–199`、`206–223`、`311`、`401–407`、`501–511`、`710–718`、`777`、`888`、`913`、`999`。
+   - 以數字邊界正則 `(^|[^0-9])090000061[0-8]([^0-9]|$)` 複掃：
+     - `git grep`（`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`）：**`0`** 筆
+     - `ai-status.json`：他卡命中 **`0`** 筆（僅本卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12` 歷史紀錄）
+     - `ai-activity-log.jsonl`：他卡命中 **`0`** 筆（僅本卡 `12` 行歷史紀錄）
+     - `.local/` 自 `2026-12-31T06:33:00Z` 後異動且 `< 20 MB` 檔案（不含本卡目錄與 `_archive*`）：掃描 `3,352` 檔與 `90` `.jsonl` 檔，他卡命中 **`0`** 筆
+     - `2026-12-31` 手動派送 `ci-integ.yml` 之 `shared-bureau-acceptance` 執行數：**`0`** 筆
+   - 結論：`0900000610`–`0900000618` 仍保持未使用，留待下一版統一收證。
+4. **收據核對腳本與歷史不採計清冊**：
+   - 已建立 `/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/verify-release-receipts.py`（模式 `0755`，僅使用 Python 標準函式庫），支援 `--self-test`、`verify-stage-a`、`verify-stage-b`、`verify-16-rows`；`python3 -m py_compile` 與 `--self-test` 皆退出碼 **`0`**（輸出：`SELF_TEST_OK: stage-a(+/-), stage-b(+/- null ETA), verify-16-rows(+/- historical exclusion)`）。
+   - **歷史執行不計入 16 列重算**：腳本強制將 **`52920803233`**、**`52956880846`**（以及 `52916115292`、`52921831291`、`52947550071`、`52867415324`）列於 `HISTORICAL_EXCLUDED_RUN_IDS`，僅留作歷史紀錄，不得計入 16 列。
+
+#### 10.14.5 本機增量證據索引與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `verify-release-receipts.py` | `20,382` | `641b2c322fa01479a191649671a362de7d090f09f96fbd227bd6db1106d06f7b` |
+| `round12-9090f473-preflight-and-ci-53032751477-audit.json` | `19,714` | `cf111eb726596eb97550fd0557909321478fba3f1f5f47c812367e4d3e66ce7d` |
+
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.15 2026-12-31 `ci-integ` `53032751477` 失敗工作單次重跑紀錄與跨秒競態根因（等 `2027-01-01T03:00Z` 夜間發布）
+
+本小節接續 §10.14，依裁定第一段完成差異邊界確認、等待 attempt 1 結束並留存全部失敗工作紀錄、單獨執行 **`gh run rerun 53032751477 --failed`** 一次、驗證 attempt 2 與 `nightly-publish.yml` 同款 `check-runs` 查詢皆回傳 `success`。舊節（第一至九節與 10.1–10.14）零改動。本輪**未手動部署**、**未建立工具分支**、**未送出續期 A**、**未修改任何產品／測試／工作流程檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.15.1 重跑前差異邊界確認
+
+- **指令**：`git diff --name-only 2f51c45404 9090f47333`
+- **結果**：共 **`14`** 檔（全數位於 `apps/api/` 與 `tests/unit/`）；`tools/development-orchestrator`、`.orchestrator`、`tools/task-dispatch` 命中 **`0`** 檔，符合准許重跑條件。
+- **異動檔案清單**：`apps/api/Dockerfile`、`apps/api/src/modules/owned-mobility/owned-mobility.controller.ts`、`apps/api/src/modules/owned-mobility/owned-mobility.repository.ts`、`apps/api/src/modules/owned-mobility/owned-mobility.service.ts`、`apps/api/src/modules/reporting/reporting.repository.ts`、`apps/api/src/modules/reporting/reporting.service.ts`、`apps/api/tests/unit/reporting-r12-durable-ack.test.ts`、`apps/api/tests/unit/reporting.service.test.ts`、`tests/unit/api-bounded-report-memory-20261231/bounded-report-memory.test.ts`、`tests/unit/api-bounded-report-memory-20261231/container-memory.mjs`、`tests/unit/c117-owned-order-retry-20261226/order-retry.test.ts`、`tests/unit/f09-approved-reservation-confirmation-queue-20261226/confirmation-queue.test.ts`、`tests/unit/pax-review-shared-order-demo-20261015/persisted-role-reads.test.ts`、`tests/unit/pax-review-shared-order-demo-20261015/persisted-roles.hosted.test.ts`。
+
+#### 10.15.2 Run `53032751477` 兩次執行工作編號與結論
+
+- **Target**：`ajoe734/drts-fleet-platform`，workflow `ci-integ.yml` Run **`53032751477`**，`head_sha` = **`9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`**。
+- **重跑指令（單獨執行一次，未與其他指令串接）**：`gh run rerun 53032751477 --failed`（`2026-12-31T20:57:32Z` 啟動 attempt 2）。
+
+| Attempt | 執行狀態／結論 | 時間（UTC） | 工作統計（共 37） | 關鍵工作編號與結論 | 備註 |
+| --- | --- | --- | --- | --- | --- |
+| **`1`** | `completed` / **`failure`** | `2026-12-31T20:23:20Z → 2026-12-31T20:56:15Z` | `22` `success`、`13` `skipped`、`2` `failure` | `orchestrator-tests`：**`164213770670`**（`failure`，`20:25:15Z → 20:27:00Z`）；`ci-integ`：**`164226873591`**（`failure`，`20:56:10Z → 20:56:15Z`，錯誤：`Orchestrator tests failed`）；`ui-shared-order-e2e`：`164213770700`（`success`，`20:25:16Z → 20:55:42Z`）；`e2e`：`164226779529`（`success`，`20:55:53Z → 20:55:56Z`） | **保留失敗紀錄，不得算成通過**。僅 `orchestrator-tests` 與彙總 `ci-integ` 失敗，無其他失敗工作。 |
+| **`2`** | `completed` / **`success`** | `2026-12-31T20:57:32Z → 20:59:42Z` | `24` `success`、`13` `skipped`、`0` `failure` | `orchestrator-tests`：**`164227535858`**（`success`，`20:57:35Z → 20:59:33Z`）；`ci-integ`：**`164228348454`**（`success`，`20:59:39Z → 20:59:41Z`） | 單次重跑完成，`head_sha` 未變，`run_attempt` = `2`。 |
+
+- **`nightly-publish.yml` 同款 `check-runs` 查詢驗證**：
+  - Endpoint：`repos/ajoe734/drts-fleet-platform/commits/9090f47333bb5a4f30c6d92a2cf06d8042de6b1b/check-runs?check_name=ci-integ`
+  - JQ：`.check_runs | (if length==0 then "missing" else (.[0].conclusion // "pending") end)`
+  - 回傳值：**`success`**（唯一筆 check-run：`id=164228348454`、`name=ci-integ`、`status=completed`、`conclusion=success`、`started_at=2026-12-31T20:59:39Z`、`completed_at=2026-12-31T20:59:41Z`）。
+
+#### 10.15.3 跨秒失敗根因定位（本卡不改測試）
+
+- **Attempt 1 失敗測試與斷言**：`test_run_once_re_stamps_current_pid_after_watch_reload`（`AssertionError: '2026-12-31T20:26:40Z' != '2026-12-31T20:26:41Z'`）。
+- **根因呼叫鏈**：
+  1. `tools/development-orchestrator/common.py:88`：`utc_now()` 回傳 `datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")`（精確度為 1 秒整數）。
+  2. `tools/development-orchestrator/control_plane/usecases/supervisor_tick.py:178`：tick 啟動時執行 `started = self.ports.utc_now()` 並寫入 `started_at` 與初始 `last_heartbeat_at`。
+  3. `tools/development-orchestrator/control_plane/usecases/supervisor_tick.py:281`：tick 結束時執行 `completed = self.ports.utc_now()` 並覆寫 `last_heartbeat_at`（`started_at` 維持 `started`）。
+  4. `tools/development-orchestrator/test_supervisor.py:2400`：測試未固定 `utc_now`，直接斷言 `started_at == last_heartbeat_at`，只要兩行之間跨過 1 秒牆鐘邊界即必然失敗。
+- **處置歸屬**：測試修正由另一張共用修正卡處理，本卡不修改 `test_supervisor.py` 或任何產品／測試／工作流程檔案。
+
+#### 10.15.4 本機增量證據索引與下一段交接
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round13-ci-53032751477-rerun-audit.json` | `27,901` | `69d02c5d8749954d5967b3d10ea7f0ab0fb82c76678673bf08bfa622f4036dd8` |
+
+- **後續與邊界聲明**：今日**不手動部署、不建立工具分支、不送出續期 A**；以 `blocker` 註明「**等 `2027-01-01T03:00Z` 夜間發布**」結束工作階段。`attempt 1` 失敗紀錄仍不得計入通過；`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.16 2027-01-01 夜間發布（`nightly-publish.yml`）與部署（`deploy-dev.yml`）唯讀查證（尚未觸發、無 `2027-01-01` 快照，禁止重送部署，以 blocker 交回）
+
+本小節接續 §10.15，依交接指示唯讀核對 `2027-01-01` `nightly-publish.yml`、`deploy-dev.yml`、GitHub 共享環境變數、並行占用與線上服務版本。舊節（第一至九節與 10.1–10.15）零改動。本輪**未重送部署**、**未手動觸發 `nightly-publish.yml`**、**未派送任何 `ci-integ.yml` 讀回或收證工作流程**、**未建立工具分支**、**未執行 `gcloud` 互動命令**、**未修改任何其他追蹤檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.16.1 必讀文件、GitHub 共享環境變數與並行占用唯讀核對
+
+- **已讀規範文件**：`.github/workflows/deploy-dev.yml`、`docs/ops/branch-strategy.md`、`docs/03-runbooks/smarttransport-tw-custom-domains.md`、`.github/workflows/nightly-publish.yml`、`AI_COLLABORATION_GUIDE.md`。
+- **Live GitHub 變數（`gh variable list` 唯讀確認，非自舊文件推斷）**：
+  - `DEV_GCP_PROJECT_ID`：`drts-dev-devcc-20260825`
+  - `DEV_GCP_REGION`：`us-central1`
+  - `DEV_GCP_CLOUDSQL_INSTANCE`：`drts-dev-devcc-20260825:us-central1:drts-dev-db`
+  - `DEV_ARTIFACT_PROJECT_ID`：`drts-dev-devcc-20260825`、`DEV_ARTIFACT_REGION`：`us-central1`
+  - `DEV_GCP_RUNTIME_SERVICE_ACCOUNT`：`drts-dev-runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com`
+  - `DEV_GCP_MIGRATION_JOB`：`drts-dev-migrate`
+- **磁碟與 API 額度（`2027-01-01T04:47:52Z`）**：`/` 可用 `30,615 MiB`（`30G`／`88%`）；`gh api rate_limit`：`core 4,387/5,000`、`graphql 4,751/5,000`。
+- **共享環境並行占用查核（`in_progress` / `queued` / `waiting`）**：
+  - 衝突工作流程（`deploy-dev.yml`、`nightly-publish.yml`、`shared-dev-noncore-journey-acceptance.yml`、`shared-dev-password-journey.yml`、`shared-dev-demo-supply-renewal.yml`、`shared-dev-finish-line-acceptance.yml`、`live-document-acceptance.yml`、`passenger-interrupted-rehearsal-recovery.yml` 及 `workflow_dispatch` `ci-integ.yml`）：**`0` 筆**。
+  - 隔離 CI／PR 執行（分列，不衝突）：`10` 筆（含 `push/dev` `ci-integ.yml` `53089613336` @ `8ea60196f0` `in_progress`、`pull_request` `ci-integ.yml` `53083829904` `in_progress` 及 `8` 筆 `pull_request` `ci-integ.yml` `waiting`）；另先於 `04:45Z` 觀測到 `push/dev` `voice-audio-e2e.yml` `53089613372` `in_progress`（`04:47:52Z` 快照時已不在 `in_progress`/`queued`/`waiting` 清單）。
+
+#### 10.16.2 2027-01-01 `nightly-publish.yml` 與 `deploy-dev.yml` 查證（第一個缺席／略過階段）
+
+- **Workflow**：`.github/workflows/nightly-publish.yml`（ID `278232584`，`state: active`，`cron: "0 3 * * *"`，default branch `main`）。
+- **第一個缺席／略過階段**：**`2027-01-01` 排程觸發尚未發生**（`2027-01-01` 共 **`0` 筆** run，`publish/v2027*` 分支 **`0` 個**，`release/v2027*` 標籤 **`0` 個**），因此後續 `green`、`delta`、快照切版與 `deploy-dev.yml` 交接皆尚未執行。
+
+| 檢查階段 | `2027-01-01` 結果（截至 `2027-01-01T04:47:52Z`） | 說明 |
+| --- | --- | --- |
+| `nightly-publish.yml` run / attempt | **無（尚未觸發）** | 最新 run 仍為 `52947484565`（attempt `1`，`schedule`，`2026-12-31T10:23:45Z → 10:24:16Z`，`success`） |
+| `green`（選最新 `ci-integ` 綠燈提交） | **無（尚未觸發）** | 未執行 |
+| `delta`（與上一版快照比對差異） | **無（尚未觸發）** | 未執行 |
+| 快照（`publish/v2027.*`、`release/v2027.*`） | **無（`0` 個 ref）** | 最新快照仍為 `publish/v2026.12.31.0` @ `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` |
+| `deploy-dev.yml` 交接（排隊／執行中／完成） | **無（`0` 筆）** | 最新 run 仍為 `52947550071`（attempt `1`，`push` `publish/v2026.12.31.0` @ `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，`2026-12-31T10:24:14Z → 11:04:14Z`，`failure`） |
+
+- **近 5 日 GitHub Actions `schedule` 實際觸發時間規律（延遲約 `7–8` 小時）**：
+  - `2026-12-27T09:56:05Z`（`52091246748`）
+  - `2026-12-28T10:58:52Z`（`52280690730`）
+  - `2026-12-29T10:36:23Z`（`52502405169`）
+  - `2026-12-30T10:25:43Z`（`52730516097`）
+  - `2026-12-31T10:23:45Z`（`52947484565`）
+  - 推估 `2027-01-01` 排程觸發仍可能落在約 **`09:56Z–10:58Z`**（未以 `sleep`/輪詢等待，亦禁止擅自重送部署）。
+
+#### 10.16.3 線上共享環境版本探測與 `origin/dev` 綠燈候選對照（不得以 dev CI 充當部署）
+
+即時無憑證 HTTP 標頭探測（不跟隨重導向，`2027-01-01T04:47:59Z–04:48:08Z`）：
+
+| 端點 | HTTP 狀態 | `x-drts-candidate-sha` | 備註 |
+| --- | --- | --- | --- |
+| `https://api.smarttransport.tw/health` | `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 仍為 `2026-12-31` 部署版 |
+| `https://drts-dev-api-r6ykdme3wa-uc.a.run.app/health` | `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `https://drts-dev-api-r6ykdme3wa-uc.a.run.app/api/health` | `200` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 一致 |
+| `https://drts-dev-fleet-partner-portal-web-r6ykdme3wa-uc.a.run.app/api/health` | `307` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 預期轉登入，SHA 一致 |
+| `https://drts-dev-referral-embed-web-r6ykdme3wa-uc.a.run.app/api/health` | `404` | `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | 預期無該路徑，SHA 一致 |
+| `https://drts-dev-ops-console-web-r6ykdme3wa-uc.a.run.app/api/health` | `403` | （私有服務無標頭） | 本機 `gcloud` 需重新驗證，未互動登入 |
+| `https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app/api/health` | `403` | （私有服務無標頭） | 本機 `gcloud` 需重新驗證，未互動登入 |
+
+- **必要修正祖先核對（`git merge-base --is-ancestor`）**：
+
+| 必要提交 | 線上現版 `684f24d8beb6` | `origin/dev` 最新綠燈 `a28af71d997d`（僅供參考，**未部署**） |
+| --- | --- | --- |
+| `7fd27e2a888e781340f209a93becb75718246f7d`（PR `#5017` 日報 ETA 修正） | **是** | **是** |
+| `d832f0f60405c947b18d1e69f43ab85f31a54e3c`（PR `#5032` `DEV-FIX-A078FBD48770D2DF`） | **否** | **是** |
+| `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b`（PR `#5036` `DEV-FIX-728DEC031F239D3A`） | **否** | **是** |
+
+- **`origin/dev` 狀態說明（嚴禁將 `dev` CI 當成部署）**：
+  - `origin/dev` HEAD：`8ea60196f0d4b579cb5b9550c5b47c3b3af31d24`（`ci-integ` `53089613336` `in_progress`）。
+  - 最新具 `ci-integ` 綠燈之 `origin/dev` 提交：`a28af71d997d2e85cc78b758b4b62e0e015d0c73`（Run `53081068657` attempt `1`，`completed/success`，`2027-01-01T03:16:46Z → 03:52:28Z`），相對 `publish/v2026.12.31.0` 有實質差異（`77 files changed, 59776 insertions(+), 1144 deletions(-)`），**但尚未切版亦尚未部署**，不能充當新部署證據。
+
+#### 10.16.4 本機增量證據索引、處置決定與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round14-20270101-nightly-publish-audit.json` | `15,226` | `c79b062cb92aa3800c4282f843a91106cf7493530726924bc6fe74be28a41107` |
+
+- **處置決定與下一步**：因 `2027-01-01` 排程 `nightly-publish.yml` 尚未觸發、線上仍停在缺少 `#5032`／`#5036` 的 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，且依規禁止重送部署，故以 **`blocker`** 交回（`waiting_for` 依 `ai-status.sh` 允許值填指定 reviewer `Claude2`，實際等待 `2027-01-01` 夜間發布排程約 `09:56Z–10:58Z` 與自動觸發的 `deploy-dev.yml` 完成，或待 `Supervisor` 裁定）。待新部署成功且確認含 `7fd27e2a888e`、`#5032`、`#5036` 後，再執行十三服務／掃描／遷移讀回、排程匯出、續期 A（全新受控目標）、機關與雙語、九身分（`0900000610`–`0900000618`）、機場與旅行社、四入口與跨 UTC 日續期 B，並重算兩套 G1–G8 共 16 列。
+- **邊界聲明**：`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.17 2027-01-01 Nightly Publish（`53103403336`／`v2027.01.01.0`）、`dev ci-integ`（`53092794374`）與在途 `deploy-dev.yml`（`53103444823`）唯讀查證（進行中，不重送部署、不輪詢）
+
+本小節接續 §10.16，沿用原分支 `gemini/shared-dev-release-workflow-repair-20261123-dev-12` 自 `045fc73bd2ad58bbc44d88febe2669eb3a34f301` 續寫。舊節（第一至九節與 10.1–10.16）零改動。本輪僅執行單次唯讀查證：**未重送部署**、**未手動切版**、**未重新觸發 `nightly-publish.yml`**、**未輪詢／`sleep`／`gh run watch`**、**未在 `53103444823` 執行期間派送任何共享環境工作流程**（`ci-integ` 讀回／排程匯出、續期 A/B、機關雙語、九身分、機場旅行社、四入口）、**未把大型 zip／raw log 複製進 `.local/`**、**未修改其他追蹤檔案**、**未開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**。
+
+#### 10.17.1 2027-01-01 Nightly Publish（`53103403336`／`v2027.01.01.0`）選版、`dev ci-integ`（`53092794374`）回執與必要修正祖先核對
+
+- **Nightly Publish 執行摘要**：
+  - Workflow：`.github/workflows/nightly-publish.yml`（ID `278232584`）
+  - Run：**`53103403336`**（attempt `1`，event **`workflow_dispatch`**，`head_branch=main`，`head_sha=90dee3b4fe9bb95b72b8e1be9429b745d5bb35f3`），Job **`164441170912`**（`cut`），`2027-01-01T06:54:20Z → 2027-01-01T06:54:48Z`，終態 **`completed / success`**。
+  - 發布結果：**`published=yes`**，版本 **`v2027.01.01.0`**。
+  - 不可變快照分支：`refs/heads/publish/v2027.01.01.0` → **`d7f2704cd12a66277a5bbae52491de5567b720f0`**。
+  - 註記標籤：`refs/tags/release/v2027.01.01.0`（tag object `a8be26bfafc5b1e57d74d14b5a0d1a5a8f7a58db` → `d7f2704cd12a66277a5bbae52491de5567b720f0`）。
+  - 選版日誌依據：當時 `dev HEAD` 為 `af1a571ec899ae951907826d961d188e0be809ed`（`ci-integ = failure`），前次快照為 `publish/v2026.12.31.0 @ 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`；往前選中 **`d7f2704cd12a66277a5bbae52491de5567b720f0`**（`1 commit(s) behind dev HEAD`）。
+  - 交接 `deploy-dev.yml` 方式：步驟 8 `Explicitly dispatch Deploy — Dev for the new snapshot` 為 **`skipped`**（因已設定 `PUBLISH_TOKEN`），由推送 `publish/v2027.01.01.0` 原生觸發 `deploy-dev.yml` 的 `push` 事件。
+- **`dev` `ci-integ` 成功回執（`d7f2704cd12a66277a5bbae52491de5567b720f0`）**：
+  - Run：**`53092794374`**（attempt `1`，event `push`，`head_branch=dev`，`head_sha=d7f2704cd12a66277a5bbae52491de5567b720f0`），`2027-01-01T05:11:09Z → 2027-01-01T05:42:59Z`，終態 **`completed / success`**（`37` jobs：`24` `success`、`13` `skipped`、`0` `failure`）。
+  - Check-run `ci-integ`：ID **`164418153362`**，`status=completed`、`conclusion=success`（`2027-01-01T05:42:57Z → 2027-01-01T05:42:59Z`）。
+- **必要修正祖先核對（目標 `d7f2704cd12a66277a5bbae52491de5567b720f0`）**：
+
+| 必要修正提交 | 說明 | GitHub Compare（`ahead_by` / `behind_by`） | 本機 `git merge-base --is-ancestor` 退出碼 | 結果 |
+| --- | --- | --- | --- | --- |
+| `7fd27e2a888e781340f209a93becb75718246f7d` | PR `#5017` 日報指派 ETA 修正 | `ahead`（`24` / `0`） | `0` | **包含** |
+| `d832f0f60405c947b18d1e69f43ab85f31a54e3c` | PR `#5032` `DEV-FIX-A078FBD48770D2DF` | `ahead`（`13` / `0`） | `0` | **包含** |
+| `9090f47333bb5a4f30c6d92a2cf06d8042de6b1b` | PR `#5036` `DEV-FIX-728DEC031F239D3A` | `ahead`（`8` / `0`） | `0` | **包含** |
+
+（本機僅唯讀執行 `git fetch origin publish/v2027.01.01.0 --quiet`，未合併／rebase 任務分支。）
+
+#### 10.17.2 Live GCP 目標、共享環境占用與線上標頭唯讀核對
+
+- **已讀規範文件**：`.github/workflows/deploy-dev.yml`、`docs/ops/branch-strategy.md`、`docs/03-runbooks/smarttransport-tw-custom-domains.md`、`.github/workflows/nightly-publish.yml`、`AI_COLLABORATION_GUIDE.md`。
+- **Live GitHub 變數（`gh variable list` 唯讀確認）**：
+  - `DEV_GCP_PROJECT_ID`：`drts-dev-devcc-20260825`
+  - `DEV_GCP_REGION`：`us-central1`
+  - `DEV_GCP_CLOUDSQL_INSTANCE`：`drts-dev-devcc-20260825:us-central1:drts-dev-db`
+  - `DEV_ARTIFACT_PROJECT_ID`：`drts-dev-devcc-20260825`、`DEV_ARTIFACT_REGION`：`us-central1`
+  - `DEV_GCP_RUNTIME_SERVICE_ACCOUNT`：`drts-dev-runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com`
+  - `DEV_GCP_MIGRATION_JOB`：`drts-dev-migrate`
+- **磁碟與 API 額度（`2027-01-01T07:30Z–07:31Z`）**：`/` 可用 `25G`（`90%` 已用，高於 20G 門檻）；`gh api rate_limit`：`core 4,439/5,000`、`graphql 4,844/5,000`。
+- **共享環境並行占用**：
+  - **占用中**：`deploy-dev.yml` Run **`53103444823`**（`in_progress`，`publish/v2027.01.01.0` @ `d7f2704cd12a66277a5bbae52491de5567b720f0`）。執行期間不得派送任何共享環境讀回、排程匯出、續期 A/B、機關雙語、九身分、機場旅行社或四入口工作流程。
+  - **隔離 PR 執行（不衝突）**：`ci.yml` `53106787072` 與 `ci-integ.yml` `53106787128`（`codex2/voice-e2e-compose-001-dev-53` `in_progress`），另有 `8` 筆較舊 `pull_request` `ci-integ.yml` 為 `waiting`；`queued=0`、`pending=0`、`requested=0`。
+- **線上公開端點標頭探測（不跟隨重導向）**：
+
+| 端點 | HTTP 狀態 | `x-drts-candidate-sha` | 備註 |
+| --- | --- | --- | --- |
+| `https://api.smarttransport.tw/health` | `200` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | 已回傳新版 SHA |
+| `https://drts-dev-api-r6ykdme3wa-uc.a.run.app/health` | `200` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | 一致 |
+| `https://drts-dev-fleet-partner-portal-web-r6ykdme3wa-uc.a.run.app/api/health` | `307` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | `location: /login?redirect_uri=%2Fapi%2Fhealth`，SHA 一致 |
+| `https://drts-dev-referral-embed-web-r6ykdme3wa-uc.a.run.app/api/health` | `404` | `d7f2704cd12a66277a5bbae52491de5567b720f0` | 預期無該路徑，SHA 一致 |
+
+#### 10.17.3 `deploy-dev.yml` Run `53103444823` Attempt `1` 單次快照（進行中）與首個失敗步驟去識別化根因（Job `164446720306`）
+
+- **基本資訊**：`Deploy — Dev` Run **`53103444823`** attempt `1`，event **`push`**，`head_branch=publish/v2027.01.01.0`，完整候選 SHA **`d7f2704cd12a66277a5bbae52491de5567b720f0`**，建立於 `2027-01-01T06:54:46Z`，`updatedAt=2027-01-01T07:11:42Z`，單次快照狀態 **`in_progress`**（`conclusion=null`）。
+- **工作狀態（已出現 `21` 個 jobs：`19` `completed/success`、`1` `completed/failure`、`1` `in_progress`；`Deploy outcome` 尚未啟動）**：
+
+| 工作名稱 | Job ID | 狀態／結論 | 時間（UTC） | 備註 |
+| --- | --- | --- | --- | --- |
+| `Prepare dev deploy` | `164441296677` | `completed / success` | `06:54:49Z → 06:55:23Z` | — |
+| `Build & push images`（14 個映像） | `164441489638`–`164441489751` | `14/14 completed / success` | `06:55:26Z → 06:59:12Z` | 全數成功 |
+| `DB migration` | `164442635858` | `completed / success` | `06:59:15Z → 07:01:07Z` | — |
+| `Deploy services` | `164443272694` | `completed / success` | `07:01:27Z → 07:08:54Z` | — |
+| `Dev health check` | `164445815946` | `completed / success` | `07:08:58Z → 07:10:50Z` | — |
+| `Fail-closed retired service cleanup` | `164446457910` | `completed / success` | `07:11:10Z → 07:11:37Z` | — |
+| `Candidate SHA quote-expiry acceptance` | **`164446720306`** | **`completed / failure`** | `07:11:41Z → 07:29:37Z` | **首個失敗工作（見下）** |
+| `Candidate SHA operational acceptance` | **`164446720173`** | **`in_progress`** | `07:11:41Z → …` | 步驟 `#27 Exercise three new shared-dev review orders` 執行中；`#28`、`#31`、`#33` `pending` |
+| `Deploy outcome` | — | 尚未啟動 | — | — |
+
+- **首個失敗工作、步驟與去識別化根因（已完成）**：
+  - **工作／步驟**：`Candidate SHA quote-expiry acceptance`（Job **`164446720306`**），步驟 **`#9`** `Exercise real shared-dev quote expiry and recovery`（exit `1`）。
+  - **測試與階段**：`tests/e2e/pax-real-quote-expiry.spec.ts:682:5`（耗時 `1,007,202 ms` = `16.8m`），Stage **`30/30` `Passenger cancels the recovered order and Ops reads the same UUID`**。
+  - **確切錯誤與呼叫鏈**：`TimeoutError: page.waitForResponse: Timeout 14995ms exceeded while waiting for event "response"`，位置 `cancelRecoveredOrder`（`tests/e2e/pax-real-quote-expiry.spec.ts:639:11` ← `L1068:26` ← `L1064:5`）。
+  - **根因判讀（去識別化）**：`ACTION_TIMEOUT_MS = 15_000`（`tests/e2e/pax-real-quote-expiry.spec.ts:257`、`L611`）。`confirmCancelTarget` 先耗去約 `5 ms`（`targetButtonCount=1`、`targetMatch="matched"`、`dialogSeenAtMs=1798788554614`，剩餘預算 `remainingMs = 14,995 ms`）；隨後 `POST /api/passenger-app/rides/a1806d86-439d-4d8e-ad97-8bfbeb97521d/cancel` 於 `1798788554617`（`2027-01-01T07:29:14.617Z`）送出，並於 `1798788569805`（`2027-01-01T07:29:29.805Z`）回傳 HTTP **`201`**（實際耗時 **`15,188 ms`**），於與 `Candidate SHA operational acceptance`（Job `164446720173`）並行執行期間超出 `waitForResponse` 期限 **`193 ms`**。
+  - **清場確認**：附件 `quote-expiry-own-created-order-cleanup` 記錄 `actualCancelHTTPStatus: 409`，`safe-confirmation-progress.json` 之 `cleanup` 為 `["already-cancelled", "close-passed", "close-passed"]`，**`0` 筆遺留訂單**。
+- **日誌與成品雜湊（僅記 ID、位元組數與 SHA-256，未複製原始 zip／log 進 `.local/`）**：
+
+| 項目 | 大小（bytes） | SHA-256 | 摘要 |
+| --- | --- | --- | --- |
+| Job `164446720306` 日誌 | `123,884` | `293ce7528bc15686428bed621914464f555fb672d3473fb109c9e9b05b9032a9` | 步驟 `#9` exit `1` |
+| Artifact `18388149491`（`shared-dev-pax-real-quote-expiry-d7f2704cd12a66277a5bbae52491de5567b720f0`） | `392,009` | `24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66` | Stage `30/30` 逾時 `193 ms`；後端回 `201`，清場 `409 already-cancelled` |
+| Artifact `18388056312`（`operational-browser-evidence-d7f2704cd12a66277a5bbae52491de5567b720f0`） | `34,799` | `323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a` | `role-sessions-cleanup-evidence.json`：`status: "passed"`、7 項撤銷／停用旗標全 `true` |
+
+#### 10.17.4 本機增量證據索引、下一步追蹤計畫與邊界聲明
+
+- **本機證據目錄**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/`（已追加至同目錄 `SHA256SUMS` 並通過 `sha256sum -c`）
+
+| 檔案 | 大小（bytes） | SHA-256 |
+| --- | --- | --- |
+| `round15-20270101-nightly-53103403336-deploy-53103444823-check.json` | `20,235` | `8857028be5b7e698aae3a0692c02f70f93092ef63f71ccf835ab5348b2f53d53` |
+
+- **下一步追蹤計畫**：`deploy-dev.yml` Run **`53103444823`** 仍在途（`Candidate SHA operational acceptance` Job `164446720173` 與尚未啟動之 `Deploy outcome`）。本輪以 **`progress`** 落盤後結束，待下次喚醒單次讀回 **`53103444823`** 最終終態（不得重送部署、不得手動切版、不得輪詢），再依終態與 `Supervisor`／既有流程決定後續（讀回十三服務／掃描／遷移、排程匯出、續期 A/B、機關雙語、九身分、機場旅行社、四入口與重算 16 列）。
+- **邊界聲明**：本輪未重送部署、未手動切版、未重新觸發 `nightly-publish.yml`、未派送任何共享環境驗收工作流程、未開 PR。`acceptance_judgment_made: false`、`credit_added: false`（**不登錄原卡 `gap_g1_g8_evidence`**）；原驗收條件、禁止事項與 `Claude2` 獨立審查均維持不變。
+
+### 10.18 F13、F17 交接查核與 2027-01-01 共享 dev 部署終態
+
+**服務已上線，部署後驗收失敗，清場尚未完整核實。** [部署 53103444823 第 1 次](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53103444823/attempts/1) 在 07:38:05Z 結束，20 項成功、2 項失敗。接續 §10.17 的同一次 push，沒有重新部署。下列時間一律為 UTC。兩套門檻目前共 0/16 通過，未登錄母卡驗收。
+
+- 發布與工具分支為 `publish/v2027.01.01.0`。遠端分支與解析後的 `release/v2027.01.01.0^{}` 均為 `d7f2704cd12a66277a5bbae52491de5567b720f0`。沿用 §10.17.1 的發布 `53103403336/1` 和 dev 整合 `53092794374/1`（24 成功、13 略過）。本輪重驗三個修正 `7fd27e2a888e`、`d832f0f60405`、`9090f47333bb` 的 `git merge-base --is-ancestor` 全部 exit 0。
+- 文件工作樹從 `af1a571ec899ae951907826d961d188e0be809ed` 快轉至 `origin/dev` 的 `239c2330faa97b4f0b01e9e15ec897e1b95fd8d6`，合併前任的 `3eec430155b75813a962ece39603a9bef54d7107` 得到 `295d8ef3e28e15a4402706760181f2d56cd83f09`。保留前 1,870 行共 461,015 bytes。部署、匯出與瀏覽器查核所用檔案已對發布版核對。文件分支不作為共享工作流輸入。
+- 準備 `164441296677`、下表 14 項建置、遷移 `164442635858`、部署 `164443272694`、健康檢查 `164445815946`、退役服務檢查 `164446457910` 均成功。最後一項記載清理開關關閉，庫存未變，不能據此聲稱已刪除服務。
+- [Deploy outcome 164455291811](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53103444823/job/164455291811) 成功。日誌回報 `deployed=yes`、`R_ACCEPTANCE=failure`、`R_QUOTE_EXPIRY=failure`。`deploy-dev.yml` 的 `outcome` 按階段順序先列營運失敗，按實際時間則是報價過期先失敗。兩者分列如下。
+
+#### 10.18.1 兩個首敗及清場範圍
+
+| 共享 dev 工作與步驟 | 成品（bytes）            | 下載 zip 的 SHA-256，均與 GitHub digest 一致                       | 結果                                         |
+| ------------------- | ------------------------ | ------------------------------------------------------------------ | -------------------------------------------- |
+| `164446720306` #9   | `18388149491`（392009）  | `24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66` | 報價過期 1 敗，07:29:37Z 結束                |
+| `164446720173` #22  | `18388056312`（34799）   | `323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a` | 營運瀏覽器 17 過，角色撤銷／停用 7 項全 true |
+| `164446720173` #27  | `18389310526`（7830024） | `a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43` | 審查訂單 2 過、1 逾時，工作於 07:37:59Z 結束 |
+
+**報價過期。** `tests/e2e/pax-real-quote-expiry.spec.ts` 的 `cancelRecoveredOrder`（611–639、1064–1083）在確認單一目標後剩 14,995 ms。`report.json` 的 attempt 與 late observation 附件記錄同單 `a1806d86-439d-4d8e-ad97-8bfbeb97521d` 於 07:29:14.617Z 發出取消，07:29:29.805Z 收到 201，15,188 ms 超出 193 ms。原流程的 `cleanupUnfinishedCancel` 收到 409 後再核對同 UUID 的乘客端終態，`safe-confirmation-progress.json` 記錄 `already-cancelled` 和兩次 `close-passed`。該單已取消，但主路徑未到 Ops 同單讀回。不得再送取消。§10.10 的舊版失敗在後續 GET，不能套用舊結論。
+
+**三單審查。** `tests/e2e/pax-review-shared-order-demo.spec.ts` 第 1557 行測試從 07:17:15.765Z 開始，耗時 960,001 ms。首錯是全案 960,000 ms 到期（1526），隨後 `assign` 的 `waitForResponse` 和按鈕 `click` 都回報 `Test ended`（2106 → 2151 → 1063、1073）。C 的 150,000 ms 步驟只跑了 57,130 ms。司機重新註冊開啟工作頁時已是 07:33:10.897Z，距全案截止只剩約 4,868 ms。
+
+1. `safe-progress.json` 的三單檔共 746 筆回應。C 單 `febc6e69-b81d-4463-b106-215b5ff85750` 在無供給、確認進入重派佇列、恢復供給與重新註冊後，索引 742 的重新派遣 POST 回 201，744 的同單 GET 回 200（索引從 0 起算）。其後沒有 Ops 任務清單、候選清單或指派成功回應。乘客頁仍顯示「正在安排車輛」，有取消按鈕。
+2. `apps/ops-console-web/app/review/page.tsx` 的 `load` 依序讀訂單、任務及最新任務的候選（107–129）。重新派遣後再執行 `load`，依候選渲染「指派 pax-review-driver-a」（297–325）。日誌只證實當時在等該按鈕，未能判定任務查詢耗時、候選為空或後端拒派。
+3. `interrupted-rehearsal-finalization` 回報新單 3、未知建單回覆 0、**3/3 unresolved**，其他進行中行程清冊 `unavailable`。失敗時 Driver 頁已關閉。`trackInterruptedRehearsal` 依賴原頁讀回，不能把執行過清場函式當成已清場。A、B 單各有獨立的 `completed_at`（07:22:59.706Z、07:29:53.842Z）、模擬扣款成功、平台原行程查詢及 PDF 雜湊，仍缺清場讀回。C 無完成或取消終態。舊中斷單明示 `countsAsEvidenceForThisRelease=false`，另跑的輪椅單通過也無法證明 C 已結束。
+4. #23、#24 是 #22 角色清場已成功時略過的備援。#28 額外分支、#31 預約逾時復原、#33 Ops 拒絕復原因 #27 失敗而略過。#29、#32、#34 雖顯示上傳成功，日誌均為找不到檔案，實際只有 #30 上傳三單成品。現有 `passenger-interrupted-rehearsal-recovery.yml` 綁定 `interrupted-passenger-rehearsals-20261017.json` 的舊版 `ebdf39ff` 和另外兩單，不能拿來查本次 C。
+
+**同時段延遲。** 報價取消的整個等待區間落在三單 B 的 `Driver start` 內（07:29:10.679Z–07:29:31.337Z，20.659 秒，步驟通過）。這段包含訂單讀取、按鈕操作、司機回應與乘客畫面確認。B 隨後付款重試、評價與文件合計 103.712 秒。C 的等待在 07:32:18.695Z 才開始。三單回應分布為 703×200、39×201、3×401、1×409，報價為 50×200、8×201、1×401。兩份 `progress.ts` 篩選過的回應均無 5xx。VM 唯讀查 Cloud Logging 遇到非互動重新驗證失敗，VM 服務身分另回 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`。缺同期 API、Ops、乘客站及資料庫延遲、重啟或錯誤日誌，不能推定兩案同因或重現 §10.13 的記憶體故障。
+
+**交回修正。** 由 Supervisor 轉交既有 `PAX-PAYMENT-CORE-20261009-DEV-8` 核對上述兩條測試。重現時分別檢查取消回應晚於剩餘預算時的同單讀回，以及整案僅餘約 4.9 秒時重派、候選載入與清場的順序。須保留兩個失敗判定、原門檻及單次操作。本卡僅記證據，跨卡 `note` 被派工守衛拒絕，沒有改動對方卡片或測試。
+
+#### 10.18.2 部署時的服務、映像與對外設定
+
+GitHub 變數指向 `drts-dev-devcc-20260825`、`us-central1`。依 `operations/verification/read-dev-cloud-metadata.py` 的 `deploy_rules` 和 `flag_access` 核對部署日誌參數。下表 13 個服務在部署日誌末次修訂均接收 100% 流量，健康檢查均首次即 Ready。API 依序為 `00437-kfp`、`00438-jvk`、`00439-fg5`。建置欄逐筆核對標籤 `d7f2704cd12a` 的 `pushing manifest` 與 `containerimage.digest`。**執行中修訂實際拉取的 digest、目前流量與服務 IAM 仍待控制面讀回。**
+
+| 服務或工作                   | 建置 job       | 推送清單 SHA-256                                                   | 部署末次修訂或執行                            | 設定／未登入 HTTP        |
+| ---------------------------- | -------------- | ------------------------------------------------------------------ | --------------------------------------------- | ------------------------ |
+| `api`                        | `164441489673` | `eb640844aef621bca344e53def48ec53ecf5ceab08967e617704c79064b91436` | `drts-dev-api-00439-fg5`                      | 公開／200                |
+| `platform-admin-web`         | `164441489672` | `be75d58c8225da075f3aa5ce34a7283cbf7edcfd2a14472141bf4cc1aa1a6ddd` | `drts-dev-platform-admin-web-00272-4rn`       | 受限／403                |
+| `ops-console-web`            | `164441489667` | `66e979833e3ec3d8d37f71ec0f333cfe88bb52c3053aaf214212d5051e67901e` | `drts-dev-ops-console-web-00273-krg`          | 受限／403                |
+| `fleet-partner-portal-web`   | `164441489682` | `575ba94841b481e7622d79123714621bfae5a44c84a1f888207145f451e001a6` | `drts-dev-fleet-partner-portal-web-00272-qpz` | 公開／307                |
+| `tenant-console-web`         | `164441489638` | `83bc04d5c19f32baf0a57575e06327659fd8c32819a9cd62ad1c68219f0c6fa1` | `drts-dev-tenant-console-web-00272-mcd`       | 公開／307                |
+| `bank-console-web`           | `164441489658` | `0cb91c468b9bc896c216ecbe47d0f3dffd4132f9ec96839d457f49086b920c31` | `drts-dev-bank-console-web-00272-jrd`         | 受限／403                |
+| `referral-embed-web`         | `164441489686` | `976250bd6634dd9fb71ef3979c936e95e54b13b807c84797cec44e00448fc5e9` | `drts-dev-referral-embed-web-00272-tnk`       | 公開／307                |
+| `enterprise-dispatch-web`    | `164441489708` | `5ba610dc02a121a4e9172ec36dbe42545d59afe6fddae678774ef49c6232164e` | `drts-dev-enterprise-dispatch-web-00272-zc8`  | 公開／200                |
+| `channel-partner-portal-web` | `164441489650` | `337dc0295209d655897edc44bd9470fd9dee8888d6f292750164ac38b29deaa8` | `drts-channel-partner-portal-web-00272-mkh`   | 受限／403                |
+| `passenger-app-web`          | `164441489725` | `b4ffb7b47651bb169cbf1ce7fdd69cb6a5eaeb0b9910240b43da13fc21553dc9` | `drts-dev-passenger-app-web-00210-r47`        | 公開／200                |
+| `agency-portal-web`          | `164441489751` | `3ff004ebd03f7331faa4bd4309cd42c29cd79e1d53891ec5532bfbfa087d8370` | `drts-dev-agency-portal-web-00126-ssf`        | 公開／307                |
+| `partner-booking-web`        | `164441489685` | `032e8ef08206aef95ee75ee944b1aa967abaf7ba2f066540ba1c004565ca72fc` | `drts-dev-partner-booking-web-00081-ztc`      | 受限／403                |
+| `voice-media-worker`         | `164441489688` | `176338473ef5022784bc92f472fdd6851ca26dd9ed5494246c9a2dd484768706` | `drts-dev-voice-media-worker-00036-5sx`       | 受限／403                |
+| `migrate`                    | `164441489711` | `ce8a0c0cd59d860eaec5f837c5ada7bcc74c9aaf373f3b98a781980b6a322b2e` | `drts-dev-migrate-ctd5x`                      | 工作無服務流量或公開入口 |
+
+- 07:58:02Z–07:58:23Z 從 VM 對部署輸出的服務 URL 各做一次未登入 GET，不跟隨重導向。API、語音及掃描器用 `/health`，網頁用 `/`。7 個公開服務均帶完整新版 `x-drts-candidate-sha`，6 個受限服務均回 403。銀行與 partner-booking 採變數未設定時的預設值。Referral 固定公開，語音固定受限。HTTP 結果僅說明這次請求可否進入。
+- `drts-dev-scanner` 不在 13 項部署內。API 參數指向該掃描器、`cloud-run-clamd`、60,000 ms。未登入回 403，尚缺 gateway、clamd 的實際映像、修訂、流量和 invoker 清單。遷移 `drts-dev-migrate-ctd5x` 於 07:01:04Z 成功結束。執行身分、映像及套用清單仍待讀回。
+- VM 執行原版 `read-dev-cloud-metadata.py --definition-sha <發布 SHA> --expected-runtime-sha <發布 SHA> --output <snapshot>` exit 1，第一個 `drts-dev-api describe` 回 `GCLOUD_EXIT_1`，沒有快照。仍須在共享工作結束後確認未有既存讀回，再依原流程一次綁定上述 SHA 與部署 ID，同開 `readonly_dev_metadata` 和 `readonly_scheduler_restart_export`。
+- **排程前後均無可採匯出。** `infra/gcp/dev/ops-drill/export_scheduler_restart.py` 的 `_read_deploy_run`（396–399）要求整筆部署成功。離線僅替換 GitHub 讀取回覆，使用本次真實終態、URL 的 run ID 與工作流名稱，原函式拋出 `deploy_run_not_succeeded`。這項檢查在讀取排程設定之後、選前後修訂和讀取兩組日誌之前。交 `SR-LIVE-OPS-001` 核對該限制與後續收據。沒有改寫結論、重啟排程或拿舊版匯出補缺。
+
+#### 10.18.3 續期與後續收證的實際進度
+
+- 07:53Z–07:54Z 查得當日已有 [ci-integ 53108446088/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53108446088)（07:42:43Z 派送，分支與 SHA 同 §10.18）。`owned-referral-business-journey` 的 `164456781163` 已通過 #7 舊目標查核及 #10 五服務前置綁定，#19 自 07:44:51Z 執行中。#20 版本覆核、#21 成品、整合結果及 A 目標都待查。兩項唯讀工作 `164456782710`、`164456782116` 均略過。其他執行中為 2 個 dev push，8 個等待中為 PR。未另派共用工作，未設定計時器，既有 `f13-stage-b` timer 和 service 均 inactive。
+- **接續原 run，禁止重送 A。** 先核 `r14StageA`、新車與司機、期限、前後五修訂與清場。確認 A 成功、授權有效、C 單與環境清場完整、無版本漂移或並行工作、同分支沒有 B，才可在 2027-01-02 00:05Z 起送一次 B，03:00Z 前結束。現階段到期拒派、`profile_correction`、`contract_update`、`insurance_update`、同單恢復派車、日報 `etaSecondsAtAssignment` 非負數值、B 清場均未驗。暫時 503 若後續成功須逐筆記錄。BUREAU 與 R14 共用同一組收據。
+- **舊版排除。** 已核主工作區 `.local/bureau-supply-renewal-acceptance-20261223/stage-ab-next/` 的 `stage-a-receipt.json`、`stage-b-52867415324-failure/report.md` 和 `verify-stage-b.log`。舊 A `52778402096` 與 B `52867415324` 均為 `32d444a6`，首檔 29 次 503 後第 30 次成功，日報 ETA 為 null 仍失敗。該組已續至 2028-01-01，不再使用。§10.3 至 §10.17 其他版本與過渡版均不併入下表。
+- **機關僅核對輸入。** 從 `18389310526` 的 B、A 兩單交叉比對評價、平台與乘車證明的原行程 ID，兩筆服務日皆為 2027-01-01。依 `owned-mobility.service.ts` 第 13039 行的 `mtr-` 規則組成候選輸入，帶 §10.2.4 的 `foreignExportJob`。原版 `shared-dev-trip-record.mjs` 的 `parseFixtureInput` 接受兩個不同的樣本，拒絕同機關外單和重複行程。未查線上歸屬、未登入或匯出，亦未將失敗測試中的資料計為通過。
+- 後續依序檢查機關雙語與匯出拒絕、九身分、機場與旅行社、四入口。§9.3.1 及 §10.14 的 610–618 僅為預選，送前須重查占用，不重用 710–718。依 `noncore-journey.spec.ts` 的 `invoice`（1223–1232）與 `billing-settlement.service.ts` 的 `listTripsToInvoice`，新行程期間從最早完程到當下前 1 ms，排除已開帳訂單。§10.2.3 的 12 月既有期間與 1 月新完程不交疊，實跑仍須查當期重疊，若有則只採行程與收據。未寄帳單、未重邀車行。
+
+#### 10.18.4 同版十六列暫算
+
+下表全部待驗。`DEV-12` 指本卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`。列出的失敗成品僅供定位。未執行者保留空缺，不以營運附件替代。兩表都只採 §10.18 的發布 SHA。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列                | 依據或失敗定位（run／成品／SHA-256）                                                                                                                                                                                                                                                                           | 有效樣本與缺項                                                                                                   | 責任卡                                                                                                                                             |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源       | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`                                                                                                                                                                                                             | 營運瀏覽器 17/17。尚缺其他介面的同版資料來源與雲端快照。                                                         | `SR-ACCEPT-001`、`DEV-12`                                                                                                                          |
+| G2 操作結果       | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`                                                                                                                                                                                                             | 營運子集通過。正式文件 5 案與角色拒絕、發票郵件寄達均無本版樣本。                                                | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`                                                                                |
+| G3 生命週期       | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`                                                                                                       | 三單與報價各失敗 1 案。續期 53108446088/1 查詢時仍在執行，尚無可採成品，缺到期拒派、續件、同單復派、日報與清場。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12` |
+| G4 跨介面         | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`                                                                                                                                                                                                             | 五角色同單 0 組。兩筆平台讀回缺機關同單，原生司機履約待驗。                                                      | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                     |
+| G5 原生裝置       | 未執行，無 run、成品或雜湊                                                                                                                                                                                                                                                                                     | 有效樣本 0。缺簽署版、雙平台實機、推播、背景定位與 3DS 返回。                                                    | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`             |
+| G6 執行環境       | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`                                                                                                                                                                                                             | 部署時 13/13 Ready。瀏覽器附件只證實版本，尚缺服務與掃描器的即時修訂、執行映像、IAM、遷移細節及前後排程。        | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                   |
+| G7 停用與受控入口 | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`                                                                                                                                                                                                             | 停用 Concierge 測項通過，清理開關關閉。四入口 0/4，缺登入撤銷、車行本人同帳號重邀與邀請到期。                    | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                          |
+| G8 回歸           | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66` | 部署後 2 項失敗、3 條旅程略過。缺同版完整收證及全角色多語、可及性回歸。                                          | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                         |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 依據或失敗定位（run／成品／SHA-256）                                                                                                                                                                     | 有效樣本與缺項                                                                                           | 責任卡                                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | 未執行，無 run、成品或雜湊                                                                                                                                                                               | 九身分 0/9。缺首次同意、拒絕後零建單、逐單確認及實體簡訊。                                               | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`                                                                                                       | 五角色同單互證 0 組。缺 C 單終態、機關明細與五角色同單對照。                                             | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66` | 完整閉環 0 組。缺 C 指派取消、報價 Ops 讀回、替代司機接單及略過的三條分支。UC08/09 仍須分列。            | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`                                                                                                       | 三單案有高低分軌跡，整案失敗。缺低分建案與客服重整同單、R08 錄音及收尾。                                 | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`                                                                                                                                 |
+| G5 乘車證明與支付     | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`                                                                                                       | 2 份 PDF 可驗雜湊。完整正式核發、重新下載、授權收款與退款 0 組。                                         | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | 未執行，無 run、成品或雜湊                                                                                                                                                                               | 新版查詢、雙語及匯出 0 次。缺雙角色、跨機關兩項拒絕、持久化與平台稽核。                                  | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`                                                                                                       | 營運角色清場 7/7。續期 53108446088/1 尚無可採成品。缺本人重邀、四入口、跨日續期與正式 GCS／ClamAV 五案。 | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 未執行，無 run、成品或雜湊                                                                                                                                                                               | 0/4 案。缺接送雙向、單趟與多車團務的行程、金額、收據及開帳。                                             | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.18.5 重驗與接回
+
+機器增量在主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round16-53103444823/`，以下記為 `$R`。從任務工作樹執行。純收證更新，未改產品、測試或工作流，沒有修正版的線上通過結果。
+
+| 查核                                                                                             | 結果與界線                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gh run view 53103444823 --attempt 1`、job log 及成品 API                                        | 讀回成功，工作流失敗。營運日誌 `164446720173.log` SHA-256 `a61e2fb44d1f378c527648019935d14df8f6a2d8f486b7e67c8614c405f40c68`，彙總 `164455291811.log` SHA-256 `fe17b424f78022f1aec9cd763a66ed14c6cda8654e6ceed21d464441e0c7eebd`                                 |
+| `timeout 30 python3 -B "$R/check.py"`                                                            | exit 0。離線重驗成品、清場、兩敗時序、建置、部署與排程阻擋條件。`builds.json` SHA-256 `cfbd295c07b139dba78a28cb6cb64ecc78613f74524e1b2a8685056bd950597b`，`public-header-sample.json` SHA-256 `e1ccf67412d68f27a3a07c8798ca7edbaceee3dbbe543c85369fa0b730e54b02` |
+| `timeout 15 python3 -B "$R/../verify-release-receipts.py" verify-16-rows --input "$R/rows.json"` | exit 0。驗列數、順序、排除舊 run 與雜湊格式，業務判定仍為 0/16。`rows.json` SHA-256 `771ffd8f6be1fff4e222bce3458642e8c65d64a6aa423df149b36266ad41c93c`                                                                                                           |
+| `(cd "$R" && sha256sum -c SHA256SUMS)`                                                           | exit 0。包含 `owned-at-0754.json`、機關離線輸入與查核結果。清單 SHA-256 `124213a94fec444937787752d22c591a229e3858f2c61ecffc59c3a0ae7ce0f3`                                                                                                                       |
+
+仍待收齊再交 Claude2 獨審與同候選必要 CI。合併後由母卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` 的 Pi 複核各列。本卡未登錄 `gap_g1_g8_evidence`。
+
+### 10.19 續期 A 終態、客服重整與同版十六列（2027-01-01 UTC）
+
+**F13 的續期 A 失敗，沒有可交給 B 的目標。F17 日報有五筆完程紀錄，缺跨日同單與機關收據。兩套共 0/16 通過。** 本節接續 §10.17、§10.18。共享 dev 的發布分支 `publish/v2027.01.01.0`、解析後的發布標籤、工具和下列五服務均為 `d7f2704cd12a66277a5bbae52491de5567b720f0`。沿用 dev 整合 `53092794374/1`、發布 `53103403336/1` 與部署 `53103444823/1`。本輪僅讀取既有紀錄並離線驗證，沒有派送、重跑、部署、登入共用角色、取消訂單或設定計時器。
+
+#### 10.19.1 原執行與另一次派送須分開
+
+[53108446088/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53108446088/attempts/1) 於 07:42:43Z 建立，08:17:41Z 結束。37 個工作中 24 成功、1 失敗、12 略過，整體 **failure**。`ci-integ` 彙總 `164467786361` 成功，但 `.github/workflows/ci-integ.yml` 第 3712 行起的 `needs` 未包含這次失敗的 [owned-referral-business-journey 164456781163](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53108446088/job/164456781163)。
+
+| 步驟   | UTC               | 結果及判讀                                                                                                                                                                                                                                            |
+| ------ | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| #6、#7 | 07:43:02–07:43:38 | 略過舊訂單復原。正式查找成功，`decision=stageA`、`candidateCount=0`，是執行前的判斷。                                                                                                                                                                 |
+| #10    | 07:43:56–07:44:02 | 五服務版本綁定成功。                                                                                                                                                                                                                                  |
+| #19    | 07:44:51–07:55:39 | 失敗，exit 1。主單已完程，客服頁重整驗證未保留，整體收尾斷言失敗。                                                                                                                                                                                    |
+| #20    | 07:55:39–07:55:44 | 五服務修訂及流量前後一致，詳 §10.19.2。                                                                                                                                                                                                               |
+| #21    | 07:55:44–07:55:46 | 上傳成功。成品 `18390051098` 共 2,448,080 bytes，下載 SHA-256 `f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c` 符合 GitHub digest。與原操作線 `.local/finish-line-20261226/f13/stage-a-run-53108446088/` 的 47 個檔案逐一比對相同。 |
+
+**另有同分支、同 SHA 的 [53112341430/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53112341430/attempts/1)**，08:20:34Z 建立，run ID 不同。08:21:26Z 唯一快照顯示 `164468860116` 正執行 #9，#6 略過、#7 成功，尚無該旅程成品。只能確認有另一筆一般旅程，未查明發起依據、A/B 判定、目標與終態。請原操作線核對來源、單次限制和清場，分開保留兩次結果，不以後者覆蓋前者。
+
+`r14-prior-owned-target.py` 的 `discover_prior_owned_target`（850–877）會排除整體與旅程都失敗的執行。以本版兩筆派送快照離線重播，將第二筆當作當前 run，第一筆貢獻 0 個目標。此子集僅驗證排除規則，未執行線上全期搜尋。**不可據此另送 A 或送 B。** 原訂 2027-01-02 00:05Z 至 03:00Z 前的窗口仍須有效且唯一的 A、同版工具和五服務、完整清場、原授權、無共享占用及原操作線查無既有 B。目前條件未滿足。
+
+#### 10.19.2 版本、訂單、日報與 503
+
+`runtime-before.json` 與 `runtime-after.json` 位元組相同，SHA-256 均為 `2d9bed7da46a2a3152e9513583cbd92d224c318beecc0aa09698de9a4085afce`。每個服務在兩個時間點均只有下列修訂接收流量，且與 §10.18.2 的末次部署修訂一致。
+
+| 服務     | #10 與 #20 的修訂                             | 兩次流量 |
+| -------- | --------------------------------------------- | -------- |
+| API      | `drts-dev-api-00439-fg5`                      | 100%     |
+| Admin    | `drts-dev-platform-admin-web-00272-4rn`       | 100%     |
+| Ops      | `drts-dev-ops-console-web-00273-krg`          | 100%     |
+| Fleet    | `drts-dev-fleet-partner-portal-web-00272-qpz` | 100%     |
+| Referral | `drts-dev-referral-embed-web-00272-tnk`       | 100%     |
+
+- `journey-evidence.json`（SHA-256 `6a7ef0f0acd0c7102b89d2fd212e0da0476680659cfb11e326837a7b317b4a53`）的事件索引從 0 起算。17–19 記錄新司機 `drv_3e7c6caf`、車 `veh_a1560964` 的 `ready:NONE` 與當日到期核准。只列合成 ID 前綴。沒有正式目標投影，不能從草稿事件拼出有效期限或 B 輸入。
+- `cancellations/run-finalization-facts.json`（SHA-256 `255e5d421c1d3034cb1d495eb3498bf5cc28d7f55d8329a0decc2e18d343cde6`）記錄 8/8 建單已回覆且 `ownerTerminal=true`。主單 `65763539` 完程。未派車 `39a40f19` 取消回 200。已派未到 `26afa3ea`、已到未載 `494ef7cd`、行駛中 `1497ac41` 的取消各回預期 409 `ORDER_NOT_CANCELABLE`，均由司機正常完程。另有兩筆預約 `0ac96288`、`5691b296` 及改派 `1124caf4`。四筆低分各有案號。
+- 清場 10/10 `cleaned`，依序為客服收尾、第二位司機離線與解除綁定、第一位司機離線與解除綁定、Fleet 清理、Referral、Ops、Admin 會話撤銷、瀏覽器關閉。兩項證據寫入均為 `written`，`cleanupErrors=[]`。這八單與 §10.19.4 部署三單的 ID 交集為空。
+- 日報三個下載均完成並重算 SHA-256。CSV `8ce88769f2b9a1fda8184b9c2f0bad6efe3b4c8535ee868f68e11fca18e27b7f`，XLSX `c15787f97c0cf47ede602132cb285dec6b4ecc3f3fb406af85f59c0a4b748373`，PDF `42d09257cd211c0c715b66ef3a3f7e2d543a179a905f5c9af19ad7f1020763fe`。CSV 五筆完程的 `etaSecondsAtAssignment` 都為 0，包括 `redispatchCount=1` 的 `1124caf4`。依 `daily-report-downloads.ts` 925–931，0 是有效非負值。該筆為 A 的一般改派，尚未驗證到期拒派後重新開派的同單 ETA。
+- 唯一明載的 503 為索引 214 的日報模擬 `REPORT_REBUILD_FAILED`。215 解除攔截，216 同主單同請求雜湊實際重試回 201。這次上傳收據沒有逐次 PUT 狀態。`tests/e2e/operational-document-upload.ts` 1082–1125、1355–1371 回傳 `putAttempts` 和 `transientHistory`，但 `owned-business.spec.ts` 1348–1401 僅保留確認下載與檔案摘要。下表各檔均已驗掃描乾淨與讀回雜湊相同，503 次數皆未知。舊版 B 的 29 次重試不併入。
+
+| 供給       | 依序配對的事件索引與文件 ID 前綴               | 上傳結果 |
+| ---------- | ---------------------------------------------- | -------- |
+| 第一組司機 | 9 `637caed1`、10 `3e27815c`                    | 2/2 成功 |
+| 第一組車輛 | 12 `6f799d46`、13 `3b67789c`、14 `3be07bd5`    | 3/3 成功 |
+| 第二組司機 | 153 `a58540b3`、154 `0174de60`                 | 2/2 成功 |
+| 第二組車輛 | 156 `113c120b`、157 `a5b1b0cb`、158 `80422106` | 3/3 成功 |
+
+#### 10.19.3 客服首敗與可重現條件
+
+**線上判定。** `tests/e2e/owned-referral-business-journey/` 下的 `owned-business.spec.ts:5755` 經 `protocol.ts:133` 拋出 `Error: authoritative whole-run finalization passed`。字串是所要求的條件。實際 `wholeRunPassed=false`、`completed=false`、`r14StageA=null`、`r14StageB=null`。主單四個客服寫入均已確認，轉案已回覆，重播、客服結果及清場均為 `verified`，但兩層 `uiRefresh` 都缺席，`transfer.unresolved` 保留 `operator-ui-refresh-unverified`。錄音僅有合成索引，`finalizeRecording.status=unobserved-retained`。
+
+1. 對原成品執行 `run-finalization.ts:910` 的 `unresolvedFacts`，以原始原因 `completed` 得到唯一未解項 `r08-operator-ui-refresh-unverified`。失敗後 `finalizeAfterRunner` 將原因改為 `runner-failed`，另列 `run-runner-failed`。這兩個標記源於同一次失敗。`owned-business.spec.ts:6171–6240` 要求整體通過才產生 A 目標。
+2. **VM 最小重現。** 在既有 `r08-callcenter.test.ts` 的 `fullHarness` 中，正常重整及關頁可通過。僅將模擬的同源 GET 回覆延至 `page.close()` 才釋放，其餘 UI 驗證照常成功。原版 `R08ExistingFull.run` 在最後一次路由檢查後保存 `verified`，`stop()` 設定關閉旗標。遲到的回覆進入 `route` 錯誤分支，`invalidateUiRefresh` 清除驗證，清場再次保存，便重現上述組合與相同兩個未解標記（`r08-callcenter.ts` 465–469、765–777、1041–1058、1469–1489、1512–1521）。模擬沿用瀏覽器、HTTP、資料來源與儲存邊界，實際執行原版路由、重播及收尾邏輯。
+3. **交回範圍。** 原成品沒有保留遲到請求的方法、路徑與關頁時序，尚不能斷言線上是同一筆 GET。請 Supervisor 轉原客服旅程維護線核對最後一次檢查與關頁間的請求，區分關頁中止與實際介面錯誤。須保留未授權 POST、錯單連結、版本不符、重播失敗的拒絕與完整清場。本卡未改驗證器或放寬條件。
+
+#### 10.19.4 部署三單、供給與 OPS 可用證據
+
+[53103444823/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53103444823/attempts/1) 的 `164446720173` #27 成品 `18389310526` 見 §10.18.1。重驗 `report.json` 內嵌附件及原始 `safe-progress.json`。三筆 `interrupted-rehearsal-finalization` 均為 `unresolved`，都未取得 `before` 或 `after`，其他進行中行程清冊為 `unavailable`。
+
+| 部署審查訂單 | 個別證據                                                                                                                         | 仍缺的權威讀回                                                           |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| A `2358e150` | API 07:22:59.706Z 完程，模擬扣款 `captured`                                                                                      | 原訂單收尾及供給釋放                                                     |
+| B `f4e230e5` | API 07:29:53.842Z 完程，模擬扣款首次失敗後 `captured`                                                                            | 原訂單收尾及供給釋放                                                     |
+| C `febc6e69` | 重派前為預約排隊，742 重派回 201、744 查詢回 200。此後只有司機工作檢視回應，缺回應內容。三個案例的 JSON 附件只有收尾清單提到 C。 | 訂單是否完程或取消、最後任務與指派、是否仍保留司機或車輛。司機頁已關閉。 |
+
+- `apps/ops-console-web/app/review/page.tsx` 13–16、212–231 對原演練 a、b 兩位司機分別送出 `work-state`。用 `tests/e2e/pax-review-shared-order/progress.ts` 的 `createJourneyProgress` 離線送入兩個工作狀態回應和一個重派回應，只記下重派。操作按鈕與後續裝置註冊不足以證實終態。輪椅單 `808c3b8a` 使用 b 組，也無法證實 C 或 a 組已釋放。
+- `trackInterruptedRehearsal` 使用原乘客頁並可能執行取消。`passenger-interrupted-rehearsal-recovery.yml` 第 92 行即使選 `inspect` 也固定傳入 `interrupted-passenger-rehearsals-20261017.json`。該清單僅有 `128b865e`、`1534dbdf`，與三單交集 0，且 `recover-interrupted-passenger-rehearsals.cjs` 208–226 要求版本 `ebdf39ff`。`dev-owned-operational-fixture-cleanup.yml` 另限 run `37906298090`、成品 `11606165993`，已停用線上認證。未找到既有授權且綁定本輪三單及供給的唯讀入口。交既有 `PAX-PAYMENT-CORE-20261009-DEV-8` 併查 §10.18 兩項逾時。未變更清單、權限或訂單。
+- **控制面。** GitHub 變數仍為 `drts-dev-devcc-20260825`、`us-central1`。自本次部署建立至 08:21Z 的手動工作清單只有上述兩筆。`readonly-dev-metadata` 和 `readonly-scheduler-restart-export` 在第一筆的 `164456782710`、`164456782116` 及第二筆的 `164468861128`、`164468861152` 均略過。GitHub 成品清單首 100 筆已涵蓋部署開始時間，沒有這兩類匯出。VM 用同版 `read-dev-cloud-metadata.py` 唯讀查詢，首個 API describe 即回 `GCLOUD_EXIT_1`，exit 1，無快照。仍缺完整 13 服務、掃描器與遷移工作的控制面讀回。
+- **交 `SR-LIVE-OPS-001`。** 可共用 §10.18.2 部署時的 13 個修訂、14 個建置摘要、遷移執行 `drts-dev-migrate-ctd5x` 及本節五服務讀回。排程須綁 `scheduler_deploy_run_id=53103444823` 和本版 SHA。離線代入原部署 GitHub 回覆，`export_scheduler_restart.py` 的 `_read_deploy_run` 第 396–399 行仍回 `deploy_run_not_succeeded`（20 成功、2 失敗）。保留守衛，未取得前後匯出或重啟證據，單一成功 job、別版或別筆部署均不採計。
+
+#### 10.19.5 尚未執行及同版重算
+
+| 項目                            | 本輪結果                                                                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| B 到期拒派                      | 未跑。沒有有效 A 目標，缺過期司機、車輛及同單拒派。                                                                       |
+| B 司機續件 `profile_correction` | 未跑，缺送審、核准與證照讀回。                                                                                            |
+| B 合約續件 `contract_update`    | 未跑，缺送審、核准與車籍及合約讀回。                                                                                      |
+| B 保險續件 `insurance_update`   | 未跑，缺送審、核准與保險讀回。                                                                                            |
+| B 同單恢復派車                  | 未跑，缺同一車與司機重新可派、原單重開及指派。                                                                            |
+| B 日報、客服與清場              | 日報 ETA 未驗，客服重整未驗，B 的訂單、供給與會話終態未驗。                                                               |
+| 機關、九身分                    | 兩次執行的共享機關和九身分工作都略過。原機關輸入含 `foreignExportJob`，仍缺實際雙語、匯出與非本人拒絕結果。未用預選身分。 |
+| 機場與旅行社、四入口            | 依序皆未跑。缺當期發票區間、四案及四入口登入撤銷。未寄帳單或重邀車行。                                                    |
+
+下表只使用本版共享 dev 成品。失敗成品用於定位，部分證據及略過均不計通過。隔離 CI 的同名機關、九身分與機場測試不列入。舊 A `52778402096/1` 與 B `52867415324/1`（`32d444a6`）、§7–9 舊收據及其他過渡版繼續排除。`DEV-12` 為本卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 本版依據（run/attempt、成品、SHA-256）                                                                                                                                                                                                                                                                                                                                                                               | 判定及缺項                                                                                          | 責任卡                                                                                                                                                                                            |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                                                                                                                             | 部分。營運 17 案與受控日報可核。其他介面來源及雲端快照缺件。                                        | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                                                                                                                             | 部分。日報三格式可讀。缺正式文件五案、角色拒絕與帳單郵件寄達。                                      | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                       | 失敗。三單、報價逾時，續期 A 無目標。缺 C 與供給終態及跨日 B 全程。                                 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                                                                                                                             | 部分。平台兩筆完程，續期另有八單。五角色同單仍 0 組，缺機關與原生司機對照。                         | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無 run、attempt、成品或 SHA-256                                                                                                                                                                                                                                                                                                                                                                                      | 未跑。缺簽署版雙平台實機、推播、背景定位和 3DS 返回。                                               | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`                                                            |
+| G6 執行環境   | `53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                                                                                                                                                                                                                                   | 部分。五服務兩次讀回一致。兩項唯讀工作略過，缺完整服務與掃描器映像、流量、IAM、遷移與排程前後匯出。 | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                                                                                                                             | 部分。角色及續期會話已清理。四入口未跑，缺登入撤銷、車行本人重邀和邀請到期。                        | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c` | 失敗。部署兩敗，三條後續旅程略過，A 失敗。缺同版全流程、各角色多語和可及性。                        | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 本版依據（run/attempt、成品、SHA-256）                                                                                                                                                                                                                                                                         | 判定及缺項                                                                                           | 責任卡                                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53108446088/1`、`53112341430/1` 均略過，無成品或 SHA-256                                                                                                                                                                                                                                                      | 九身分工作略過，0/9。缺首次同意、拒絕後零建單、逐單確認和實體簡訊。                                  | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`                                                                                                                                                                                                             | 部分。五角色 0 組。C 尚無終態，缺機關明細和同單互證。                                                | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c` | 失敗。續期四項取消符合預期。缺 C 指派取消、報價 Ops 讀回、九身分替代司機接單及 UC08、UC09 各自證據。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                       | 失敗。四筆低分有案號，客服重播與清場成功。重整證明失效，僅有合成錄音索引，缺錄音收尾。               | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                       | 部分。兩份 PDF 及受控旅程非正式憑證。缺正式核發、重下載、收款及退款。                                | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53108446088/1`、`53112341430/1` 均略過，無成品或 SHA-256                                                                                                                                                                                                                                                      | 機關工作略過。缺雙角色查詢、雙語、跨機關與非本人匯出拒絕、持久化及平台稽核。                         | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`                                                                                                       | 失敗。十份上傳有讀回，重試次數不明。缺有效 A、三份續件、正式 GCS／ClamAV 五案、本人重邀及四入口。    | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run、attempt、成品或 SHA-256                                                                                                                                                                                                                                                                                | 未跑，0/4。缺接送雙向、單趟及多車團務的行程、金額、收據、當期重疊核對與開帳。                        | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.19.6 重驗方式與接回
+
+VM 文件基準 `7325fffab513a50347c6713289273f42a707f300` 已包含 `origin/dev` 的 `239c2330faa97b4f0b01e9e15ec897e1b95fd8d6`。前 1,977 行共 491,184 bytes 保留。以下 `$R` 為主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round17-53108446088` 的絕對路徑，從此任務工作樹執行。所涉測試、讀回工具及工作流已與發布 SHA 比對。文件增量未改產品，無修正版線上結果。
+
+| 核對                                                                                                                                                                      | 實際結果                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gh run view 53108446088 --attempt 1`、工作日誌與成品 API                                                                                                                 | 查詢成功，工作流失敗。日誌 `164456781163.log` 共 104,082 bytes，SHA-256 `d1fcce5a67ec2dfe11f535f52dd5b9ef8ef6d038fbd1a3cc1b082366a09422ea`。另一筆快照為 `other.json`。 |
+| `timeout 35 python3 -B "$R/check.py"`                                                                                                                                     | exit 0，驗成品、兩組訂單、五服務、日報、目標排除及排程拒絕。前輪 `round16-53103444823/SHA256SUMS` 43 項均符合。                                                         |
+| `verify-release-receipts.py verify-stage-a`                                                                                                                               | exit 1，`verify-stage-a.log` 四項不符，分別為整體、旅程、收尾及 A 目標。                                                                                                |
+| `timeout 75 node_modules/.bin/vitest run --config "$R/r08.config.mjs" --reporter=verbose`                                                                                 | exit 0。沿用原測試，記憶體中擴充模擬邊界，99 個原案例與 2 個重現均符合預期。設定檔 SHA-256 `e0d15ef32cfe6ae1cc9e2aaa4ec00adec591da10c23144759139b0c903b6dcb3`。         |
+| `timeout 15 node_modules/.bin/tsx "$R/progress-check.ts"`                                                                                                                 | exit 0。只驗證紀錄器的篩選範圍。                                                                                                                                        |
+| `timeout 90 node_modules/.bin/vitest run tests/unit/owned-referral-business-journey/{r08-callcenter,run-finalization,r14-approved-renewal}.test.ts --no-file-parallelism` | exit 0，原測試 299/299，已包含前列 99 案。                                                                                                                              |
+| `timeout 60 python3 -B -m unittest discover -s tests/unit/owned-referral-business-journey -p test_r14_prior_owned_target.py`                                              | exit 0，16/16。                                                                                                                                                         |
+| `timeout 15 python3 -B "$R/../verify-release-receipts.py" verify-16-rows --input "$R/rows.json"`                                                                          | exit 0，16 列結構及舊 run 排除通過，`rows.json` SHA-256 `499ecd635359938e1165079ab313dbf43ea6cec3e83dca7c7ff2b8da67873d9a`。                                            |
+
+請原操作線先核對 `53112341430/1`，BUREAU、R14 共用同一組執行紀錄。保留草稿 #5055，待缺件補齊後再交 Claude2 獨審、同候選必要 CI 與合併。母卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` 由 Pi 複核，未登錄 `gap_g1_g8_evidence`。
+
+### 10.20 同版兩次 A 的派送、目標與日報核對（2027-01-01 UTC）
+
+**第二次 A 的旅程成功，尚不能啟動 B。** 第一次 A 已使用本輪唯一一次派送機會。第二次另外建單，未找到另行授權。第二次的整體 CI 在本輪唯一快照仍執行中，部署三單及供給的清場缺口也未消除。F13 未證實跨日續件與復派，F17 有日報下載與拒絕紀錄，仍缺 B 的同單 ETA 及機關收據。兩套合計 **0/16 通過**。
+
+#### 10.20.1 觸發來源、先後順序與授權
+
+兩筆皆由 GitHub 同一帳號（`actor` 與 `triggering_actor` 相同）在 `publish/v2027.01.01.0` 以 `workflow_dispatch` 觸發 `.github/workflows/ci-integ.yml`。兩次各自為 attempt 1。發布分支、標籤 `release/v2027.01.01.0` 指向的提交、實際 checkout、`definitionSha`、`runtimeSha` 和部署 `53103444823/1` 都對應 `d7f2704cd12a66277a5bbae52491de5567b720f0`。該版包含 `7fd27e2a888e`、`d832f0f60405` 和 `9090f47333bb`，dev 整合 `53092794374/1` 與發布 `53103403336/1` 見 §10.17。部署 07:38:05Z 結束，20 成功、2 失敗，服務已更新。
+
+| 執行與建立時間                                                                                                | 旅程工作及判定                                                                                                                                                       | 主單、第一組供給及成品                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [53108446088/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53108446088/attempts/1) 07:42:43Z | `164456781163` 的 #7 選 A，#19 失敗，#20、#21 成功。08:17:41Z 整體失敗，彙總成功不抵銷旅程失敗。                                                                     | `65763539`、`drv_3e7c6caf`、`veh_a1560964`。成品 `18390051098`，SHA-256 `f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`。無 A 目標。         |
+| [53112341430/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53112341430/attempts/1) 08:20:34Z | [164468860116](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53112341430/job/164468860116) 的 #7 也選 A，#19–21 成功。08:33:14Z 工作結束。整體見下節。 | `724aab58`、`drv_2dd281f3`、`veh_fd5baf8c`。成品 `18391407015`，SHA-256 `6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`。有一份 A 目標資料。 |
+
+- **同一種操作，兩次獨立寫入。** 第二次在前次結束 2 分 53 秒後建立。兩份 `nonce`、建單日誌的 `bodySha256` 均不同，兩組各八筆訂單沒有交集，兩次合計四組司機、車輛和綁定也不重複。工作流第 229–280 行的並行限制只防止同時執行，沒有檢查本卡的派送次數。兩次 #6 都略過、#7 都回 `stageA`、`candidateCount=0`。第一次旅程和整體都失敗，依 `r14-prior-owned-target.py:862–877` 排除。零個舊目標不會恢復派送額度。
+- **授權核對。** 任務 #5026 與 Supervisor 07:30:12Z、07:49:44Z 的紀錄要求各一次、已有執行即接續。08:18:49Z 明令不得重送 A，早於第二次建立。08:37:50Z 交辦唯讀查核。查兩個 run 編號在本庫的議題與留言、#5055 留言及本卡活動，未找到第二次 A 的另行核准或能把該帳號連回特定操作者的派送單。兩份原操作線目錄只證明收到成品。比對依據見 `first-source.json`、`attempt.json` 及 `directives.json`。請 Supervisor 沿原操作線核對第二次的發起依據與可否採認，保留兩次紀錄。不得再送 A。
+- **後續派送。** §10.19 的兩筆清冊與本次 `created>2027-01-01T08:20:34Z` 查詢銜接，截至 08:40:07Z 未見後續手動派送。這份清冊不能代替 B 送出前的查重。
+
+#### 10.20.2 第二次旅程與 CI 觀測界線
+
+| 步驟 | UTC               | 結果                                                                                                                            |
+| ---- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| #2–5 | 08:20:44–08:20:55 | 版本、實際 checkout 和離線分配檢查成功。                                                                                        |
+| #7   | 08:20:55–08:21:24 | 查找成功，評估日為 2027-01-01，進入 A。                                                                                         |
+| #10  | 08:21:38–08:21:42 | 寫入前綁定五服務成功。                                                                                                          |
+| #19  | 08:22:26–08:33:08 | 完整旅程 1 案通過。                                                                                                             |
+| #20  | 08:33:08–08:33:12 | 五服務修訂及流量不變。                                                                                                          |
+| #21  | 08:33:12–08:33:13 | 上傳成功。ZIP 2,241,648 bytes，下載、GitHub digest 與日誌 SHA-256 相符。38 個檔案通過正式封存檢查，逐檔等於原操作線的解壓內容。 |
+
+**最後觀測 08:38:52Z**，`53112341430/1` 為 `in_progress`，無結論。當時列出 34 個工作，18 成功、12 略過、4 執行中。待查 `ui-shared-order-e2e`（`164469491870`）、`ui-bureau-acceptance-e2e`（`164469491984`）、單元分片 3/4（`164469855219`）及 1/4（`164469855310`）。當時尚無 `ci-integ` 彙總 job ID。後續只讀原 run 的完整工作清單、彙總及終態。旅程日誌和成品均已取得。
+
+四份 `runtime-before.json`、`runtime-after.json`（兩次旅程各有前後快照）均為 `2d9bed7da46a2a3152e9513583cbd92d224c318beecc0aa09698de9a4085afce`。對照 §10.18.2 末次部署，API `00439-fg5`、Admin `00272-4rn`、Ops `00273-krg`、Fleet `00272-qpz`、Referral `00272-tnk` 每次皆為單一修訂 100% 流量。
+
+#### 10.20.3 第二次 A 的目標、客服和清場
+
+- **供給。** `journey-evidence.json` SHA-256 `5cd6e0620b31739bd0044a8fd3ba8d28db9382e04141a0fff7075331b14820a8`。下列事件由 0 起算。第一組車 `SIM-07EBAA9B` 與司機的兩份送審、主合約、保單及身分均不同於舊 A `52778402096/1`。車行送審、平台分別於 08:24:15.912Z、08:24:22.187Z 核准司機與車輛。五件文件各自掃描乾淨、核准且讀回雜湊相同。合約與保單到 2027-01-01T23:59:59.000Z，職業駕照與執業登記證到 2027-01-01。事件 17–19 雙方 `ready:NONE`，26–29 同車同司機接單、出發、抵達、載客。主單 08:24:29.828Z 完程。
+- **目標。** `owned-business.spec.ts:6171–6240` 收尾後保存 `r14StageA`，`r14StageB=null`。兩份收據僅第二份有 A 資料。用實際快照呼叫 `validate_candidate_artifact`，因整體未成功而回 `r14-run-identity-or-state-mismatch`。獨立以當日核對 `validate_stage_a_projection` 回 `r14-stage-a-not-yet-expired-utc-rollover-required`。沒有改日期或代填成功。跨日須由正式 30 日查找確認唯一有效目標，現在不能宣告 `stageB/1`。若整體最後失敗，即使旅程通過也會被 `r14-passed-journey-in-unsuccessful-run` 擋下。保留重複目標拒絕。
+- **R08。** 第二次事件 226、`r08.uiRefresh` 與 `r08.transfer.uiRefresh` 一致指向主單。四項客服寫入已確認，轉案已回覆，重播、重整與清場均為 `verified`。重選相同通話、回電、錄音索引與客訴連結，只有一案，狀態 new、未指派，轉案鍵停用。錄音仍為合成索引，收尾 `unobserved-retained`。以 `run-finalization.ts:910` 的 `unresolvedFacts` 重算，第一次回傳 `run-runner-failed` 和 `r08-operator-ui-refresh-unverified`，第二次回傳空清單。第二次同碼成功仍無法還原第一次關頁時序。§10.19.3 的延遲 GET 僅是可重現條件，缺第一次的請求方法、路徑與關頁時間。維持未授權寫入、錯單、版本不符、重播與重整失敗的拒絕條件。
+- **訂單與清場。** `cancellations/run-finalization-facts.json` SHA-256 `9da7b92936343ab373eb3f0032e69b8c0b9b0c38f58b167afecffb2562717baf`。八單均已確認且 `ownerTerminal=true`。未派車取消回 200，已派未到、已到未載、行駛中各回預期 409 `ORDER_NOT_CANCELABLE` 後正常完程。另有主單、兩筆預約及改派單，四筆低分均有案號。客服、兩位司機離線與解除綁定、Fleet 清理、三會話撤銷及關閉瀏覽器共 10/10 `cleaned`。兩項證據寫入成功，`cleanupErrors=[]`、`wholeRunPassed=true`。此結果只涵蓋這次旅程。
+
+#### 10.20.4 上傳、日報與權限
+
+第二次 A 十份上傳均有確認與下載事件。沿 §10.19.2 的記錄範圍，每份都缺 `putAttempts`、`transientHistory`，無法判定各次 PUT 的 503 次數。唯一明載的 503 是事件 223 模擬日報重建失敗，224 解除攔截，225 用相同請求雜湊重試回 201。沒有把舊 B 的 29 次重試算入。
+
+| 供給       | 事件索引與文件 ID 前綴                         |
+| ---------- | ---------------------------------------------- |
+| 第一組司機 | 9 `2886a8e2`、10 `283e0971`                    |
+| 第一組車輛 | 12 `a6a9755a`、13 `4c6bdfad`、14 `be7e1d13`    |
+| 第二組司機 | 156 `a19025cd`、157 `c1a1437d`                 |
+| 第二組車輛 | 159 `79ed63c5`、160 `51c2724f`、161 `630b2a61` |
+
+主單與一般改派單 `f5101bad` 的日報預覽均為 10 列，本次受控 5 列，另 5 列歸屬未驗。依 `daily-report-downloads.ts:849–868、925–972、998、3281–3305`，完程列須有有限且非負的 `etaSecondsAtAssignment` 才能通過。這兩單符合檢查，未保留數值。第一筆 A 的 0 不移用到第二筆或跨日 B。
+
+主單及 `TEN03-06-custody.json` 五次補充檢查各驗三種格式。18 份皆完成且比對呈現內容一致，因各有歸屬未驗的其他列而按規則略過原檔留存。下表為主單收據和事件 204、206、208 交叉核對的摘要，不能在 VM 從原檔重算。事件 210–215 三組明細與下載各回 403 `AUTH_REALM_DENIED`，220 確認原工作不變。這是車行角色拒絕，機關的非本人匯出仍待驗。
+
+| 格式 |  bytes | 主單下載收據 SHA-256                                               |
+| ---- | -----: | ------------------------------------------------------------------ |
+| CSV  |  6,597 | `c5ee423a9c0d0cc3e427fb7fd84f5b55da41f3ff8f4dcc0ba3ec55a6a92af595` |
+| XLSX |  9,546 | `c74417797c1e9398d7afcf47eedc0079f1dfed25e3a3d71ca02b8ce39b621edd` |
+| PDF  | 80,915 | `20d6005fd0d65035e46ff0cf66a1ba79f57ae00d392ae9bc08646218e3c3e1be` |
+
+#### 10.20.5 共享環境與同版十六列
+
+| 順序與範圍           | 可用收據及缺件                                                                                                                                                                                                                                                                                                                                        |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 部署清場             | §10.18.1、§10.19.4 三單收尾仍為 3/3 未解。部署 A、B 另有完程證據，C `febc6e69` 及供給仍缺權威終態。報價取消逾時後回 201、清理 409 已取消，缺 Ops 同單讀回。續期兩次各自清場均不能補這三單。維持 `PAX-PAYMENT-CORE-20261009-DEV-8` 唯一寫入線，未自行取消或清理。                                                                                      |
+| 控制面及排程         | 第二次 `164468861128`、`164468861152` 均略過。與 §10.19.4 清單合查未見新匯出。沿用 §10.18.2 的 13 個末次修訂、14 個建置摘要、7 公開與 6 受限回應、scanner 403、遷移 `drts-dev-migrate-ctd5x` 成功。缺目前全套修訂、實際映像、流量、IAM、掃描器雙容器和遷移套用清單。原部署仍觸發 `deploy_run_not_succeeded`，前後排程匯出皆缺，交 `SR-LIVE-OPS-001`。 |
+| 機關查詢、匯出與雙語 | 第二次 `164468860985` 略過。兩筆完程及 `foreignExportJob` 僅過離線輸入驗證，缺雙角色、兩種語言、跨機關與非本人拒絕。隔離 CI 的 `18390334296` 不計入。                                                                                                                                                                                                 |
+| 九身分               | 第二次 `164468861352` 略過，0/9。未使用預選門號，保留 §9.3.1 和 710–718 禁用區間。隔離成品 `18391815457` 不計入。                                                                                                                                                                                                                                     |
+| 機場、旅行社及四入口 | 共享旅程未跑，無當期重疊判定。須先核 12 月發票與此次區間，重疊時只驗行程與收據。隔離機場成品 `18390834185` 不計入。四入口登入及撤銷未跑。                                                                                                                                                                                                             |
+| B 到期拒派           | 未跑，缺同一車與司機到期後的拒派及原單紀錄。                                                                                                                                                                                                                                                                                                          |
+| B 三份續件           | `profile_correction`、`contract_update`、`insurance_update` 均未跑，各缺送件、審核及更新後讀回。                                                                                                                                                                                                                                                      |
+| B 同單恢復           | 未跑，缺恢復可派、重開、原單指派與完程。                                                                                                                                                                                                                                                                                                              |
+| B 日報、客服及清場   | 未跑，缺重開同單的 ETA、客服重整、訂單終態、供給釋放及會話撤銷。                                                                                                                                                                                                                                                                                      |
+
+下表 `DEV-12` 指本卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`。列內只引用本版成品。失敗用於定位，部分、待核、略過及未跑均不計通過。§7–9 的舊版、§10.3 的過渡版及 `32d444a6` 的 A `52778402096/1`、B `52867415324/1` 另列於原節，不併入。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 本版 run/attempt、成品與 SHA-256                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 判定及缺項                                                                                              | 責任卡                                                                                                                                                                                            |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                             | 部分。營運 17 案及兩份日報有來源，第二筆主單有 5 列歸屬未驗。缺其餘介面來源與雲端快照。                 | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。三格式下載及 6 次角色拒絕可核。缺正式文件五案、文件角色拒絕和帳單郵件寄達。                       | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                       | 失敗。部署兩敗，第一次 A 失敗，第二次待核。缺 C 與供給終態、授權、完整 CI 及跨日 B。                    | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。平台兩筆完程與 A 的八單分屬不同旅程。缺機關、原生司機與五角色同單互證。                           | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無 run、attempt、成品或 SHA-256                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 未跑。缺 Android 與 iOS 簽署版實機、推播、背景定位及 3DS 返回。                                         | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。五服務四次讀回一致。兩次控制面和排程工作均略過，缺全套執行映像、流量、IAM、掃描、遷移和前後匯出。 | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。已核會話清場。四入口未跑，缺登入撤銷、本人重邀和邀請到期。                                        | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 失敗。部署與第一次 A 失敗，第二次旅程過、整體未定。缺同版全流程、角色多語及可及性。                     | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 本版 run/attempt、成品與 SHA-256                                                                                                                                                                                                                                                                               | 判定及缺項                                                                                                                 | 責任卡                                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53108446088/1`、`53112341430/1` 略過，無成品或 SHA-256                                                                                                                                                                                                                                                        | 九身分略過，0/9。缺首次同意、拒絕後零建單、逐單費用確認與實體簡訊。                                                        | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`                                                                                                                                                                                                             | 部分。共單 0 組，C 未有終態。缺機關明細及五角色同單比對。                                                                  | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 失敗。第二次 A 四種取消符合預期。缺 C 指派取消、報價 Ops 讀回、九身分替代司機接單與 UC08、UC09。                           | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 部分。第一次缺重整證明，第二次重整與四筆低分案可核。缺真實來電、錄音收尾和真人聯絡。                                       | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                       | 部分。部署兩份 PDF 與 A 的非正式乘車紀錄可核。缺正式核發、重下載、收款及退款。                                             | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53108446088/1`、`53112341430/1` 略過，無成品或 SHA-256                                                                                                                                                                                                                                                        | 機關略過。缺雙角色查詢、雙語、跨機關及非本人拒絕、持久化與平台稽核。                                                       | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 部分。第二次 A 十份上傳有回執、五份到期件通過核對。缺逐次 PUT、有效 A、三份續件、正式 GCS／ClamAV 五案、本人重邀與四入口。 | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run、attempt、成品或 SHA-256                                                                                                                                                                                                                                                                                | 未跑，0/4。缺當期發票重疊判定、機場雙向、單趟和多車團務的行程、金額、收據及開帳。                                          | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.20.6 離線重驗與接回
+
+本輪 VM 基準 `721ac66da1861e865584c4f3ef8917b89bb17b60` 已含 `origin/dev` 的 `239c2330faa97b4f0b01e9e15ec897e1b95fd8d6`。保留前 2,103 行、526,144 bytes。旅程程式、測試、部署與 CI 工作流已比對發布 SHA。只增文件，未改產品或共享狀態。以下 `$R` 指主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round18-53112341430` 的絕對路徑，從任務工作樹執行。
+
+| 驗收依據與命令                                                                                   | 結果及限制                                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GitHub 唯讀 API 的 `attempt.json`、`jobs.json`、`artifacts.json`、`164468860116.log`             | 步驟與成品可讀。日誌 101,570 bytes，SHA-256 `386d3db4cb9de6654d139177e8697e1ebdee2aa5e0d121f6477208005dee0b84`。原收據在 `.local/finish-line-20261226/f13/stage-a-run-53112341430/`。 |
+| `timeout 65 python3 -B "$R/check.py"`                                                            | exit 0。`round16`、`round17` 的舊校驗清單共 82 項另以 `sha256sum -c` 核對。重播 §10.18–19、ZIP、五服務、同單、清場、日報與兩項正式拒絕。前輪產檔改在記憶體比對。                      |
+| `verify-release-receipts.py` 的 `verify_stage_a` 及 `stage-ab-next/verify-stage-a.py`            | 前者 7/9，缺整體及彙總成功。後者只取原 17 個檢核，記憶體帶入本次版本、分支、執行日與原快照，16/17，缺整體成功。未寫通過收據。                                                         |
+| `timeout 20 node_modules/.bin/tsx "$R/compare-final.ts"`                                         | exit 0，兩次 `unresolvedFacts` 與各自收尾檔完全相符。                                                                                                                                 |
+| `timeout 270 bash "$R/regression.sh"`                                                            | exit 0。R08、收尾、R14、日報原測試 516/516。§10.19.3 另跑 101/101，含重複的 99 項及 2 項重現。Python 選取 16/16。工作狀態紀錄範圍、機關不同單及不同機關的輸入正負例通過。             |
+| `timeout 15 python3 -B "$R/../verify-release-receipts.py" verify-16-rows --input "$R/rows.json"` | exit 0，36 項結構核對通過。`rows.json` SHA-256 `6e3354c18f15400b642abb21abe891240d3b050a782ccf358a626c385d5a0bc3`。                                                                   |
+
+**接回條件。** 先查 `53112341430/1` 終態和第二次操作授權。BUREAU 與 R14 共用原收據。需 A 完整通過、授權有效、跨日唯一目標、共享環境清場、無占用、同版工具與服務未漂移及查無既有 B，才可由原唯一操作線於 **2027-01-02 00:05Z 起**送一次 B，**03:00Z 前結束**。本輪未派送、重跑、部署、取消、登入共享角色或設定計時器。保留草稿 #5055，缺件補齊後才交 Claude2 同候選獨審、必要 CI 與合併。母卡仍由 Pi 複核，未登錄 `gap_g1_g8_evidence`。
+
+### 10.21 第二次 A 終態、部署清場與十六列重算（2027-01-01 UTC）
+
+**第二次 A 的旅程與整體 CI 都成功。未找到第二次派送的獨立授權，本卡不採認，也未執行 B。** 部署的三單清場仍未核實。F13 缺跨日續件與復派，F17 缺復派同單日報 ETA 及機關實測。兩套共 **0/16 通過**。下列終態接續 §10.20 的在途快照。
+
+#### 10.21.1 同一發布版的兩筆派送
+
+發布分支 `publish/v2027.01.01.0`、解參照後的標籤 `release/v2027.01.01.0`、兩筆工具版與部署版均為 `d7f2704cd12a66277a5bbae52491de5567b720f0`。重驗 `7fd27e2a888e`、`d832f0f60405`、`9090f47333bb` 皆為祖先。選版依據為 dev CI `53092794374/1` 和發布 `53103403336/1`（§10.17）。單次部署 `53103444823/1` 已更新服務，20 成功、2 失敗（§10.18）。
+
+| 判定                | [53108446088/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53108446088/attempts/1) | [53112341430/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53112341430/attempts/1) |
+| ------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 建立 → attempt 更新 | 07:42:43Z → 08:17:41Z                                                                               | 08:20:34Z → 08:53:00Z                                                                               |
+| 旅程                | `164456781163` 的 #19 失敗，#20、21 成功。缺 R08 重整證據。                                         | `164468860116` 的 #19–21 成功。兩層 R08 重整一致。                                                  |
+| 彙總及整體          | `164467786361` 成功，整體 failure，24 成功、1 失敗、12 略過。                                       | `164479239445` 成功，整體 success，25 成功、0 失敗、12 略過。                                       |
+| 原驗證器            | 本卡 5/9，續期 4/17。無 `r14StageA`。                                                               | 本卡由 7/9 升至 9/9，續期由 16/17 升至 17/17。補齊整體及彙總成功。                                  |
+| 操作授權            | 已實際寫八單，耗用原單次 A。                                                                        | 另一次派送，未找到獨立核准。                                                                        |
+| 採認                | 旅程失敗，沒有可接續目標。                                                                          | 僅保留技術結果。未採認，未產生操作收據。                                                            |
+
+兩筆均是同一 GitHub 帳號的 `workflow_dispatch`，各自的 `actor` 與 `triggering_actor` 一致。兩次 `ci-integ.yml` 第 7 步都選 `stageA`、`candidateCount=0`。第二筆晚於首筆終態 **173 秒**，兩次 nonce、建單雜湊和訂單均不同。帳號無法識別實際操作者或授權來源。§10.20.1 所列 07:49:44Z 單次限制及 08:18:49Z 禁止重送仍有效。兩個 run 編號的議題與留言搜尋都只命中 #5026，該卡 08:49Z 記載授權待查。#5055 無審查或留言。核對 Supervisor 活動與 BUREAU、R14、母卡狀態，08:37:50Z、09:38:35Z 均要求先唯讀查證，未見第二次派送核准。請沿原操作線核實 08:20:34Z 派送的依據。
+
+#### 10.21.2 第二筆 A 的完整工作清單與收尾
+
+09:39:34Z 起直接讀取 `actions/runs/53112341430/attempts/1` 及其 `jobs?per_page=100`。共 37 個不同工作，均已結束。API 原檔 `53112341430-jobs.json` SHA-256 為 `c796e95c99043d785072d85c36b13d790abdcca0561398541f3a949206336cfb`。前次已結束的 30 項結論相同。§10.20.1 的 08:33:14Z 是旅程最後步驟時間，job 的 `completed_at` 為 **08:33:19Z**。`18391407015` 是該旅程的成品 ID。
+
+| 由 34 項快照接續的工作                                                                                    | Job            | UTC 結束  | 結果                                     |
+| --------------------------------------------------------------------------------------------------------- | -------------- | --------- | ---------------------------------------- |
+| 原在途 ui-bureau-acceptance-e2e                                                                           | `164469491984` | 08:38:54Z | 成功                                     |
+| 原在途 Unit tests 3/4                                                                                     | `164469855219` | 08:39:08Z | 成功                                     |
+| 原在途 Unit tests 1/4                                                                                     | `164469855310` | 08:42:54Z | 成功                                     |
+| 新列 Unit tests                                                                                           | `164476136029` | 08:43:21Z | 成功                                     |
+| 原在途 ui-shared-order-e2e                                                                                | `164469491870` | 08:52:41Z | 成功                                     |
+| 新列 e2e                                                                                                  | `164479204845` | 08:52:48Z | 成功                                     |
+| 新列 [ci-integ](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53112341430/job/164479239445) | `164479239445` | 08:52:59Z | 成功，Aggregate 實際輸出 full scope 通過 |
+
+- **目標與 B。** 09:41:10Z 依 `r14-prior-owned-target.py` 的 30 日範圍從 2026-12-02 查得 81/81 筆 `ci-integ.yml` 手動派送。工具版本與發布版相同的僅 §10.21.1 兩筆，部署建立後也只有這兩筆。`scan.jsonl` SHA-256 為 `3c7a1277161b274648d77b5e913c51b8579b723831fa1d82121df19778502dd3`。兩份 `r14StageB` 皆空，未見 B。第一筆旅程失敗，依第 862–877 行排除。第二筆是唯一有 A 資料者，目標 `drv_2dd281f3`、`veh_fd5baf8c`，到期日 2027-01-01。原版 `validate_candidate_artifact` 已通過整體身分與成品檢核，進到第 412–414 行回 `r14-stage-a-not-yet-expired-utc-rollover-required`。今日只證實一份 `r14StageA`，尚無正式跨日 `stageB/1` 判定。未代填日期或假設下一次 run ID。
+- **八單和供給。** 兩份 `cancellations/run-finalization-facts.json` 重驗均為 8/8 建單已確認且 `ownerTerminal=true`，合計 16 個不同訂單。每份各有兩位司機離線、兩個綁定撤銷、客服、車行、三個會話及瀏覽器共 10/10 步清場，四組人車與綁定互異。`unresolvedFacts` 在第一筆仍有 `run-runner-failed` 與 `r08-operator-ui-refresh-unverified`，第二筆為空。收尾檔 SHA-256 依序為 `255e5d421c1d3034cb1d495eb3498bf5cc28d7f55d8329a0decc2e18d343cde6`、`9da7b92936343ab373eb3f0032e69b8c0b9b0c38f58b167afecffb2562717baf`。
+- **五服務。** 兩次前後四份快照同為 `2d9bed7da46a2a3152e9513583cbd92d224c318beecc0aa09698de9a4085afce`。API `00439-fg5`、Admin `00272-4rn`、Ops `00273-krg`、Fleet `00272-qpz`、Referral `00272-tnk` 各為部署末次修訂，單一流量 100%。
+- **日報和上傳。** 第一筆五列 ETA 為 0，第二筆日報驗證通過但未留 ETA 數值。兩次各十份上傳有確認，均缺逐次 PUT 紀錄。明載的 503 各為模擬日報重建，事件 214 → 216 及 223 → 225 均重試回 201（§10.19.2、§10.20.4）。兩筆均無跨日 B 的同單日報。
+
+#### 10.21.3 另查 dev 分片逾時及兩層彙總
+
+[53116234417/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53116234417/attempts/1) 是 `dev` 的 push，SHA `3ed9b8c602c3867da149dc559d23db13947c11b3`。09:31:57Z 整體 cancelled，21 成功、13 略過、1 取消、2 失敗。**兩個彙總都因上游結果失敗。分片本身在取消前另有三個測試報錯。** 此 run 與發布版及 #5055 的候選檢查分開計算。
+
+| 工作與原始日誌 SHA-256                                                                                                                                                                    | 首個中止點與後果                                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [164483280480](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53116234417/job/164483280480) 分片 2/4<br>`2c7fafbea90017184dfefe136efd3ab3b355fc56572cd6ac33ddcc32e4088ece`   | 唯一取消。09:05:30Z 開始，#9 於 09:25:43Z 取消，09:25:47Z 結束。註記明載超出 20m0s 工作上限（`ci-integ.yml:2058`）。#10 顯示成功但警告缺 `ci-integ-unit-shard-2.json`。                                                                         |
+| [164490039388](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53116234417/job/164490039388) Unit tests<br>`9b8f2e86571ae721b8e2b90ed7bf74514cc7ef67492693b209e7b3665788e7a6` | #5 只下載分片 1、3、4。09:26:04Z #6 輸出 `A unit test shard failed, was cancelled or was skipped: cancelled`。第 2157 行先退出 1，第 2158 行的 `verify_unit_partition_coverage.py` 未執行。#7–10 略過，#11 無 `unit-test-results.json` 可上傳。 |
+| [164492076846](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53116234417/job/164492076846) ci-integ<br>`ed1414d834545ecf4ed2ee9e4abc75f9e122d353390209fdcd020c6970e357d8`   | 09:31:55Z #2 讀到第 3776 行七項結果中只有第三項 `needs.unit.result` 為 failure，輸出 `Required product check failed: failure` 後退出 1。e2e 已成功。                                                                                            |
+
+另查分片 2 的原始 Vitest 輸出。以下路徑相對於 `tests/unit/system-remediation/`。對照發布版 `53112341430/1` 的隔離單元報告 `18391611787`（ZIP SHA-256 `8fe7b0c72e1ae1b7a313dab2813aac31cbc82a7ae97cc5932e180401a6e07fca`），兩份測試原始檔與工作流在兩版間相同。
+
+| UTC 與檔案行                                                           | 取消前的失敗項與耗時                        | 發布版同名案例        |
+| ---------------------------------------------------------------------- | ------------------------------------------- | --------------------- |
+| 09:18:24Z `sr-live-driver-001/evidence.test.ts:8043`                   | 允許成功回覆及無關失敗，6,808 ms            | 兩組都過，852、774 ms |
+| 09:18:24Z `sr-live-driver-001/evidence.test.ts:13084`                  | 一致的 camel/snake 命令與省略欄位，8,983 ms | 兩組都過，471、423 ms |
+| 09:24:27Z `sr-qa-supply-001/sr-qa-supply-001-kpi-dashboard.test.ts:82` | 總覽與司機名冊同為兩人，5,008 ms            | 通過，240 ms          |
+
+取消前可見兩檔各 2/936、1/5 項失敗。缺最終例外堆疊及該分片 JSON，不能僅憑耗時區分斷言與測試逾時。保留三項待定位，兩個下游彙總不另計產品缺陷。未重跑。
+
+#### 10.21.4 部署原件與付款 DEV-8 接回
+
+重新比對 [部署 53103444823/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53103444823/attempts/1) 的三份成品，ID、大小與雜湊均和 §10.18.1 相符。兩次 A 的清場均只涵蓋各自新單。
+
+- **三單 `18389310526`。** `report.json` SHA-256 `6a1a390cd90c472b04794fb659cfd439b351319bbd6fc3b30eb4b7265a74f29f`。A `2358e150`、B `f4e230e5`、C `febc6e69` 的清場附件均為 `unresolved`、`Recovery operation did not complete`，均缺 `before` 和 `after`。沿 `pax-review-shared-order-demo.spec.ts:2363` → `trackInterruptedRehearsal` → `operations/verification/recover-interrupted-passenger-rehearsals.cjs:88–119`，未取得第一份可用讀回，錯誤已被概括，無法還原原因。A、B 另有 07:22:59.706Z、07:29:53.842Z 完程紀錄。C 只見重派 201、同單 GET 200，缺指派、取消或完程終態。其他進行中行程清冊為 `unavailable`，缺供給終態。舊 inspect 清單與三單交集為零。
+- **報價 `18388149491`。** `report.json` SHA-256 `5e87cdf4f6dec12f24f178da0285673b9a59cecf6c5c7a7dbffb493a034daffd`。同單 `a1806d86` 取消等待 14,995 ms 逾時，15,188 ms 才回 201。清場另送取消回 409，`cleanupUnfinishedCancel` 讀回 `already-cancelled`，兩頁關閉成功。59 筆回應中取消 201 位於索引 52，後六筆均無 Ops。缺 `pax-real-quote-expiry.spec.ts:1064–1110` 主路徑取消後的 Ops 同單終態與最終附件。毋須再取消。
+- **唯一接回線。** `PAX-PAYMENT-CORE-20261009-DEV-8` 08:53:17Z 的進度與 [付款驗收文件 §10.18](https://github.com/ajoe734/drts-fleet-platform/blob/315ca43e8da896000ece68c4816b7d1e2400fe4f/docs/04-uat/passenger-app-20261009/PAX-PAYMENT-CORE-20261009.md#L412-L420) 已列相同兩敗、三單未解與修正範圍。其 `917fc2138e` 在 VM 的 159 項回歸不改變共享站結果。仍需原操作線在既有權限內核實三單與供給。本卡未修改付款檔案或操作舊單。
+
+#### 10.21.5 同版 G1–G8 重算
+
+兩次 A 的控制面、排程、機關及九身分均略過，第二筆依序為 `164468861128`、`164468861152`、`164468860985`、`164468861352`。成品清冊銜接 §10.20，未見補件。§10.18.2 仍只證明部署當時的 13 服務修訂與流量、14 個建置摘要、7 公開與 6 受限回應、scanner 403 和遷移 `drts-dev-migrate-ctd5x`。排程匯出仍受 `deploy_run_not_succeeded` 阻擋，交 `SR-LIVE-OPS-001` 判讀。一般 CI 的機關、九身分相關介面、機場和共單測試不代替共享站收據。
+
+下列 `DEV-12` 指本卡。每列列出用於判讀的原件，第二次 A 只供查核，失敗、略過、部分及未跑一律不給通過。§7–9 的 `a8a8440a`、§10.3 的過渡版、舊 A `52778402096/1` 與舊 B `52867415324/1` 均不計入。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 同版 run/attempt、成品 ID、ZIP SHA-256                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | 判定與缺項                                                                                         | 責任卡                                                                                                                                                                                            |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                             | 部分。營運 17 案與兩份日報可追溯。第二筆主單 10 列中 5 列歸屬未驗，缺其他介面來源及雲端快照。      | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。三格式下載與 6 次角色拒絕有紀錄。缺正式文件五案、文件角色拒絕及帳單郵件寄達。                | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                       | 失敗。部署兩敗，首次 A 失敗，第二次整體成功但缺獨立授權。缺部署三單與供給清場、跨日 B 與同單 ETA。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。兩張完程單與續期八單分屬不同旅程。缺機關、原生司機與五角色同單互證。                         | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無 run、attempt、成品或 SHA-256                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 未跑。缺 Android、iOS 簽署版實機、推播、背景定位及 3DS 返回。                                      | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。五服務四次一致，兩次控制面及排程均略過。缺全套現況、掃描、遷移、IAM 與部署前後匯出。         | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                                                                                                                                                                                                                                   | 部分。角色及會話清理有紀錄。缺四入口登入撤銷、本人重邀與邀請到期。                                 | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 失敗。第二次 A 的 CI 成功，部署及首次 A 仍失敗。缺授權、同版全流程、全角色多語及可及性。           | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 同版 run/attempt、成品 ID、ZIP SHA-256                                                                                                                                                                                                                                                                         | 判定與缺項                                                                                                     | 責任卡                                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53108446088/1`、`53112341430/1` 略過，無成品或 SHA-256                                                                                                                                                                                                                                                        | 略過。九身分 0/9，缺首次同意、拒絕後零建單、逐單費用確認與實體簡訊。                                           | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`                                                                                                                                                                                                             | 部分。五角色共單 0 組。缺 C 終態、機關明細與同單跨角色比對。                                                   | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53103444823/1`／`18388149491`／`24c5c38405d4656b09d507bb2ceb118382c7d1a2d0b2c75a3c3d3a148bc95d66`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 失敗。第二次 A 四種取消符合預期。缺 C 指派取消、報價取消後 Ops 讀回、九身分替代司機接單與 UC08、UC09。         | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 部分。首次缺客服重整證明，第二次重整及四筆低分案可核。缺真實來電、錄音收尾與真人聯絡。                         | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53103444823/1`／`18389310526`／`a846526d9ebd2742f530a53a17a6cf47541156d35f9b8a4561243393ff3f0b43`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463`                                                                                                       | 部分。兩張完程單有 PDF，續期僅有非正式紀錄。缺正式核發、重下載、收款與退款。                                   | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53108446088/1`、`53112341430/1` 略過，無成品或 SHA-256                                                                                                                                                                                                                                                        | 略過。缺雙角色查詢、雙語、跨機關及非本人匯出拒絕、持久化與平台稽核。                                           | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53103444823/1`／`18388056312`／`323708dd1e6665e68b14966a503f2b8047805a8191dd1e3cf7e176621442b50a`<br>`53108446088/1`／`18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c`<br>`53112341430/1`／`18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 部分。第二次 A 十份上傳、五份到期件可核。缺逐次 PUT、授權、三份續件、正式 GCS／ClamAV 五案、本人重邀與四入口。 | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run、attempt、成品或 SHA-256                                                                                                                                                                                                                                                                                | 未跑。0/4，缺發票期間重疊判定、機場雙向、單趟及多車團務的行程、金額、收據及開帳。                              | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.21.6 重驗與剩餘條件
+
+本輪 VM 以草稿 #5055 的 `ffae0a2b60a9b63abc2f7fdeb7d38eb406170706` 為基準。保留原 2,220 行、561,826 bytes。只增本節，未將另版 dev 合入本分支。從任務工作樹執行 `timeout 180 bash "$R/verify.sh"`，其中 `R` 為主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round19-53112341430-final` 的絕對路徑。原件沿用同層 round16–18，新增查詢、原始日誌及雜湊留在本輪目錄。
+
+| 依據與離線檢查                                                 | 實測與界線                                                                                                                                                                                                         |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| GitHub 唯讀 attempt、jobs、成品、註記與日誌                    | 兩份 jobs 均 37/37。第二次 A 的彙總日誌 SHA-256 `849addf505eafc22e481b0d85c69c12ab8f3e40a4d489258634700e597cf1a13`。兩次 A 的操作來源及授權查核見 `refs.txt`、`directives.jsonl`、`5026.json`、`scan.jsonl`。      |
+| `round18-53112341430/verify.sh`、`python3 -B "$R/receipts.py"` | 前者在原基準 exit 0，三輪共 120 項校驗相符。後者 exit 0，重算兩次派送的結果及當日選取拒絕。只在記憶體提供真實分支、執行日、SHA 與終態給 `stage-ab-next/verify-stage-a.py` 的 17 項檢查，不執行其舊署名收據寫入段。 |
+| `python3 -B "$R/diagnose.py"`                                  | exit 0。比對分片、三筆失敗輸出、報告與兩個清場附件。只重播工作流第 2157 行，cancelled 退出 1，success 退出 0，未執行後續合併命令。                                                                                 |
+| `verify-release-receipts.py verify-16-rows`、`rows.py --check` | exit 0。結構 36/36，另核對五份 ZIP 的 CRC、大小、實際 SHA-256 與發布版。`rows.json` SHA-256 `43de16b9f4c016b32560b0d700944e876e0a9a0134910e20ce2df27e33634ddb`。                                                   |
+
+**接續條件。** 原操作線須先核實第二次 A 的獨立授權及可採認性、部署清場、版本一致、無占用、無既有 B 與跨日唯一有效目標。全數成立才保留 **2027-01-02 00:05Z 起一次 B、03:00Z 前結束** 的時窗。BUREAU 與 R14 共用收據。到期拒派、`profile_correction`、`contract_update`、`insurance_update` 各自送審與讀回、原單恢復派車、同單日報 `etaSecondsAtAssignment` 非空及最後清場均未跑。其餘仍須依序收機關查詢匯出與雙語（含 `foreignExportJob` 非本人拒絕）、九身分（沿 §9.3.1 禁用 710–718）、機場旅行社（先核發票期間，重疊則只驗行程與收據）、四入口登入與撤銷。
+
+本輪未派送、重跑、部署、登入共享角色、設定計時器或代行清場。未交審，保留 Claude2 同候選獨審、必要 CI 與合併 dev。母卡由 Pi 複核，未登錄 `gap_g1_g8_evidence`。
+
+### 10.22 共享 dev 已換版，原續期 A 無法接跨日 B（2027-01-01 UTC）
+
+**原 A 不可使用 2027-01-02 00:05Z 至 03:00Z 的窗口。** §10.21 的兩筆 A 都在 `publish/v2027.01.01.0`（`d7f2704cd12a66277a5bbae52491de5567b720f0`）。本輪查到 `publish/v2027.01.01.1`（`239c2330faa97b4f0b01e9e15ec897e1b95fd8d6`）已有 13 個服務的流量切換紀錄，七個公開端點都回新版 SHA。即使補到第二次 A 的授權，仍缺新版 A。F13 續期、F17 復派日報和機關查詢匯出都未在新版走通。兩套重算 **0/16 通過**。
+
+#### 10.22.1 選版、發布、部署和驗收的時間線
+
+| 事件                                                                                                              | UTC 與查核結果                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [dev 整合 53109306734/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53109306734/attempts/1)      | 08:24:28Z 成功，24 成功、13 略過，彙總 `164469877773` 成功。以 `git merge-base --is-ancestor` 驗證 `7fd27e2a888e781340f209a93becb75718246f7d`、`d832f0f60405`、`9090f47333bb` 均在新版。                                                                                            |
+| [排程發布 53127827166/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127827166/attempts/1)      | 10:48:58Z 至 10:49:45Z 成功。`164517358896` 第 4 步因 dev 頂端 `3ed9b8c602c3867da149dc559d23db13947c11b3` 彙總失敗（§10.21.3），往前一個提交選中 `239c2330faa9`。第 7 步 10:49:40Z 建分支，10:49:42Z 建標籤，解參照後的 `release/v2027.01.01.1` 與分支同 SHA。第 8 步顯式派送略過。 |
+| [自動部署 53127901739/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/attempts/1)      | 10:49:42Z 由發布分支 `push` 觸發。當日查得此版一筆。11:15:49Z 起查得的 run 清單為 `in_progress`，結論空白。11:16:58Z 的 jobs 快照共 17 項，16 成功、1 執行中。準備 `164517591132`、下表 14 個建置及遷移 `164522735170` 均成功。                                                     |
+| [服務部署 164524569363](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164524569363) | jobs 快照停在第 28 步。11:20:26Z 另取此工作的部署日誌，最後一筆切流在 11:19:17Z。下表據此補足實際修訂與流量。                                                                                                                                                                       |
+| 尚缺終態                                                                                                          | 單次 jobs 快照未含服務部署的最終結論、健康檢查、退役清理、營運驗收、報價過期驗收及 Deploy outcome。11:21:39Z 該 run 成品清單共 0 件。上述工作及整體結論留待原 run 查證，未推定通過或略過。                                                                                          |
+
+#### 10.22.2 Cloud Run 實際切流與建置映像
+
+GitHub 即時變數確認目標為 `drts-dev-devcc-20260825`、`us-central1`。以下 13 個服務每次列出的修訂在部署當時都承接 **100%** 流量。API 依序於 11:14:00Z、11:15:22Z、11:19:01Z 切到 `00440-bqn`、`00441-7tl`、`00442-5rv`。表列末次修訂。建置工作將 `:239c2330faa9` 推入登錄庫，逐項核對推送 manifest 與 `containerimage.digest`。這些是建置摘要，Cloud Run 實際解析的映像 digest 仍待控制面讀回。
+
+| 末次修訂或遷移執行                            | UTC 切流或完成 | 建置 job（成功） | manifest SHA-256                                                   | 對外設定與匿名 HTTP    |
+| --------------------------------------------- | -------------- | ---------------- | ------------------------------------------------------------------ | ---------------------- |
+| `drts-dev-platform-admin-web-00273-6fn`       | 11:15:34Z      | `164518118232`   | `86b7d612e04e05233251e51216df0d40672e3efeea651ce63435725a5c81a35c` | 受限 403               |
+| `drts-dev-ops-console-web-00274-wpz`          | 11:15:44Z      | `164518118238`   | `96c9934fc0d434b042ce1ef34a03b291b662309be82d212ef292bb6d0b915f9c` | 受限 403               |
+| `drts-dev-fleet-partner-portal-web-00273-dg4` | 11:15:55Z      | `164518118326`   | `e9904f405f3e086f9aea025691692165c00c8348a251b7e47a178fe4bbb02f8b` | 公開 307               |
+| `drts-dev-tenant-console-web-00273-ptr`       | 11:16:07Z      | `164518118283`   | `a6a952817b94971ae8a4949081a89c5a2e7a40eb2b3dc24ed837372923bf796b` | 公開 307               |
+| `drts-dev-bank-console-web-00273-pvv`         | 11:16:23Z      | `164518118258`   | `c9a23509ea054ed635b30a3f9efd70aee1c8d50cf8c0760a5bd833a14a20409f` | 受限 403               |
+| `drts-dev-referral-embed-web-00273-jd8`       | 11:16:38Z      | `164518118300`   | `dec9fe1530ce5442de5878ec15fa34abe7a3e71718f8d73a3c53c8ec971c2e5c` | 公開 307               |
+| `drts-dev-enterprise-dispatch-web-00273-5mk`  | 11:16:48Z      | `164518118251`   | `a53c4ce27c74775b93015c8f83c81058ed5233882141621aa7d9aa4dac95b59a` | 公開 200               |
+| `drts-channel-partner-portal-web-00273-7lp`   | 11:16:59Z      | `164518118245`   | `c4047884816b47d6485ac2d31e3d6f04934e369fb6c1c3a42571187ce12c995e` | 受限 403               |
+| `drts-dev-passenger-app-web-00211-q9s`        | 11:17:14Z      | `164518118291`   | `8c9a66099c2f8efbe5ee5e9fa16a4cc956950466c380af0534ff7ab828490af8` | 公開 200               |
+| `drts-dev-agency-portal-web-00127-7jl`        | 11:17:24Z      | `164518118264`   | `c6c5c74bbb4a38d604da5a63af0f0c1f2a94e08e5fc07841ad94ead5fb2741ff` | 公開 307               |
+| `drts-dev-partner-booking-web-00082-4kd`      | 11:17:41Z      | `164518118275`   | `cc8acf3fea4e9f9ba4ca661061d243aaafd979299841627512ed861b999cfe5c` | 受限 403               |
+| `drts-dev-api-00442-5rv`                      | 11:19:01Z      | `164518118248`   | `cb7c691a48292ff3228bcb64360f5a4ea94c74e0bcb03c36bcd0862060bf1fc7` | 公開 200               |
+| `drts-dev-voice-media-worker-00037-xs5`       | 11:19:17Z      | `164518118322`   | `bd79d60e6c9cdae652222378810db6878c2222cecbfd752c8036fe16916434b6` | 受限 403               |
+| `drts-dev-migrate-f64z5`                      | 11:10:43Z      | `164518118268`   | `06f801dad4d0b2afebf3fd622f783067be783e347f2e7649a62daeaa96f7fe52` | 工作，流量與入口不適用 |
+
+- 11:18:09Z 至 11:18:24Z，VM 對固定 Cloud Run 網址各做一次匿名 GET，未跟隨重新導向。`deploy_rules`、GitHub 變數與部署的 13 個開放旗標一致。七個公開回應帶 `x-drts-candidate-sha`，六個受限回 403。採樣早於 API 最後一次切流及語音服務完成，僅能佐證當時各入口的回應。
+- `drts-dev-scanner` 另回 403。API 設定為 `cloud-run-clamd`。缺掃描服務修訂、兩個容器 digest、流量及呼叫權限。遷移日誌有執行成功紀錄，仍缺工作設定、實際映像及遷移標記。`operations/verification/read-dev-cloud-metadata.py` 帶入上述目標與新版 SHA，在 VM 第一次服務讀取即回 `drts-dev-api describe [GCLOUD_EXIT_1]`（exit 1），未取得現行 IAM 或完整快照。
+- `53109306734/1` 為部署前的 push，控制面 `164459439413` 與排程 `164459439629` 均略過。未見綁定 `53127901739` 的前後排程匯出。把原 run 的狀態離線交給 `export_scheduler_restart.py:_read_deploy_run`，因尚無整體成功結果而回 `deploy_run_not_succeeded`。這是快照的守衛判定，沒有派送匯出。前後修訂、重啟和容量仍由 `SR-LIVE-OPS-001` 判讀。
+
+#### 10.22.3 原 A 的授權、跨日資格和共享占用
+
+11:17:51Z 依原選取器的 30 日查詢範圍讀到 81/81 筆手動 `ci-integ.yml`，清單 SHA-256 與 §10.21 相同。另查自 06:54:46Z 起全庫手動工作流，只有以下兩筆。兩者仍為 `stageA/0`，各自的 `r14StageB` 皆空。未見 B，也未見新版 A。
+
+| 舊版執行        | 成品 ID 與 ZIP SHA-256                                                            | 重驗結果，均排除於新版                                              |
+| --------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `53108446088/1` | `18390051098`／`f86905ba184ad93edc14ab6832340e54ba1595bf9575691f11439b2b481c381c` | 已使用原單次 A。缺 R08 重整證據，旅程失敗且無 A 目標。              |
+| `53112341430/1` | `18391407015`／`6e9fec6e0354f73656d551479bce97831b34bf75b3125e14f66a988ec3120463` | 技術檢查 9/9、17/17。只有這筆有 `r14StageA`。未取得獨立授權及採認。 |
+
+第一筆 08:17:41Z 結束，08:18:49Z 指示不重送，第二筆於 08:20:34Z 建立。兩筆的 GitHub 帳號相同，無法由此識別實際操作人。再查兩個 run 編號均僅命中議題 #5026，09:52Z 更新仍要求核實授權。核對留言、#5055、Supervisor 活動、母卡及 BUREAU、R14 卡，未找到針對第二次派送的原核准紀錄。11:14:41Z 指示仍限唯讀。請原操作線核對授權來源及歷史收據可否採認。
+
+**最小重驗。** 在 VM 以兩個原始 ZIP、GitHub 成品資料、run 與實際查核日，呼叫 `r14-prior-owned-target.py`。預期工具版及部署版都設為新版時，`_matching_artifact_id` 對兩筆均回 `None`。直接呼叫 `validate_candidate_artifact`，新版工具搭新版服務、舊工具搭新版服務兩組都回 `r14-artifact-run-or-sha-mismatch`。兩版的選取器程式碼相同，仍須通過第 638–646 行的 SHA 比對，早於跨日判定。未改日期或製造新目標。
+
+**占用。** 11:19:03Z 起的清冊中，五筆執行中含本次自動部署及四筆模擬器 PR。八筆 waiting 均為 PR 的 `ci-integ.yml`，共享收證工作限手動事件。queued、pending、requested 各零筆。共享 dev 仍有部署占用，未查到其他共享旅程。
+
+#### 10.22.4 舊部署的第三單、供給與報價
+
+`53103444823/1` 仍只有 §10.18 的三個 ZIP，逐一比對 GitHub 大小、digest 與 ZIP CRC 相符。舊版仍為 20 成功、2 失敗。兩筆續期 A 共 16 個終態訂單，與部署三單及報價單交集為零。原清場清單也未含這四單。自該部署啟動後，`passenger-interrupted-rehearsal-recovery.yml` 和 `dev-owned-operational-fixture-cleanup.yml` 各零筆執行。
+
+- `18389310526` 的三筆清場仍為 `unresolved`，缺 `before` 和 `after`。A、B 另有完程紀錄。C `febc6e69` 最後可核重派 201、同單 GET 200，缺指派及終態。其他在途行程清冊仍為 `unavailable`，不能證明原供給已清場。
+- `18388149491` 的 `a1806d86` 取消逾時後回 201，既有清場 409 後原乘客權威讀回 `already-cancelled`。取消後六筆回應均無 Ops，缺 `pax-real-quote-expiry.spec.ts:1064–1100` 的 Ops 同單終態。不得重送取消。
+- [付款 #5057 的 §10.18](https://github.com/ajoe734/drts-fleet-platform/blob/49d99e2348a59bce052885fa758e4ba137060f7e/docs/04-uat/passenger-app-20261009/PAX-PAYMENT-CORE-20261009.md#L412-L420) 仍保留兩敗。`PAX-PAYMENT-CORE-20261009-DEV-8` 於 10:30:52Z 交接時明列三單清場未解，查核時已進入整合。該 PR 的隔離測試無法補舊站同單讀回，修正留在原卡。
+
+#### 10.22.5 新版兩套 G1–G8
+
+只計 `239c2330faa9`。本表 run 是查核來源。部署尚缺驗收終態，整合 CI 的續期 `164459439151`、機關 `164459438802`、九身分 `164459439069` 均略過。沒有相應共享站成品時保留空雜湊，未借用 CI 隔離案例、建置 digest 或 §10.21 舊版結果。`DEV-12` 指本卡。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 同版查核 run/attempt 與成品 SHA-256          | 判定與缺項                                                                     | 責任卡                                                                                                                                                                                            |
+| ------------- | -------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53127901739/1`，無成品雜湊                  | 待驗。缺新版營運案例、來源對照、日報與雲端快照。                               | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53127901739/1`，無成品雜湊                  | 待驗。缺營運操作讀回、正式文件五案、角色拒絕及帳單郵件寄達。                   | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53127901739/1`、`53109306734/1`，無成品雜湊 | 待驗。缺三單與供給終態、同版 A／B、復派與同單 ETA。                            | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | 無 run，無成品雜湊                           | 未跑。缺機關、原生司機及五角色共單互證。                                       | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無 run，無成品雜湊                           | 未跑。缺 Android、iOS 簽署版實機、推播、背景定位與 3DS 返回。                  | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `53127901739/1`、`53109306734/1`，無成品雜湊 | 部分。13 項修訂及當時流量可核。缺現行映像、IAM、掃描與遷移完整讀回及前後排程。 | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | 無 run，無成品雜湊                           | 未跑。缺四入口登入與撤銷、本人重邀及邀請到期。                                 | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53109306734/1`、`53127901739/1`，無成品雜湊 | 部分。選版 CI 成功。缺部署終態、同版全流程、全角色多語與可及性。               | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 同版查核 run/attempt 與成品 SHA-256          | 判定與缺項                                                                        | 責任卡                                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53109306734/1`，無成品雜湊                  | 略過。九身分 0/9。缺首次同意、拒絕後零建單、逐單費用確認與實體簡訊。              | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53127901739/1`，無成品雜湊                  | 待驗。五角色共單 0 組。缺乘客、司機、平台管理員、營運與機關的同單明細。           | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53127901739/1`、`53109306734/1`，無成品雜湊 | 待驗。缺指派與取消、報價取消後 Ops 讀回、改派與替代司機接單、UC08 和 UC09。       | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53127901739/1`、`53109306734/1`，無成品雜湊 | 待驗。缺評價、低分案、客服重整、真實來電、錄音收尾與真人聯絡。                    | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53127901739/1`，無成品雜湊                  | 待驗。缺完程收據、乘車證明正式核發與重下載、收款及退款。                          | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53109306734/1`，無成品雜湊                  | 略過。缺雙角色查詢、雙語、跨機關及非本人匯出拒絕、持久化與稽核。                  | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53109306734/1`，無成品雜湊                  | 略過。缺受控 A、逐次上傳、跨日三份續件、正式 GCS／ClamAV 五案、本人重邀與四入口。 | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run，無成品雜湊                           | 未跑。0/4。缺期間重疊判定、機場雙向、單趟與多車團務的行程、金額、收據及開帳。     | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.22.6 重驗與接回
+
+VM 基準為草稿 #5055 的 `ce5a0e1531886a62ea231243459adc03e79dd34e`，保留前 2,333 行、595,497 bytes。從任務工作樹執行 `timeout 180 bash "$R/verify.sh"`，`R` 為主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round20-20270101-publish-1` 的絕對路徑。原輪 163 項校驗及 §10.21 重驗通過。此次離線部署、原件、選取器拒絕及 16 列檢查 exit 0，`verify-16-rows` 的 36/36 僅驗結構。控制面失敗與未執行項維持上列判定。
+
+| 本輪原件或重算檔   | SHA-256                                                            |
+| ------------------ | ------------------------------------------------------------------ |
+| `jobs.json`        | `6712c0b86fa15ee6af5e5b6d399f21d75a72a5d61cf7efe1e42500762f68273f` |
+| `164524569363.log` | `ca4a65fecd1e6e6330b0f50363f846cd589ff0542232b30569a65eb4faf872f3` |
+| `headers.json`     | `67e593065dc0a6f5420bccb64e888417a5f7fd3ca0e6ca07a57ad6cda108ed45` |
+| `rows.json`        | `a4ce98f3828ca9899712a31e158b424e540ed16a2db7d0e5f7097413f24d27a9` |
+
+接回時先查原部署終態和既有成品。新版仍缺經授權、部署與工具同版的單輪 A／B。到期拒派、`profile_correction`、`contract_update`、`insurance_update` 各自審核讀回、同單復派、日報 `etaSecondsAtAssignment` 非空及清場均未驗。BUREAU 和 R14 共用同一組收據。機關須含 `foreignExportJob` 非本人拒絕，九身分沿 §9.3.1 排除 710–718，機場和旅行社先核發票期間，重疊時僅採行程和收據，最後核四入口登入及撤銷。
+
+本輪未派送、重跑、部署、登入共享角色、取消、設定計時器或操作產品資料。未交審。保留 Claude2 同候選獨審、必要 CI、合併 dev 及 Pi 母卡複核，未登錄 `gap_g1_g8_evidence`。
+
+### 10.23 共享 dev 服務部署成功，報價單完成取消與雙端讀回（2027-01-01 UTC）
+
+**F13、F17 仍待驗，兩套共 0/16 通過。** [53127901739/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/attempts/1) 已將 §10.22 的 `publish/v2027.01.01.1` 部署至 `drts-dev-devcc-20260825`、`us-central1`。實際版本為 `239c2330faa97b4f0b01e9e15ec897e1b95fd8d6`，含日報修正 `7fd27e2a888e781340f209a93becb75718246f7d`。選版 [ci-integ 53109306734/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53109306734/attempts/1) 成功。沿用同一次自動部署。
+
+#### 10.23.1 服務、健康檢查與尚未結束的驗收
+
+11:43:07Z 單次讀取 run 為 `in_progress`，結論空白。11:43:08Z 的 21 個工作中，20 個成功、1 個執行中。11:43:09Z 有兩份 ZIP。`deploy-dev.yml:3569–3631` 依服務部署工作成功判定已部署。當時尚無 `Deploy outcome` 工作，整體結果待查。
+
+| 工作與 job ID                                                                                                     | UTC 結果及限制                                                                                                                                                                                                                                               |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 準備 `164517591132`、14 個建置及遷移 `164522735170`                                                               | 16 項成功。逐一核回 §10.22.2 的工作與 manifest，遷移執行 `drts-dev-migrate-f64z5` 成功。                                                                                                                                                                     |
+| [服務部署 164524569363](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164524569363) | 第 28 步完成，11:19:22Z 工作成功。第 22、31、32、34 步依設定略過。13 個末次修訂各承接 100% 流量。對照 §10.18.2，13 個修訂及 14 個建置摘要均變更，公開與受限設定不變。                                                                                        |
+| [健康檢查 164527480686](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164527480686) | 11:20:14Z 至 11:20:26Z，13 個服務逐一首次即 `Ready=True`。第 17–21 步入口、端點與語音健康及第 25 步推薦交接生命週期通過。11:21:34Z 工作成功。                                                                                                                |
+| [退役清理 164528234075](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164528234075) | 11:22:11Z 成功。第 5 步 `RETIRED_SERVICE_CLEANUP=none`，日誌明載清理停用，清冊未變。無刪除作業。                                                                                                                                                             |
+| [營運驗收 164528443916](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164528443916) | 第 22 步 11:28:35Z 成功，備援清理第 23、24 步略過，第 25、26 步成功。第 27 步三張新單自 11:28:37Z 執行中。第 28–34 步 `pending`，缺三單、乘客其他分支、預約逾時復原與 Ops 拒令復原四份成品。11:43:31Z 取此 job 日誌回 404 `BlobNotFound`，無從判定後續成敗。 |
+| [報價過期 164528443964](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164528443964) | 第 9 步 11:23:59Z 至 11:41:24Z 成功，第 10 步上傳成功。11:41:35Z 工作成功，單案見 §10.23.3。                                                                                                                                                                 |
+
+**前後版本的證據範圍。** §10.22.2 先前七個公開回應帶新版 SHA，六個受限入口與掃描服務回 403。切流後有上述 Ready 與營運路由檢查。兩份 ZIP 均綁新版，未包含旅程前後的 Cloud Run 修訂快照。仍缺 13 個服務實際解析的映像與 IAM、掃描服務修訂、雙容器摘要、流量和權限、遷移工作映像及遷移標記。建置摘要與匿名 HTTP 只作旁證。
+
+`53109306734/1` 的控制面 `164459439413` 和排程 `164459439629` 略過。沿 §10.22 的清冊，11:17:51Z 之後至 11:44:05Z 查詢時無新增 `workflow_dispatch`。以本次 run 狀態離線重播 `infra/gcp/dev/ops-drill/export_scheduler_restart.py:_read_deploy_run`，只替換 GitHub 資料來源，守衛回 `deploy_run_not_succeeded`。尚無綁本次部署的前後排程匯出，重啟與容量由 `SR-LIVE-OPS-001` 判讀。
+
+#### 10.23.2 營運瀏覽器、文件重試與角色清理
+
+`18399080893`，35,464 bytes，ZIP SHA-256 `14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`。第 22 步依 `operations/verification/run-operational-browser-acceptance.sh:197–200` 先執行候選檢查，再跑營運瀏覽器。前者的來源清單有 10 個活躍介面，`operational-candidate.spec.ts:134–171` 核對 HTTP 與瀏覽器回應版本。ZIP 中的 `report.json` 是後者的 **17/17 通過**，含清單 1、營運 7、文件 1、路由 7、退役 1，無略過、失敗或不穩定案例。
+
+- `operational-browser-evidence.json` 與原始 JSONL 的 558 筆逐筆相同，均帶新版 SHA。`tests/e2e/operational-browser-acceptance.spec.ts:255–284,1394–1451` 逐項核對異動讀回的 SHA、同一識別碼、狀態及路由標頭。9 筆異動分為企業建單、更新、取消，車行送件、撤回、重送，平台核准，推薦建單、取消。另有兩份對帳單下載及一次租戶開啟 Ops 派車意圖。
+- 推薦入口拒絕前後查得各 0 單，送出同意和訂單各 0 次，啟用狀態查詢回 401。後續同意與費用確認另有讀回。退役 Concierge 回 404。兩次車行申請均記錄會話、金鑰與入口撤銷。`role-sessions-cleanup-evidence.json` 為 `passed`，司機、Ops、其他車行會話／金鑰／入口／主檔、管理員共 7 項皆為真。此清理只涵蓋該旅程。
+- 23 份不同文件共 50 次 PUT。車行 4 份、管理員 4 份、C125 15 份，最終皆依序取得意圖 201、PUT 200、確認 201、下載 200、權威讀回 200，掃描 `clean`，大小及 SHA-256 逐件相符。C125 的 9 類身分共 37 次探測，400 有 2 次、401 有 6 次、403 有 29 次。正式文件五案與九身分乘車仍須分別收證。
+
+| 按 `setup-document-upload` 原順序           | PUT 嘗試與結果                                                                                                                                                                         |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 第 1 份，車行 `professional_driver_license` | 第 1、2、3、4、5、6、7、8、9、10、11、12、13、14、15、16、17、18、19、20、21、22、23、24、25、26、27 次均為 503 `DOCUMENT_SCANNER_UNAVAILABLE`。第 28 次 200，11:26:36.946Z 記錄成功。 |
+| 第 2–23 份                                  | 各自第 1 次 PUT 即 200，`transientHistory` 皆空。                                                                                                                                      |
+
+`tests/e2e/operational-document-upload.ts:536–551,1102–1117` 的 `uploadOperationalDocument` 只在 PUT 回 503 才寫入上述重試紀錄。第一份保留全部 27 次暫時錯誤，依最後掃描及讀回判為成功。未取得逐次時間或掃描服務日誌，原因待查。
+
+#### 10.23.3 報價過期後只建立一單，取消後乘客和 Ops 均讀回
+
+`18399266778`，706,240 bytes，ZIP SHA-256 `3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`。`tests/e2e/pax-real-quote-expiry.spec.ts:682,969–1131` 的 Playwright 案例 **1/1 通過**，`safe-progress.json` 30 個階段通過。收據的 `candidateSha` 來自工作流 `PAX_QUOTE_EXPIRY_SOURCE_SHA`，僅證明本次執行綁定。外部簡訊與支付模擬，未推進時鐘、變更到期設定或模擬內部網路。
+
+1. 報價有效期 900,000 ms，實際經過 902,635 ms。等待中瀏覽器建單 0 次。用原報價直接送出 1 次，回 400 `FARE_QUOTE_EXPIRED`，關聯 0 單。
+2. 原草稿保留，原費用確認重設。新報價只成功建單 1 次，僅關聯 `b214cc2d`。取消按鈕唯一且符合目標，`cancelRecoveredOrder` 的同單 POST 僅 1 次，7,473 ms 後回 201。
+3. `confirmSameOrderCancelled` 核對原單與 `cancelled`。取消之後，乘客和 Ops 對同一 UUID 各有 GET 200，Ops 畫面顯示已取消。兩個瀏覽器環境均關閉。舊版 §10.18 的報價單 `a1806d86` 仍缺取消後 Ops 讀回。
+
+#### 10.23.4 排除舊版收據，追查訂單、供給與第二次 A
+
+[舊部署 53103444823/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53103444823/attempts/1) 與以下 A 都是 `d7f2704cd12a66277a5bbae52491de5567b720f0`。舊部署 3 份 ZIP 的大小、SHA-256 及 CRC 均核回。`18389310526` 三單清場仍為 `unresolved`，均無 `before` 或 `after`。A、B 另有完程。C `febc6e69` 最後可核重派 201 和同單 GET 200，缺指派、訂單終態及司機工作狀態。`18388149491` 舊報價已有 `already-cancelled`，不可再取消。
+
+兩份新 ZIP 的 JSON 與 JSONL 都未出現這四個舊單 ID。新版報價的 Ops `prepare` 回 201，`ReviewDemoOpsController.prepare` 會呼叫 `ReviewSupplyService.prepare`。`apps/api/src/modules/passenger-app/review-demo/review-supply.service.ts:363–405` 只將離線司機恢復為可用，另檢查資格與更新位置。此回應無法證明舊單清場。`pax-review-shared-order-demo.spec.ts:2151–2163,2363–2367` 用的演練司機與新版營運清理的司機也不同。兩條既有補救工作流均未新增執行。[付款 #5057 的 §10.18](https://github.com/ajoe734/drts-fleet-platform/blob/c52b14e5226b97026dbb4fc54eaba82e0d3f2358/docs/04-uat/passenger-app-20261009/PAX-PAYMENT-CORE-20261009.md#L412-L420) 已於 11:20:00Z 合併 dev，該修正晚於本次選版，不能將本次成功歸因於它。
+
+[53108446088/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53108446088/attempts/1) 已耗用單次 A 且失敗。08:18:49Z Supervisor 指示不重送。[53112341430/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53112341430/attempts/1) 於 08:20:34Z 由同一 GitHub 帳號另行 `workflow_dispatch`，成品 `18391407015` 與 §10.22.3 相符。第二筆技術成功。檢索 run 編號只命中 #5026，另核對活動、五張關聯卡及當時兩份 worker 日誌的 207、49 筆執行命令，未見直接派送命令或獨立授權。查核範圍無法識別實際操作者，請原操作線核實。兩筆舊 A 對新版均回 `r14-artifact-run-or-sha-mismatch`，**取消舊 A 的跨日接續計畫**。
+
+#### 10.23.5 新版十六列重算
+
+只計 `239c2330faa9`。11 列有部分證據，2 列等三單，1 列略過，2 列未跑。表中有雜湊的 ZIP 均屬 `53127901739/1`。`53109306734/1` 的續期 `164459439151`、機關 `164459438802`、九身分 `164459439069` 皆略過。無對應成品時明列缺件，隔離 CI 和其他版本不計入。`DEV-12` 指本卡，付款 DEV-8 指 §10.23.4 的修正來源，既有資料仍由原操作線核實。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 同版 run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                                   | 判定與缺項                                                                                  | 責任卡                                                                                                                                                                                            |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53127901739/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`                  | 部分。營運紀錄及報價單可追溯。缺同單日報、其他角色的資料來源與雲端快照。                    | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53127901739/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`                                                                                                       | 部分。9 次異動讀回、2 次下載和 37 次權限探測可核。缺正式文件五案、完整角色拒絕與帳單寄達。  | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282` | 部分。兩種建單後取消、車行重送和報價取消可核。缺三單及供給終態、同版 A／B、復派與同單 ETA。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `53127901739/1`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`                                                                                                       | 部分。乘客和 Ops 同單取消後讀回。缺原生司機、平台管理員、機關與五角色同單互證。             | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無 run，無對應成品雜湊                                                                                                                                                                                     | 未跑。缺 Android、iOS 簽署版實機、推播、背景定位與 3DS 返回。                               | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`                                                                                      | 部分。13 服務 Ready、營運路由同版。缺執行中映像、IAM、掃描、遷移、前後排程與收證後修訂。    | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | `53127901739/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`                                                                                                       | 部分。Concierge 404，角色清理有據。缺四入口登入及撤銷、本人重邀與邀請到期。                 | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282` | 部分。選版 CI、營運瀏覽器及報價通過。缺三單等四份成品、部署總結、全流程、多語與可及性。     | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 同版 run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                                   | 判定與缺項                                                                                                | 責任卡                                                                                                                                                                                                      |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282` | 部分。推薦拒絕前後零單，重報價需再確認。九身分略過，0/9，缺逐身分首次同意、逐單確認及實體簡訊。           | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53127901739/1`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`                                                                                                       | 部分。取消單有兩角色。五角色共單 0 組，缺司機、平台管理員與機關對同一行程的明細。                         | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53127901739/1`、`53109306734/1`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`                                                                                      | 部分。報價失效拒絕及取消後 Ops 讀回通過。缺三單 C、改派、替代司機接單、逾時復原、拒令復原、UC08 和 UC09。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53127901739/1`、`53109306734/1`，無對應成品雜湊                                                                                                                                                           | 待驗。三單在途，續期略過。缺評價、低分案、客服重整、真實來電、錄音收尾與真人聯絡。                        | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53127901739/1`，無對應成品雜湊                                                                                                                                                                            | 待驗。三單在途。缺完程收據、正式乘車證明核發、重下載、收款及退款。                                        | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53109306734/1`，無對應成品雜湊                                                                                                                                                                            | 略過。缺機關雙角色查詢、雙語、跨機關及非本人匯出拒絕、持久化與稽核。                                      | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`                                                                                      | 部分。23 份營運上傳核對成功。缺同版 A／B、到期拒派、三份續件、正式 GCS／ClamAV 五案、本人重邀與四入口。   | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run，無對應成品雜湊                                                                                                                                                                                     | 未跑。0/4。缺發票期間重疊判定、機場雙向、單趟及多車團務的行程、金額、收據與開帳。                         | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.23.6 重驗與接回
+
+VM 上以草稿 #5055 的 `18675f85d832d09d04151365501c45c4dbe2ae20` 接續，保留前 2,440 行、617,712 bytes。自本分支工作樹執行 `timeout 180 bash "$R/verify.sh"`，`R` 為主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round21-53127901739` 的絕對路徑。原 260 項校驗、兩份新 ZIP、舊單比對、版本排除、逐列來源、缺項及增量格式檢查通過。`verify-16-rows` 的 36 項檢查只驗結構。
+
+| VM 原件或重算檔    | SHA-256                                                            |
+| ------------------ | ------------------------------------------------------------------ |
+| `jobs.json`        | `078970a3c39670b77c5d1be3b4b0f992a368df3b481a4963b2c02c87d1a69990` |
+| `164527480686.log` | `9939ced93e2d6715f74d54cff475765845447e0393011a4448eb85546831a7cd` |
+| `164528234075.log` | `73df18826d8784b5f16eaa77bc3104e871ac17df056ae959cf5514a3eb92c800` |
+| `164528443964.log` | `1657eb18dbc65abee88394f10c109de5ffc7c35bc0b4ba01dc224caf71404831` |
+| `commands.json`    | `34fceb5b576517fe21b3733ddf970a343e72e8863942756e854285f4ef0999f2` |
+| `timeline.jsonl`   | `18eadb8bd5c5f577ad82f15e040327bed451eb377a0b45ee4ad666ce5ce78ab4` |
+| `rows.json`        | `6a5a8dc764a9c769e96f969a94cb8e8aa7a7e61bbd225b6797107d23aa9fc93f` |
+
+下輪限讀原部署第 27–34 步、四份缺件、清場與 `Deploy outcome`。原操作線確認獨立授權、清場、唯一新目標和可維持同版的窗口後，再裁定同部署及工具版、同一輪各一次的 A 與跨 UTC 日 B。到期拒派、`profile_correction`、`contract_update`、`insurance_update` 三件審核、同單恢復派車、日報 `etaSecondsAtAssignment` 非空與清場均未驗，BUREAU 和 R14 共用。機關雙語含 `foreignExportJob` 非本人拒絕，九身分排除 §9.3.1 的 710–718，機場及旅行社先核發票期間，重疊時開帳留缺，最後核四入口登入和撤銷。
+
+本輪只讀既有執行，未輪詢、重送、登入、取消、寄信、調權限、設定計時器或新增雲端操作。未交審、未登錄母卡 `gap_g1_g8_evidence`。仍須 Claude2 同候選獨審、必要 CI、合併 dev 及 Pi 複核。
+
+### 10.24 共享 dev 部署終態與三單驗收逾時（2027-01-01 UTC）
+
+**服務已上線，部署工作流失敗，F13、F17 仍待驗。** [53127901739/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/attempts/1) 共 22 個工作，21 成功、1 失敗。三單中的前兩單完程，第三單 `b536e185` 在等候司機選單啟用時逾時。**第三單與兩組供給缺終態，不能宣告清場。** 原操作線須連同 §10.23.4 的舊單各自核實。
+
+#### 10.24.1 原部署與六類成品
+
+這是 §10.22–10.23 同一筆 `push` 自動部署。`publish/v2027.01.01.1`、工作流、驗收工具 checkout、三單 `report.json` 的 `ci.commitHash` 及 `gitCommit.hash` 均為 `239c2330faa97b4f0b01e9e15ec897e1b95fd8d6`。含日報修正 `7fd27e2a888e781340f209a93becb75718246f7d`，選版 [dev ci-integ 53109306734/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53109306734/attempts/1) 成功。環境為 `drts-dev-devcc-20260825`、`us-central1`。
+
+12:01:28Z 讀回 `completed/failure`，最後更新 11:49:16Z。12:01:29Z 讀回工作，12:01:31Z 讀回成品。§10.22.2、§10.23.1 的準備、14 個建置、遷移、服務部署、健康檢查、退役清理與報價共 20 項成功，job ID 與完成時間均未變。[營運驗收 164528443916](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164528443916) 11:49:10Z 失敗。[Deploy outcome 164537441360](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164537441360) 11:49:15Z 成功，記錄 `deployed=yes`，首敗為部署後的 `Candidate SHA operational acceptance`。
+
+| 工作與步驟                                                                                                          | 終態                   | 成品或缺件                                                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 營運 22、25                                                                                                         | 成功                   | 完整日誌補證候選檢查 15/15、營運瀏覽器 17/17。`18399080893` 沿 §10.23.2，23 份文件皆成功，首份 27 次 503 後第 28 次 200。                                                              |
+| 營運 27、30                                                                                                         | 測試失敗，上傳成功     | 11:28:37Z 至 11:48:57Z，Playwright 2 過、1 敗，退出 1。11:48:59Z 上傳 `18398703374`，7,793,497 bytes，ZIP SHA-256 `52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`。 |
+| 營運 28、29                                                                                                         | 其他乘客分支略過       | 上傳步驟成功，目錄 `pax-review-additional-branches` 無檔，無成品。                                                                                                                     |
+| 營運 31、32                                                                                                         | 預約逾時與同單復原略過 | 上傳步驟成功，目錄 `pax-real-dispatch-timeout` 無檔，無成品。                                                                                                                          |
+| 營運 33、34                                                                                                         | Ops 拒令復原略過       | 上傳步驟成功，目錄 `ops-review-recovery` 無檔，無成品。                                                                                                                                |
+| [報價 164528443964](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53127901739/job/164528443964) 9、10 | 成功                   | `18399266778` 沿 §10.23.3，1/1。`b214cc2d` 取消一次，乘客與 Ops 均讀回。                                                                                                               |
+
+`.github/workflows/deploy-dev.yml:3396–3483` 的第 29、32、34 步設定 `always()` 與 `if-no-files-found: ignore`。逐項對照日誌的 `No files were found` 及成品清單，四個待查項目只新增三單 ZIP。總計 3/6 份，均核過大小、SHA-256 及 CRC。三單 ZIP 保留失敗結果。
+
+#### 10.24.2 第 27 步的三個測試與單據
+
+`tests/e2e/pax-review-shared-order-demo.spec.ts` 第 1534、1557、2384 行依序執行，各零重試。以下 A、B、C 是第二個測試的三張訂單，與續期階段分開計算。簡訊與支付服務模擬。
+
+| 案例              | 原件讀回與判讀                                                                                                                                                                                      |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 指定中斷單        | 通過。`d982636e` 為 `already_terminal`，附件明列 `countsAsEvidenceForThisRelease=false`。不抵任何新舊清場。                                                                                         |
+| 三單 A `9464005a` | 11:34:48.308Z 完程。Ops 一般指派給 b，乘客離線時改派給 a，兩次皆 201。舊任務取消，唯一待接任務 `88fd5ca6` 由 a 接單、完程各回 201。五星，遺失物案歷經加註、指派、解決與結案，無真人聯絡或實物返還。 |
+| 三單 B `1459596b` | 11:41:44.077Z 完程。首次模擬扣款失敗，未付時再叫車回預期的 409 `pending_payment_block`，同一付款第二次成功。評價 POST 一次 201，一星、要求聯絡且有客訴案號。任務 `8f3ae507` 接單及完程各 201。      |
+| 三單 C `b536e185` | 建單與首次派遣各 201，確認預約缺車進入重派佇列。後續逾時，三單測試失敗。詳見 §10.24.3。                                                                                                             |
+| 輪椅單 `23ebc99e` | 另一測試通過，22 階段皆過。司機 b 於 11:48:30.386Z 完程，重讀仍保留無障礙需求，金額與輸入的 8,500 最小貨幣單位一致。車輛設備、資格、定位與表價均模擬。                                              |
+
+A、B 的乘客收據、評價與平台管理員清單及明細逐一核對原旅次、評價 ID 和星數。兩份 E-04 原始 PDF 皆從瀏覽器下載，HTTP 200，檔頭、長度及雜湊與 `original-receipt-download-facts` 一致。A 為 94,743 bytes，SHA-256 `fca88f4885d6f2ff10b6040e6a887b057f5c4a2f697b65c90b5d052284fea5c0`。B 為 94,888 bytes，SHA-256 `004a86d3d1028913b1171452cd4412dc812d39b5bbed27f7a938c9c71662a0b5`。缺正式核發與重開下載。三單帳戶已有有效同意，未出現首次同意提示。
+
+#### 10.24.3 第三單失敗位置與清場邊界
+
+**離線核對首敗。** §10.24.6 的 `check.py` 從 `18398703374.zip` 的 `report.json` 選取原測試第 1557 行的案例，對照同包內路徑以 `exception-controls/safe-progress.json` 結尾的進度檔及工作日誌 `164528443916.log`。原測試第 1526 行整案上限 960,000 ms，第 1564 行 C 步驟上限 150,000 ms。11:28:40.871Z 起算，整案期限約 11:44:40.871Z。
+
+1. 11:43:53.726Z 建單階段通過。進度檔 743 筆回應由 1 起算，第 718 筆建單 201，第 735 筆同單派遣 201，第 738 筆同單讀回 200，第 742 筆工作 `d1a0a306` 的候選清單 200。第 2106–2137 行斷言已通過，可核 `redispatch_required`、`reservation`、`redispatch_queue` 及空候選，隨後點擊恢復供給。
+2. 11:44:38.317Z 開始邀請司機裝置，依日誌與整案起點估計只剩約 2,553 ms。第 2144 行呼叫 `registerDriver`，第 257 行 `selectOption` 解析到停用的「演練司機」選單，等待啟用時整案到期。首錯 `Test timeout of 960000ms exceeded`，整案 960,001 ms，C 步驟只用 47,217 ms。48 個階段通過，C 步驟及其內層邀請均記失敗，屬同一次逾時。未走到邀請按鈕、重派、指派或正常取消。
+3. `apps/ops-console-web/app/review/page.tsx:56–68,151–156,212–231` 的 `run` 在工作期間設 `busy`，停用選單。恢復供給的程式會依次等待 a、b 的 `work-state` 回應。`tests/e2e/pax-review-shared-order/progress.ts` 的 `response` 未收此路徑。無法判定每筆寫入是否送出或完成，也無法從選單停用推定服務失敗。
+4. 第 2363–2376 行的例外處理只留下 `interrupted-rehearsal-finalization-unavailable`，司機頁 `closed=true`。`interrupted-rehearsal-finalizer.ts:206–278` 預期的逐單結果整份缺失。A、B 有獨立完程證據，C 沒有權威終態，亦無從確認清場有無發出取消。請原操作線先唯讀核對，勿補送取消。完整 C 單 ID 可由第 738 筆路徑取得。
+5. 11:44:44.209Z 輪椅案準備成功，`prepare` 回 201。`ReviewSupplyService.prepare`（`apps/api/src/modules/passenger-app/review-demo/review-supply.service.ts:362–408`）只把離線司機恢復為可用，保留其他工作狀態。輪椅案沒有 C 單讀回，也沒有兩組供給最終狀態。
+
+**與前版分列。** [53103444823/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53103444823/attempts/1) 的 C `febc6e69` 已到重派 201，本次更早停在選擇司機。前版三筆清場均 `unresolved`，仍缺舊 C 與供給終態，舊報價 `a1806d86` 已取消但缺取消後 Ops 讀回。新版五張單與舊四單、兩次續期的十六單及原補救清冊各無交集。[付款 #5057](https://github.com/ajoe734/drts-fleet-platform/pull/5057) 合併為 `c52b14e5226b97026dbb4fc54eaba82e0d3f2358`，晚於本次選版。其 C 重派等待修改在 `registerDriver` 之後，本版未含該修正。請沿付款 DEV-8 原處理線核對整案剩餘時間、供給恢復與中斷清場，保留原期限及拒絕情境。
+
+#### 10.24.4 控制面、排程與續期
+
+- **服務。** 重驗 §10.22.2、§10.23.1 的 14 個建置 digest、13 個末次修訂各 100% 流量及 Ready、7 個公開回應同版、6 個受限入口與掃描服務回 403，遷移 `drts-dev-migrate-f64z5` 成功。三份 ZIP 均無旅程前後修訂快照。仍缺實際映像與 IAM、掃描服務修訂、雙容器摘要及流量、遷移映像與標記。
+- **排程。** `ci-integ.yml:803–804,1069–1070` 只在指定手動輸入啟用讀回。選版 CI 控制面 `164459439413` 與排程 `164459439629` 略過。自 §10.23 的 11:44:05Z 至 12:02:34Z 查詢時未見新增 `workflow_dispatch` 或兩條補救工作流執行。把終態快照代入 `infra/gcp/dev/ops-drill/export_scheduler_restart.py:383–400` 的 `_read_deploy_run`，只替換 GitHub 讀取，正式守衛回 `deploy_run_not_succeeded`。前後匯出仍缺，沿 `SR-LIVE-OPS-001` 判讀。
+- **續期。** 舊版 `d7f2704cd12a66277a5bbae52491de5567b720f0` 的 [53108446088/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53108446088/attempts/1) 已耗用單次 A 且失敗。[53112341430/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53112341430/attempts/1) 技術成功，仍缺 08:20:34Z 再次派送的來源、獨立授權與採認。兩筆對新版均回 `r14-artifact-run-or-sha-mismatch`，均不得接 B。`32d444a6` 舊 B 的空 ETA 與已續期供給亦不沿用。
+
+#### 10.24.5 同版十六列重算
+
+**0/16 通過。** 第二套 G4、G5 新增部分證據，現為 13 列部分、1 列略過、2 列未跑。只列 `239c2330faa9` 的實際來源。表中 ZIP 全屬 `53127901739/1`，三單失敗成品只支持已逐項核對的事實。`53109306734/1` 的續期 `164459439151`、機關 `164459438802`、九身分 `164459439069` 均略過。`DEV-12` 指本卡，未產生的成品不借用舊版雜湊。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 同版 run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                                                                                                                        | 判定與缺項                                                                                      | 責任卡                                                                                                                                                                                            |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53127901739/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`                  | 部分。營運異動、報價取消及兩筆完程可追溯。缺同單日報、機關資料來源與收證前後修訂。              | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53127901739/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`                                                                                                       | 部分。9 筆異動、37 次權限探測、對帳單與兩份原收據可核。缺正式文件五案、完整角色拒絕與帳單寄達。 | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893` | 部分。兩單完程，報價單取消。三單案失敗，缺 C 單及供給終態、跨日續期、同單復派與日報 ETA。       | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `53127901739/1`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`                                                                                                       | 部分。兩單有乘客、Ops、司機及平台管理員讀回。缺機關同旅次與原生司機端驗證。                     | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無 run，無對應成品雜湊                                                                                                                                                                                                                                                                          | 未跑。缺 Android、iOS 簽署版實機、推播、背景定位與 3DS 返回。                                   | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`                                                                                                                                                                           | 部分。13 服務上線，營運路由同版。缺執行中映像、IAM、掃描服務、遷移標記、前後排程與收證後修訂。  | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | `53127901739/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`                                                                                                                                                                                            | 部分。Concierge 404，營運角色已清理。缺四入口登入及撤銷、本人重邀與邀請到期。                   | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893` | 部分。選版 CI、營運瀏覽器及報價通過。三單案逾時，另三案略過。缺完整回歸、多語與可及性。         | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 同版 run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                                                                                                                        | 判定與缺項                                                                                                   | 責任卡                                                                                                                                                                                                      |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893` | 部分。推薦拒絕零單、重報價再確認，三單為回訪。九身分略過，0/9。缺各身分首次同意、逐單確認及實體簡訊。        | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53127901739/1`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`                                                                                                       | 部分。A、B 各有四角色，報價單有兩角色。五角色共單 0 組，缺機關同單查詢。                                     | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53127901739/1`、`53109306734/1`<br>`18399266778`／`3749267bae3e49b4586289de84fa40b49e87f6f27a5e1f382f2cd6ff71bf7282`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`                                                                                      | 部分。報價單取消，A 改派後替代司機接單。缺 C 重派與取消、九身分例外、預約逾時與 Ops 拒令復原、UC08 和 UC09。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53127901739/1`、`53109306734/1`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`                                                                                                                                                                           | 部分。五星、一星、低分建案及遺失物結案可核。缺 R08 重整、真實來電、錄音收尾與真人聯絡。                      | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53127901739/1`<br>`18398703374`／`52ec1af95c5cbe3f9609dec01a9bc9fe428e5fccc8a5958aa8585b43a0749893`                                                                                                                                                                                            | 部分。兩份原始 PDF 與同筆模擬補扣可核。缺正式核發、重開下載、正式收款與退款。                                | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53109306734/1`，無對應成品雜湊                                                                                                                                                                                                                                                                 | 略過。缺機關雙角色查詢、雙語、跨機關及非本人匯出拒絕、持久化與稽核。                                         | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53127901739/1`、`53109306734/1`<br>`18399080893`／`14526efee626cb22e21338633d57853ac98025aa3c0f1f7e71a65d0dffc96979`                                                                                                                                                                           | 部分。23 份上傳掃描成功。缺同版續期 A／B、到期拒派、三份續件、正式 GCS／ClamAV 五案、本人重邀與四入口。      | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run，無對應成品雜湊                                                                                                                                                                                                                                                                          | 未跑。0/4。缺發票期間重疊判定、機場雙向、單趟及多車團務的行程、金額、收據與開帳。                            | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.24.6 驗證與接回
+
+VM 上沿 [草稿 #5055](https://github.com/ajoe734/drts-fleet-platform/pull/5055) 的 `30598b48dc93d509846d665a07d40bc00e97c020` 接續，前 2,540 行、643,489 bytes 不變。`R` 為主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round22-53127901739` 的絕對路徑。於本卡工作樹執行 `timeout 180 bash "$R/verify.sh"`，退出 0。重驗 307 項既有校驗、新增原件、逐列來源、責任卡、缺項、去識別與增量格式。`verify-16-rows` 的 36 項為結構檢查，無驗收加分。
+
+| VM 原件或重算檔                    | SHA-256                                                            |
+| ---------------------------------- | ------------------------------------------------------------------ |
+| `run.json`                         | `13f07c43930f3cfdd02e70b390596b1d13752bf7253eaa3a63c6e39977732a45` |
+| `jobs.json`                        | `04e0a827b85cf9cc55d1695cffa48f7e6e6dd30aebbd05e3ab66781fa088ffde` |
+| `artifacts.json`                   | `6851cedbadbce78e441766595b88409985f2c90c307a5189d93008c9a927fd5e` |
+| `164528443916.log`                 | `4cab4ab1d50705316b93b0a997bb02d7ded2f5dd764763096413d7a0aa9760db` |
+| `164537441360.log`                 | `0db93e2148db722a849b50bc94cb45457531f53c2118b779817afa5b12515550` |
+| `rows.json`                        | `0787ab461e70dceca08665ccab5a2fb17634be9ffcfd709f042c21fa716fe4f1` |
+| `18398703374.zip` 內 `report.json` | `742be63335d50e3ec4b1e88211a6aff364cc1d9038d033562b1730528a3a91d0` |
+| 同 ZIP 三單 `safe-progress.json`   | `cad6ddc962366d84aba8390887cf81f4b0ad42fdeb246447a004b882a3279dd1` |
+
+**接回條件。** 由原操作線查明第二次 A 授權、兩版 C 單與供給清場、唯一新目標及跨 UTC 日同版窗口，再裁定下一輪。BUREAU 與 R14 共用同部署及工具版的一輪 A、B，各限一次。A 須在 23:00Z 前完成，B 自次日 00:05Z 起且須於 03:00Z 前結束。到期拒派、`profile_correction`、`contract_update`、`insurance_update` 三件審核、同單恢復派車、日報 `etaSecondsAtAssignment` 非空、清場在本版均未驗。後續依序為機關查詢匯出與雙語（含 `foreignExportJob` 非本人拒絕）、九身分（排除 §9.3.1 已用門號與 710–718）、機場雙向與旅行社單趟及團務（先核發票期間，重疊則開帳留缺）、四入口登入與撤銷。
+
+本輪僅讀既有執行，未輪詢、重跑、部署、派送、登入、取消、寄信、調權限、設計時器或新增雲端操作。未交審，未登錄原卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` 的 `gap_g1_g8_evidence`。保留 Claude2 同候選獨審、必要 CI、合併 dev 與 Pi 母卡複核。
+
+### 10.25 三單修正已合併，待確認發布資格與舊單清場（2027-01-01 UTC）
+
+**F13、F17 仍未通過。** `dev` 的 `9cd9867dea63478d4384c91b197ceba9451e6fb9` 含三單、付款和日報修正。本輪唯一一次查詢時 [53143599454/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53143599454/attempts/1) 仍在執行，未見這個 SHA 的發布或部署。兩張中斷 C 單、兩組演練供給終態和第二次續期 A 的授權仍缺證據。已停在唯讀核對，未啟動共享旅程。
+
+#### 10.25.1 選版與 GitHub Actions 快照
+
+| 查核           | 讀回結果                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 版本           | `git merge-base --is-ancestor` 對 [#5061](https://github.com/ajoe734/drts-fleet-platform/pull/5061) 合併提交 `9cd9867d`、[#5057](https://github.com/ajoe734/drts-fleet-platform/pull/5057) `c52b14e5226b97026dbb4fc54eaba82e0d3f2358`、[#5017](https://github.com/ajoe734/drts-fleet-platform/pull/5017) `7fd27e2a888e781340f209a93becb75718246f7d`、日報查詢修正 `9090f47333bb` 和司機啟用順序 `d832f0f60405` 均退出 0。前三張修正卡的審查 SHA 與各自候選相同，均已合併。 |
+| `ci-integ.yml` | 13:20:58–13:21:00Z，`dev` push，34 個工作，9 成功、13 略過、12 執行中，`conclusion=null`，尚無 `ci-integ` 彙總。五份成品為四份語音測試及一份 API 測試映像。工作與步驟全表見 `jobs.json`。                                                                                                                                                                                                                                                                                  |
+| 12 個在途工作  | 建置 `164567547743`、整合 `164567547830`、跨介面 `164567547845`、共單 `164567547853`、型別 `164567547855`、路由 `164567547895`、機關 `164567547938`、機場 `164567547987`、單元分片 1–4 依序 `164567895325`、`164567895248`、`164567895225`、`164567895203`。CI 內的 UI 測試不計入共享旅程。                                                                                                                                                                                |
+| 選版規則       | `.github/workflows/nightly-publish.yml:84–115,140–151` 從首親找最新成功的彙總，再比對發布內容。13:23Z 查其餘三筆，`4b1a6d74` 的 `53140786589` 失敗，`c52b14e5` 的 `53131140917` 成功，`3ed9b8c6` 的 `53116234417` 失敗。若沿本次快照往前找，首個綠燈缺 #5061。不能據此放行新版。                                                                                                                                                                                           |
+| 當日發布及部署 | 13:21:18–13:21:21Z，發布 `53103403336/1`、`53127827166/1` 各成功一次。發布分支與解析後的 release 標籤只見 `.0`、`.1`。兩筆 push 部署均已終結，服務已切換，工作流均失敗。未查到第三次部署。                                                                                                                                                                                                                                                                                 |
+| 目標與付款     | GitHub 變數 `DEV_GCP_PROJECT_ID=drts-dev-devcc-20260825`、`DEV_GCP_REGION=us-central1`、`DEV_PAX_REVIEW_DEMO_ENABLED=true`。`DEV_PAX_PAYMENT_PROVIDER` 查詢回 404，無法據此確認已選綠界測試環境。依 `.github/workflows/deploy-dev.yml:1493–1501,3464`，若值為空且演練啟用，使用 `fake`。未讀秘密或改變設定。                                                                                                                                                               |
+| 共享占用       | 當日三次手動派送為一次發布與兩次舊 A，全部結束。13:24:05–13:24:11Z 另查中斷補救、營運清場、文件、完成清單、機場旅行社、供給更新及密碼七條工作流，均為零筆。報價和預約逾時工作流各三筆皆為 PR 測試，無共享讀回。此快照無法證明稍後仍無占用。                                                                                                                                                                                                                                |
+
+#### 10.25.2 兩張中斷單與舊報價
+
+以完整訂單 UUID 比對八份原 ZIP 的內容、解碼後的報告附件及 XLSX 內檔。下表只列前綴，`safe-progress.json` 從第 1 筆起算。四個 UUID 各只在自己的成品找到，無跨包補證。兩份三單的 `error-context.md` 均顯示「正在安排車輛」和「取消行程」，沒有 `history-after-refresh` 附件。
+
+| 共享 run／成品                 | 最後可核的事實                                                                                                                               | 還缺什麼                                                           |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `53103444823/1`、`18389310526` | C `febc6e69` 第 743 筆重派 201、第 745 筆 Ops GET 200。清場附件三筆均 `unresolved`，沒有前後狀態。                                           | A、B 另有完程證明。缺 C 終態、逐單清場與供給讀回。                 |
+| `53127901739/1`、`18398703374` | C `b536e185` 第 735 筆首派 201、第 738 筆 Ops GET 200。司機選單停用時整案逾時，清場附件為 `interrupted-rehearsal-finalization-unavailable`。 | A、B 完程與兩張原始 PDF 沿 §10.24.2。缺 C 重派、取消、歷史及清場。 |
+| `53103444823/1`、`18388149491` | 報價 `a1806d86` 唯一同單 Ops GET 200 在第 51 筆，早於第 53 筆取消 201。乘客清場為 `already-cancelled`。                                      | 缺取消後的同單 Ops 讀回，不再送取消。                              |
+| `53127901739/1`、`18399266778` | 報價 `b214cc2d` 第 56、67 筆 Ops GET 200 分別在第 58 筆取消 201 前後，有 `quote-expiry-recovered-cancelled-ops`。                            | 僅證明 `.1` 這一單。                                               |
+
+兩版的進度紀錄都沒有演練司機 a、b 的 `work-state`，`tests/e2e/pax-review-shared-order/progress.ts:40–48` 的路徑篩選也未收錄它。輪椅單成功、角色撤銷和續期合成司機離線都不能證明這兩組供給的最終狀態。原補救清冊未列這兩張 C。另查 `tests/unit/pax-review-shared-order-demo-20261015/late-cancel.test.ts:11–55`，測試雖用了 `febc6e69`，取消 201 和後續狀態來自模擬事件及 HTTP 回應，排除於實測。
+
+#### 10.25.3 續期 A 的來源與跨日窗口
+
+- `publish/v2027.01.01.0` 的兩次 `ci-integ.yml` 都是同帳號的獨立 `workflow_dispatch`，各 attempt 1。對照主工作區 `.local/finish-line-20261226/f13/stage-a-run-<run>/` 與 GitHub 原件，`53108446088/1` 的 `18390051098` 為 47/47 檔相同，`53112341430/1` 的 `18391407015` 為 38/38 檔相同。各八單均有終態、兩組供給、十步清場成功，包括兩位司機離線和解除綁定。兩輪合計十六張不同訂單、四組不同供給。雜湊沿 §10.20.1，逐筆重算見 `check.log`。
+- 第一次 07:42:43Z 建立，已用掉該輪 A，R08 重整失敗。08:17:41Z 結束，08:18:49Z Supervisor 明令不重送。第二次 08:20:34Z 另建，相隔 173 秒，技術成功且只有這筆留下 `r14StageA`。核對兩個建立時間落在檔名起始時間與最後寫入時間內的四份 worker 紀錄，共 484 筆命令，未找到直接派送標記。兩個 run 及三個舊單前綴在本庫議題和留言搜尋各只命中 #5026。十筆 Supervisor 相關指示與七張關聯卡未提供第二次獨立核准。成品相符只能證明收到資料，不能識別實際操作人。第二筆不採認。
+- 以 `9cd9867d` 同時作為部署與工具 SHA，`tests/e2e/owned-referral-business-journey/r14-prior-owned-target.py` 的 `validate_candidate_artifact` 對兩份原件都回 `r14-artifact-run-or-sha-mismatch`。舊 A 均不得接 B。§10.19–10.21 的既有重試紀錄仍屬原版。`32d444a6` 的 `52867415324/1` 在同單日報 ETA 為空，舊車和司機已續期，亦不得沿用。
+- 若 1 月 1 日取得單一發布線授權、清場證明、同版部署與新受控目標，仍須 A 在 23:00Z 前完成，B 自 1 月 2 日 00:05Z 起且在 03:00Z 前結束。目前沒有合格的新 A，窗口未成立。由原操作線在送出前重核占用、唯一目標、既有 B 和前後版本。錯過或換版即停止接續。BUREAU 與 R14 共用同一輪，各階段最多一次。未設計時器。
+
+#### 10.25.4 三單及日報修正的 VM 驗證
+
+在 [草稿 #5055](https://github.com/ajoe734/drts-fleet-platform/pull/5055) 原稿 `ad14cf4376612eba0b4c72d2ecfabd95e4d07808` 正常合併 `origin/dev`，合併提交 `933861f281cf096ee5e0051266933b3c0e9c7a32` 與 `9cd9867d` 只有本文件不同。前 2,642 行、671,953 bytes 未變。以下測試在該合併提交執行，命令與退出碼見 `tests.sh`、`tests.result` 和 `cleanup.log`。
+
+| 依據                                                                               | 測到的行為與界線                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/unit/pax-review-shared-order-demo-20261015/driver-activation-order.test.ts` | 建置 `@drts/control-plane-auth` 退出 0。將 `PAX_REVIEW_ACTIVATION_SOURCE_REF` 設為 #5057 合併 SHA，選兩個原時序，舊旅程在 960,000 ms 分別等候候選載入、司機選擇而失敗，退出 1，另 24 項未選。新版全檔 26/26 通過，退出 0。用正式旅程函式、模擬時鐘和瀏覽器回應，驗證取消一次、原單、歷史、關頁及拒絕情境。 |
+| `tests/e2e/pax-review-shared-order-demo.spec.ts:1518–1523,2136–2216,2294–2365`     | #5061 只把共享三單整案上限改為 1,140 秒，含 C 的 150 秒和歷史的 30 秒預留。兩次恢復供給須各回 201、同一司機且可用，控制項啟用後才邀請。#5057 的重派須等同單候選可指派。取消後須核三端、未扣款、未評價及三單歷史。待部署實測。                                                                              |
+| 報價與中斷清場                                                                     | `late-cancel.test.ts`、`tests/unit/passenger-interrupted-rehearsal-recovery-20261017/`、`tests/unit/pax-real-quote-linked-orders-20261023/confirmation.test.ts` 共 4 檔 52/52，退出 0。含晚到回應、錯單、原頁關閉和未決取消。                                                                              |
+| `apps/api/src/modules/reporting/reporting.service.ts:1245–1250,1289–1290`          | `buildDispatchDailyRecord` 用首次指派的 `dispatchJobId` 找 ETA 分鐘再轉秒。`apps/api/tests/unit/reporting.service.test.ts` 21/21，退出 0，含無供給後重開、再指派、零值及未知值。仍缺共享復派原單的 `etaSecondsAtAssignment` 非空及日報讀回。                                                               |
+
+#### 10.25.5 新版兩套 G1–G8
+
+**`9cd9867d` 為待選版，0/16 通過。** 兩表均以 `53143599454/1` 為同 SHA 的 CI 查核來源。工作編號僅說明略過原因。`.github/workflows/ci-integ.yml:230,421,688,804,1070` 要求手動輸入，push 的續期、機關、九身分、控制面及排程皆略過。未部署的旅程無 run 或成品可供雜湊，兩欄均記「無」。`DEV-12` 代表本卡。
+
+**歷史另計。** `.0` 為 `d7f2704cd12a66277a5bbae52491de5567b720f0`，見 §10.18–10.21。`.1` 為 `239c2330faa97b4f0b01e9e15ec897e1b95fd8d6`，重驗 §10.23–10.24 原件和 §10.24.5 各列的 run、ZIP SHA-256，仍為 13 部分、1 略過、2 未跑。首份上傳 27 次 503 後第 28 次成功，23 份均完成。三單案逾時，其他乘客分支、預約逾時、Ops 拒令復原略過。舊部署 13 項修訂與流量、14 個建置摘要及遷移成功不能補新版讀回。原排程守衛重驗為 `deploy_run_not_succeeded`。兩版均不移入以下新表。
+
+##### Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 同 SHA 的檢查線索                   | 共享 run／成品 SHA-256 | 未通過原因                                                               | 責任卡                                                                                                                                                                                            |
+| ------------- | ----------------------------------- | ---------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `164566679673`、`164566679599` 略過 | 無／無                 | 缺修訂前後快照、同單日報、機關原始資料與匯出對照。                       | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | 未跑                                | 無／無                 | 未部署。缺營運異動讀回、角色拒絕、正式文件五案及帳單寄達。               | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `164566680469` 略過                 | 無／無                 | 未有新 A 或跨日 B。缺到期拒派、三件續期、同單復派、ETA、三單歷史及清場。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `164566679599` 略過                 | 無／無                 | 未有三單。缺乘客、Ops、司機、管理端與機關的同旅次對照。                  | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 未跑                                | 無／無                 | 無簽署版實機收據。缺 Android、iOS、推播、背景定位和 3DS 返回。           | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `164566679673`、`164566679888` 略過 | 無／無                 | 缺十三服務、掃描、遷移工作完整讀回與部署前後排程匯出。                   | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | 未跑                                | 無／無                 | 無同版入口旅程。缺四入口登入與撤銷、停用路由、本人重邀及到期。           | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53143599454/1` 在途                | 無／無                 | 整合尚在執行。缺同版營運、報價、三單、後續三案、跨日、多語與可及性。     | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 同 SHA 的檢查線索                   | 共享 run／成品 SHA-256 | 未通過原因                                                           | 責任卡                                                                                                                                                                                                      |
+| --------------------- | ----------------------------------- | ---------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `164566679455` 略過                 | 無／無                 | 九身分 0/9。缺首次同意、每單確認及實體簡訊。                         | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `164566679599`、`164566679455` 略過 | 無／無                 | 五角色共單 0 組。缺機關與四角色同一訂單的歷程。                      | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `164566679455` 略過                 | 無／無                 | 缺取消、改派、替代司機接單、預約逾時、拒令復原、UC08、UC09。         | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `164566680469` 略過                 | 無／無                 | 缺高低評價、客訴、遺失物、R08 重整、真實來電與錄音收尾。             | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | 未跑                                | 無／無                 | 未部署。缺原單 PDF、重開下載、補扣、正式收款與退款。                 | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `164566679599` 略過                 | 無／無                 | 缺查詢、雙語、雙角色匯出、跨機關及非本人拒絕、持久化與稽核。         | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `164566680469` 略過                 | 無／無                 | 缺續期、掃描五案、租戶隔離、車行重邀與四入口。                       | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 未跑                                | 無／無                 | 未執行 0/4。缺期間重疊檢查、機場雙向、單趟與團務的行程、收據及開帳。 | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.25.6 可重驗檔案與接回條件
+
+在本卡工作樹，`R` 指主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round23-53143599454` 的絕對路徑。`timeout 180 bash "$R/verify.sh"` 離線核對快照、原件和增量，退出 0。`verify-16-rows` 的 36 項僅驗結構。舊檔沿用原路徑，八份 ZIP 的大小、雜湊、對照及時序見 `check.log`。
+
+| VM 增量                | SHA-256                                                            |
+| ---------------------- | ------------------------------------------------------------------ |
+| `ci.json`              | `33cd895c59028054e4bc2743810f7acc25de218e6355b2df6436407889146c21` |
+| `jobs.json`            | `944daead03b3ec1bed75e2f4fcc5b2ef14ab4735c733a11d6a4801e509ae5c3c` |
+| `ci-artifacts.json`    | `79cbf2b7a9e7bc69734b26fa47ed559229ed177931c185b2742c2ab3b1aa1780` |
+| `deploy-dev.json`      | `9e9f50f99d6950c5cf29cbb13d875c5023cb2baac899e52e2ed5b9f051e9c9ac` |
+| `dispatches.json`      | `913d57279b4d0f3e2433b9afa241e727c2942333fd3b1a16e37626ff71f1a1eb` |
+| `command-summary.json` | `b9b38a82bf00d93a20d7d32106af71d19e38421938b5487debdbdb0fdec05e91` |
+| `supervisor.json`      | `ceede21b2dd09c65c3d70816019402cd6e6913420b0f05ca80dd4444be732293` |
+| `check.log`            | `c0812f5a524e278b7f2ea103429747530e1b268459e8ebdff5ac4912db7431a1` |
+| `rows.json`            | `8e42c4e8ae940d9d64387fe455ffe475ce7180a16bfc9dbf4cf95ea5d81646e5` |
+
+下輪只查原 `53143599454/1` 的終態與彙總，不重送。請 Claude2 協調 Supervisor 和原操作線查證兩版 C 及供給終態、舊報價取消後 Ops 讀回與兩筆 A 的來源及授權。資格、授權和清場齊備後，僅由唯一發布主控接回含修正的不可變版，已有部署沿用原 run。核對三單與歷史、清場、後續旅程、十三服務及掃描的 revision、digest、流量與開放設定、遷移映像和標記，部署前後排程交 `SR-LIVE-OPS-001` 判讀。
+
+同部署與工具版的新 A、跨日 B 須逐項查到期拒派、`profile_correction`、`contract_update`、`insurance_update` 三件審核、同單復派、日報 ETA 與清場。其餘依序為機關查詢、匯出與雙語（含 `foreignExportJob` 非本人拒絕）、九身分（排除 §9.3.1 占用與 710–718）、機場雙向及旅行社單趟和團務（先核發票期間，重疊則開帳留缺）、四入口登入及撤銷。
+
+未自行部署、派送、重跑、登入共享角色、取消、寄信、調權或新增雲端操作。未交審或登錄母卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` 的 `gap_g1_g8_evidence`。保留七條驗收、Claude2 同候選獨審、必要 CI、合併 dev 以及 Pi 母卡複核。
+
+### 10.26 共享 dev 已切到第三版，營運與報價仍在驗收（2027-01-01 UTC）
+
+**F13、F17 仍待驗，兩套合計 0/16。** 21:05:42–21:05:44Z 唯一一次讀取 [部署 53197480563/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/attempts/1)，19 個工作成功、2 個執行中，沒有失敗步驟，尚無總結或成品。十三項服務均已切流。當時未執行到三單，不能判定新版解決了 §10.24 的逾時。以下時間均為 UTC。
+
+#### 10.26.1 選版及逐項結果
+
+- `dev`、`publish/v2027.01.01.2` 和解參照後的 `release/v2027.01.01.2` 都是 `f0ce90e58b9d6b182a088356f795cae268d5a191`。20:47:57Z 的 push 啟動 `deploy-dev.yml`，attempt 1，`source_ref` 輸入為空。準備及十四個建置工作 checkout 均為該 SHA。`git merge-base --is-ancestor` 核對日報 `7fd27e2a888e781340f209a93becb75718246f7d`、三單 `9cd9867dea`、付款 `c52b14e522`、查詢 `9090f47333bb`、司機啟用順序 `d832f0f60405` 均退出 0。本輪未另送部署或重跑。
+- [dev CI 53148866617/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53148866617/attempts/1) 同 SHA，14:37:06Z 已成功，彙總 `164595761714`，24 成功、13 略過。只計選版 CI。續期 `164583247692`、機關 `164583247322`、九身分 `164583247227`、服務讀回 `164583247484` 與排程 `164583247244` 均略過。
+
+| 部署工作       | Job            | 結果及依據                                                                                                                                                                      |
+| -------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 準備           | `164736726028` | 20:48:38 成功。目標 `current`、`drts-dev-devcc-20260825`、`us-central1`。                                                                                                       |
+| 建置並推送     | 見下表         | 14/14 成功。逐項比對推送的 manifest 與 `containerimage.digest`。                                                                                                                |
+| 遷移           | `164738330129` | 20:54:18 成功。`drts-dev-migrate` 更新成功，執行 `drts-dev-migrate-b7tj5` 於 20:54:14 完成。                                                                                    |
+| 部署服務       | `164739117049` | 21:01:26 成功。15 筆切流訊息，每筆均為 100%。                                                                                                                                   |
+| 健康檢查       | `164741769114` | 21:03:38 成功。第 17–19 步核 Partner Booking 資格頁、乘客首頁及登入、機關登入及邀請共五個路徑，均要求 HTTP 200 且版本標頭吻合。第 20、21、25 步的端點、語音及推薦交接檢查成功。 |
+| 退役服務       | `164742607553` | 21:04:17 工作成功。`RETIRED_SERVICE_CLEANUP=none`，未變更清冊，不能據此認定訂單已清場。                                                                                         |
+| 營運           | `164742852196` | 第 22 步執行中。第 24 步角色撤銷、27 三單、28 額外分支、31 預約逾時、33 Ops 拒令復原未執行。第 25、29、30、32、34 步上傳尚待執行。                                              |
+| 報價過期       | `164742852200` | 第 9 步執行中，待第 10 步成品核對重報價、唯一新單、取消及乘客和 Ops 取消後同單讀回。                                                                                            |
+| Deploy outcome | 未列出         | 兩項驗收皆無結論。`deploy-dev.yml:3638–3650` 的相依工作尚未結束。                                                                                                               |
+
+#### 10.26.2 服務、映像與排程
+
+各映像的標籤同為 `f0ce90e58b9d`。下表列部署日誌最後一次切到 100% 的修訂，及當時的匿名叫用旗標。以 `operations/verification/read-dev-cloud-metadata.py` 的 `deploy_rules`、`flag_access` 比對準備工作變數與部署命令，十三項 ingress 均為 `all`，匿名開放七項、限制六項。表中 SHA-256 是建置 manifest，修訂實際解析的映像 digest、部署後流量及 IAM 仍須由控制面讀回。
+
+| 最後修訂或工作                                | 切流時間 | 匿名   | 建置 Job       | Manifest SHA-256                                                   |
+| --------------------------------------------- | -------- | ------ | -------------- | ------------------------------------------------------------------ |
+| `drts-dev-platform-admin-web-00274-vmd`       | 20:58:07 | 限制   | `164736986033` | `aa36c512bb973827afcc5b865e0377a8180a0a55c9e7121734892ab93ab8a568` |
+| `drts-dev-ops-console-web-00275-cwg`          | 20:58:17 | 限制   | `164736985998` | `62e26ffcba9e55b8e8be055ccad4b77a6fd642dd991cae1713dd9919e89fafda` |
+| `drts-dev-fleet-partner-portal-web-00274-jv7` | 20:58:29 | 開放   | `164736985943` | `3b6a4dbf47cf999a31a5f2f544cfd8cb5b335ada4d941d08f4899a0f8616278d` |
+| `drts-dev-tenant-console-web-00274-hg2`       | 20:58:39 | 開放   | `164736985982` | `d41563d92b22d04da5ce472c7919c88c3f46520fc0f2d9980846313eaa75bc86` |
+| `drts-dev-bank-console-web-00274-8ml`         | 20:58:53 | 限制   | `164736986083` | `0f66cbad22a5d779bb3a17c09520dd59d838f73273a017804901a5b6c011593f` |
+| `drts-dev-referral-embed-web-00274-hlk`       | 20:59:04 | 開放   | `164736985973` | `cc56e055e09638d1ba3010e6f94a6d892d73b4a1c7d3b0144bf99f1382bf2312` |
+| `drts-dev-enterprise-dispatch-web-00274-47g`  | 20:59:13 | 開放   | `164736985969` | `2810903e67b701bbaa6aa8e653bc647ed16dcc2bd33d3d2d70e1966bae6b40c1` |
+| `drts-channel-partner-portal-web-00274-8nz`   | 20:59:22 | 限制   | `164736986058` | `be3818fcdb51f8500540c8e489b49b1a650d25b608e5e5925c7a831692a47e0a` |
+| `drts-dev-passenger-app-web-00212-vlr`        | 20:59:31 | 開放   | `164736985951` | `0e971d8b0eba4126b440f42e284ee6f4b072a8888b142b716315ff1a21df6311` |
+| `drts-dev-agency-portal-web-00128-sfd`        | 20:59:41 | 開放   | `164736986017` | `b97fb4a27ae2074f727ed516b511e99b4909b877a7ad9d0aaa9fe6a0164ef829` |
+| `drts-dev-partner-booking-web-00083-d54`      | 20:59:54 | 限制   | `164736986001` | `5d3c94f4f77c6adcb4e39a01d1f0d0dee7093575299f220da30b42e3f4e8e46d` |
+| `drts-dev-api-00445-2jm`                      | 21:01:07 | 開放   | `164736985962` | `a84e746a9518242d09aaf2477effc32ba697baff8fb79d9a88f947abd086a59d` |
+| `drts-dev-voice-media-worker-00038-dhl`       | 21:01:21 | 限制   | `164736986055` | `8faa52eca281ac7d4ff98643eec3ccbf431b6638f4003be207fc5baa16d91874` |
+| `drts-dev-migrate`                            | 不適用   | 不適用 | `164736986020` | `409472d973edc5fc333c4a1de925bbd7b0f79401749d6218b6b58161da5e1525` |
+
+- API 第 11、12、38 步依序切到 `00443-xhr`（20:57:17）、`00444-vlz`（20:57:56）、`00445-2jm`（21:01:07），均屬同一次部署。平台、Ops、通路、Partner Booking 及語音另有 `allUsers` 無綁定訊息。銀行僅見限制旗標，缺同等 IAM 證明。
+- API 實際部署參數含 `PAX_REVIEW_DEMO_ENABLED=true`、`PSP_SANDBOX=true`、`PSP_PROVIDER=fake`，本輪不採計綠界或正式金流。掃描設定指向 `drts-dev-scanner` 的 `cloud-run-clamd`，仍缺該服務修訂、digest、流量、開放設定及實掃結果。遷移工作缺控制面映像與 `V0148` 日誌標記，無服務流量欄位。
+- **交 SR-LIVE-OPS-001 的查核範圍**為 `53197480563/1` 第 11 步開始 20:55:19 至服務部署工作結束 21:01:26。以快照替代 GitHub 輸入，離線呼叫 `infra/gcp/dev/ops-drill/export_scheduler_restart.py:_read_deploy_run` 得 `deploy_run_not_succeeded`。這是未完結快照的判斷。尚無前後匯出可交付，不能拿切流時刻代替修訂 Ready 時刻。待原操作線提供同 SHA 的 `dev-readonly-metadata-*` 和 `dev-scheduler-restart-export-53197480563-*`，核對前後修訂、排程嘗試、服務請求、時間窗與評估後交該卡判讀。
+
+#### 10.26.3 三單、續期與舊版隔離
+
+三單依 `tests/e2e/pax-review-shared-order-demo.spec.ts:2105–2170,2330–2373` 核對。需看到 A、B 完程，C 無候選後兩名司機各自恢復供給的 201 及 `available`、重派、取消、無扣款或評分、三個訂單同在重整歷史及 `history-after-refresh`，再核逐單清場和兩筆供給終態。上述新版結果均缺。未收到上傳紀錄，503 次數未知，若有重試須逐筆列結果。
+
+21:09:42 主工作區 `.local/bureau-supply-renewal-acceptance-20261223/stage-ab-f0ce90e58b/` 只有工具、設定與預演，沒有新 A 或 B 收據。`pins.json` 綁定本次 run、發布分支及同一工具與部署 SHA。20:49:02 的預演有七項未滿足，當時仍在部署，公開端點仍回 `.1`。預演不算派送或驗收。唯一操作線為 Antigravity `30f078f7`，遠端操作對話僅在逾時且確認未送時接手。A 須於 1 月 1 日 23:00 前完成，B 僅限 1 月 2 日 00:05 起、03:00 前完成，各一次。兩卡共用原件，版本或車、司機不合即不採計。
+
+| 項目                 | 新版結果與尚缺的收據                                                                                              |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| A、跨日 B            | 均未收件。缺有效 A、B 引用 A 的 run 與成品雜湊、同車同司機和五項服務前後相同修訂。                                |
+| 到期拒派             | 未驗。缺駕照與登記證過期、車輛契約和保險過期、正常候選排除。                                                      |
+| 三份續件             | `profile_correction`、`contract_update`、`insurance_update` 各未驗。逐件查送件、文件掃描、分權審核及生效。        |
+| 同單恢復、日報與清場 | 均未驗。缺同單復派、接單完程、實際派車工作對應的有限非負 `etaSecondsAtAssignment`、日報下載、訂單終態及十步清場。 |
+
+**舊版另列，不計入下表。** `.0` 的 `53103444823/1` 缺 C `febc6e69`，`.1` 的 `53127901739/1` 缺 C `b536e185` 的終態與清場，兩輪司機 a、b 共四筆供給終態仍缺。舊報價 `a1806d86` 已取消，缺取消後 Ops 同單讀回，勿再取消。沿 §10.25 核八份原件。`.0` 的 `53108446088/1` 已耗用一次，`53112341430/1` 仍缺 08:20:34 派送來源及獨立授權。兩份以本版作目標均由 `r14-prior-owned-target.py:validate_candidate_artifact` 拒絕為 `r14-artifact-run-or-sha-mismatch`，均不可接 B。
+
+**舊 B 的驗證器差異。** 對 `32d444a6` 的 A `52778402096` 和 B `52867415324/1`，沿用 `stage-ab-next` 原件重放，`verify-stage-b.py` 輸出與原紀錄逐字一致，退出 1。可核拒派、三件和同單復派，但原旅程記錄 ETA 為 null，整輪未過。通用 `verify-release-receipts.py verify-stage-b` 也退出 1，其三個平面欄位不符合 `r14-approved-renewal.ts:274–320` 的巢狀結構，且單給 `etaSecondsAtAssignment=420` 時 `_extract_eta_values` 回空陣列。新版須對照 `preRenewalSetup`、`renewals`、`postRenewalVerification`，再查 `daily-report-downloads.ts:919–972` 的正式判斷及同單原件。`reporting.service.ts:1245–1251,1289–1290` 已按首次指派的工作取 ETA。本卡未改驗證器，空陣列本身不足以判定產品回傳 null。
+
+#### 10.26.4 兩套 G1–G8 重算
+
+只用 `.2`。run 欄標出可追查的部署工作，成品 SHA-256 為「無」即該列沒有可採認的 ZIP。兩套均未給分。`DEV-12` 指本卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`。
+
+##### Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 可追查 run／成品 SHA-256 | 判定與缺項                                                               | 責任卡                                                                                                                                                                                            |
+| ------------- | ------------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53197480563/1`／無      | 部分。可核切流與五個路徑的版本。缺旅程前後修訂、原單日報與機關匯出對照。 | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53197480563/1`／無      | 在途。缺營運異動、角色拒絕、正式文件五案與帳單寄達。                     | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53197480563/1`／無      | 三單待跑。缺歷史、清場、跨日拒派、三件審核、同單復派與 ETA。             | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `53197480563/1`／無      | 三單待跑。缺乘客、Ops、司機、管理端與機關同一旅次的對照。                | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無／無                   | 未驗。缺簽署版雙平台實機、推播、背景定位、3DS 返回。                     | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `53197480563/1`／無      | 部分。缺十三服務、掃描與遷移工作控制面讀回、前後排程及容量證據。         | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | `53197480563/1`／無      | 部分。入口探測成功。缺四入口登入撤銷、停用路由、本人重邀及到期。         | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53197480563/1`／無      | 在途。缺營運、報價、三單、後續三案、跨日、多語與可及性。                 | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 可追查 run／成品 SHA-256 | 判定與缺項                                                                           | 責任卡                                                                                                                                                                                                      |
+| --------------------- | ------------------------ | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | 無／無                   | 未驗。九身分 0/9。缺首次同意、逐單確認與實體簡訊。                                   | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53197480563/1`／無      | 三單待跑。五角色共單 0 組，缺機關及其他四角色同單紀錄。                              | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53197480563/1`／無      | 在途。缺報價取消雙端讀回、C 重派取消、替代司機接單、預約逾時、拒令復原、UC08、UC09。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53197480563/1`／無      | 三單待跑。缺高低評價、客訴、遺失物、R08 重整、真實來電與錄音收尾。                   | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53197480563/1`／無      | 僅核付款設定。缺原單 PDF、重開下載、補扣、正式收款與退款。                           | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53197480563/1`／無      | 僅核入口。缺雙語、雙角色查詢匯出、跨機關和非本人拒絕、持久化與稽核。                 | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53197480563/1`／無      | 僅核掃描設定，營運在途。缺續期、文件五案、租戶隔離、車行重邀與四入口。               | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無／無                   | 未驗。0/4。缺發票期間核對、機場雙向與旅行社單趟、團務的行程、收據及開帳。            | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.26.5 本機重驗與接回
+
+VM 工作樹由 `a4ea16e137514f94aee01ff7ca2b0a5e6396f120` 正常合併上述 dev，合併提交 `bdfcbd50ff55dda70ff0b87c3181ce2713e98cce`。主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round24-53197480563` 記為 `R`。在本卡工作樹執行 `timeout 180 bash "$R/verify.sh"` 退出 0，含原件雜湊、部署日誌、排程守衛、舊 A／B、十六列、增量格式與文件檢查。`verify-16-rows` 的 36 項只驗結構。十九份工作日誌已去除終端色碼。
+
+沿 §10.25 的 `tests.sh`、`cleanup-test.sh` 各退出 0。舊版 `c52b14e5` 限定兩例均如預期失敗、24 例未選，合併版三單 26、日報 21、取消與清場 52 項通過。這些是 VM 測試。
+
+| VM 增量           | SHA-256                                                            |
+| ----------------- | ------------------------------------------------------------------ |
+| `run.json`        | `249e05caea40e5300f89d310ac523d168f4b17bb70afcc9654e97cb2f47e095c` |
+| `jobs.json`       | `c29fd05fdb4b9c3cb6102f9fe505c3faa5a9ba17d4aae57cab53e7b7beed9eda` |
+| `artifacts.json`  | `f7417e1fb877d3f5934f143cc38ad9e2905476e8f5ac6776507d09441efcd6f6` |
+| `job-logs.sha256` | `598154ec8c7aae612435a4a17046292c8f00906ddd68c15b53c297e4bf5c6e35` |
+| `builds.json`     | `c7491a14ca745dfb2d0fdb0680c3b730e7cce3b961df656041783168b02c88d2` |
+| `ci.json`         | `9d0cf0a8e42a9412979d757f2df052559761c2802def87193ec7eebff34099e2` |
+| `ci-jobs.json`    | `2d1b5115208be9def0ed8ea6d46b3efbb65ed525f6fe37b859c1720f912e265e` |
+| `inputs.sha256`   | `00f1d770754db90430e99392b08eed265ed6baf07bfa253da25e2a27b2df7381` |
+| `old-b.log`       | `333f86580c826411ea6dad8f064bdc6017a760edaeeb78ad5844d13f9a3c74a5` |
+| `check.log`       | `f125b00c5a40a45c00ddd9960df3941296a938168978aa50a044d41fee2afe03` |
+| `rows.json`       | `fb81d7c9c0423fab35de073b4e7a69d0c0d04a4b32f799aa393b894d5042b3a5` |
+
+下輪只接原部署的兩個驗收工作、總結及六類成品。原操作線交回有效 A／B 和清場後，依序核機關雙語、雙角色查詢匯出及 `foreignExportJob` 非本人拒絕，九身分（排除 §9.3.1 占用及 710–718），機場雙向與旅行社單趟、團務（先核發票期間，重疊則開帳留缺），四入口登入與撤銷。未代操作、未交審、未登錄母卡 `gap_g1_g8_evidence`。七條驗收均保留，待 Claude2 同候選獨審、必要 CI 及合併 dev 後交母卡 Pi 複核。
+
+### 10.27 第三版部署終態、綁卡與取消頁逾時（2027-01-01 UTC）
+
+**服務已切流，部署工作流失敗，F13 與 F17 尚未走通。** 21:18:56–21:18:59Z 唯讀取得 [53197480563/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/attempts/1) 終態，21:10:28Z 結束，20 個工作成功、2 個失敗。時間最早的錯誤是報價案綁卡逾時。工作流依固定順序先列營運驗收失敗。未重送部署、重跑旅程或補做取消。所有時間均為 UTC。
+
+#### 10.27.1 部署、驗收與六類成品
+
+沿 §10.26.1–2 的同一次 `publish/v2027.01.01.2` 推送，工具與部署均為 `f0ce90e58b9d6b182a088356f795cae268d5a191`，含日報修正 `7fd27e2a888e781340f209a93becb75718246f7d`。選版 `ci-integ` [53148866617/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53148866617/attempts/1) 成功，24 項成功、13 項略過。前 19 個部署工作逐一比對編號、步驟、起訖與結論均無變化，涵蓋準備、14 個建置、遷移、服務、健康檢查及退役清理。其餘三個工作列於下表。
+
+| 工作                                                                                                              | 步驟與成品                                                                                                                                             | 結果                                                                                                                                                          |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [報價過期 164742852200](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/job/164742852200) | 第 9 步 21:06:53 失敗，第 10 步上傳 [18424229127](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/artifacts/18424229127) 成功  | 6,882 bytes，ZIP SHA-256 `dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1`                                                                   |
+| [營運 164742852196](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/job/164742852196)     | 第 22 步 21:10:14 失敗，第 25 步上傳 [18426090683](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/artifacts/18426090683) 成功 | 38,424 bytes，ZIP SHA-256 `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                  |
+| 同一營運工作                                                                                                      | 第 26 步略過，27 三單、28 額外分支、31 預約逾時、33 Ops 拒令復原均略過                                                                                 | 四類皆無成品。第 29、32、34 步無檔時忽略。第 30 步 21:10:15 因三單目錄無檔而失敗，見 `deploy-dev.yml:3488–3504`。無新版三單、歷史、評價、PDF 或供給清場結論。 |
+| [總結 164745236811](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/job/164745236811)     | 第 2 步 21:10:26 成功，`deployed=yes`，兩個驗收輸入皆為 `failure`                                                                                      | `deploy-dev.yml:3664–3695` 依階段排序，服務部署成功即標示已部署。                                                                                             |
+
+兩份 ZIP 各含五個檔案，均核對 GitHub 中繼資料、工作日誌及實際 ZIP 雜湊、大小與 CRC。均缺旅程前後完整修訂快照。下列紀錄只用於定位及列出部分結果。
+
+#### 10.27.2 報價案在綁卡時停止
+
+- Playwright **0/1**，未重試。第 1–4 階段乘客與 Ops 瀏覽器、演練供給準備及 OTP 成功。第 5 階段 21:06:33.550 開始、21:06:53.606 失敗。環境為 `fake`。呼叫端 `tests/e2e/pax-real-quote-expiry.spec.ts:761,804–807` 設定 15,000 ms 預設等待，經 `pax-review-shared-order/additional-journey.ts:125–127` 的 `bind` 進入 `payment-binding.ts:150–162`。按「綁定卡片」並等待同源 `POST /api/passenger-app/payment-methods` 回應時，`page.waitForResponse` 逾時。
+- `safe-progress.json` 31 筆回應。第 4 筆 Ops 準備 201，第 6 筆登入前讀取個人資料 401，第 9、10 筆 OTP 均 201。付款方式只有第 18、23、29 筆 GET 200，沒有綁卡 POST 回應。最後兩筆是個人資料 GET 200。`progress.ts` 只收指定路徑的回應，未記請求送出或失敗事件，亦不涵蓋個別卡片的刪除路徑。無法據此判定綁卡是否到達後端、是否新增付款方式或舊卡是否異動。
+- 尚未進入取價、等候過期、拒絕、重報價、建單或取消。確認階段為空，兩個瀏覽器環境均 `close-passed`。缺演練供給準備後的終態。若需核實綁卡，請原操作線核對該時窗的請求和結果，勿再按綁卡或取消。
+
+#### 10.27.3 營運案已取消，同單讀回後導向逾時
+
+`operations/verification/run-operational-browser-acceptance.sh:199–200` 先跑版本與入口 **15/15**，含十個現用服務，再跑營運瀏覽器 **16/17**。失敗案例為 `referral-create-read-cancel-receipt`，重試 0 次。JSON 與 JSONL 的 540 筆紀錄逐筆相同，皆帶本版 SHA。
+
+1. 推薦入口拒絕前後各零單，拒絕時同意與建單 POST 均為零，啟用查詢 401。接著有隱私同意與費用確認讀回。合成單 `d468c400` 於 21:10:03.184 讀回 `created`，21:10:04.888 讀回 `cancelled`。取消路徑及兩次歷史讀回均對應同一完整識別碼，勿重送取消。
+2. `tests/e2e/fixtures/operational-browser-journeys.json:80–104` 要求取消後無評分與收據控制項。`operational-browser-acceptance.spec.ts:1299–1304,1345–1376` 在點擊前等網址帶有 `orderId`，原頁已可滿足此條件，點擊使用 `noWaitAfter`。`apps/referral-embed-web/components/passenger-embed.tsx:3097–3103` 成功後導向 `screen=cancelled`。測試第 1152 行等評分控制項數量為 0，5,000 ms 內仍在導向，實收 `undefined`。無法證明按鈕出現或消失。兩筆 `control-absence` 與 `referral-same-owner-return` 均缺。應核對同單取消頁完成載入後的兩個控制項及同身分回訪。
+3. 共 9 筆異動讀回，含企業建單、修改、取消，車行送出、撤回、重送，管理員核准及上述推薦建單、取消。另有租戶派車入口、銀行及通路對帳單下載、七條營運路由、退役 Concierge 404。C125 的 9 類角色共 37 次探測，400 兩次、401 六次、403 二十九次，與九身分旅程分開。
+4. `role-sessions-cleanup-evidence.json` 的 SHA 相同，狀態 `passed`，司機、Ops、外部車行會話、金鑰、入口、主檔及管理員共七項撤銷或停用均為真。兩筆車行自有會話、金鑰與入口清理亦成功。第 22 步的退出清理已寫入 `DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS=passed`，依 `deploy-dev.yml:3418–3441` 略過第 23、24 步備援。此結果只覆蓋列出的角色。
+
+**文件重試。** `tests/e2e/operational-document-upload.ts:536–551,1102–1117` 僅在 PUT 503 時寫入重試紀錄。23 份不同文件中車行 4 份、管理員 4 份、C125 15 份，共 50 次 PUT。逐件核對最終意圖 201、PUT 200、確認 201、下載 200、權威讀回 200、掃描 `clean`，大小與 SHA-256 一致。
+
+| 文件                           | 逐次結果                                                                                                                                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 第 1 份車行職業駕照 `e97dcde0` | 第 1、2、3、4、5、6、7、8、9、10、11、12、13、14、15、16、17、18、19、20、21、22、23、24、25、26、27 次均為 503 `DOCUMENT_SCANNER_UNAVAILABLE`。第 28 次 200，21:08:09.365 記錄成功。 |
+| 第 2–23 份                     | 各第 1 次 200，均無暫時錯誤。                                                                                                                                                         |
+
+#### 10.27.4 同版收證與接回條件
+
+- **控制面及排程。** §10.26.2 已核 13 個服務的切流、14 個建置摘要及遷移 `b7tj5`。仍缺在役修訂實際 digest、流量、開放設定、掃描服務與遷移工作讀回。以終態快照替換 GitHub 輸入，離線呼叫 `infra/gcp/dev/ops-drill/export_scheduler_restart.py:_read_deploy_run`，第 397–398 行要求整體成功，回 `deploy_run_not_succeeded`。本次部署前後排程無法由此入口匯出。交 `SR-LIVE-OPS-001` 判讀缺件，保留 20:55:19–21:01:26 時窗，不以切流紀錄補填。
+- **續期。** 21:20:09 查自 20:47:57 起的 `workflow_dispatch` 共 0 筆。21:23:18 主工作區 `.local/bureau-supply-renewal-acceptance-20261223/stage-ab-f0ce90e58b/` 只有工具、設定與預演。`preflight.py:30–34` 分別檢查同版終結、遷移、部署、健康檢查、退役清理及公開版本，兩個瀏覽器失敗另列。上述排程限制不能代替 A 的前置判定。依 BUREAU 與 R14 登錄的原授權，僅 Antigravity `30f078f7` 負責 A 與 B，各一次，遠端操作對話僅在逾時並確認未送時接手。A 須在 1 月 1 日 23:00 前完成，B 限 1 月 2 日 00:05 起、03:00 前完成。缺合格 A 即不可接 B。需同工具、部署、五服務修訂、同車同司機及 A 成品綁定，兩卡共用。
+- **續期逐項。** A、B 均未收件。到期拒派未驗，司機資料更正、車輛契約更新、保險更新三件的送審與生效各未驗，同單復派及完程未驗，日報 `etaSecondsAtAssignment` 未讀回，十步清場未驗。沿 §10.26.3 以原驗證器、正式旅程與日報核對。B 清場前不另送。依序仍缺機關雙角色雙語與 `foreignExportJob` 非本人拒絕、九身分（避用 §9.3.1 占用及 710–718）、機場雙向與旅行社單趟、團務（先核 12 月發票期間，重疊則不計開帳），及四入口登入撤銷。
+- **舊版排除。** §10.23 的 `.1` 營運 17/17、報價 1/1 不補本版。兩版推薦測試、旅程清單及畫面元件無差異。本版兩份 ZIP 未找到 `.0`、`.1` 的 C 單 `febc6e69`、`b536e185` 或舊報價單 `a1806d86`。仍缺兩張 C 及四筆供給終態、舊報價取消後 Ops 讀回。`.0` 的 A `53108446088/1`、`53112341430/1` 均不接新版 B，第二次 A 的來源及獨立授權仍缺。
+
+#### 10.27.5 兩套 G1–G8 重算
+
+**0/16 通過，13 列有部分紀錄，1 列略過，2 列未跑。** 只列本版可追查的 run 與 ZIP。部分紀錄包含失敗現場，不抵缺項。無對應成品時明列缺件。`DEV-12` 指 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | 部署 run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                  | 判定與缺項                                                                                    | 責任卡                                                                                                                                                                                            |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。9 筆異動有讀回。缺旅程前後修訂、同單日報及機關來源對照。                                | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                         |
+| G2 操作結果   | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。37 次權限探測、兩份對帳單可核。缺推薦取消頁判定、正式文件五案、完整角色拒絕及帳單寄達。 | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`                                                                                                                     |
+| G3 生命週期   | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`18424229127`／`dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1` | 部分。推薦單已取消，報價案綁卡逾時。缺三單歷史與清場、跨日拒派、三件續期、同單復派及 ETA。    | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`                                                |
+| G4 跨介面     | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。可核租戶派車入口。缺乘客、Ops、司機、管理端及機關同一旅次的讀回。                       | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                    |
+| G5 原生裝置   | 無 run，無對應成品雜湊                                                                                                                                                                    | 未跑。缺 Android 與 iOS 簽署版實機、推播、背景定位與 3DS 返回。                               | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                               |
+| G6 執行環境   | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。十三服務切流，七條營運路由可核。缺控制面、掃描服務、遷移標記、前後排程及容量證據。      | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                  |
+| G7 停用與入口 | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。Concierge 404，營運角色清理通過。缺四入口登入與撤銷、本人重邀和到期驗證。               | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                         |
+| G8 回歸       | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`18424229127`／`dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1` | 部分。營運 16/17，報價 0/1。缺兩案完整走通、三單及另三案、跨日、多語與可及性。                | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | 部署 run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                  | 判定與缺項                                                                                                           | 責任卡                                                                                                                                                                                                      |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。推薦拒絕前後各零單，有同意及費用讀回。九身分 0/9，缺首次同意、逐單確認與實體簡訊。                             | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53197480563/1`，無對應成品雜湊                                                                                                                                                           | 略過。第 27 步未跑，五角色共單 0 組。缺新旅次與五端同單對照。                                                        | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`18424229127`／`dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1` | 部分。推薦取消已讀回。缺報價逾期、重報價及取消雙端讀回、C 重派取消、替代司機接單、預約逾時、拒令復原、UC08 與 UC09。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                                                              |
+| G4 評價、客訴與 R08   | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。取消頁評分檢查逾時。缺高低評價、客訴、遺失物、R08 重整、來電與錄音收尾。                                       | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`                                                                              |
+| G5 乘車證明與支付     | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`18424229127`／`dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1` | 部分。模擬綁卡逾時，取消頁收據控制項未驗。缺完程 PDF、重開下載、補扣、正式收款及退款。                               | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`                                                                                                                                                          |
+| G6 機關匯出與雙語     | `53197480563/1`，無對應成品雜湊                                                                                                                                                           | 部分。僅核入口。缺機關雙角色查詢、匯出、雙語、跨機關與非本人拒絕、持久化和稽核。                                     | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53197480563/1`<br>`18426090683`／`ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`                                                                                      | 部分。23 份文件掃描與讀回成功。缺同版續期、正式文件五案、租戶隔離、車行本人重邀和四入口。                            | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run，無對應成品雜湊                                                                                                                                                                    | 未跑。0/4。缺發票期間核對、機場雙向、旅行社單趟和團務的行程、收據與開帳。                                            | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.27.6 最小重現、驗證與處置
+
+本機 VM 在草稿 #5055 的 `177fcc15a6cc4034ba2bb05eb46694b1eb2fca07` 執行，與本版 dev 僅本證據文件不同。以下 `R` 代表主工作區 `.local/shared-dev-release-workflow-repair-20261123-dev-12/round25-53197480563`。原件和增量檢查留在該處。
+
+| 命令                                      | 結果及限制                                                                                                                                  |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout 200 bash "$R/components.sh"`     | 退出 0。建置 control-plane-auth，五個 Vitest 檔共 190 項通過，涵蓋推薦頁完成與取消、營運清單、付款模式、綁卡與旅程紀錄。                    |
+| `timeout 80 pnpm exec tsx "$R/probe.cjs"` | 退出 0。Chromium 147 在本機回送位址執行下列兩組對照，結束已關閉瀏覽器與伺服器。                                                             |
+| `timeout 180 bash "$R/verify.sh"`         | 退出 0。重核前輪與本輪快照、成品及日誌、排程守衛、舊 B、十六列、原文前綴、增量格式、專案文件及提交檢查。`verify-16-rows` 的 36 項只驗結構。 |
+
+- **付款回應。** 載入實際 `PaymentMethodsPage`、`ReviewDemoProvider`、`PaymentMethodsScreen`，呼叫 `bindReviewCard` 與 `createJourneyProgress`，以本機 HTTP 模擬帳戶與付款服務，替代 Next 路由。立即回應時伺服器收到一次 POST，旅程記一次回應，新增一筆且讀回成功。暫緩回應時同樣收到一次 POST，旅程記零次回應，15 秒逾時。此對照證實回應紀錄的限制，共享站是否收到請求仍未知。
+- **取消頁。** 從正式旅程清單與測試取出網址等待及控制項缺席斷言，使用簡化的本機換頁範例。原頁有同一 `orderId` 時，網址條件在點擊前即成立。延後取消頁回應，5 秒後重現等待導向、`undefined`、零筆缺席紀錄。釋放回應後兩項缺席斷言均通過。此例只驗等待時序，正式元件另由 Vitest 驗證，不能證明共享站最終畫面或延遲原因。
+
+| VM 增量           | SHA-256                                                            |
+| ----------------- | ------------------------------------------------------------------ |
+| `run.json`        | `b0ff4e27630e3b87dcdc1af9ce82d9ba6034693b633f84751dd15b1e14188fb8` |
+| `jobs.json`       | `f6c506019a9da3255019e9a4b760532e440f0c1b739f111b17deaa4d95c5d0a2` |
+| `artifacts.json`  | `9567fada05551b2717a96a88b242de2c8f4973164288c0fabdb9638a06beec71` |
+| `job-logs.sha256` | `1ad002d5c60cc4cc48e2af389b300665258217fa2739b49becc8f43996a59698` |
+| `manual.json`     | `fc5753fa7f5380199fb73c07a084e2125b722a06993132cdf348bc7e41367728` |
+| `pin-files.txt`   | `5a18e678d26a3abda3338b48a3afa7c4ba39b210e2144ba223ecc062164889a5` |
+| `check.log`       | `e8de16c943f399abb6513b7f54ce5db0442d9f3f9b1b8bbc43bf88f45c2ad664` |
+| `components.sh`   | `5cb805d73067e62949a9766b2b983eb28d07192c6711e858250f9da8fcab99cc` |
+| `components.log`  | `c4ff703ff44919c7f7d44ba2585407c1f2ad08346fabf84d44aa384db1a4c442` |
+| `probe.cjs`       | `deed770c5d44fd4e40d2328c3bc709e5159aa5791f5a81dc1b10bdc47b820f74` |
+| `probe.log`       | `f2cb63bf724c3b4333dc75d051c61883255576a7a3df1edd6dbb7efda1e4b884` |
+| `rows.json`       | `e7e14910a61af19ff4467916ba717e2fac7c3e64846dd698c0e0b21fc0c7932c` |
+
+兩案及排程限制以 blocker 交 Claude2 協調 Supervisor 與原操作線。本卡只增加證據，未改實作或部署設定，未交審，未登錄母卡 `gap_g1_g8_evidence`。七條驗收保留。待同版缺件補齊後，由 Claude2 獨立審查同一候選，必要 CI 通過並合併 dev 後，交母卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` 的 Pi 複核。
+
+### 10.28 共享 dev 續期 A 段已完程，跨日 B 段待收件（2027-01-01 UTC）
+
+**F13 到期前派車通過，F17 已核對這筆日報。兩套 G1–G8 仍為 0/16。** [A 段 53201429015/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53201429015/attempts/1) 成功。主單在到期前完成，另有一筆使用第二組供給的改派單，兩筆日報的 ETA 均為 0 秒。兩筆都沒有經歷到期拒派及續期。到 22:15:58Z 尚無 B 段，機關與其餘共享旅程也未交回。
+
+#### 10.28.1 單次執行與收據
+
+共享 dev 位於 `drts-dev-devcc-20260825`、`us-central1`。沿用 §10.26–27 的 `publish/v2027.01.01.2`，分支、release 標籤解參照、工具及部署同為 `f0ce90e58b9d6b182a088356f795cae268d5a191`。選版 `ci-integ` `53148866617/1` 成功，祖先含日報修正 `7fd27e2a888e781340f209a93becb75718246f7d`。22:15:58Z 唯讀查自 20:40Z 起的 17 筆 Actions 紀錄，這個 SHA 只有一次 push 部署和一次手動 A。自 20:47:57Z 部署開始，唯一的手動工作為 A。此快照不保證稍後仍無占用。
+
+| 來源                                                                                                              | 核實結果                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.github/workflows/ci-integ.yml:229–419`                                                                          | 21:20:46Z 建立，[旅程 164749239639](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53201429015/job/164749239639) 於 21:33:34Z 成功。29 步成功，僅第 6 步舊訂單復原略過。第 7 步選取目標，第 10、20 步核五服務，第 19 步跑實際旅程，第 21 步保存成品。[彙總 164760911479](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53201429015/job/164760911479) 於 21:52:04Z 成功，早於 23:00Z。整筆 25 工作成功、12 略過，20 件成品中僅一件為本旅程。 |
+| [成品 18426123636](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53201429015/artifacts/18426123636) | `raw/18426123636.zip` 共 2,340,292 bytes，SHA-256 `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82` 與 GitHub 及原收據相符。47 個檔案 CRC 正確，與原解壓目錄逐檔相同。                                                                                                                                                                                                                                                                                |
+| `stage-a-receipt.json`                                                                                            | SHA-256 `a6a86187fb3c1bd9fe5dc5acb58b51a7573ff5a5a6f201e518f6b45161a2f3c6`。原驗證器重建後逐位元組相同，`checksFailed=[]`、`r14StageA` 有值、`r14StageB=null`。                                                                                                                                                                                                                                                                                                        |
+| `journey-evidence.json`                                                                                           | 229 筆事件，SHA-256 `9c93dac1ae875a1ae0e0b232964a13b409c164a6847d7191b4897cc34d405d31`。下列事件序號從 1 起算。                                                                                                                                                                                                                                                                                                                                                        |
+| `runtime-before.json`、`runtime-after.json`                                                                       | 兩檔 SHA-256 均為 `1590a0701eca293d7553033034bfceb2ffa89bf1fec881b4777e75228e921393`。五項前後均為同一修訂、單一流量 100%，各自與 §10.26.2 最後切流的修訂相同。                                                                                                                                                                                                                                                                                                        |
+
+| 服務     | A 前後實際修訂                                |
+| -------- | --------------------------------------------- |
+| API      | `drts-dev-api-00445-2jm`                      |
+| 平台管理 | `drts-dev-platform-admin-web-00274-vmd`       |
+| 營運     | `drts-dev-ops-console-web-00275-cwg`          |
+| 車行     | `drts-dev-fleet-partner-portal-web-00274-jv7` |
+| 推薦入口 | `drts-dev-referral-embed-web-00274-hlk`       |
+
+#### 10.28.2 到期前派遣、日報與清場
+
+1. **目標與效期。** `tests/e2e/owned-referral-business-journey/owned-business.spec.ts:1340–1415,1660–1704,6171–6242` 與成品中 `r14StageA` 相符。只列合成鍵前綴。司機 `drv_57758dbb`、車輛 `veh_de385f4b` 與先前兩筆 .0 及 12 月 30 日 A 的供給均不同。車行送件、平台分別於 21:23:37.835Z、21:23:43.995Z 核准，送審與審核者相異。職業駕照、執業登記、行照、保單、參與契約五件均 `clean`、`approved`，逐件下載雜湊一致，有效至 1 月 1 日。契約及保單截止 `2027-01-01T23:59:59.000Z`，兩項司機證照到期日均為 1 月 1 日。事件 18、19 的司機與車輛各為 `ready:NONE`。
+2. **主單。** 同檔第 2770–2859 行核一般候選、指派、唯一任務及車單綁定。事件 24 確認建單，26–30 的 `f2912b8e` 由上述組合派車，司機以同一任務接單、出發、到達、開始。首派 21:23:49.305Z，指派 21:23:49.956Z，完程 21:23:53.368Z。事件 31、43、50、57 核 API 及瀏覽器非正式乘車紀錄 TXT、PDF 下載及準備結果。付款與正式 E-04 核發仍未驗。
+3. **報表。** 服務日 `2027-01-02` 是當地日期，派車仍在 1 月 1 日 UTC。日報 CSV、XLSX 的 5 列各 25 欄逐值一致。主單 `redispatchCount=0`，`etaSecondsAtAssignment=0`。另一單 `e2d80b4d` 改派一次後由第二組供給於 21:30:46.153Z 完程，ETA 也是 0。依同目錄的 `daily-report-downloads.ts:900–965`，0 為有效非負數。兩單均早於本次到期，不能驗證 B 的拒派後復派。三種下載皆完成並核對檔案雜湊，PDF 的同單判定來自旅程收據。無報表權限的車行讀三種工作明細及檔案共六次 403，自有工作清單未變。事件 186–193 另核半年營運預覽、固定來源重跑及 JSON、CSV、PDF。機關角色與稽核仍待驗。
+4. **取消與客服。** 事件 65–68 未指派取消回 200，其餘在已指派未到、已到未起程及行程中各回 409 `ORDER_NOT_CANCELABLE`，後三單均完程。一、二星與聯絡意願組合四種各回 200，服務、費用、遺失物三類均有讀回。R08 建立、錄音回呼、連單、回電四次均確認，轉接重播、畫面重整、客訴連結與清理可核。錄音為合成索引，`finalizeRecording.status=unobserved-retained`，實際來電及錄音收尾無證明。
+5. **清場。** `cancellations/run-finalization-facts.json` 八單皆 `acknowledged`、`ownerTerminal=true`。比對日報與 `TEN03-06-custody.json` 得五單完程、未指派及兩張預約單取消。依 `finalizationPlan` 及事件 219–228 核十步均 `cleaned`，依序為 R08 收尾、第二司機下線及解除綁定、主司機下線及解除綁定、車行會話與金鑰和入口清理、推薦與營運各自撤銷會話、管理員撤銷會話、瀏覽器關閉。`wholeRunPassed=true`，無清理錯誤或未解步驟。事件 229 另記補充證據保存。核准供給和文件、完程單、客服紀錄及固定合成身分保留。補充報表的 `sourceAuthority` 仍缺同版持久來源證明，清場只涵蓋本次自有資料。
+6. **503 分開計。** §10.27.3 已逐次記錄部署上傳首件 27 次 503 後第 28 次 200。A 的兩組共十筆上傳均完成確認及下載。`operational-document-upload.ts` 的嘗試次數與暫時錯誤未寫入此旅程的上傳事件，工作日誌也無掃描器 503 紀錄，無從判定逐件重試次數。A 唯一 503 事件為日報重建在瀏覽器攔截模擬的 `REPORT_REBUILD_FAILED`，解除攔截後重試 201，已驗同單。
+
+#### 10.28.3 部署與其他驗收的界線
+
+| 驗收                                                              | 本版結果與仍缺證據                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 部署與修正                                                        | [53197480563/1](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53197480563/attempts/1) 仍為 `failure`，20 成功、2 失敗，總結 `164745236811` 為 `deployed=yes`。報價 `164742852200` 第 9 步等待綁卡回應逾時，缺綁卡及供給終態。營運 `164742852196` 第 22 步推薦單取消已讀回，導向時評分控制項檢查逾時，缺兩控制項與同身分回訪。第 30 步為三單略過後無檔的連帶錯誤。兩張失敗收據見 §10.27.1–3，A 清場不涵蓋這兩案。                             |
+| [#5063](https://github.com/ajoe734/drts-fleet-platform/pull/5063) | 22:15:56–58Z，`DEV-FIX-5F15BCF01482922A` 候選 `8a9b495519a47444857589aa693dbcb9a01e7acf`，調整 `payment-binding.ts` 的單次送出與本人卡片讀回、`operational-browser-acceptance.spec.ts` 的結果頁等待。任務板為 `review`，Claude 尚無同 SHA 核准。草稿 `53207377991/1`、`53207378168/1` 快檢成功，缺同版完整必要 CI 與合併。共享版未含這個提交。                                                                                                             |
+| 控制面與排程                                                      | §10.26.2 有 13 服務切流、14 建置摘要與遷移 `b7tj5` 成功。A 的 `164749241377` 與 `164749241173` 分別略過中繼資料與排程匯出。仍缺 13 服務、掃描與遷移在役映像、修訂、流量及開放設定等適用讀回。以正式 `export_scheduler_restart.py:_read_deploy_run` 離線代入部署終態，仍拒絕 `deploy_run_not_succeeded`。無部署前後匯出，沿 `SR-LIVE-OPS-001` 判讀。                                                                                                        |
+| B 段                                                              | `r14-prior-owned-target.py:602–708` 離線驗單一原件，輸入 1 月 1 日回 `r14-stage-a-not-yet-expired-utc-rollover-required`，輸入 1 月 2 日通過。尚未驗證屆時即時唯一性。B 缺 run、原成品及清場。須核來源 run、成品 ID、兩個雜湊、同一五服務修訂、工具與部署、同車同司機及前件。到期證照與車輛拒派、排除候選、`profile_correction`、`contract_update`、`insurance_update` 各件送審核准及生效、恢復心跳、B 內同一張遭拒單復派完程、該單日報 ETA 與清場均待驗。 |
+| 後續共享旅程                                                      | A 內 `shared-agency-acceptance` `164749240547`、`shared-bureau-acceptance` `164749241395` 略過。依序缺機關雙角色雙語、查詢匯出與 `foreignExportJob` 非本人拒絕，九身分（排除 §9.3.1 已用號及 710–718）、取消改派及替代司機接單，機場雙向與旅行社單趟和團務（先核 12 月發票，期間重疊則不計開帳），四入口登入撤銷。機場旅行社及四入口均無本版共享 run。                                                                                                     |
+| 排除項                                                            | A 內 `164750079467`、`164750079531`、`164750079539` 通過的是 CI 內的機關、四入口、機場及共單測試，見 `ci-integ.yml:3056,3327–3526`。舊版 §7–9、.0、.1 不計入。舊 B `52867415324/1` 日報 ETA 空值仍可重現，兩筆 .0 的 A 均不符本版，第二筆授權仍缺。舊 C 兩單與四筆供給終態、舊報價取消後 Ops 讀回仍缺。                                                                                                                                                    |
+
+#### 10.28.4 同版兩套 G1–G8
+
+**14 列部分、2 列未跑，合計 0/16 通過。** 第二套 G2 由「略過」改為「部分」，僅增加 A 派車至日報的觀察。部署第 27 步及機關工作仍略過。各列只列有關部分的來源，失敗成品供追查，缺件不計分。`DEV-12` 指 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-12`。
+
+##### 第一套 Stage 1 Operational Completion Gates（0/8 通過）
+
+| 列            | run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                                                                                                                                                  | 實測與缺項                                                                                              | 負責卡                                                                                                                                                                                                                        |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 資料來源   | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。營運 9 筆異動、A 主單與日報對上。缺跨日復派的日報、持久來源與機關同單對照。                       | `SR-ACCEPT-001`、`DEV-12`                                                                                                                                                                                                     |
+| G2 操作結果   | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。營運 37 次權限探測、兩份對帳單，A 六次拒絕。缺取消頁回訪、正式文件五案、完整角色負向與帳單寄達。  | `DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-INVOICE-MAIL-20261007`、`DEV-12`、`DEV-FIX-5F15BCF01482922A`                                                                                                                     |
+| G3 生命週期   | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53197480563/1` · `18424229127` · `dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82` | 部分。A 到期前可派，八單終態已核。缺 B 到期拒派、三件續期、同單復派與 ETA，另缺報價案、三單歷史及清場。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-12`、`DEV-FIX-5F15BCF01482922A`                                                |
+| G4 跨介面     | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。租戶派車入口及 A 推薦、派遣、司機任務和日報可核。缺乘客、Ops、司機、平台、機關五端同旅次讀回。    | `DEV-12`、`SR-LIVE-DRIVER-001`                                                                                                                                                                                                |
+| G5 原生裝置   | 無 run，無成品雜湊                                                                                                                                                                                                                                                                                                   | 未跑。缺 Android 與 iOS 簽署版實機、推播、背景定位及 3DS 返回。                                         | `NATIVE-SIGNED-BUILD-READBACK-20261123`、`SR-LIVE-DRIVER-001`、`SR-LIVE-PUSH-001`、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`、`PAX-NATIVE-STORE-20261009`                                                           |
+| G6 執行環境   | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。13 服務切流，A 五服務前後一致。缺控制面映像、流量及開放設定全表、掃描與遷移讀回、前後排程和容量。 | `SR-LIVE-OPS-001`、`SR-LIVE-ENTRY-001`、`DEV-12`                                                                                                                                                                              |
+| G7 停用與入口 | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。Concierge 404，營運角色與 A 自有會話清理通過。缺四入口登入、撤銷、本人重邀及到期驗證。            | `SR-LIVE-ENTRY-001`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`SR-LIVE-MAIL-001`、`DEV-12`                                                                                                                     |
+| G8 回歸       | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53197480563/1` · `18424229127` · `dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82` | 部分。營運 16/17、報價 0/1、A 成功。缺兩敗修復後實測、三單及另三案、B、全角色多語與可及性。             | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-FIX-5F15BCF01482922A` |
+
+##### 第二套 Bureau & System Gap Classification（0/8 通過）
+
+| 列                    | run/attempt、成品 ID 與 ZIP SHA-256                                                                                                                                                                                                                                                                                  | 實測與缺項                                                                                                                                        | 負責卡                                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1 首次開通與逐單確認 | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。拒絕前後各零單，A 是既有同意與費用確認。缺首次啟用、逐單確認、實體簡訊及九身分（0/9）。                                                     | `DEV-12`、`PAX-SMS-PROVIDER-20261009`                                                                                                                                                                       |
+| G2 五角色共單         | `53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                                                                                                                                 | 部分。部署第 27 步略過。A 主單有派車、司機任務和日報，五角色共單仍 0 組。缺乘客端及機關等五端同單紀錄。                                           | `DEV-12`、`PAX-PAYMENT-CORE-20261009-DEV-8`、`SR-LIVE-DRIVER-001`                                                                                                                                           |
+| G3 取消、改派與例外   | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53197480563/1` · `18424229127` · `dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82` | 部分。A 四種取消 1 允許、3 拒絕，另單改派完程。缺九身分改派與替代司機接單、C 重派取消、報價逾期與重報、雙端取消、預約逾時、拒令復原、UC08、UC09。 | `PAX-PAYMENT-CORE-20261009-DEV-8`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-FIX-5F15BCF01482922A`                                                                                  |
+| G4 評價、客訴與 R08   | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。A 四種低分、三類客訴、R08 轉接重整與清理通過。缺取消頁評分檢查、高分、實際來電、錄音終態與真人聯絡。                                        | `UV-EXEC-028`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`DEV-12`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DEV-FIX-5F15BCF01482922A`                                                  |
+| G5 乘車證明與支付     | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53197480563/1` · `18424229127` · `dcc8006dbfdfd910c1324bb42961fafab92b71b9d7ec344c7723eb2a9bf52dc1`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82` | 部分。A 非正式 TXT、PDF 可讀，模擬綁卡逾時。缺取消頁收據判定、重開下載、補扣、正式核發、實收與退款。                                              | `SR-LIVE-FINANCE-001`、`PAX-PAYMENT-CORE-20261009`、`DEV-FIX-5F15BCF01482922A`                                                                                                                              |
+| G6 機關匯出與雙語     | `53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                                                                                                                                 | 部分。A 有日報與半年營運匯出，機關工作略過。缺機關雙角色查詢、中英雙語、匯出、跨機關與非本人拒絕、持久化和稽核。                                  | `DEV-12`、`SR-LIVE-GLOBAL-UX-20261007`、`SR-ACCEPT-001`                                                                                                                                                     |
+| G7 車隊、租戶與文件   | `53197480563/1` · `18426090683` · `ca12f9849f9cbe76690ca026d2e4944f2f64f781519d28d9316e7ba89bb32d0a`<br>`53201429015/1` · `18426123636` · `a734bf71378fcc754f36ba8b97ef219e3fdbb5fc2b726ac90e852b19b5e20a82`                                                                                                         | 部分。營運 23 份文件，A 目標五件核准。缺 B 三份續件與恢復可派、正式文件五案、租戶隔離、本人重邀與四入口。                                         | `DEV-12`、`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`、`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026` |
+| G8 機場與旅行社       | 無 run，無成品雜湊                                                                                                                                                                                                                                                                                                   | 未跑。0/4。缺發票期間核對、機場雙向、旅行社單趟與團務的行程、收據和開帳。                                                                         | `DEV-12`、`DEV-FIX-3D094BAA964D6B1E`、`SR-ACCEPT-001`                                                                                                                                                       |
+
+#### 10.28.5 重驗與接回
+
+本機 VM 保留草稿 [#5055](https://github.com/ajoe734/drts-fleet-platform/pull/5055) 的 `9e621305f64605b78678347e78fce3dd2d28e053`，正常合併 `origin/dev` `db10fec147ff112016001f48788b9cebb0017f09` 得 `e2279a57b7084e9281844a6d682e5f7698ab5cab`。本次只增 §10.28，前 745,394 bytes 不變。工具、部署流程與受驗旅程原始碼均與共享版比對。文件審查版本另由候選流程記錄。
+
+主工作區 `.local/` 下，`A` 指 `bureau-supply-renewal-acceptance-20261223/stage-ab-f0ce90e58b`，`X` 指其 `artifact-a-18426123636`，`R` 指 `shared-dev-release-workflow-repair-20261123-dev-12/round26-53201429015`。完整對照鍵只留在受控原件。從任務工作樹執行 `timeout 240 bash "$R/verify.sh"`，以絕對路徑設定 `R`。
+
+| 本機核對                | 結果與範圍                                                                                                                                                                        |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prior.sh`              | 退出 0。475 項既有校驗通過。歷史檢查的 HEAD 參數固定在同步前 `9e621305`，重驗 §10.26–27 兩份快照、排程拒絕和舊 B 預期失敗，未修改原件。                                           |
+| `replay.sh`、`audit.py` | 各退出 0。`verify-release-receipts.py verify-stage-a` 9/9、原 `verify-stage-a.py` 17/17，收據重建一致。另核原始 ZIP、修訂、同單與清場。日期僅作離線選取器輸入，未改時鐘或執行 B。 |
+| `verify.sh`             | 收據自測、十六列結構 36 項、逐列核 run、成品與責任卡，另查增量格式、去識別、文件差異、規格來源封存、分類、一致性與提交標記。舊文既有格式差異保留。                                |
+
+| 檔案                                          | SHA-256                                                            |
+| --------------------------------------------- | ------------------------------------------------------------------ |
+| `A/run-a-detail.json`                         | `3a59fa32af1c80df1e690141d002d2f1c5a21c2d48f27e32db2d60ad50dcdccf` |
+| `A/run-a.json`                                | `da71b62192c860ab3e30338e9b9c2ba454c24326bcfdfa0ce970c40b0385d17b` |
+| `A/artifact-a.json`                           | `d1e773e94fb0a73b19ae444125643ced4ee9b57db6e59bab5feffbbf8fd09af7` |
+| `A/artifacts-a.json`                          | `766321a1dbe0971eab6f5d7293a83fc0aaa2216ecf632c637bf510cdcb9d1526` |
+| `X/cancellations/run-finalization-facts.json` | `2386a6e087927bebc696d680000b96d96d324851e8bfa7764740f9a1452794de` |
+| `X/TEN03-06-custody.json`                     | `2bb086b7c9a278e3250102f9393e1fb80b62502687927c627ef7154f8946d079` |
+| `X/daily-reports/*.csv`                       | `bfea2cbc730d0945b5b63045082ff869c3a2e43c4fbc7cd4194d8c15efa3ccd6` |
+| `X/daily-reports/*.xlsx`                      | `9745c3997a160f52fa372ddaef5064eb180489122fb938bc7f96e1f1b5d6801a` |
+| `X/daily-reports/*.pdf`                       | `9e3ada8bdc57c389d2fd22051c5c247873bdcfb789753f3c6a33b998853acaaf` |
+| `R/runs.json`                                 | `4524e4bfde8bbf670b1ca7f4a4115013963646532cad495b65b286c7c3610c41` |
+| `R/pr5063.json`                               | `2f712f16d6cd9e1aca12bdba7ef881f14f92f5208c6556335f9ac6bdb8d1eaab` |
+| `R/fix.json`                                  | `99ce4397336e38561897179f42f166a6a672e687510d3098ee3157ab88c7e92b` |
+| `R/job-scan.txt`                              | `f89145714e7feba5284c60682095dcaef84ad297abb537f04c55e1eb26440ce2` |
+| `R/replay.log`                                | `c267631849e31608cb8551aeed7cfeb850fa12168dbd5cf6b00022d76a1e4efd` |
+| `R/audit.log`                                 | `6a4bf8abcb399507061d0697b818046899b595f9d348e5d371ceafbde60bccc1` |
+| `R/rows.json`                                 | `4a25018265938f2659a1b6d90c47c8be6add1486abf21ece4f24e00fa606fa51` |
+| `R/inputs.sha256`                             | `ea26841a287ebc0965009fe66119fe34ed6f26869265085c3342a82b1f6a4e47` |
+
+**接回。** BUREAU 與 R14 共用本輪原件。依原授權只由 Antigravity `30f078f7` 於 2027-01-02 00:05Z 起送一次 B，03:00Z 前完成。原線先核無既有 B、無占用且同版目標唯一，僅逾時並確認未送才由既定備援接手。本卡只收證，不派送、部署、登入、寄信、取消、改設定或設計時器。收到 B 後以原 `verify-stage-b.py`、正式旅程和日報逐項核對，暫時上傳 503 與最終結果分列。七項驗收未齊，未交審。待補齊後由 Claude2 對同一候選首輪列完全部驗收內缺口，經必要 CI、合併 dev 後交原卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` 及 Pi 複核。本卡未登錄 `gap_g1_g8_evidence`。
