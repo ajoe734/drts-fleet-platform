@@ -195,3 +195,23 @@ DRTS_ENV=test timeout -k 15 130 node "$src/verify/browser.cjs" test normal empty
   '/api/driver/tasks?orderId=t1' '/api/reports/jobs?view=dashboard' denied
 DRTS_ENV=development timeout -k 15 50 node "$src/verify/browser.cjs" interactive
 ```
+
+### 完整 CI 的報表清單型別修正
+
+Claude2 已獨立核准 `1306a49fe317bcfa44df78c021a2578b67432c0c`。[PR #5068 的完整 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53267121884/job/164959658881) 隨後在 `pnpm run typecheck` 的根目錄檢查退出 2。`tests/unit/reporting-filing-cross-instance-read-20261029.test.ts:244` 對一般清單讀取 `jobId`，TypeScript 卻把首頁的僅含狀態回覆也列為可能結果。舊版獨立建置 API 及執行跨實例、路由測試 18 項都能通過，兩者均未檢查該呼叫端的型別。
+
+`ReportingFilingController.listReportJobs` 現在依參數提供多載。省略 `view` 時沿用 `ReportingFilingService.listReportJobsForRead` 的完整項目型別，傳入 `"dashboard"` 時只公開 `status`，執行時才能確定的字串則保留兩種可能。Nest 路由、身分、服務查詢、專用匯出排除、稽核及序列化沒有變更。原跨實例測試未修改。`dashboard-reads.test.ts` 在同一組正式控制器回覆檢查兩種靜態型別及實際資料、筆數和拒絕案例。
+
+開發 VM 證據相對於主目錄 `.local/shared-dev-web-response-stall-20270102/ci-53267121884/`。下表的修正版為 `6c6e1ec421d672c47a3e36c00804ea7235b5ab37`，舊版為上述 PR 原候選。
+
+| 觸發情境                               | 舊版 → 修正版                                                                                          | 命令與紀錄                                                                                                                                                                                        |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 不帶 `view` 的跨實例讀取               | 舊版 `TS2339`、退出 2 → 修正版退出 0                                                                   | Node 22.24.0、pnpm 10.33.0 隔離容器執行 `pnpm typecheck:root`，見 `previous-root.log`、`corrected-root.log`。原 CI 錯誤見 `hosted-typecheck.txt`                                                  |
+| 完整清單可讀所有欄位、首頁只取狀態     | `1b7446a7f50a3de032c2714d08e54ed3fb0a6f93` 只加斷言，原呼叫和完整項目型別都失敗，退出 2 → 修正版退出 0 | `pnpm exec tsc -p "$src/ci-53267121884/tsconfig.reports.json" --noEmit`，繼承根目錄設定，只選上述兩個測試檔。見 `reports-red.log`、`new-assertions-red.log`、`reports-green.log`                  |
+| HTTP 回覆與存取邊界                    | 編譯後兩版控制器 JS 的 SHA-256 同為 `93a18af249cda6ffe75529d54e2b14085d4f0aa6c74027719056f06946460ba7` | `pnpm --filter @drts/api build`、`pnpm --filter @drts/api exec tsc -p tsconfig.json` 及 `sha256sum --check` 均退出 0。見 `base-api.log`、`emitted.log`、`old-controller.sha256`、`compare-js.log` |
+| 報表、跨實例、匯出、路由及結案清單     | 首輪 65 過，`terminal-work-items.test.ts:391` 在 5 秒逾時，退出 1。相同命令與時限重跑 66 過，退出 0    | `pnpm exec vitest run --maxWorkers=1`，五檔路徑見 `reports-runtime.log`、`reports-recheck.log`。首頁另 6 過，API 監控、匯出及限流另 64 過，見 `dashboard.log`、`api-service.log`                  |
+| 正式資料庫清單反例、唯讀工具與工作流程 | PostGIS 16 項無略過，三組 Python 143 項，ESLint、Prettier 均退出 0                                     | 沿用上節 `verify/pg-tests.sh` 和 Python 命令。見 `postgres.log`、`tools.log`、`lint.log`、`format.log`                                                                                            |
+
+首次並行建置、根目錄檢查碰到 worker 的記憶體限流，兩者退出 124。第一個離線容器的 pnpm 嘗試切換版本，在啟動 tsc 前停止，退出 137。上表使用本機已備妥的 pnpm 10.33.0。完整 `pnpm run typecheck` 記於 `full-typecheck.log`。最終提交的建置和瀏覽器重驗以 `candidate-*.log` 的 SHA 為準，兩站同發與完整清單比對見 `recheck/{latency,compare,assign}.log` 及 `recheck/checks`。這些 VM 檢查均不代替新候選的獨立審查、必要 CI 與合併紀錄。
+
+**未涵蓋的負載**　Claude2 在舊候選另測兩次重疊的無條件 `GET /api/dispatch/tasks`。此路徑會重算所有即時 ETA，在 2 vCPU 合成情境下取消需 5.681 秒。歷史第三、四窗各見一次讀取，未見兩次重疊。詳主目錄 `.local/review-shared-dev-web-response-stall-20270102/README.md`。本輪只修正型別，仍無法從歷史紀錄逐筆判定雲端成因。
