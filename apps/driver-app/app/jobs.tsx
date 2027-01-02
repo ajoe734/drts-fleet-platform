@@ -1,4 +1,7 @@
-import { loadDriverOrderSummaries } from "@/lib/task-order-summaries";
+import {
+  isTaskReadRateLimited,
+  loadDriverOrderSummaries,
+} from "@/lib/task-order-summaries";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -1796,8 +1799,9 @@ export default function JobsScreen() {
             if (!isCurrentLoad()) return;
           }
           confirmedTasks = fetchedTasks;
-        } catch {
+        } catch (unifiedError) {
           if (!isCurrentLoad()) return;
+          if (isTaskReadRateLimited(unifiedError)) throw unifiedError;
           const clientWithLegacyMeta = client as typeof client & {
             listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
           };
@@ -1851,6 +1855,7 @@ export default function JobsScreen() {
         const nextOrderMap = await loadDriverOrderSummaries(
           client,
           fetchedTasks,
+          requestScope,
         );
         if (!isCurrentLoad()) return;
 
