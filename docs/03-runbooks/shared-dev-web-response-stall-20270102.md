@@ -166,11 +166,11 @@ MODE=web timeout -k 15 180 bash "$E/assign.sh" assign 1 512 0 > "$E/assign.log" 
 
 ### 第一輪網站修正
 
-以下本機檢查以 `de38b21f56` 的應用來源為準。
+以下本機檢查以 `de38b21f56` 的應用來源為準。兩輪首頁測試搬移後的重跑方式見[營運後台映像建置](#營運後台映像建置)。
 
-- `pnpm exec vitest run --dir apps/ops-console-web/app/dashboard` 以正式首頁搭配合成 SDK、健康回覆與語系，驗證 7 筆指標、平均 ETA、前五列司機、403、全關閉與截斷。舊版 4 敗 → 4 過，退出 1 → 0，見 `dashboard-before.log`、`dashboard-suite.log`。
+- 首頁測試以正式首頁搭配合成 SDK、健康回覆與語系，驗證 7 筆指標、平均 ETA、前五列司機、403、全關閉與截斷。舊版 4 敗 → 4 過，退出 1 → 0，見 `dashboard-before.log`、`dashboard-suite.log`。
 
-- `pnpm --filter @drts/ops-console-web test` 27 檔 252 項。`vitest list --filesOnly` 核對套件不含新測試，故 `ci-integ.yml` 另跑 `pnpm exec vitest run --dir apps/ops-console-web/app/dashboard`。`pnpm exec vitest run` 選取 `terminal-work-items.test.ts`、`ops-lists-open-or-recent-20261118.test.ts`、`health-observability-source-truth.test.ts` 共 27 項。見 `package-vitest.log`、`pkg-files.log`、`siblings.log`。
+- `pnpm --filter @drts/ops-console-web test` 27 檔 252 項。`vitest list --filesOnly` 核對當時套件不含首頁測試，故 `ci-integ.yml` 另跑該測試。`pnpm exec vitest run` 選取 `terminal-work-items.test.ts`、`ops-lists-open-or-recent-20261118.test.ts`、`health-observability-source-truth.test.ts` 共 27 項。見 `package-vitest.log`、`pkg-files.log`、`siblings.log`。
 - API、乘客站與車隊站 build，車隊站 typecheck，改動的 TS/TSX ESLint、Prettier 含工作流程。見 `build-*.log`、`ops-types.log`、`lint.log`、`format.log`。
 - `browser.cjs` 沿用 #5064 的 Chromium 實測，將模擬任務 API 改為按訂單查。未指定環境時本機缺 IAP（500），開發模式導覽與舊版測試模式不同，兩次比較均退出 1。改用原 `DRTS_ENV=test` 重新比對，正常中英文與空資料中文經時間正規化後全文同 `329514df12f47e6fbbe24feacd27c13301968e57`。任務或報表逾時有不可用提示，拒絕訂單讀取顯示權限提示。開發模式另以 JS 開啟頁面，模擬客訴逾時再點立即重新整理，數字恢復且無頁面錯誤。見 `browser-test.log`、`interactive.log`，兩項均退出 0，這是合成上游的瀏覽器檢查。
 
@@ -178,13 +178,13 @@ MODE=web timeout -k 15 180 bash "$E/assign.sh" assign 1 512 0 > "$E/assign.log" 
 
 下列都是開發 VM 結果。檔名相對 `verify/`，`checks` 記錄各命令啟動版本和退出碼。新增反例先在修改前的產品碼執行，失敗原因均為行為差異。
 
-| 觸發條件與實際入口                                               | 修改前 → 修改後                                                                                                                                                              | 重跑命令與證據                                                                                                                                                                                                                           |
-| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 一筆 matching 派遣，監控只需要狀態                               | `85443c4797` 額外查一次資格 → `b00ddc7b77c2f2c953a117bb6c9cc81c51c5d2bf` 零次，緊接的一般清單仍查一次，2 過                                                                  | `pnpm --filter @drts/api exec vitest run tests/unit/operational-observability.service.test.ts`，退出 1 → 0，`obs-{red,green}.log`。使用真實派遣服務與合成供車來源                                                                        |
-| 舊未結、同單多筆、結案仍待派、資格變動和失敗、報表拒絕或讀取錯誤 | `b00ddc7b77` 回傳 3 筆而非 1 筆訂單且帶完整報表 → `d2dcad017b9bfa3e2488e4db89c121c655941f94` 2 過，供車變更後即時 ETA 4 → 13，保留稽核及匯出排除                             | `pnpm exec vitest run tests/unit/shared-dev-web-response-stall-20270102`，退出 1 → 0，`dashboard-api-{red,green}.log`。記憶體歷史資料及報表儲存邊界為合成資料                                                                            |
-| 首頁、看板、明細的 GET 條件，派遣截斷與報表失敗                  | `d2dcad017b` 首頁仍發三個舊查詢，兩個測試檔各一敗 → `7118d5d394` 首頁 6 過，生命週期、時間窗及健康共 27 過                                                                   | `pnpm exec vitest run --dir apps/ops-console-web/app/dashboard` 和 `pnpm exec vitest run tests/unit/ops-terminal-lifecycle-20261105/terminal-work-items.test.ts`，退出 1 → 0，`dashboard-ui-{red,green}.log`、`terminal-{red,green}.log` |
-| PG 正式 schema 的時間窗、同時間排序與完整訂單串流                | `325503b7ac77c5bebf5c2c68c3ded0d81c7b107c` 增加 PG 反例，透過 `OwnedMobilityRepository.persistChanges` 寫入交易再回滾，與 `bounded-report-memory.test.ts` 合跑 16 過，無略過 | `timeout -k 15 550 bash "$src/verify/pg-tests.sh"`，退出 0，`postgres.log`。啟動遷移時為 `7118d5d394`，Vitest 前列印實測 SHA，兩版只差該測試                                                                                             |
-| Chromium 正常頁面、慢來源及權限                                  | `7118d5d394` 中英文與空資料同第一輪基準，訂單、派遣、任務、報表超時及訂單 403 都有提示。客訴逾時後點重新整理恢復                                                             | 上游為合成伺服器。依下列命令，退出 0，`browser.log`、`interactive.log`。Next 提示 standalone 建置應用獨立 server 啟動，瀏覽器以 `next start` 實測並核對回應 SHA，負載執行 standalone                                                     |
+| 觸發條件與實際入口                                               | 修改前 → 修改後                                                                                                                                                              | 重跑命令與證據                                                                                                                                                                                        |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 一筆 matching 派遣，監控只需要狀態                               | `85443c4797` 額外查一次資格 → `b00ddc7b77c2f2c953a117bb6c9cc81c51c5d2bf` 零次，緊接的一般清單仍查一次，2 過                                                                  | `pnpm --filter @drts/api exec vitest run tests/unit/operational-observability.service.test.ts`，退出 1 → 0，`obs-{red,green}.log`。使用真實派遣服務與合成供車來源                                     |
+| 舊未結、同單多筆、結案仍待派、資格變動和失敗、報表拒絕或讀取錯誤 | `b00ddc7b77` 回傳 3 筆而非 1 筆訂單且帶完整報表 → `d2dcad017b9bfa3e2488e4db89c121c655941f94` 2 過，供車變更後即時 ETA 4 → 13，保留稽核及匯出排除                             | `pnpm exec vitest run tests/unit/shared-dev-web-response-stall-20270102`，退出 1 → 0，`dashboard-api-{red,green}.log`。記憶體歷史資料及報表儲存邊界為合成資料                                         |
+| 首頁、看板、明細的 GET 條件，派遣截斷與報表失敗                  | `d2dcad017b` 首頁仍發三個舊查詢，兩個測試檔各一敗 → `7118d5d394` 首頁 6 過，生命週期、時間窗及健康共 27 過                                                                   | [首頁測試](#營運後台映像建置)和 `pnpm exec vitest run tests/unit/ops-terminal-lifecycle-20261105/terminal-work-items.test.ts`，退出 1 → 0，`dashboard-ui-{red,green}.log`、`terminal-{red,green}.log` |
+| PG 正式 schema 的時間窗、同時間排序與完整訂單串流                | `325503b7ac77c5bebf5c2c68c3ded0d81c7b107c` 增加 PG 反例，透過 `OwnedMobilityRepository.persistChanges` 寫入交易再回滾，與 `bounded-report-memory.test.ts` 合跑 16 過，無略過 | `timeout -k 15 550 bash "$src/verify/pg-tests.sh"`，退出 0，`postgres.log`。啟動遷移時為 `7118d5d394`，Vitest 前列印實測 SHA，兩版只差該測試                                                          |
+| Chromium 正常頁面、慢來源及權限                                  | `7118d5d394` 中英文與空資料同第一輪基準，訂單、派遣、任務、報表超時及訂單 403 都有提示。客訴逾時後點重新整理恢復                                                             | 上游為合成伺服器。依下列命令，退出 0，`browser.log`、`interactive.log`。Next 提示 standalone 建置應用獨立 server 啟動，瀏覽器以 `next start` 實測並核對回應 SHA，負載執行 standalone                  |
 
 `325503b7ac` 的 `pnpm --filter @drts/api exec vitest run` 選取監控、派遣單筆及取消、訂單合規、controller、repository、service、報表共 8 檔 256 過。`pnpm exec vitest run` 選取前述 27 項及跨實例報表、候選與指派、轉派健康共 6 檔 50 過。`pnpm --filter @drts/ops-console-web test --maxWorkers=1` 27 檔 252 過。三個 Python 套件同第一輪共 143 過。修改的 TS/TSX 通過 ESLint，連工作流程通過 Prettier。見 `regression-{api,root,ops}.log`、`workflow.log`、`lint.log`、`format.log`，均退出 0。這些是相關回歸，未在本機執行全倉 CI。
 
@@ -215,3 +215,25 @@ Claude2 已獨立核准 `1306a49fe317bcfa44df78c021a2578b67432c0c`。[PR #5068 �
 首次並行建置、根目錄檢查碰到 worker 的記憶體限流，兩者退出 124。第一個離線容器的 pnpm 嘗試切換版本，在啟動 tsc 前停止，退出 137。上表使用本機已備妥的 pnpm 10.33.0。完整 `pnpm run typecheck` 記於 `full-typecheck.log`。最終提交的建置和瀏覽器重驗以 `candidate-*.log` 的 SHA 為準，兩站同發與完整清單比對見 `recheck/{latency,compare,assign}.log` 及 `recheck/checks`。這些 VM 檢查均不代替新候選的獨立審查、必要 CI 與合併紀錄。
 
 **未涵蓋的負載**　Claude2 在舊候選另測兩次重疊的無條件 `GET /api/dispatch/tasks`。此路徑會重算所有即時 ETA，在 2 vCPU 合成情境下取消需 5.681 秒。歷史第三、四窗各見一次讀取，未見兩次重疊。詳主目錄 `.local/review-shared-dev-web-response-stall-20270102/README.md`。本輪只修正型別，仍無法從歷史紀錄逐筆判定雲端成因。
+
+### 營運後台映像建置
+
+SHARED-DEV-OPS-IMAGE-BUILD-20270102 處理 [deploy-dev 53289129432 的建置失敗](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53289129432/job/165029598823)。`a83c8ac2c9e19d021c6cac2866a6d23b3541ece3` 的營運後台 `tsconfig.json` 排除套件根目錄的 `tests`，仍會檢查 `app/dashboard/tests/unit/page.test.ts`。完整工作樹有共用的 `ui-module-loader`，營運後台 Dockerfile 沒有複製根目錄 `tests`，因此 Next.js 在第 8 行找不到該模組。
+
+重跑前先建置 `@drts/contracts` 和 `@drts/control-plane-auth`。從專案根目錄執行下列命令。第一行也是 `ci-integ.yml` 現在的首頁檢查，後續整包測試照常執行。
+
+```bash
+pnpm --filter @drts/ops-console-web exec vitest run tests/unit/ops-dashboard-page.test.ts
+pnpm --filter @drts/ops-console-web test --maxWorkers=1
+pnpm test:unit tests/unit/web-image-build-scope-20270102
+```
+
+開發 VM 使用 Node 22.23.2、pnpm 10.33.0，紀錄在主目錄 `.local/shared-dev-ops-image-build-20270102/`。各檔開頭有完整 SHA 和命令，最後一行是退出碼。最終候選重跑見 `candidate-*.log`。
+
+| 驗收項                        | 舊版與修正版                                                                                                                                                                                                                  | 證據與限制                                                                                                                                                                 |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 隔離建置                      | `image-next.sh` 用 `git archive` 只取 Dockerfile 的 deps、build 所複製來源，確認沒有根目錄 `tests`，執行 `pnpm --filter @drts/ops-console-web build`。基線 TS2307 退出 1，`5d210c5837` 產生 standalone 的 `server.js`，退出 0 | `image-before.log`、`image-moved.log`。驗證 Next.js 建置，未打包 Expo、推送映像或部署                                                                                      |
+| 首頁案例與產品行為            | `5d210c5837` 搬移原檔，只調整 loader 和應用根目錄兩個相對路徑。搬移前後 6 項均通過，套件 28 檔 258 項通過，退出 0                                                                                                             | `dashboard-base.log`、`dashboard-moved.log`、`ops-moved.log`。首次缺 contracts 的 dist，補建後重跑。沿用正式頁面與合成上游，未改產品程式                                   |
+| 合併前檢查                    | `ac89e91118` 依各站實際 tsconfig 取檔，以 TypeScript 解析靜態模組路徑，對照各站 Dockerfile 的 COPY。平台管理站單獨複製 loader，允許該檔。還原基線原檔後僅營運後台第 8 行失敗，移除後 12 站通過                                | `check-guard.sh original`、`restored-red.log`、`guard-green.log`，退出 1 → 0。`namespace-red.log` 另驗證 `export * as` 也會被擋。涵蓋現有單行 COPY，不推算執行時拼接的路徑 |
+| CI 測試入口                   | 搬移後舊 `--dir` 找不到測試，退出 1。`28030243d1` 改指新檔，6 項通過，工作流程契約、分片及逾時共 45 項通過，退出 0                                                                                                            | `ci-old-dir.log`、`ci-new-file.log`、`workflow-tests.log`、`unit-workflow.log`                                                                                             |
+| 同候選獨審、必要 CI、合併 dev | 以原卡交接的候選 SHA 及 PR 為準                                                                                                                                                                                               | 待 Claude2 獨審及 GitHub bus 收錄結果                                                                                                                                      |
