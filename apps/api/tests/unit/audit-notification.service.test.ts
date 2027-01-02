@@ -5787,6 +5787,20 @@ describe("AuditNotificationService governance recovery", () => {
     });
   }
 
+  const poolTimeoutDetails = { reason: "DATABASE_POOL_ACQUIRE_TIMEOUT" };
+  const makeCheckoutError = (
+    status: number,
+    code: string,
+    details?: Record<string, unknown>,
+  ) =>
+    new ApiRequestError(
+      status,
+      code,
+      "Timed out acquiring a database connection.",
+      details,
+      true,
+    );
+
   // Round 10: structured Node pre-connect Unix socket / TCP / DNS failures
   // must not wedge governance into permanent 503, while missing-stage,
   // message-only, or post-connect errors must stay fail-closed 503.
@@ -5794,6 +5808,11 @@ describe("AuditNotificationService governance recovery", () => {
     label: string;
     makeError: () => Error;
   }> = [
+    {
+      label: "DATABASE_POOL_ACQUIRE_TIMEOUT",
+      makeError: () =>
+        makeCheckoutError(503, "SERVICE_DEGRADED", poolTimeoutDetails),
+    },
     {
       label: "unix_socket_connect_ENOENT",
       makeError: () =>
@@ -6150,10 +6169,47 @@ describe("AuditNotificationService governance recovery", () => {
     }
   }
 
+  // Exercise all three append paths with a row that becomes visible only
+  // after the first recovery read. None of these errors rules out a commit.
+  const uncertainCheckoutCases = [
+    {
+      label: "pool_timeout_other_reason",
+      makeError: () =>
+        makeCheckoutError(503, "SERVICE_DEGRADED", { reason: "OTHER" }),
+    },
+    {
+      label: "pool_timeout_missing_details",
+      makeError: () => makeCheckoutError(503, "SERVICE_DEGRADED"),
+    },
+    {
+      label: "pool_timeout_other_code",
+      makeError: () => makeCheckoutError(503, "OTHER", poolTimeoutDetails),
+    },
+    {
+      label: "pool_timeout_other_status",
+      makeError: () =>
+        makeCheckoutError(504, "SERVICE_DEGRADED", poolTimeoutDetails),
+    },
+    {
+      label: "pool_timeout_non_api_error",
+      makeError: () =>
+        Object.assign(new Error("checkout failed"), {
+          code: "SERVICE_DEGRADED",
+          getStatus: () => 503,
+          getResponse: () => ({ error: { details: poolTimeoutDetails } }),
+        }),
+    },
+    {
+      label: "lost_commit_reply",
+      makeError: () => makeCodedError("lost COMMIT reply", "ECONNRESET"),
+    },
+  ];
+
   const adversarialPreConnectCases: ReadonlyArray<{
     label: string;
     makeError: () => Error;
   }> = [
+    ...uncertainCheckoutCases,
     {
       label: "message_only_connect_ENOENT",
       makeError: () =>
@@ -6333,6 +6389,7 @@ describe("AuditNotificationService governance recovery", () => {
   }
 
   for (const { label, makeError } of [
+    ...uncertainCheckoutCases,
     {
       label: "synthetic_ENOENT_missing_stage",
       makeError: () =>
