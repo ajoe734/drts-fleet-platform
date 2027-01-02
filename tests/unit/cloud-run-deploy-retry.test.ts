@@ -198,7 +198,9 @@ describe("Cloud Run deploy quota retry", () => {
     const sessionStart = workflow.indexOf(
       "- name: Issue deployment-machine Tenant acceptance session",
     );
-    const sessionEnd = workflow.indexOf("\n      - uses:", sessionStart);
+    const sessionEnd = workflow.indexOf("\n      - name:", sessionStart + 1);
+    expect(sessionStart).toBeGreaterThan(-1);
+    expect(sessionEnd).toBeGreaterThan(sessionStart);
     const sessionStep = workflow.slice(sessionStart, sessionEnd);
     expect(sessionStep).toContain(
       "x-actor-id: 10000000-0000-0000-0000-000000000901",
@@ -395,5 +397,113 @@ describe("Cloud Run deploy quota retry", () => {
       "Authenticate to GCP for failure diagnostics",
     );
     expect(workflow).not.toContain("gcloud logging read");
+  });
+
+  it("prepares operational-candidate-acceptance dependencies once before authentication/session issuance and guards always teardown", () => {
+    const workflowPath = path.join(repoRoot, ".github/workflows/deploy-dev.yml");
+    const parsed = JSON.parse(
+      spawnSync(
+        "python3",
+        [
+          "-c",
+          `import json, sys, yaml
+doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+print(json.dumps({"permissions": doc.get("permissions"), "steps": doc["jobs"]["operational-candidate-acceptance"]["steps"]}))`,
+          workflowPath,
+        ],
+        { encoding: "utf8", timeout: 10000 },
+      ).stdout,
+    ) as {
+      permissions: Record<string, string>;
+      steps: Array<{
+        id?: string;
+        name?: string;
+        uses?: string;
+        if?: string;
+        run?: string;
+      }>;
+    };
+
+    expect(parsed.permissions).toEqual({
+      contents: "read",
+      "id-token": "write",
+    });
+
+    const { steps } = parsed;
+    const pnpmSetupSteps = steps.filter(
+      (s) => s.uses === "pnpm/action-setup@v4",
+    );
+    const nodeSetupSteps = steps.filter(
+      (s) => s.uses === "actions/setup-node@v4",
+    );
+    const installSteps = steps.filter(
+      (s) => s.run?.trim() === "pnpm install --frozen-lockfile",
+    );
+
+    expect(pnpmSetupSteps).toHaveLength(1);
+    expect(nodeSetupSteps).toHaveLength(1);
+    expect(installSteps).toHaveLength(1);
+    expect(installSteps[0]?.id).toBe("install_dependencies");
+
+    const indexOf = (label: string, predicate: (s: (typeof steps)[number]) => boolean) => {
+      const idx = steps.findIndex(predicate);
+      expect(idx, label).toBeGreaterThan(-1);
+      return idx;
+    };
+
+    const checkoutIdx = indexOf("checkout", (s) => s.uses === "actions/checkout@v4");
+    const pnpmIdx = indexOf("pnpm setup", (s) => s.uses === "pnpm/action-setup@v4");
+    const nodeIdx = indexOf("node setup", (s) => s.uses === "actions/setup-node@v4");
+    const installIdx = indexOf("install", (s) => s.id === "install_dependencies");
+    const authIdx = indexOf("Authenticate to GCP", (s) => s.name === "Authenticate to GCP");
+    const tenantSessionIdx = indexOf(
+      "Issue deployment-machine Tenant acceptance session",
+      (s) => s.name === "Issue deployment-machine Tenant acceptance session",
+    );
+    const playwrightIdx = indexOf(
+      "Install Playwright Chromium",
+      (s) => s.name === "Install Playwright Chromium",
+    );
+    const executeIdx = indexOf(
+      "Execute candidate-bound operational journeys",
+      (s) => s.name === "Execute candidate-bound operational journeys",
+    );
+    const refreshCleanupIdx = indexOf(
+      "Refresh identity token — driver provisioning cleanup",
+      (s) =>
+        s.name ===
+        "Refresh identity token — driver provisioning cleanup (operational candidate)",
+    );
+    const revokeCleanupIdx = indexOf(
+      "Revoke operational role sessions and driver device invitation",
+      (s) =>
+        s.name ===
+        "Revoke operational role sessions and driver device invitation",
+    );
+
+    expect(checkoutIdx).toBeLessThan(pnpmIdx);
+    expect(pnpmIdx).toBeLessThan(nodeIdx);
+    expect(nodeIdx).toBeLessThan(installIdx);
+    expect(installIdx).toBeLessThan(authIdx);
+    expect(authIdx).toBeLessThan(tenantSessionIdx);
+    expect(tenantSessionIdx).toBeLessThan(playwrightIdx);
+    expect(playwrightIdx).toBeLessThan(executeIdx);
+    expect(executeIdx).toBeLessThan(refreshCleanupIdx);
+    expect(refreshCleanupIdx).toBeLessThan(revokeCleanupIdx);
+
+    const expectedCleanupIf =
+      "always() && steps.install_dependencies.outcome == 'success' && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'";
+    expect(steps[refreshCleanupIdx]?.if).toBe(expectedCleanupIf);
+    expect(steps[revokeCleanupIdx]?.if).toBe(expectedCleanupIf);
+
+    for (const idx of [tenantSessionIdx, revokeCleanupIdx]) {
+      const script = steps[idx]?.run;
+      expect(script).toBeTruthy();
+      const syntax = spawnSync("bash", ["-n", "-c", script!], {
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      expect(syntax.status, `${steps[idx]?.name}: ${syntax.stderr}`).toBe(0);
+    }
   });
 });
