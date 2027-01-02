@@ -27,16 +27,18 @@ const unavailable = {
 
 // Replace only pg. The slow checkout and HTTP probe uses a real pool.
 function fixture() {
-  const client = {
-    query: vi
+  const query = () =>
+    vi
       .fn<(sql: string) => Promise<{ rows: unknown[] }>>()
-      .mockResolvedValue({ rows: [] }),
+      .mockResolvedValue({ rows: [] });
+  const client = {
+    query: query(),
     release: vi.fn(),
   };
   const pool = {
     options: { connectionTimeoutMillis: 0 },
     connect: vi.fn(async () => client),
-    query: vi.fn(async () => ({ rows: [] })),
+    query: query(),
   };
   return {
     db: new DatabaseService(pool as unknown as Pool),
@@ -122,7 +124,7 @@ describe("pre-listen database checkout", () => {
 });
 
 describe("tenant startup authority", () => {
-  it("defers identity backfill until listen and continues serially after failed checkouts", async () => {
+  function directoryFixture() {
     const { db, client, pool } = fixture();
     const users: TenantUserRoleRecord[] = Array.from({ length: 8 }, (_, i) => ({
       userId: `viewer-${i}`,
@@ -135,11 +137,55 @@ describe("tenant startup authority", () => {
       invitedAt: "2026-01-01T00:00:00Z",
       updatedAt: "2026-01-01T00:00:00Z",
     }));
-    client.query.mockImplementation(async (sql) => ({
+    const read = async (sql: string) => ({
       rows: sql.includes("admin.phase1_tenant_user_roles")
         ? users.map((record) => ({ record }))
         : [],
-    }));
+    });
+    client.query.mockImplementation(read);
+    pool.query.mockImplementation(read);
+    return { db, pool, users };
+  }
+
+  it.each(["bootstrap", "rehydrate"])(
+    "makes even the last membership readable after standalone %s",
+    async (source) => {
+      const { db } = directoryFixture();
+      const identity = new IdentityRepository();
+      const tenants = new TenantPartnerService(
+        new AuditNotificationService(),
+        new TenantPartnerRepository(source === "bootstrap" ? undefined : db),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        identity,
+      );
+      try {
+        await tenants.onModuleInit();
+        const tenantId =
+          source === "bootstrap" ? tenants.getDefaultTenantId() : "startup";
+        const users = tenants.listTenantUsers(tenantId);
+        expect(users.length).toBeGreaterThan(1);
+        // A standalone caller can issue an invitation as soon as init returns.
+        const id = await identity.findMembershipIdForLegacyTenantUser(
+          users.at(-1)!.userId,
+        );
+        expect(id).not.toBeNull();
+        expect(await identity.findMembershipById(id!)).toMatchObject({
+          tenantId,
+          principalId: expect.any(String),
+        });
+      } finally {
+        tenants.onModuleDestroy();
+      }
+    },
+  );
+
+  it("defers identity backfill until listen and continues serially after failed checkouts", async () => {
+    const { db, pool, users } = directoryFixture();
     const host = new HttpAdapterHost();
     host.httpAdapter = new ExpressAdapter();
     const identity = new IdentityRepository(db);
