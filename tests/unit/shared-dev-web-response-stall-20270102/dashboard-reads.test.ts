@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { text } from "node:stream/consumers";
-import { expect, it, vi } from "vitest";
-import type { DispatchJobRecord, OwnedOrderRecord } from "@drts/contracts";
+import { expect, expectTypeOf, it, vi } from "vitest";
+import type {
+  DispatchJobRecord,
+  OwnedOrderRecord,
+  ReportJobRecord,
+} from "@drts/contracts";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
 import { DatabaseService } from "../../../apps/api/src/common/db";
 import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
@@ -206,6 +210,7 @@ it("projects report statuses after evidence access, export exclusion and audit, 
     new ReportingFilingService(audit as never, store as never),
   );
   const full = (await controller.listReportJobs(ops)).data;
+  expectTypeOf(full.items).toExtend<ReportJobRecord[]>();
   expect(full.items).toMatchObject([
     job,
     { jobId: "two", status: "completed" },
@@ -213,6 +218,9 @@ it("projects report statuses after evidence access, export exclusion and audit, 
   const projected = (
     await controller.listReportJobs(ops, "dashboard-read", "dashboard")
   ).data;
+  expectTypeOf(projected.items).toEqualTypeOf<
+    Pick<ReportJobRecord, "status">[]
+  >();
   expect(projected.pageInfo).toEqual(full.pageInfo);
   expect(projected.items).toEqual(full.items.map(({ status }) => ({ status })));
   expect(audit.recordAuditLog).toHaveBeenLastCalledWith(
