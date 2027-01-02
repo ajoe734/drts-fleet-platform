@@ -20,6 +20,7 @@ import {
 } from "./embed-fixtures";
 import {
   resolveStandaloneFallbackEntry,
+  resolveTransportEntryHost,
   type FallbackEntry,
 } from "./embed-fallback-entry";
 
@@ -196,9 +197,14 @@ export async function resolveEmbedContext(input: {
 
   const demoMode = process.env.REFERRAL_EMBED_DEMO === "true";
   const state = toEmbedState(input.state, decision, session, issues, demoMode);
+  const fallbackEntryHost = resolveTransportEntryHost({
+    requestedEntryHost: rawDecision.requestedEntryHost,
+    sessionEntryHost: session?.entryHost,
+    registeredEntryHost: entry.entryHost,
+  });
   const fallbackEntry = resolveStandaloneFallbackEntry({
     entrySlug: input.entrySlug,
-    entryHost: rawDecision.requestedEntryHost ?? session?.entryHost ?? null,
+    entryHost: fallbackEntryHost,
     currentHost: host,
   });
 

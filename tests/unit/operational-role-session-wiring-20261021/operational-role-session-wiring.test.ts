@@ -1,12 +1,19 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -232,7 +239,7 @@ function reconstructImmutable337CallerSources(): {
     ].join("\n"),
     [
       "      - name: Refresh identity token — driver provisioning cleanup (operational candidate)",
-      "        if: always() && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'",
+      "        if: always() && steps.install_dependencies.outcome == 'success' && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'",
       "        id: id_token_driver_provisioning_cleanup",
       "        uses: google-github-actions/auth@v2",
       "        with:",
@@ -245,7 +252,7 @@ function reconstructImmutable337CallerSources(): {
       "          create_credentials_file: false",
       "          export_environment_variables: false",
       "      - name: Revoke operational role sessions and driver device invitation",
-      "        if: always() && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'",
+      "        if: always() && steps.install_dependencies.outcome == 'success' && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'",
       "        env:",
       "          DRTS_CANDIDATE_SHA: ${{ needs.build-push.outputs.candidate_sha }}",
       "          DEV_GCP_PROJECT_ID: ${{ needs.prepare.outputs.project_id }}",
@@ -5687,5 +5694,944 @@ process.exit(99);
         ).active,
       ).toBe(false);
     });
+  });
+});
+
+describe("DEV-FIX-E382E7A0D5CF3862: operational-candidate-acceptance dependency order & teardown lifecycle", () => {
+  type ParsedWorkflowStep = {
+    id?: string;
+    name?: string;
+    uses?: string;
+    if?: string;
+    run?: string;
+  };
+
+  const PRE_FIX_COMMIT_SHA = "66fcc928166b6987cb40f73acc4ba6c39c664986";
+  const REPO_ROOT = process.cwd();
+  const TSX_CLI_PATH = path.join(REPO_ROOT, "node_modules/tsx/dist/cli.mjs");
+  const CLEANUP_REFRESH_STEP_NAME =
+    "Refresh identity token — driver provisioning cleanup (operational candidate)";
+  const CLEANUP_REVOKE_STEP_NAME =
+    "Revoke operational role sessions and driver device invitation";
+  const TENANT_LOGIN_STEP_NAME =
+    "Issue deployment-machine Tenant acceptance session";
+  const EXECUTE_JOURNEYS_STEP_NAME =
+    "Execute candidate-bound operational journeys";
+  const EXPECTED_CLEANUP_IF =
+    "always() && steps.install_dependencies.outcome == 'success' && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'";
+  const stagedTempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of stagedTempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function parseOperationalAcceptanceSteps(
+    workflowYaml: string,
+  ): ParsedWorkflowStep[] {
+    const result = spawnSync(
+      "python3",
+      [
+        "-c",
+        `import json, sys, yaml
+doc = yaml.safe_load(sys.stdin.read())
+print(json.dumps(doc["jobs"]["operational-candidate-acceptance"]["steps"]))`,
+      ],
+      { input: workflowYaml, encoding: "utf8", timeout: 10_000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    return JSON.parse(result.stdout) as ParsedWorkflowStep[];
+  }
+
+  function loadPreFixWorkflowYaml(): string {
+    const gitProbe = spawnSync(
+      "git",
+      ["show", `${PRE_FIX_COMMIT_SHA}:.github/workflows/deploy-dev.yml`],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    if (gitProbe.status === 0 && gitProbe.stdout) {
+      return gitProbe.stdout;
+    }
+    // Deterministic reconstruction for shallow CI checkouts where 66fcc92816 is unreachable.
+    const current = readFileSync(
+      path.join(REPO_ROOT, ".github/workflows/deploy-dev.yml"),
+      "utf8",
+    );
+    return current
+      .replace(
+        [
+          "      - uses: actions/checkout@v4",
+          "        with:",
+          "          ref: ${{ needs.build-push.outputs.candidate_sha }}",
+          "      - uses: pnpm/action-setup@v4",
+          "        with: { version: 10.33.0, run_install: false }",
+          "      - uses: actions/setup-node@v4",
+          "        with:",
+          "          node-version: 22",
+          "          cache: pnpm",
+          "          cache-dependency-path: pnpm-lock.yaml",
+          "      - name: Install workspace dependencies",
+          "        id: install_dependencies",
+          "        run: pnpm install --frozen-lockfile",
+        ].join("\n"),
+        [
+          "      - uses: actions/checkout@v4",
+          "        with:",
+          "          ref: ${{ needs.build-push.outputs.candidate_sha }}",
+        ].join("\n"),
+      )
+      .replace(
+        [
+          "          create_credentials_file: false",
+          "          export_environment_variables: false",
+          "",
+          "      - name: Install Playwright Chromium",
+        ].join("\n"),
+        [
+          "          create_credentials_file: false",
+          "          export_environment_variables: false",
+          "",
+          "      - uses: pnpm/action-setup@v4",
+          "        with: { version: 10.33.0, run_install: false }",
+          "      - uses: actions/setup-node@v4",
+          "        with:",
+          "          node-version: 22",
+          "          cache: pnpm",
+          "          cache-dependency-path: pnpm-lock.yaml",
+          "      - run: pnpm install --frozen-lockfile",
+          "      - name: Install Playwright Chromium",
+        ].join("\n"),
+      )
+      .replaceAll(
+        `if: ${EXPECTED_CLEANUP_IF}`,
+        "if: always() && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'",
+      );
+  }
+
+  function evalWorkflowIf(
+    expr: string | undefined,
+    ctx: {
+      jobFailed: boolean;
+      stepOutcomes: Record<string, string>;
+      env: Record<string, string | undefined>;
+    },
+  ): boolean {
+    if (!expr) {
+      return !ctx.jobFailed;
+    }
+    const parts = expr.split("&&").map((p) => p.trim());
+    const hasAlways = parts.includes("always()");
+    if (!hasAlways && ctx.jobFailed) {
+      return false;
+    }
+    for (const part of parts) {
+      if (part === "always()") {
+        continue;
+      }
+      const stepEq = /^steps\.([a-zA-Z0-9_-]+)\.outcome\s*==\s*'([^']*)'$/.exec(
+        part,
+      );
+      if (stepEq) {
+        const actual = ctx.stepOutcomes[stepEq[1]!] ?? "skipped";
+        if (actual !== stepEq[2]) return false;
+        continue;
+      }
+      const envEq = /^env\.([A-Z0-9_]+)\s*==\s*'([^']*)'$/.exec(part);
+      if (envEq) {
+        const actual = ctx.env[envEq[1]!] ?? "";
+        if (actual !== envEq[2]) return false;
+        continue;
+      }
+      const envNeq = /^env\.([A-Z0-9_]+)\s*!=\s*'([^']*)'$/.exec(part);
+      if (envNeq) {
+        const actual = ctx.env[envNeq[1]!] ?? "";
+        if (actual === envNeq[2]) return false;
+        continue;
+      }
+      throw new Error(`Unsupported workflow if clause: ${part}`);
+    }
+    return true;
+  }
+
+  function parseGitHubEnvFile(filePath: string): Record<string, string> {
+    if (!existsSync(filePath)) return {};
+    const parsed: Record<string, string> = {};
+    for (const line of readFileSync(filePath, "utf8").split("\n")) {
+      if (!line) continue;
+      const eq = line.indexOf("=");
+      if (eq === -1) continue;
+      parsed[line.slice(0, eq)] = line.slice(eq + 1);
+    }
+    return parsed;
+  }
+
+  function stripMaskDirectives(output: string): string {
+    return output
+      .split("\n")
+      .filter((line) => !line.startsWith("::add-mask::"))
+      .join("\n");
+  }
+
+  function stageIsolatedTeardownWorkspace(): {
+    dir: string;
+    installDeps: () => void;
+  } {
+    const dir = mkdtempSync(path.join(tmpdir(), "drts-f18-teardown-"));
+    stagedTempDirs.push(dir);
+    mkdirSync(path.join(dir, "operations/verification"), { recursive: true });
+    mkdirSync(path.join(dir, "tests/e2e/system-remediation/sr-live-map-001"), {
+      recursive: true,
+    });
+    mkdirSync(path.join(dir, "packages/contracts"), { recursive: true });
+    copyFileSync(
+      path.join(
+        REPO_ROOT,
+        "operations/verification/prepare-operational-role-sessions.ts",
+      ),
+      path.join(
+        dir,
+        "operations/verification/prepare-operational-role-sessions.ts",
+      ),
+    );
+    cpSync(
+      path.join(REPO_ROOT, "tests/e2e/system-remediation/sr-live-map-001"),
+      path.join(dir, "tests/e2e/system-remediation/sr-live-map-001"),
+      { recursive: true },
+    );
+    cpSync(
+      path.join(REPO_ROOT, "packages/contracts/src"),
+      path.join(dir, "packages/contracts/src"),
+      { recursive: true },
+    );
+    copyFileSync(
+      path.join(REPO_ROOT, "packages/contracts/package.json"),
+      path.join(dir, "packages/contracts/package.json"),
+    );
+    for (const file of ["tsconfig.base.json", "tsconfig.json", "package.json"]) {
+      copyFileSync(path.join(REPO_ROOT, file), path.join(dir, file));
+    }
+    const installDeps = () => {
+      symlinkSync(
+        path.join(REPO_ROOT, "node_modules"),
+        path.join(dir, "node_modules"),
+      );
+      if (existsSync(path.join(REPO_ROOT, "packages/contracts/node_modules"))) {
+        symlinkSync(
+          path.join(REPO_ROOT, "packages/contracts/node_modules"),
+          path.join(dir, "packages/contracts/node_modules"),
+        );
+      }
+    };
+    return { dir, installDeps };
+  }
+
+  function runIsolatedTeardownCli(
+    workspaceDir: string,
+    env: Record<string, string>,
+  ) {
+    // Invoke tsx/dist/cli.mjs directly (bypassing pnpm's .bin/tsx shell shim
+    // that injects NODE_PATH) so uninstalled workspaces genuinely fail with
+    // MODULE_NOT_FOUND for 'zod' just like run 53262671042.
+    return spawnSync(
+      process.execPath,
+      [
+        TSX_CLI_PATH,
+        "operations/verification/prepare-operational-role-sessions.ts",
+        "--teardown",
+      ],
+      {
+        cwd: workspaceDir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: workspaceDir,
+          ...env,
+        },
+        timeout: 15_000,
+      },
+    );
+  }
+
+  async function withLoopbackApi(
+    handler: (
+      method: string,
+      urlPath: string,
+      headers: Record<string, string | string[] | undefined>,
+    ) => { status: number; body: unknown },
+    fn: (baseUrl: string) => Promise<void>,
+  ) {
+    const server = createServer((req, res) => {
+      const result = handler(req.method ?? "GET", req.url ?? "/", req.headers);
+      res.writeHead(result.status, { "content-type": "application/json" });
+      res.end(JSON.stringify(result.body));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected TCP loopback address");
+      }
+      await fn(`http://127.0.0.1:${address.port}`);
+    } finally {
+      server.close();
+      await once(server, "close");
+    }
+  }
+
+  async function runTenantLoginStep(
+    stepScript: string,
+    env: Record<string, string>,
+  ): Promise<{ status: number | null; stdout: string; stderr: string }> {
+    return await new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn("bash", ["-c", stepScript], {
+        env: {
+          PATH: process.env.PATH ?? "",
+          ...env,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 10_000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        rejectPromise(err);
+      });
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolvePromise({ status, stdout, stderr });
+      });
+    });
+  }
+
+  function tenantSessionResponse(role: "tenant_admin" | "tenant_ops_admin") {
+    return {
+      status: 200,
+      body: {
+        data: {
+          active: true,
+          identity: {
+            actor_id:
+              role === "tenant_admin"
+                ? "10000000-0000-0000-0000-000000000901"
+                : "10000000-0000-0000-0000-000000000902",
+            realm: "tenant",
+            tenant_id: "10000000-0000-0000-0000-000000000201",
+            roles: [role],
+          },
+        },
+      },
+    };
+  }
+
+  it("reproduces the pre-fix 53262671042 failure: Tenant login fails before pnpm install and always-teardown crashes on missing zod", async () => {
+    const preFixSteps = parseOperationalAcceptanceSteps(
+      loadPreFixWorkflowYaml(),
+    );
+    const tenantLoginIdx = preFixSteps.findIndex(
+      (s) => s.name === TENANT_LOGIN_STEP_NAME,
+    );
+    const installIdx = preFixSteps.findIndex(
+      (s) => s.run?.trim() === "pnpm install --frozen-lockfile",
+    );
+    const cleanupIdx = preFixSteps.findIndex(
+      (s) => s.name === CLEANUP_REVOKE_STEP_NAME,
+    );
+
+    expect(tenantLoginIdx).toBeGreaterThan(-1);
+    expect(installIdx).toBeGreaterThan(tenantLoginIdx);
+    expect(cleanupIdx).toBeGreaterThan(installIdx);
+    expect(preFixSteps[cleanupIdx]?.if).toBe(
+      "always() && env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS != 'passed'",
+    );
+
+    const workspace = stageIsolatedTeardownWorkspace();
+    const githubEnvPath = path.join(workspace.dir, "github.env");
+    writeFileSync(githubEnvPath, "");
+    const stepOutcomes: Record<string, string> = {};
+    let jobFailed = false;
+    let teardownError = "";
+    let originalLoginError = "";
+
+    await withLoopbackApi(
+      () => ({
+        status: 401,
+        body: {
+          error: {
+            code: "TENANT_SESSION_SUBJECT_INVALID",
+            message: "The requested tenant session subject is not active.",
+            retryable: false,
+          },
+        },
+      }),
+      async (apiUrl) => {
+        for (const step of preFixSteps) {
+          const env: Record<string, string> = {
+            ...parseGitHubEnvFile(githubEnvPath),
+          };
+          if (!evalWorkflowIf(step.if, { jobFailed, stepOutcomes, env })) {
+            if (step.id) stepOutcomes[step.id] = "skipped";
+            continue;
+          }
+          if (step.name === TENANT_LOGIN_STEP_NAME) {
+            const res = await runTenantLoginStep(step.run!, {
+              API_URL: apiUrl,
+              GITHUB_ENV: githubEnvPath,
+              GOOGLE_ID_TOKEN_TENANT_ADMIN: "sim-google-id-tenant-admin",
+              GOOGLE_ID_TOKEN_TENANT_OPS: "sim-google-id-tenant-ops",
+            });
+            expect(res.status).toBe(1);
+            originalLoginError = res.stderr;
+            jobFailed = true;
+            if (step.id) stepOutcomes[step.id] = "failure";
+          } else if (step.name === CLEANUP_REVOKE_STEP_NAME) {
+            const teardownRes = runIsolatedTeardownCli(workspace.dir, {
+              GITHUB_ENV: githubEnvPath,
+              DRTS_CANDIDATE_SHA: CANDIDATE_SHA,
+              DEV_GCP_PROJECT_ID: GCP_PROJECT_ID,
+              DRTS_OPERATIONAL_API_URL: API_ORIGIN,
+              DRTS_OPERATIONAL_OPS_CONSOLE_URL: OPS_ORIGIN,
+              DRTS_LIVE_MAP_TEST_DRIVER_ID: SEEDED_MAP_DRIVER_ID,
+              DRTS_OPERATIONAL_OWN_FLEET_PARTNER_ID:
+                OPERATIONAL_OWN_FLEET_PARTNER_ID,
+              DRTS_OPERATIONAL_EVIDENCE_DIR: path.join(
+                workspace.dir,
+                "evidence",
+              ),
+              ...env,
+            });
+            expect(teardownRes.status).toBe(1);
+            teardownError = teardownRes.stderr;
+          }
+        }
+      },
+    );
+
+    expect(originalLoginError).toContain("TENANT_SESSION_SUBJECT_INVALID");
+    expect(teardownError).toContain("Cannot find module 'zod'");
+    expect(parseGitHubEnvFile(githubEnvPath)).toEqual({});
+  });
+
+  it("stops safely when dependency installation fails: skips GCP auth, session issuance, journeys, and teardown", async () => {
+    const fixedWorkflow = readFileSync(
+      path.join(REPO_ROOT, ".github/workflows/deploy-dev.yml"),
+      "utf8",
+    );
+    const steps = parseOperationalAcceptanceSteps(fixedWorkflow);
+    const workspace = stageIsolatedTeardownWorkspace();
+    const githubEnvPath = path.join(workspace.dir, "github.env");
+    writeFileSync(githubEnvPath, "");
+    const stepOutcomes: Record<string, string> = {};
+    const executed: string[] = [];
+    const skipped: string[] = [];
+    let jobFailed = false;
+    let requestCount = 0;
+
+    await withLoopbackApi(
+      () => {
+        requestCount += 1;
+        return { status: 500, body: { error: "should_not_be_called" } };
+      },
+      async () => {
+        for (const step of steps) {
+          const label = step.name ?? step.uses ?? step.id ?? "unnamed";
+          const env = parseGitHubEnvFile(githubEnvPath);
+          if (!evalWorkflowIf(step.if, { jobFailed, stepOutcomes, env })) {
+            skipped.push(label);
+            if (step.id) stepOutcomes[step.id] = "skipped";
+            continue;
+          }
+          if (step.id === "install_dependencies") {
+            executed.push(label);
+            stepOutcomes[step.id] = "failure";
+            jobFailed = true;
+            continue;
+          }
+          executed.push(label);
+          if (step.id) stepOutcomes[step.id] = "success";
+        }
+      },
+    );
+
+    expect(requestCount).toBe(0);
+    expect(executed).toContain("Install workspace dependencies");
+    expect(skipped).toContain("Authenticate to GCP");
+    expect(skipped).toContain(TENANT_LOGIN_STEP_NAME);
+    expect(skipped).toContain(EXECUTE_JOURNEYS_STEP_NAME);
+    expect(skipped).toContain(CLEANUP_REFRESH_STEP_NAME);
+    expect(skipped).toContain(CLEANUP_REVOKE_STEP_NAME);
+    expect(parseGitHubEnvFile(githubEnvPath)).toEqual({});
+  });
+
+  it("handles first Tenant login failure after dependencies are installed: preserves original 401, runs clean teardown without leaking secrets", async () => {
+    const fixedWorkflow = readFileSync(
+      path.join(REPO_ROOT, ".github/workflows/deploy-dev.yml"),
+      "utf8",
+    );
+    const steps = parseOperationalAcceptanceSteps(fixedWorkflow);
+    const workspace = stageIsolatedTeardownWorkspace();
+    const githubEnvPath = path.join(workspace.dir, "github.env");
+    writeFileSync(githubEnvPath, "");
+    const evidenceDir = path.join(workspace.dir, "evidence");
+    const adminGoogleToken = "sim-secret-google-tenant-admin-token-001";
+    const opsGoogleToken = "sim-secret-google-tenant-ops-token-002";
+    const stepOutcomes: Record<string, string> = {};
+    const executed: string[] = [];
+    const skipped: string[] = [];
+    const requests: string[] = [];
+    let jobFailed = false;
+    let loginError = "";
+    let loginStdout = "";
+    let teardownRes: ReturnType<typeof runIsolatedTeardownCli> | undefined;
+
+    await withLoopbackApi(
+      (method, urlPath) => {
+        requests.push(`${method} ${urlPath}`);
+        return {
+          status: 401,
+          body: {
+            error: {
+              code: "TENANT_SESSION_SUBJECT_INVALID",
+              message: "The requested tenant session subject is not active.",
+              retryable: false,
+            },
+          },
+        };
+      },
+      async (apiUrl) => {
+        for (const step of steps) {
+          const label = step.name ?? step.uses ?? step.id ?? "unnamed";
+          const env = parseGitHubEnvFile(githubEnvPath);
+          if (!evalWorkflowIf(step.if, { jobFailed, stepOutcomes, env })) {
+            skipped.push(label);
+            if (step.id) stepOutcomes[step.id] = "skipped";
+            continue;
+          }
+          executed.push(label);
+          if (step.id === "install_dependencies") {
+            workspace.installDeps();
+            stepOutcomes[step.id] = "success";
+          } else if (step.name === TENANT_LOGIN_STEP_NAME) {
+            const res = await runTenantLoginStep(step.run!, {
+              API_URL: apiUrl,
+              GITHUB_ENV: githubEnvPath,
+              GOOGLE_ID_TOKEN_TENANT_ADMIN: adminGoogleToken,
+              GOOGLE_ID_TOKEN_TENANT_OPS: opsGoogleToken,
+            });
+            loginStdout = res.stdout;
+            loginError = res.stderr;
+            expect(res.status).toBe(1);
+            jobFailed = true;
+          } else if (step.name === CLEANUP_REVOKE_STEP_NAME) {
+            teardownRes = runIsolatedTeardownCli(workspace.dir, {
+              GITHUB_ENV: githubEnvPath,
+              DRTS_CANDIDATE_SHA: CANDIDATE_SHA,
+              DEV_GCP_PROJECT_ID: GCP_PROJECT_ID,
+              DRTS_OPERATIONAL_API_URL: API_ORIGIN,
+              DRTS_OPERATIONAL_OPS_CONSOLE_URL: OPS_ORIGIN,
+              DRTS_LIVE_MAP_TEST_DRIVER_ID: SEEDED_MAP_DRIVER_ID,
+              DRTS_OPERATIONAL_OWN_FLEET_PARTNER_ID:
+                OPERATIONAL_OWN_FLEET_PARTNER_ID,
+              DRTS_OPERATIONAL_EVIDENCE_DIR: evidenceDir,
+              ...env,
+            });
+          }
+        }
+      },
+    );
+
+    expect(requests).toEqual(["POST /api/auth/token"]);
+    expect(skipped).toContain(EXECUTE_JOURNEYS_STEP_NAME);
+    expect(executed).toContain(CLEANUP_REFRESH_STEP_NAME);
+    expect(executed).toContain(CLEANUP_REVOKE_STEP_NAME);
+    expect(loginError).toContain("TENANT_SESSION_SUBJECT_INVALID");
+    expect(teardownRes?.status).toBe(0);
+
+    const cleanupEvidence = readFileSync(
+      path.join(evidenceDir, "role-sessions-cleanup-evidence.json"),
+      "utf8",
+    );
+    expect(JSON.parse(cleanupEvidence)).toEqual({
+      candidate_sha: CANDIDATE_SHA,
+      status: "passed",
+      driver_id: SEEDED_MAP_DRIVER_ID,
+      driver_recovery: "not-required",
+      driver_revoked: false,
+      ops_session_revoked: false,
+      foreign_fleet_session_revoked: false,
+    });
+
+    const exportedEnv = parseGitHubEnvFile(githubEnvPath);
+    expect(exportedEnv.DRTS_OPERATIONAL_TENANT_SESSION_TOKEN).toBeUndefined();
+    expect(exportedEnv.DRTS_OPERATIONAL_DISPATCH_SESSION_TOKEN).toBeUndefined();
+    expect(exportedEnv.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS).toBe(
+      "passed",
+    );
+
+    for (const secret of [adminGoogleToken, opsGoogleToken]) {
+      expect(stripMaskDirectives(loginStdout)).not.toContain(secret);
+      expect(loginError).not.toContain(secret);
+      expect(teardownRes?.stdout ?? "").not.toContain(secret);
+      expect(teardownRes?.stderr ?? "").not.toContain(secret);
+      expect(cleanupEvidence).not.toContain(secret);
+    }
+  });
+
+  it("handles partial Tenant login (Admin succeeds, Ops fails) without leaking tokens or expanding teardown revocation scope", async () => {
+    const fixedWorkflow = readFileSync(
+      path.join(REPO_ROOT, ".github/workflows/deploy-dev.yml"),
+      "utf8",
+    );
+    const steps = parseOperationalAcceptanceSteps(fixedWorkflow);
+    const workspace = stageIsolatedTeardownWorkspace();
+    workspace.installDeps();
+    const githubEnvPath = path.join(workspace.dir, "github.env");
+    writeFileSync(githubEnvPath, "");
+    const evidenceDir = path.join(workspace.dir, "evidence");
+    const adminGoogleToken = "sim-partial-google-tenant-admin-001";
+    const opsGoogleToken = "sim-partial-google-tenant-ops-002";
+    const issuedTenantAdminToken = "sim-partial-issued-tenant-admin-session";
+    const stepOutcomes: Record<string, string> = {};
+    const requests: string[] = [];
+    let jobFailed = false;
+    let loginStdout = "";
+    let loginStderr = "";
+    let teardownRes: ReturnType<typeof runIsolatedTeardownCli> | undefined;
+
+    await withLoopbackApi(
+      (method, urlPath, headers) => {
+        requests.push(`${method} ${urlPath}`);
+        if (method === "POST" && urlPath === "/api/auth/token") {
+          if (headers["x-actor-id"] === "10000000-0000-0000-0000-000000000901") {
+            return {
+              status: 201,
+              body: { token: issuedTenantAdminToken },
+            };
+          }
+          return {
+            status: 500,
+            body: { error: { code: "TENANT_OPS_ISSUANCE_FAILED" } },
+          };
+        }
+        if (method === "GET" && urlPath === "/api/auth/session") {
+          return tenantSessionResponse("tenant_admin");
+        }
+        return { status: 404, body: { error: "unexpected" } };
+      },
+      async (apiUrl) => {
+        for (const step of steps) {
+          const env = parseGitHubEnvFile(githubEnvPath);
+          if (!evalWorkflowIf(step.if, { jobFailed, stepOutcomes, env })) {
+            if (step.id) stepOutcomes[step.id] = "skipped";
+            continue;
+          }
+          if (step.id === "install_dependencies") {
+            stepOutcomes[step.id] = "success";
+          } else if (step.name === TENANT_LOGIN_STEP_NAME) {
+            const res = await runTenantLoginStep(step.run!, {
+              API_URL: apiUrl,
+              GITHUB_ENV: githubEnvPath,
+              GOOGLE_ID_TOKEN_TENANT_ADMIN: adminGoogleToken,
+              GOOGLE_ID_TOKEN_TENANT_OPS: opsGoogleToken,
+            });
+            loginStdout = res.stdout;
+            loginStderr = res.stderr;
+            expect(res.status).toBe(1);
+            jobFailed = true;
+          } else if (step.name === CLEANUP_REVOKE_STEP_NAME) {
+            teardownRes = runIsolatedTeardownCli(workspace.dir, {
+              GITHUB_ENV: githubEnvPath,
+              DRTS_CANDIDATE_SHA: CANDIDATE_SHA,
+              DEV_GCP_PROJECT_ID: GCP_PROJECT_ID,
+              DRTS_OPERATIONAL_API_URL: API_ORIGIN,
+              DRTS_OPERATIONAL_OPS_CONSOLE_URL: OPS_ORIGIN,
+              DRTS_LIVE_MAP_TEST_DRIVER_ID: SEEDED_MAP_DRIVER_ID,
+              DRTS_OPERATIONAL_OWN_FLEET_PARTNER_ID:
+                OPERATIONAL_OWN_FLEET_PARTNER_ID,
+              DRTS_OPERATIONAL_EVIDENCE_DIR: evidenceDir,
+              ...env,
+            });
+          }
+        }
+      },
+    );
+
+    expect(requests).toEqual([
+      "POST /api/auth/token",
+      "GET /api/auth/session",
+      "POST /api/auth/token",
+    ]);
+    expect(loginStderr).toContain("Tenant Ops session issuance failed");
+    expect(loginStderr).toContain("TENANT_OPS_ISSUANCE_FAILED");
+    expect(teardownRes?.status).toBe(0);
+
+    const exportedEnv = parseGitHubEnvFile(githubEnvPath);
+    expect(exportedEnv.DRTS_OPERATIONAL_TENANT_SESSION_TOKEN).toBe(
+      issuedTenantAdminToken,
+    );
+    expect(exportedEnv.DRTS_OPERATIONAL_DISPATCH_SESSION_TOKEN).toBeUndefined();
+    expect(exportedEnv.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS).toBe(
+      "passed",
+    );
+
+    const cleanupEvidence = readFileSync(
+      path.join(evidenceDir, "role-sessions-cleanup-evidence.json"),
+      "utf8",
+    );
+    expect(JSON.parse(cleanupEvidence)).toEqual({
+      candidate_sha: CANDIDATE_SHA,
+      status: "passed",
+      driver_id: SEEDED_MAP_DRIVER_ID,
+      driver_recovery: "not-required",
+      driver_revoked: false,
+      ops_session_revoked: false,
+      foreign_fleet_session_revoked: false,
+    });
+
+    for (const secret of [
+      adminGoogleToken,
+      opsGoogleToken,
+      issuedTenantAdminToken,
+    ]) {
+      expect(stripMaskDirectives(loginStdout)).not.toContain(secret);
+      expect(loginStderr).not.toContain(secret);
+      expect(teardownRes?.stdout ?? "").not.toContain(secret);
+      expect(teardownRes?.stderr ?? "").not.toContain(secret);
+      expect(cleanupEvidence).not.toContain(secret);
+    }
+  });
+
+  it("revokes only owned operational resources after partial role issuance failure, and keeps original failure independent from teardown failure", async () => {
+    const fixedWorkflow = readFileSync(
+      path.join(REPO_ROOT, ".github/workflows/deploy-dev.yml"),
+      "utf8",
+    );
+    const steps = parseOperationalAcceptanceSteps(fixedWorkflow);
+    const refreshStep = steps.find((s) => s.name === CLEANUP_REFRESH_STEP_NAME);
+    const revokeStep = steps.find((s) => s.name === CLEANUP_REVOKE_STEP_NAME);
+    expect(refreshStep?.if).toBe(EXPECTED_CLEANUP_IF);
+    expect(revokeStep?.if).toBe(EXPECTED_CLEANUP_IF);
+
+    // 4b: partial operational role issuance succeeded (ops session + driver invitation), then journey failed
+    const runPartialTeardown = async (failDriverRevoke: boolean) => {
+      const { fetchImpl, calls } = createStandardMockFetch({
+        failDriverRevoke,
+      });
+      const env = createBaseSimulationEnv({
+        DRTS_OPERATIONAL_TENANT_SESSION_TOKEN:
+          "sim-tenant-admin-not-owned-by-teardown",
+        DRTS_OPERATIONAL_OPS_NON_REVIEWER_OWNED_SESSION_ID: SIM_OPS_SESSION_ID,
+        DRTS_OPERATIONAL_OPS_NON_REVIEWER_SESSION_TOKEN: SIM_OPS_SESSION_TOKEN,
+        DRTS_OPERATIONAL_OPS_NON_REVIEWER_ISSUED_ATTEMPTED: "true",
+        DRTS_LIVE_MAP_INVITE_CODE: SIM_DRIVER_INVITE_CODE,
+        DRTS_LIVE_MAP_INVITATION_ATTEMPTED: "true",
+        DRTS_OPERATIONAL_SYSTEM_SESSION_TOKEN: SIM_SYSTEM_SESSION_TOKEN,
+      });
+      const originalJourneyError = new Error(
+        "Journey failed after partial session issuance",
+      );
+      const masked: string[] = [];
+      let savedCleanup: OperationalRoleSessionsCleanupEvidence | undefined;
+      let teardownError: unknown;
+
+      const shouldRunCleanup = evalWorkflowIf(revokeStep?.if, {
+        jobFailed: true,
+        stepOutcomes: { install_dependencies: "success" },
+        env,
+      });
+      expect(shouldRunCleanup).toBe(true);
+
+      try {
+        await teardownOperationalRoleSessions(env, {
+          fetch: fetchImpl,
+          mask: (secret) => masked.push(secret),
+          exportSession: (name, value) => {
+            env[name] = value;
+          },
+          save: (data) => {
+            savedCleanup = data;
+          },
+        });
+      } catch (err) {
+        teardownError = err;
+      }
+
+      return {
+        originalJourneyError,
+        teardownError,
+        savedCleanup,
+        calls,
+        env,
+        masked,
+      };
+    };
+
+    const ok = await runPartialTeardown(false);
+    expect(ok.originalJourneyError.message).toBe(
+      "Journey failed after partial session issuance",
+    );
+    expect(ok.teardownError).toBeUndefined();
+    expect(ok.savedCleanup).toEqual({
+      candidate_sha: CANDIDATE_SHA,
+      status: "passed",
+      driver_id: SEEDED_MAP_DRIVER_ID,
+      driver_recovery: "consumed-invitation",
+      driver_revoked: true,
+      ops_session_revoked: true,
+      foreign_fleet_session_revoked: false,
+    });
+    expect(ok.env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS).toBe("passed");
+    expect(
+      ok.calls.filter((c) => c.url.endsWith("/api/auth/sessions/revoke")),
+    ).toHaveLength(1);
+    expect(
+      ok.calls.filter((c) =>
+        c.url.endsWith("/api/auth/driver/device/invite/revoke"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      ok.calls.some(
+        (c) =>
+          c.headers.authorization ===
+          "Bearer sim-tenant-admin-not-owned-by-teardown",
+      ),
+    ).toBe(false);
+    expect(ok.masked).toContain(SIM_OPS_SESSION_TOKEN);
+    expect(ok.masked).toContain(SIM_DRIVER_INVITE_CODE);
+
+    // 5: teardown revocation failure preserves BOTH original failure and teardown failure independently
+    const failed = await runPartialTeardown(true);
+    expect(failed.originalJourneyError.message).toBe(
+      "Journey failed after partial session issuance",
+    );
+    expect(failed.teardownError).toBeInstanceOf(Error);
+    expect((failed.teardownError as Error).message).toBe(
+      "Operational role session cleanup failed; no credential details retained",
+    );
+    expect(failed.savedCleanup).toEqual({
+      candidate_sha: CANDIDATE_SHA,
+      status: "failed",
+      driver_id: SEEDED_MAP_DRIVER_ID,
+      driver_recovery: "consumed-invitation",
+      driver_revoked: false,
+      ops_session_revoked: true,
+      foreign_fleet_session_revoked: false,
+    });
+    expect(failed.env.DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS).toBe(
+      "failed",
+    );
+    const serializedEvidence = JSON.stringify(failed.savedCleanup);
+    for (const secret of [
+      SIM_OPS_SESSION_TOKEN,
+      SIM_SYSTEM_SESSION_TOKEN,
+      SIM_DRIVER_INVITE_CODE,
+      SIM_PROVISIONING_GOOGLE_ID_TOKEN,
+    ]) {
+      expect((failed.teardownError as Error).message).not.toContain(secret);
+      expect(serializedEvidence).not.toContain(secret);
+    }
+  });
+
+  it("skips duplicate workflow teardown on normal completion and makes repeated teardown calls idempotent", async () => {
+    const fixedWorkflow = readFileSync(
+      path.join(REPO_ROOT, ".github/workflows/deploy-dev.yml"),
+      "utf8",
+    );
+    const steps = parseOperationalAcceptanceSteps(fixedWorkflow);
+    const workspace = stageIsolatedTeardownWorkspace();
+    const githubEnvPath = path.join(workspace.dir, "github.env");
+    writeFileSync(githubEnvPath, "");
+    const stepOutcomes: Record<string, string> = {};
+    const executed: string[] = [];
+    const skipped: string[] = [];
+    const jobFailed = false;
+
+    await withLoopbackApi(
+      (method, urlPath, headers) => {
+        if (method === "POST" && urlPath === "/api/auth/token") {
+          const token =
+            headers["x-actor-id"] === "10000000-0000-0000-0000-000000000901"
+              ? "sim-normal-tenant-admin-token"
+              : "sim-normal-tenant-ops-token";
+          return { status: 201, body: { token } };
+        }
+        if (method === "GET" && urlPath === "/api/auth/session") {
+          const role =
+            headers.authorization === "Bearer sim-normal-tenant-admin-token"
+              ? "tenant_admin"
+              : "tenant_ops_admin";
+          return tenantSessionResponse(role);
+        }
+        return { status: 404, body: { error: "unexpected" } };
+      },
+      async (apiUrl) => {
+        for (const step of steps) {
+          const label = step.name ?? step.uses ?? step.id ?? "unnamed";
+          const env = parseGitHubEnvFile(githubEnvPath);
+          if (!evalWorkflowIf(step.if, { jobFailed, stepOutcomes, env })) {
+            skipped.push(label);
+            if (step.id) stepOutcomes[step.id] = "skipped";
+            continue;
+          }
+          executed.push(label);
+          if (step.id === "install_dependencies") {
+            stepOutcomes[step.id] = "success";
+          } else if (step.name === TENANT_LOGIN_STEP_NAME) {
+            const res = await runTenantLoginStep(step.run!, {
+              API_URL: apiUrl,
+              GITHUB_ENV: githubEnvPath,
+              GOOGLE_ID_TOKEN_TENANT_ADMIN: "sim-normal-google-admin",
+              GOOGLE_ID_TOKEN_TENANT_OPS: "sim-normal-google-ops",
+            });
+            expect(res.status, res.stderr).toBe(0);
+          } else if (step.name === EXECUTE_JOURNEYS_STEP_NAME) {
+            writeFileSync(
+              githubEnvPath,
+              `${readFileSync(githubEnvPath, "utf8")}DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS=passed\n`,
+            );
+          }
+        }
+      },
+    );
+
+    expect(executed).toContain("Install workspace dependencies");
+    expect(executed).toContain(TENANT_LOGIN_STEP_NAME);
+    expect(executed).toContain(EXECUTE_JOURNEYS_STEP_NAME);
+    expect(skipped).toContain(CLEANUP_REFRESH_STEP_NAME);
+    expect(skipped).toContain(CLEANUP_REVOKE_STEP_NAME);
+
+    // Re-entrancy check: invoking teardown again after cleanup already passed makes 0 network calls.
+    const { fetchImpl, calls } = createStandardMockFetch();
+    let savedCleanup: OperationalRoleSessionsCleanupEvidence | undefined;
+    const reentryResult = await teardownOperationalRoleSessions(
+      createBaseSimulationEnv({
+        DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS: "passed",
+        DRTS_LIVE_MAP_INVITE_CODE: SIM_DRIVER_INVITE_CODE,
+        DRTS_OPERATIONAL_OPS_NON_REVIEWER_OWNED_SESSION_ID: SIM_OPS_SESSION_ID,
+      }),
+      {
+        fetch: fetchImpl,
+        mask: () => {},
+        save: (data) => {
+          savedCleanup = data;
+        },
+      },
+    );
+
+    expect(calls).toHaveLength(0);
+    expect(reentryResult.status).toBe("passed");
+    expect(reentryResult.driver_revoked).toBe(true);
+    expect(reentryResult.ops_session_revoked).toBe(true);
+    expect(savedCleanup).toEqual(reentryResult);
   });
 });

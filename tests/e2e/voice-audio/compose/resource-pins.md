@@ -123,7 +123,7 @@ no PBX, Worker or provider yet, so 12 of the 19 fields have no source.
   each field the first stage that can read it. That is the stage at which it is due.
 - **Nothing left out.** `dueFieldsByStage` turns the table into the list for each
   stage and throws unless all 19 fields have one. `run-harness.mjs` calls it on
-  import. The lists add up, so `provider` compares all 19 before any call.
+  import. The lists add up, so `provider` compares all 19 after SIP negotiation and before the peer processes caller input.
 - **Set by `runHarness`.** It passes `dueFields` to `createPinnedResourceStage`. A
   stage factory is not told the list, and one that it returns is ignored.
 - **The run's own namespace.** `runNamespaceHash` is due from `api_db` on, so every

@@ -30,6 +30,7 @@ type Row = {
   status: string;
   probe_status: string;
   assertions_execution_status: string;
+  assertions: string[];
   tests: Citation[];
 };
 type Index = { task_id: string; cases: Row[] };
@@ -455,6 +456,92 @@ describe("hosted labels in the W7 case index", () => {
       expect(result.code).toBe(1);
     },
   );
+
+  const caseOf = (root: string, caseId: string) =>
+    read<Index>(root, indexFile).cases.find((row) => row.case_id === caseId)!;
+  const withoutRuns = ({ path: file, title }: Citation): Citation => ({
+    path: file,
+    title,
+  });
+  function rejects(change: (root: string) => void, message: string) {
+    const root = copyTree();
+    change(root);
+    const result = validate(root);
+    expect(result.output).toContain(message);
+    expect(result.code).toBe(1);
+  }
+
+  it("keeps VA-S05 not run while its journey-geo tests cite no run", () => {
+    const row = caseOf(repo, "VA-S05");
+    expect([row.probe_status, row.assertions_execution_status]).toEqual([
+      "not_run",
+      "not_run",
+    ]);
+    const uncited = row.tests.filter((test) => Object.keys(test).length === 2);
+    expect(uncited.map((test) => test.path)).toEqual(Array(6).fill(w7));
+  });
+
+  it.each([
+    ["probe_status", withReadbacks],
+    ["probe_status", assertionsOnly],
+    ["probe_status", "passed"],
+    ["assertions_execution_status", withReadbacks],
+    ["assertions_execution_status", assertionsOnly],
+    ["assertions_execution_status", "full_pass"],
+  ] as const)(
+    "rejects VA-S05 with %s %s for journey-geo tests that cite no run",
+    (field, label) =>
+      rejects(
+        (root) => changeRow(root, "VA-S05", (row) => (row[field] = label)),
+        "Case label exceeds its weakest cited test: VA-S05",
+      ),
+  );
+
+  it("rejects a hosted case when one of its journey-geo tests cites no run", () =>
+    rejects((root) => {
+      const row = caseOf(repo, "VA-C08");
+      expect(row.probe_status).toBe(withReadbacks);
+      changeRow(root, "VA-C08", ({ tests }) => {
+        const index = tests.findIndex((test) => test.path === w7);
+        tests[index] = withoutRuns(tests[index]!);
+      });
+    }, "Case label exceeds its weakest cited test: VA-C08"));
+
+  it.each([w7, historyAuth])(
+    "rejects an invented run on a test from %s",
+    (file) =>
+      rejects((root) => {
+        const row = read<Index>(root, indexFile).cases.find((item) =>
+          item.tests.some((test) => test.path === file),
+        )!;
+        changeRow(root, row.case_id, ({ tests }) => {
+          tests.find((test) => test.path === file)!.hosted_r03_invented =
+            "passed";
+        });
+      }, "Hosted run is not in the ledger"),
+  );
+
+  it.each(["failed", "skipped"])(
+    "gives no credit when the latest run before the ledger is %s",
+    (label) =>
+      rejects(
+        (root) =>
+          changeRow(root, "VA-G03", ({ tests }) => {
+            tests[0]!.hosted_r03_confirmation_rollback_25 = label;
+          }),
+        "Case label exceeds its weakest cited test: VA-G03",
+      ),
+  );
+
+  it("rejects a hosted label on a case without tests", () =>
+    rejects((root) => {
+      const { tests } = caseOf(root, "VA-G03");
+      cite(root, "VA-S05", ...tests);
+      changeRow(root, "VA-G03", (row) => {
+        row.tests = [];
+        row.assertions = [];
+      });
+    }, "Case label exceeds its weakest cited test: VA-G03"));
 });
 
 describe("checking a downloaded hosted run", () => {

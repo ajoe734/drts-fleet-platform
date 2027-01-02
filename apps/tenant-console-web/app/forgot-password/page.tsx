@@ -7,7 +7,11 @@ import { buildPortalAuthMessages } from "@/lib/portal-auth-messages";
 
 export const dynamic = "force-dynamic";
 
-const th = buildCanvasTheme({ surface: "tenant", dark: true, density: "compact" });
+const th = buildCanvasTheme({
+  surface: "tenant",
+  dark: true,
+  density: "compact",
+});
 
 export default async function ForgotPasswordPage() {
   const locale = await getServerLocale();
@@ -27,7 +31,10 @@ export default async function ForgotPasswordPage() {
     >
       <div style={{ width: "min(480px, 100%)" }}>
         <CanvasCard theme={th} style={{ padding: 28 }}>
-          <CanvasPageHeader theme={th} title={t("forgotPassword.title", locale)} />
+          <CanvasPageHeader
+            theme={th}
+            title={t("forgotPassword.title", locale)}
+          />
           <div style={{ marginTop: 20 }}>
             <PortalForgotPasswordForm
               messages={messages}
@@ -35,7 +42,7 @@ export default async function ForgotPasswordPage() {
             />
           </div>
           <div style={{ marginTop: 20 }}>
-            <a href="/login" style={{ fontSize: 13, color: th.textDim }}>
+            <a href="/login" style={{ fontSize: 13, color: th.textMuted }}>
               {t("passwordSetup.backToLogin", locale)}
             </a>
           </div>

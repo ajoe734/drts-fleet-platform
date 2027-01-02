@@ -21,6 +21,18 @@ import {
 import { loadBankContractsData } from "@/lib/bank-dev-read-models";
 import { t } from "@/lib/translations";
 
+// Next passes a dynamic segment the way it appears in the URL, so the colon of
+// a service contract ID ("issuer-contract:<program>") arrives as "%3A". Decode
+// once only; a malformed segment keeps its raw value and finds no contract.
+function contractIdCandidates(param: string): string[] {
+  try {
+    const decoded = decodeURIComponent(param);
+    return decoded === param ? [param] : [param, decoded];
+  } catch {
+    return [param];
+  }
+}
+
 export default async function ContractDetailPage({
   params,
   searchParams,
@@ -42,12 +54,16 @@ export default async function ContractDetailPage({
     session.role,
   );
   const contract =
-    contractData.data.contracts.find(
-      (item) =>
-        item.contractId === contractId ||
-        item.programId === contractId ||
-        item.programCode.toLowerCase() === contractId.toLowerCase(),
-    ) ?? null;
+    contractIdCandidates(contractId)
+      .map((id) =>
+        contractData.data.contracts.find(
+          (item) =>
+            item.contractId === id ||
+            item.programId === id ||
+            item.programCode.toLowerCase() === id.toLowerCase(),
+        ),
+      )
+      .find((item) => item !== undefined) ?? null;
 
   // Only the tenant-scoped response authorizes a detail record. A denied,
   // missing or unavailable response must not reveal a static demo contract.
@@ -142,7 +158,14 @@ export default async function ContractDetailPage({
                   target.metric,
                 );
                 const delta = metricDelta(contractRecord, target.metric);
-                const passed = (delta ?? -1) >= 0;
+                const breached =
+                  contractRecord.periodAttainment?.breachedTargets?.includes(
+                    target.metric,
+                  ) ||
+                  (delta !== null && delta < 0);
+                // No sample is not a breach; only the API or a measured value
+                // below the contract target is.
+                const unmeasured = !breached && delta === null;
 
                 return (
                   <tr key={target.metric}>
@@ -151,20 +174,30 @@ export default async function ContractDetailPage({
                     <td>{formatPercent(current)}</td>
                     <td
                       className={
-                        passed
-                          ? "contracts-delta-positive"
-                          : "contracts-delta-negative"
+                        unmeasured
+                          ? undefined
+                          : breached
+                            ? "contracts-delta-negative"
+                            : "contracts-delta-positive"
                       }
                     >
                       {formatSignedPercent(delta)}
                     </td>
                     <td>
                       <StatusChip
-                        tone={passed ? "success" : "danger"}
+                        tone={
+                          unmeasured
+                            ? "neutral"
+                            : breached
+                              ? "danger"
+                              : "success"
+                        }
                         label={
-                          passed
-                            ? t("contracts.summaryHealthy", locale)
-                            : t("contracts.summaryBreached", locale)
+                          unmeasured
+                            ? "N/A"
+                            : breached
+                              ? t("contracts.summaryBreached", locale)
+                              : t("contracts.summaryHealthy", locale)
                         }
                       />
                     </td>

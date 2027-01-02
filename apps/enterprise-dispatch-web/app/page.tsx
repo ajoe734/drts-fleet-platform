@@ -212,7 +212,8 @@ export default async function HomePage() {
       </div>
 
       <div
-        style={{ display: "grid", gridTemplateColumns: "1.5fr 1fr", gap: 16 }}
+        className="ent-home-dashboard"
+        style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.5fr) minmax(0, 1fr)", gap: 16 }}
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           {active && (
@@ -395,7 +396,7 @@ export default async function HomePage() {
           <ECard t={t} title={tr("home.quickCreate.title")}>
             <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
               <Link
-                href="/bookings/new"
+                href="/bookings/new?entry=self"
                 style={entBtnStyle(t, { variant: "primary", block: true })}
               >
                 <EBtnContent icon="plus">
@@ -403,7 +404,7 @@ export default async function HomePage() {
                 </EBtnContent>
               </Link>
               <Link
-                href="/bookings/new"
+                href="/bookings/new?entry=delegate"
                 style={entBtnStyle(t, { variant: "default", block: true })}
               >
                 <EBtnContent icon="users">
@@ -411,7 +412,7 @@ export default async function HomePage() {
                 </EBtnContent>
               </Link>
               <Link
-                href="/bookings/new"
+                href="/bookings/new?entry=airport"
                 style={entBtnStyle(t, { variant: "default", block: true })}
               >
                 <EBtnContent icon="flag">

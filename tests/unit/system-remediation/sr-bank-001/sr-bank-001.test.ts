@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // Mock server-only for node environment in tests
 vi.mock("server-only", () => ({}));
@@ -93,6 +93,49 @@ describe("SR-BANK-001: Bank Console Home, Contracts, and Statements Remediation"
       expect(Array.isArray(snapshot.data.usage)).toBe(true);
       expect(Array.isArray(snapshot.data.contracts)).toBe(true);
       expect(Array.isArray(snapshot.data.statements)).toBe(true);
+    });
+
+    describe("each home source reports its own availability (R16)", () => {
+      afterEach(() => {
+        vi.unstubAllGlobals();
+      });
+
+      const flags = {
+        orders: "ordersAvailable",
+        "program-usage": "usageAvailable",
+        contracts: "contractsAvailable",
+        "settlement-statements": "statementsAvailable",
+      } as const;
+
+      it.each([null, ...(Object.keys(flags) as (keyof typeof flags)[])])(
+        "only %s is unavailable",
+        async (failed) => {
+          vi.stubGlobal(
+            "fetch",
+            vi.fn(async (input: string | URL | Request) =>
+              new URL(String(input)).pathname.endsWith(`/${failed}`)
+                ? new Response("unavailable", { status: 503 })
+                : new Response(JSON.stringify({ data: { items: [] } })),
+            ),
+          );
+          const { data, degradedMessage } = await loadBankHomeSnapshot(
+            tenantId,
+            "bank_ops_viewer",
+          );
+          for (const [source, flag] of Object.entries(flags)) {
+            expect(data[flag], flag).toBe(source !== failed);
+          }
+          // An empty answer and an outage carry the same empty list, so only
+          // the flag may decide whether zero is a measured value.
+          expect(data.orders).toEqual([]);
+          expect(data.contracts).toEqual([]);
+          expect(degradedMessage).toBe(
+            failed
+              ? `Partially degraded: endpoints unavailable (${failed}).`
+              : null,
+          );
+        },
+      );
     });
 
     it("loadBankContractsData degrades safely and discloses an empty contract list without throwing (SR-BANK-002 fail-closed contract: an upstream denial/outage, which this no-backend test env reproduces, must never be papered over with the static ACME demo fixture)", async () => {

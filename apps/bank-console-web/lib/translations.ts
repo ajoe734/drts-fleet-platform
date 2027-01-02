@@ -188,15 +188,24 @@ const en = {
   "home.exceptions.subtitle":
     "Manual review · no-supply · SLA breach · drill into the order",
   "home.exceptions.badge": "{n} open",
+  "home.exceptions.empty": "No open exceptions to show.",
+  "home.ex.noData": "no data",
   "home.ex.manual_review.title": "Manual review · {entity}",
   "home.ex.manual_review.body":
-    "Signature card · quota near limit (1 trip left); confirm with support before dispatch.",
-  "home.ex.no_supply.title": "No supply · 04:00 Taoyuan T1",
+    "{program}: order {entity} is waiting for manual review. Reason {reason}, raised {occurredAt}.",
+  "home.ex.no_supply.title": "No supply · {entity}",
   "home.ex.no_supply.body":
-    "{entity} briefly had no fleet at the pre-dawn window; re-dispatched after 6 minutes.",
-  "home.ex.sla_breach.title": "SLA breach · Elite Demo program",
+    "{program}: no vehicle is available for order {entity}. Reason {reason}, raised {occurredAt}.",
+  "home.ex.sla_exception.title": "Open SLA case · {program}",
+  "home.ex.sla_exception.body":
+    "Contract {entity} has an open case. Reason {reason}, raised {occurredAt}. This case alone does not mean a contract target was missed.",
+  "home.ex.sla_breach.title": "SLA breach · {program}",
   "home.ex.sla_breach.body":
-    "Elite Demo on-time 94.2% below the 95% contract; linked alert on contract {entity}.",
+    "{period}: {metrics}. Evaluated {evaluatedAt} on contract {entity}.",
+  "home.ex.sla_breach.metric": "{metric} {value}, contract target {target}",
+  "home.source.unavailable": "Unavailable",
+  "home.source.unavailableBody":
+    "This data could not be loaded, so the figures are unknown. Please refresh later.",
 
   "home.quota.title": "Benefit quota · all programs",
   "home.quota.subtitle": "Annual complimentary transfer trips",
@@ -763,6 +772,17 @@ const en = {
   "login.title": "Bank console sign-in",
   "login.lead":
     "Choose an issuer tenant and operator persona for the dev demo. Production identity is expected to come from the issuer SSO / bank session.",
+  "login.error.stateMismatch":
+    "This sign-in does not match the one you started. Please sign in again.",
+  "login.error.stateExpired":
+    "The sign-in expired or its state was lost. Please sign in again.",
+  "login.error.cancelled":
+    "Google sign-in was cancelled. Sign in again to continue.",
+  "login.error.unavailable":
+    "The sign-in service is temporarily unavailable. Please try again later.",
+  "login.error.exchangeDenied":
+    "Google sign-in could not be completed. Check that you are using the Google account that was invited, then try again. If your invitation link has expired or was already used, ask your administrator to send a new one.",
+  "login.error.default": "Sign-in failed. Please try again.",
   "login.signedOutNotice":
     "You are signed out. Bank-console data stays hidden until you pick an account below.",
   "login.chooseBank": "Issuer tenant",
@@ -948,15 +968,24 @@ const zh: Record<keyof typeof en, string> = {
   "home.exceptions.title": "近期例外",
   "home.exceptions.subtitle": "人工審查 · 無供給 · SLA 未達 · 點擊深入訂單",
   "home.exceptions.badge": "{n} 筆未結",
+  "home.exceptions.empty": "目前沒有可檢視的未結例外。",
+  "home.ex.noData": "無資料",
   "home.ex.manual_review.title": "人工審查 · {entity}",
   "home.ex.manual_review.body":
-    "商旅尊榮卡 · 配額臨界（剩餘 1 趟），建議客服確認後派車。",
-  "home.ex.no_supply.title": "無供給 · 04:00 桃園 T1",
+    "{program}：訂單 {entity} 等待人工審查。原因 {reason}，發生於 {occurredAt}。",
+  "home.ex.no_supply.title": "無供給 · {entity}",
   "home.ex.no_supply.body":
-    "{entity} 凌晨時段一度無可派車隊，已於 6 分鐘後補派。",
-  "home.ex.sla_breach.title": "SLA 未達 · 世界卡方案",
+    "{program}：訂單 {entity} 目前沒有可派車輛。原因 {reason}，發生於 {occurredAt}。",
+  "home.ex.sla_exception.title": "SLA 案件未結 · {program}",
+  "home.ex.sla_exception.body":
+    "合約 {entity} 有一筆案件尚未結案。原因 {reason}，發生於 {occurredAt}。單一案件不代表合約指標未達標。",
+  "home.ex.sla_breach.title": "SLA 未達 · {program}",
   "home.ex.sla_breach.body":
-    "世界卡準點率 94.2% 低於合約 95%，連動合約 {entity} 警示。",
+    "{period} {metrics}。依合約 {entity} 於 {evaluatedAt} 的評估結果。",
+  "home.ex.sla_breach.metric": "{metric} {value}，合約門檻 {target}",
+  "home.source.unavailable": "未取得",
+  "home.source.unavailableBody":
+    "暫時無法取得這項資料，數字未知。請稍後重新整理。",
 
   "home.quota.title": "禮遇配額 · 全方案",
   "home.quota.subtitle": "本年度免費接送趟次",
@@ -1502,6 +1531,13 @@ const zh: Record<keyof typeof en, string> = {
   "login.title": "銀行後台登入",
   "login.lead":
     "在 dev demo 選擇發卡行租戶與操作員 persona。正式環境身分應由發卡行 SSO／銀行 session 交付。",
+  "login.error.stateMismatch": "登入狀態不符，請重新登入。",
+  "login.error.stateExpired": "登入已逾時或登入狀態已遺失，請重新登入。",
+  "login.error.cancelled": "您已取消 Google 登入。如要繼續，請重新登入。",
+  "login.error.unavailable": "登入服務暫時無法使用，請稍後再試。",
+  "login.error.exchangeDenied":
+    "無法完成 Google 登入。請確認使用的是受邀的 Google 帳號後再試一次；若邀請連結已失效或已使用過，請聯絡管理員重新寄送邀請。",
+  "login.error.default": "登入失敗，請重新嘗試。",
   "login.signedOutNotice":
     "你目前已登出；重新選擇帳號前，銀行後台資料會保持隱藏。",
   "login.chooseBank": "發卡行租戶",

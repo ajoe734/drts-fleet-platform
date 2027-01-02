@@ -673,7 +673,14 @@ describe("voice authorization boundaries", () => {
       await expect(guard.canActivate(handoffs(writer))).rejects.toMatchObject({
         code: "AUTH_SCOPE_DENIED",
       });
-      expect(management).toHaveLength(7);
+      expect(management).toHaveLength(8);
+      expect(management).toContainEqual(
+        expect.objectContaining({
+          name: "returnHandoffToAi",
+          method: "POST",
+          path: "sessions/:sessionId/handoffs/:handoffId/return-to-ai",
+        }),
+      );
       for (const route of management) {
         const [allowed, denied] =
           route.method === "GET" ? [reader, writer] : [writer, reader];

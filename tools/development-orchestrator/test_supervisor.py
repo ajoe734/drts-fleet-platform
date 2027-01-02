@@ -2360,44 +2360,68 @@ class RunOnceSupervisorStateTests(unittest.TestCase):
             "providers": {},
             "agents": {},
         }
-        initial_state = {
-            "queue": {"events": {}},
-            "workers": {},
-            "approvals": {},
-            "supervisor": {
-                "pid": 61209,
-                "started_at": "2026-04-05T12:44:57Z",
-                "last_heartbeat_at": "2026-04-06T04:17:26Z",
-            },
-        }
-        saved_state: dict[str, object] = {}
+        base_time = datetime(2026, 4, 6, 5, 0, 0, tzinfo=timezone.utc)
 
-        def capture_save(_config: dict[str, object], state: dict[str, object]) -> None:
-            saved_state.clear()
-            saved_state.update(state)
+        for step_seconds in (0, 1):
+            with self.subTest(clock_step_seconds=step_seconds):
+                initial_state = {
+                    "queue": {"events": {}},
+                    "workers": {},
+                    "approvals": {},
+                    "supervisor": {
+                        "pid": 61209,
+                        "started_at": "2026-04-05T12:44:57Z",
+                        "last_heartbeat_at": "2026-04-06T04:17:26Z",
+                    },
+                }
+                clock_ticks: list[str] = []
+                save_timestamps: list[str] = []
+                saved_state: dict[str, object] = {}
 
-        with (
-            mock.patch.object(supervisor, "write_supervisor_pid"),
-            mock.patch.object(supervisor, "load_runtime_state", side_effect=[dict(initial_state), dict(initial_state)]),
-            mock.patch.object(supervisor, "load_status", return_value={"tasks": [], "execution_mode": "supervisor_managed_execution"}),
-            mock.patch.object(supervisor, "prune_stale_approvals", return_value=False),
-            mock.patch.object(supervisor, "load_provider_report", return_value={}),
-            mock.patch.object(supervisor, "run_scan", return_value=False),
-            mock.patch.object(supervisor, "poll_workers", return_value=False),
-            mock.patch.object(supervisor, "reconcile_queue_records", return_value=False),
-            mock.patch.object(supervisor, "prune_event_queue", return_value=False),
-            mock.patch.object(supervisor, "dispatch_ready_tasks", return_value=False),
-            mock.patch.object(supervisor, "process_queue", return_value=False),
-            mock.patch.object(supervisor, "sync_github_bus", return_value=False),
-            mock.patch.object(supervisor, "trim_worker_history"),
-            mock.patch.object(supervisor, "trim_seen_events"),
-            mock.patch.object(supervisor, "save_runtime_state", side_effect=capture_save),
-        ):
-            supervisor.run_once(config, watch=True, replay=False)
+                def controlled_utc_now() -> str:
+                    current = base_time + timedelta(seconds=step_seconds * len(clock_ticks))
+                    stamp = current.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    clock_ticks.append(stamp)
+                    return stamp
 
-        self.assertEqual(saved_state["supervisor"]["pid"], os.getpid())
-        self.assertIsNotNone(saved_state["supervisor"]["last_heartbeat_at"])
-        self.assertEqual(saved_state["supervisor"]["started_at"], saved_state["supervisor"]["last_heartbeat_at"])
+                def capture_save(_config: dict[str, object], state: dict[str, object]) -> None:
+                    saved_state.clear()
+                    saved_state.update(copy.deepcopy(state))
+                    save_timestamps.append(clock_ticks[-1])
+
+                with (
+                    mock.patch.object(supervisor, "utc_now", side_effect=controlled_utc_now),
+                    mock.patch.object(supervisor, "write_supervisor_pid"),
+                    mock.patch.object(supervisor, "load_runtime_state", side_effect=[dict(initial_state), dict(initial_state)]),
+                    mock.patch.object(supervisor, "load_status", return_value={"tasks": [], "execution_mode": "supervisor_managed_execution"}),
+                    mock.patch.object(supervisor, "prune_stale_approvals", return_value=False),
+                    mock.patch.object(supervisor, "load_provider_report", return_value={}),
+                    mock.patch.object(supervisor, "run_scan", return_value=False),
+                    mock.patch.object(supervisor, "poll_workers", return_value=False),
+                    mock.patch.object(supervisor, "reconcile_queue_records", return_value=False),
+                    mock.patch.object(supervisor, "prune_event_queue", return_value=False),
+                    mock.patch.object(supervisor, "dispatch_ready_tasks", return_value=False),
+                    mock.patch.object(supervisor, "process_queue", return_value=False),
+                    mock.patch.object(supervisor, "sync_github_bus", return_value=False),
+                    mock.patch.object(supervisor, "trim_worker_history"),
+                    mock.patch.object(supervisor, "trim_seen_events"),
+                    mock.patch.object(supervisor, "save_runtime_state", side_effect=capture_save),
+                ):
+                    supervisor.run_once(config, watch=True, replay=False)
+
+                self.assertGreaterEqual(len(save_timestamps), 2)
+                started_at = clock_ticks[0]
+                completed_at = save_timestamps[-1]
+                self.assertEqual(started_at, "2026-04-06T05:00:00Z")
+                self.assertEqual(completed_at, clock_ticks[-1])
+                if step_seconds > 0:
+                    self.assertNotEqual(started_at, completed_at)
+                else:
+                    self.assertEqual(started_at, completed_at)
+                self.assertEqual(saved_state["supervisor"]["pid"], os.getpid())
+                self.assertEqual(saved_state["supervisor"]["started_at"], started_at)
+                self.assertEqual(saved_state["supervisor"]["last_heartbeat_at"], completed_at)
+                self.assertEqual(saved_state["supervisor"]["last_tick_completed_at"], completed_at)
 
     def test_run_once_can_skip_pid_file_management(self) -> None:
         config = {

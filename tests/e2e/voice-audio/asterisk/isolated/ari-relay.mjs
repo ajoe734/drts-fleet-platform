@@ -139,6 +139,8 @@ export async function startAriRelay({
           client.on("close", () => upstream.destroy());
           fromWorker = (chunk) => upstream.write(chunk);
           if (/^GET \/media\//u.test(request)) {
+            // Waiting for a delayed ACK can starve the PBX's 20 ms playout queue.
+            upstream.setNoDelay(true);
             const read = (from) =>
               textReader((text) => onMediaText({ from, text }));
             upstream.on(

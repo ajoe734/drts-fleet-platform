@@ -9,6 +9,7 @@ vi.mock("expo-location", () => ({
 vi.mock("expo-task-manager", () => ({ isTaskDefined: () => true }));
 vi.mock("@/lib/api-client", () => ({
   isDriverIdentityProvisioned: () => true,
+  getDriverId: () => "pax-review-driver-a",
   formatDriverError: () => "location port error",
   sanitizeLogMessage: (value: string) => value,
 }));

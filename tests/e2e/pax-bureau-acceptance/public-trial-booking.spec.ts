@@ -1,3 +1,8 @@
+import {
+  bindReviewCard,
+  paymentEvidence,
+  reviewProvider,
+} from "../pax-review-shared-order/payment-binding";
 import { readFile } from "node:fs/promises";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
@@ -7,12 +12,6 @@ import {
   sharedDev,
 } from "../pax-review-shared-order/additional-journey";
 import { verifyOriginalPassengerReceiptInBrowser } from "../pax-review-shared-order/passenger-ride-and-receipt";
-import {
-  needsContactPhoneVerification,
-  verifyRehearsalContactPhone,
-} from "../pax-review-shared-order/rehearsal-passenger";
-import { acceptConsent } from "./otp-consent-journey";
-
 const api = "/api/passenger-app";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -67,16 +66,30 @@ test("public self-serve passenger trial books a ride, follows the test driver an
   page,
 }, info) => {
   test.setTimeout(9 * 60_000);
+  let cardBindings = 0;
+  let bookings = 0;
+  const contactStatuses: number[] = [];
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return;
+    const path = new URL(request.url()).pathname;
+    if (path === api + "/payment-methods") cardBindings++;
+    if (path === api + "/rides") bookings++;
+  });
+  page.on("response", (response) => {
+    if (
+      new URL(response.url()).pathname === api + "/review-demo/otp" &&
+      response.request().method() === "POST" &&
+      response.request().postDataJSON()?.purpose === "verify_contact_phone"
+    )
+      contactStatuses.push(response.status());
+  });
   const feeNotice = page.getByRole("button", {
     name: "我已閱讀並同意",
     exact: true,
   });
-  const phoneGate = page.getByRole("link", {
-    name: "前往帳號管理",
-    exact: true,
-  });
   const pickers = page.locator("[data-address-map-picker]");
   await test.step("Read the public trial terms and enter with a test account", async () => {
+    const provider = await reviewProvider(page, PAX);
     const entry = await page.goto(PAX + "/trial");
     expect(entry?.status()).toBe(200);
     await page.getByRole("link", { name: "測試環境使用說明" }).click();
@@ -93,37 +106,51 @@ test("public self-serve passenger trial books a ride, follows the test driver an
     const consent = page
       .getByRole("checkbox", { name: /我已閱讀並同意/ })
       .and(page.locator(":enabled"));
-    // A returning trial account already has current consent. Its start takes it
-    // directly to booking (feeNotice, phoneGate when REQUIRE_SMS_VERIFICATION
-    // is enabled for an unverified account, or the address pickers).
+    // Returning accounts can skip consent and, if verified, the SMS wait.
+    const verifying = page
+      .getByRole("status")
+      .filter({ hasText: "驗證測試聯絡手機" });
+    const entryState = consent.or(verifying).or(feeNotice).or(pickers.first());
+    // A returning verified user with no Stage card goes straight to PM-02.
     await expect(
-      consent.or(feeNotice).or(phoneGate).or(pickers.first()).first(),
+      (provider === "ecpay"
+        ? entryState.or(page.getByText(/綠界公開測試卡/))
+        : entryState
+      ).first(),
     ).toBeVisible();
-    if (await consent.isVisible()) await acceptConsent(page);
-    await expect(page).toHaveURL(PAX + "/");
+    if (await consent.isVisible()) {
+      await consent.check();
+      await page.getByRole("button", { name: "繼續", exact: true }).click();
+    }
+    // Allow the real per-phone 60s login cooldown. No account writes or reloads.
+    if (provider === "ecpay") {
+      await page.waitForURL(
+        (url) =>
+          url.origin === PAX &&
+          ["/", "/account/payment-methods"].includes(url.pathname),
+        { timeout: 100000 },
+      );
+      if (new URL(page.url()).pathname === "/account/payment-methods") {
+        await bindReviewCard(page, PAX, "success", true);
+        expect(cardBindings).toBe(1);
+        await page
+          .getByLabel("線上試用")
+          .getByRole("link", { name: "叫車", exact: true })
+          .click();
+      } else {
+        // Existing Stage methods must not cause automatic synthetic binding.
+        expect(cardBindings).toBe(0);
+      }
+    }
+    await expect(page).toHaveURL(PAX + "/", { timeout: 100_000 });
     await expect(page.getByLabel("線上試用")).toBeVisible();
 
-    // Shared runs set REQUIRE_SMS_VERIFICATION=true; TrialEntry only signs in
-    // with purpose="login", so verify the trial account's contact phone through
-    // the real verify_contact_phone OTP path before asserting booking pickers.
     const me = await page.request.get(PAX + api + "/me");
     expect(me.status(), "Trial account profile").toBe(200);
     const { account } = camel(await me.json()).data;
-    const verifiedPhone: unknown = account?.verifiedPhone;
-    expect(
-      typeof verifiedPhone === "string" &&
-        /^\+886900000[0-9]{3}$/.test(verifiedPhone),
-      `Unexpected trial account verifiedPhone: ${String(verifiedPhone)}`,
-    ).toBe(true);
-    const canonicalPhone = verifiedPhone as string;
-    const localPhone = `0${canonicalPhone.slice(4)}`;
-    const needsVerify = needsContactPhoneVerification(account, canonicalPhone);
-    await verifyRehearsalContactPhone(page, localPhone);
-    if (needsVerify) {
-      await page.reload();
-      await expect(page).toHaveURL(PAX + "/");
-      await expect(page.getByLabel("線上試用")).toBeVisible();
-    }
+    expect(account.verifiedPhone).toMatch(/^\+8869000000\d{2}$/);
+    expect(account.contactPhoneVerified).toBe(true);
+    expect(account.contactPhone).toBe(account.verifiedPhone);
 
     await expect(feeNotice.or(pickers.first()).first()).toBeVisible();
     if (await feeNotice.isVisible()) await feeNotice.click();
@@ -262,11 +289,17 @@ test("public self-serve passenger trial books a ride, follows the test driver an
     expect(bytes?.includes(Buffer.from(`drts:tripId="${trip.taskId}"`))).toBe(
       true,
     );
+    expect(cardBindings).toBeLessThanOrEqual(1);
+    expect(bookings).toBe(1);
     await info.attach("public-trial-journey", {
       contentType: "application/json",
       body: JSON.stringify({
         environment: sharedDev ? "shared-dev" : "isolated-hosted",
         entry: "/trial",
+        contactStatuses,
+        ...paymentEvidence(page),
+        cardBindings,
+        bookings,
         orderId,
         tripId: trip.taskId,
         certificateId: metadata.certificateId,
@@ -285,7 +318,9 @@ test("public self-serve passenger trial books a ride, follows the test driver an
         ],
         simulated: [
           "trial account and SMS",
-          "payment card and PSP",
+          ...(paymentEvidence(page).paymentProvider === "fake"
+            ? ["payment card and PSP"]
+            : []),
           "driver, vehicle and GPS",
         ],
         map: sharedDev

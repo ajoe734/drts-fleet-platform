@@ -1,9 +1,12 @@
 import {
-  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   voiceDialogueOutputSchema,
   type VoiceDialogueOutput,
   type VoiceAgentToolCall,
 } from "@drts/contracts";
+import {
+  buildMainDialogueSystemInstructions,
+  type VoiceClock,
+} from "./current-time-context";
 import type {
   VoiceDialogueProvider,
   VoiceDialogueRequest,
@@ -35,6 +38,9 @@ export interface OpenAiRealtimeAdapterOptions {
   fence?: VoiceMediaOutputFence;
   confirmationController?: VoiceConfirmationController;
   fixtures?: readonly RealtimeServerEvent[];
+  /** Optional clock invoked on each `connect()` to inject current
+   * `Asia/Taipei` time context. Defaults to `() => new Date()`. */
+  now?: VoiceClock;
 }
 
 export const DEFAULT_OPENAI_REALTIME_PROFILE: NativeVoiceProfile = {
@@ -76,6 +82,7 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
   private readonly clientEvents: RealtimeClientEvent[] = [];
   private readonly serverEvents: RealtimeServerEvent[] = [];
   private readonly bridge: RealtimeSharedGateBridge;
+  private readonly now: VoiceClock;
 
   private activeResponseId: string | null = null;
   private activeAssistantItemId: string | null = null;
@@ -91,6 +98,7 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
       options.fence,
       options.confirmationController,
     );
+    this.now = options.now ?? (() => new Date());
     if (options.fixtures) {
       this.serverEvents.push(...options.fixtures);
     }
@@ -131,7 +139,7 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
       output_audio_format: this.profile.outputAudioFormat,
       turn_detection: this.profile.turnDetection,
       tools: getRealtimeVoiceTools(),
-      instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+      instructions: buildMainDialogueSystemInstructions(this.now),
     };
 
     const sessionCreated: RealtimeSessionCreatedEvent = {

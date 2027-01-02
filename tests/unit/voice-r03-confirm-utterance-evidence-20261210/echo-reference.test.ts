@@ -11,6 +11,7 @@ import {
   pcm16ToMuLaw,
 } from "../../../apps/voice-media-worker/src/media/audio-codec";
 import {
+  BOUNDS_STEP_PRODUCTS,
   ConfirmationEchoReference,
   RecentCarrierAudio,
 } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
@@ -1456,6 +1457,52 @@ describe("estimated playout clock (VOICE-ECHO-PLAYOUT-CLOCK-20261221)", () => {
       ref.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("caps frame-1 and per-frame ReflectionBounds work with 3s speech history and cancels on dispose", () => {
+    const speech = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    );
+    const historyAudio = new Uint8Array(3 * 8_000);
+    for (let offset = 0; offset < historyAudio.length; offset += speech.length) {
+      historyAudio.set(
+        speech.subarray(0, Math.min(speech.length, historyAudio.length - offset)),
+        offset,
+      );
+    }
+    const history = new RecentCarrierAudio();
+    history.recordSent("prior", historyAudio, 1_000);
+    const ref = history.beginReadback();
+    try {
+      expect(JSON.stringify(ref)).toBe("{}");
+      expect(Object.getOwnPropertyNames(ref)).toEqual([]);
+      const before = ref.getBoundsIndexState();
+      expect(before.indexedSamples).toBe(0);
+      expect(before.scheduled).toBe(true);
+      let prev = before;
+      for (let i = 0; i < 40; i++) {
+        ref.recordSent(
+          speech.subarray((i * frame) % speech.length, ((i * frame) % speech.length) + frame),
+          history.estimatePlayoutStart(frame),
+        );
+        const next = ref.getBoundsIndexState();
+        expect(next.totalWork - prev.totalWork, `frame ${i + 1}`).toBeLessThanOrEqual(
+          BOUNDS_STEP_PRODUCTS,
+        );
+        prev = next;
+      }
+      expect(prev.indexedSamples).toBeGreaterThan(0);
+      expect(prev.indexedSamples).toBeLessThan(prev.stableSamples);
+      ref.dispose();
+      const disposed = ref.getBoundsIndexState();
+      expect(disposed.disposed).toBe(true);
+      expect(disposed.scheduled).toBe(false);
+      expect(disposed.indexedSamples).toBe(0);
+      expect(disposed.stableSamples).toBe(0);
+    } finally {
+      ref.dispose();
+      history.clear();
     }
   });
 });

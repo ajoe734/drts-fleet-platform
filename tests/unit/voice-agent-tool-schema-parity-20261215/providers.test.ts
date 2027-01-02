@@ -7,8 +7,16 @@ import type {
   NativeVoiceDuplexEvent,
   NativeVoiceTransportLike,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+
+const NON_EMPTY_MODEL_PCM = Buffer.from(
+  Int16Array.from([4_000, -4_000, 4_000, -4_000, 4_000, -4_000]).buffer,
+).toString("base64");
+const CALLER_SPEECH_ULAW = pcm16ToMuLaw(
+  Int16Array.from({ length: 160 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000)),
+);
 
 // Only the WebSocket boundary is simulated. Use real setup, parser and output events.
 class Wire implements NativeVoiceTransportLike {
@@ -65,8 +73,27 @@ const scheduled = {
   time_zone: "Asia/Taipei",
 };
 const proposal = { proposal_ref: "proposal" };
+const taskRef = "task_booking_1";
+const replacement = {
+  ...booking,
+  timing: scheduled,
+  product_preference: "taxi_realtime",
+  task_ref: "task_rebook_0123456789abcdef0123456789abcdef",
+};
+const locationRules = [
+  "task_ref is optional for search",
+  "Omit task_ref for refine and select",
+  "location_task_ref is required for refine and select",
+  "Omit location_task_ref for search",
+];
 
-const flows: [string, object, object, string[]][] = [
+const flows: [
+  name: string,
+  valid: object,
+  invalid: object,
+  expected: string[],
+  correctedWireArgs?: object,
+][] = [
   [
     "get_booking",
     { booking_ref: "booking" },
@@ -78,6 +105,25 @@ const flows: [string, object, object, string[]][] = [
     search,
     { mode: "search", field: "pickup" },
     ["search", "field", "description"],
+    { ...search, candidate_ref: null, clue_updates: [], location_task_ref: "" },
+  ],
+  [
+    "resolve_location",
+    { ...search, task_ref: taskRef },
+    { mode: "search", field: "pickup", task_ref: "private-task" },
+    ["search", "field", "description", ...locationRules],
+  ],
+  [
+    "resolve_location",
+    { ...search, task_ref: taskRef },
+    { ...search, task_ref: taskRef, location_task_ref: "private-location" },
+    locationRules,
+  ],
+  [
+    "resolve_location",
+    { ...search, task_ref: taskRef },
+    { ...search, task_ref: "" },
+    locationRules,
   ],
   [
     "resolve_location",
@@ -87,6 +133,18 @@ const flows: [string, object, object, string[]][] = [
       "refine",
       "description",
       "location_task_ref",
+      "expected_resolution_version",
+      "clue_updates",
+      "reject_candidate_refs",
+    ],
+    { ...refine, task_ref: null },
+  ],
+  [
+    "resolve_location",
+    refine,
+    { ...refine, task_ref: "private-task" },
+    [
+      ...locationRules,
       "expected_resolution_version",
       "clue_updates",
       "reject_candidate_refs",
@@ -102,6 +160,42 @@ const flows: [string, object, object, string[]][] = [
       "location_task_ref",
       "expected_resolution_version",
     ],
+    { ...select, task_ref: [] },
+  ],
+  [
+    "resolve_location",
+    { ...select, pickup_point_ref: "point" },
+    { ...select, task_ref: "private-task", pickup_point_ref: "point" },
+    [
+      ...locationRules,
+      "candidate_ref",
+      "expected_resolution_version",
+      "pickup_point_ref",
+    ],
+  ],
+  [
+    "resolve_location",
+    select,
+    { ...select, location_task_ref: null },
+    [...locationRules, "candidate_ref", "expected_resolution_version"],
+  ],
+  [
+    "resolve_location",
+    select,
+    { mode: "select", ...version },
+    [...locationRules, "candidate_ref", "data.candidates"],
+  ],
+  [
+    "resolve_location",
+    refine,
+    { ...refine, location_task_ref: "" },
+    [...locationRules, "clue_updates", "reject_candidate_refs"],
+  ],
+  [
+    "prepare_booking",
+    replacement,
+    { ...replacement, task_ref: "" },
+    ["task_ref", "prepare_booking_change", "requires_rebooking"],
   ],
   [
     "prepare_booking",
@@ -224,6 +318,15 @@ const flows: [string, object, object, string[]][] = [
     { contact_ref: "private-ref", phone: "private-phone" },
     ["contact_ref", "callback_window", "pending_goal"],
   ],
+  [
+    "contact_driver",
+    {
+      booking_ref: "booking",
+      reason: "pickup_coordination",
+    },
+    { booking_ref: "private-ref", phone: "private-phone" },
+    ["booking_ref"],
+  ],
 ];
 
 it("describes the search requirement that rejects a mode + field only call", () => {
@@ -244,7 +347,7 @@ it("describes the search requirement that rejects a mode + field only call", () 
 
 it("exercises every declared tool through both native sessions", () => {
   const catalog = buildProviderToolCatalog();
-  expect(catalog).toHaveLength(19);
+  expect(catalog).toHaveLength(20);
   expect(new Set(flows.map(([name]) => name))).toEqual(
     new Set(catalog.map((tool) => tool.name)),
   );
@@ -347,7 +450,7 @@ it("rejects malformed Gemini args, invalid filters and unknown fields on list_bo
 describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
   it.each(flows)(
     "validates %s case %# and returns safe guidance once",
-    async (name, valid, invalid, expected) => {
+    async (name, valid, invalid, expected, corrected = valid) => {
       const wire = new Wire();
       const gemini = provider === "Gemini";
       const session = gemini
@@ -368,10 +471,26 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
       );
       await ready;
       try {
-        if (!gemini) {
+        const catalog = buildProviderToolCatalog();
+        if (gemini) {
+          const functionDeclarations = catalog.map(
+            ({ name, description, parameters }) => ({
+              name,
+              description,
+              parametersJsonSchema: parameters,
+            }),
+          );
+          expect(wire.sent[0]).toMatchObject({
+            setup: { tools: [{ functionDeclarations }] },
+          });
+        } else {
+          expect(wire.sent[0]).toMatchObject({
+            type: "session.update",
+            session: { tools: catalog },
+          });
           session.requestResponse();
           expect(wire.sent.at(-1)).toMatchObject({
-            response: { tools: buildProviderToolCatalog() },
+            response: { tools: catalog },
           });
           wire.message({
             type: "response.created",
@@ -445,6 +564,7 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
         expect(JSON.stringify(result)).not.toMatch(
           /private-|correlation_ref|call_id/,
         );
+        expect(result.error_message.length).toBeLessThan(1000);
         for (const field of expected)
           expect(result.error_message).toContain(field);
 
@@ -531,10 +651,50 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
             response: { id: responseId, status: "in_progress" },
           });
         }
-        const corrected =
-          valid === search
-            ? { ...search, candidate_ref: null, clue_updates: [] }
-            : valid;
+        if (
+          gemini &&
+          name === "prepare_booking" &&
+          (valid as { timing?: { mode?: string } }).timing?.mode === "on_demand"
+        ) {
+          const emitAudio = () =>
+            wire.message({
+              serverContent: {
+                modelTurn: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: "audio/pcm;rate=24000",
+                        data: NON_EMPTY_MODEL_PCM,
+                      },
+                    },
+                  ],
+                },
+              },
+            });
+          call("ask", corrected);
+          expect(events.filter((e) => e.kind === "tool_proposal")).toEqual([]);
+          expect(parseReply(wire.sent.at(-1)!)).toMatchObject({
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: {
+              reason: "timing_mode_mismatch",
+              requested_mode: "on_demand",
+            },
+          });
+          emitAudio();
+          call("ask-no-caller", corrected);
+          expect(events.filter((e) => e.kind === "tool_proposal")).toEqual([]);
+          expect(parseReply(wire.sent.at(-1)!)).toMatchObject({
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: {
+              reason: "timing_mode_mismatch",
+              requested_mode: "on_demand",
+            },
+          });
+          emitAudio();
+          session.sendAudioFrame(CALLER_SPEECH_ULAW);
+        }
         call("fixed", corrected);
         call("fixed", corrected);
         expect(

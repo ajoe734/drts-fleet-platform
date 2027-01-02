@@ -248,6 +248,33 @@ export async function measureKeyboard(page: Page) {
   return focus;
 }
 
+type ContrastCounts = {
+  measured: number;
+  unmeasured: number;
+  failed: number;
+  minimum: number | null;
+};
+
+// Recheck the denominator when summarising saved records too. Older probes
+// reported a minimum of 21 and a pass even when no pair could be measured.
+export function contrastStatus(
+  result: ContrastCounts,
+): "failed" | "unmeasured" | "partial" | "passed" {
+  if (result.failed > 0) return "failed";
+  if (
+    !Number.isSafeInteger(result.measured) ||
+    result.measured < 1 ||
+    result.failed !== 0 ||
+    result.minimum === null ||
+    !Number.isFinite(result.minimum) ||
+    result.minimum < 1 ||
+    result.minimum > 21
+  )
+    return "unmeasured";
+  if (result.unmeasured !== 0) return "partial";
+  return "passed";
+}
+
 export async function measureContrast(page: Page) {
   // Only opaque, solid foreground/background pairs. Images, alpha, gradients,
   // anti-aliasing and focus/component contrast stay in the required manual gate.
@@ -263,14 +290,19 @@ export async function measureContrast(page: Page) {
         .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i]!, 0);
     let measured = 0;
     let unmeasured = 0;
-    let failed = 0;
-    let minimum = 21;
-    for (const el of document.querySelectorAll<HTMLElement>("body *")) {
+    const reasons: Record<string, number> = {};
+    // Never collect DOM text or attributes from a signed-in page.
+    const failures: { index: number; ratio: number; threshold: number }[] = [];
+    let minimum: number | null = null;
+    const elements = document.querySelectorAll<HTMLElement>("body *");
+    for (const [index, el] of elements.entries()) {
       if (
         ![...el.childNodes].some(
           (n) => n.nodeType === Node.TEXT_NODE && n.textContent?.trim(),
         ) ||
-        !el.getClientRects().length
+        !el.getClientRects().length ||
+        // Closed details can keep their boxes in Chromium.
+        !el.checkVisibility()
       )
         continue;
       const style = getComputedStyle(el);
@@ -278,28 +310,30 @@ export async function measureContrast(page: Page) {
       const fg = rgb(style.color);
       let current: HTMLElement | null = el;
       let bg: number[] | null = null;
-      let unsupported = false;
+      let reason = fg ? null : "foreground";
       while (current) {
         const s = getComputedStyle(current);
-        if (
-          Number(s.opacity) !== 1 ||
-          s.backgroundImage !== "none" ||
-          s.filter !== "none" ||
-          s.mixBlendMode !== "normal"
-        )
-          unsupported = true;
-        if (
-          !bg &&
-          s.backgroundColor !== "rgba(0, 0, 0, 0)" &&
-          s.backgroundColor !== "transparent"
-        ) {
-          bg = rgb(s.backgroundColor);
-          if (!bg) unsupported = true;
+        // Group effects still apply through an opaque card. A background
+        // image behind that card, e.g. the tenant body gradient, does not.
+        if (Number(s.opacity) !== 1) reason ??= "opacity";
+        if (s.filter !== "none") reason ??= "filter";
+        if (s.mixBlendMode !== "normal") reason ??= "blend";
+        if (!bg) {
+          if (s.backgroundImage !== "none") reason ??= "background-image";
+          if (
+            s.backgroundColor !== "rgba(0, 0, 0, 0)" &&
+            s.backgroundColor !== "transparent"
+          ) {
+            bg = rgb(s.backgroundColor);
+            if (!bg) reason ??= "background-color";
+          }
         }
         current = current.parentElement;
       }
-      if (!fg || !bg || unsupported) {
+      if (!fg || !bg || reason) {
         unmeasured++;
+        const key = reason ?? "no-opaque-background";
+        reasons[key] = (reasons[key] ?? 0) + 1;
         continue;
       }
       const a = lum(fg);
@@ -310,13 +344,23 @@ export async function measureContrast(page: Page) {
         (parseFloat(style.fontSize) >= 18.66 &&
           Number(style.fontWeight) >= 700);
       measured++;
-      minimum = Math.min(minimum, ratio);
-      if (ratio < (large ? 3 : 4.5)) failed++;
+      minimum = minimum === null ? ratio : Math.min(minimum, ratio);
+      const threshold = large ? 3 : 4.5;
+      if (ratio < threshold) failures.push({ index, ratio, threshold });
     }
-    return { measured, unmeasured, failed, minimum };
+    if (!measured && !unmeasured) reasons["no-visible-text"] = 1;
+    return {
+      measured,
+      unmeasured,
+      failed: failures.length,
+      minimum,
+      reasons,
+      failures,
+    };
   });
-  expect(result.failed, "opaque text contrast below measured threshold").toBe(
-    0,
-  );
-  return result;
+  return {
+    ...result,
+    status: contrastStatus(result),
+    followUp: !result.measured || result.unmeasured ? "pixel-or-manual" : null,
+  } as const;
 }

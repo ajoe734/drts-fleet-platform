@@ -45,21 +45,35 @@ export class JourneyFailure extends Error {
   }
 }
 
+const startupRoutes = {
+  api: "/health",
+  admin: "/",
+  ops: "/dashboard",
+  referral: "/embed/:entry",
+} as const;
+
 type NativeTransportFailureFacts = {
-  nativeFailureClass: string;
-  nativeCauseCode: string;
-  requestAborted: boolean;
+  nativeFailureClass?: string;
+  nativeCauseCode?: string;
+  requestAborted?: boolean;
   requestDurationMs: number;
   requestMethod: string;
-  requestRoute: "/" | "OTHER";
+  requestRoute: (typeof startupRoutes)[keyof typeof startupRoutes] | "OTHER";
 };
+
+function elapsedRequestMs(startedAt: number) {
+  const elapsed = performance.now() - startedAt;
+  return Number.isFinite(elapsed) && elapsed >= 0
+    ? Math.min(Math.floor(elapsed), 86_400_000)
+    : 0;
+}
 
 function nativeTransportFailureFacts(
   error: unknown,
   signal: AbortSignal,
   startedAt: number,
   method: string,
-  path: string,
+  requestRoute: NativeTransportFailureFacts["requestRoute"],
 ): NativeTransportFailureFacts {
   let nativeFailureClass = "UNKNOWN";
   let nativeCauseCode = "UNKNOWN";
@@ -106,15 +120,11 @@ function nativeTransportFailureFacts(
   } catch {
     /* unknown native cause */
   }
-  const elapsed = performance.now() - startedAt;
   return {
     nativeFailureClass,
     nativeCauseCode,
     requestAborted: signal.aborted,
-    requestDurationMs:
-      Number.isFinite(elapsed) && elapsed >= 0
-        ? Math.min(Math.floor(elapsed), 86_400_000)
-        : 0,
+    requestDurationMs: elapsedRequestMs(startedAt),
     requestMethod: [
       "GET",
       "POST",
@@ -126,7 +136,7 @@ function nativeTransportFailureFacts(
     ].includes(method)
       ? method
       : "OTHER",
-    requestRoute: path === "/" ? "/" : "OTHER",
+    requestRoute,
   };
 }
 export function requireFact(value: unknown, stage: string): asserts value {
@@ -1379,7 +1389,7 @@ export type SafeEvent = {
   requestDurationMs?: number;
   phaseElapsedMs?: number;
   requestMethod?: string;
-  requestRoute?: "/" | "OTHER";
+  requestRoute?: NativeTransportFailureFacts["requestRoute"];
   result?: "observed" | "retained" | "unexecuted" | "failed" | "cleaned";
 };
 const eventFields = new Set([
@@ -1528,6 +1538,27 @@ export class NativeTransport {
       ] = `Bearer ${token}`;
     return headers;
   }
+  async verifyServedRuntime(role: keyof typeof startupRoutes, entry: string) {
+    const route = startupRoutes[role];
+    const path = role === "referral" ? `/embed/${entry}` : route;
+    const startedAt = performance.now();
+    try {
+      await this.call(role, path, { raw: true, expected: [200] });
+    } catch (error) {
+      // Include HTTP, response stream and revision failures. Never persist the
+      // expanded path, response, headers or an arbitrary exception message.
+      const failure =
+        error instanceof JourneyFailure
+          ? error
+          : new JourneyFailure(`${role}:transport`);
+      throw new JourneyFailure(failure.stage, failure.status, failure.code, {
+        requestMethod: "GET",
+        requestDurationMs: elapsedRequestMs(startedAt),
+        ...failure.transportFacts,
+        requestRoute: route,
+      });
+    }
+  }
   async call(
     role: Role,
     path: string,
@@ -1567,7 +1598,7 @@ export class NativeTransport {
     // pre-supply HTML readiness call below.
     const preSessionOpsStartupProbe =
       role === "ops" &&
-      path === "/dashboard" &&
+      path === startupRoutes.ops &&
       (options.method ?? "GET") === "GET" &&
       options.body === undefined &&
       options.raw === true &&
@@ -1639,7 +1670,11 @@ export class NativeTransport {
           requestSignal,
           requestStartedAt,
           options.method ?? "GET",
-          path,
+          preSessionOpsStartupProbe
+            ? startupRoutes.ops
+            : path === "/"
+              ? "/"
+              : "OTHER",
         ),
       );
     }

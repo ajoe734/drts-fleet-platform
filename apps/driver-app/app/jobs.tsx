@@ -1,4 +1,7 @@
-import { loadDriverOrderSummaries } from "@/lib/task-order-summaries";
+import {
+  isTaskReadRateLimited,
+  loadDriverOrderSummaries,
+} from "@/lib/task-order-summaries";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -62,6 +65,7 @@ import {
   isDriverIdentityProvisioned,
   registerProtectedCacheClearHandler,
   rejectForwardedDriverOffer,
+  settlePendingDriverTaskCompletion,
 } from "@/lib/api-client";
 import { formatMoney } from "@/lib/money";
 import {
@@ -1756,9 +1760,14 @@ export default function JobsScreen() {
         let nextInstructions: DriverOpsInstruction[] = [];
         let nextSuppressions: DriverMatchingSuppression[] = [];
         let degraded = false;
-        const pendingCompletionPromise = getPendingDriverTaskCompletion().catch(
+        let confirmedTasks: Array<DriverTaskRecord | UnifiedDriverTaskView> =
+          [];
+        // Read before the tasks: a completion stored after this point is newer
+        // than what the server is about to report.
+        const storedCompletion = await getPendingDriverTaskCompletion().catch(
           () => null,
         );
+        if (!isCurrentLoad()) return;
 
         try {
           const clientWithMeta = client as typeof client & {
@@ -1789,8 +1798,10 @@ export default function JobsScreen() {
             fetchedTasks = await client.listUnifiedDriverTasks();
             if (!isCurrentLoad()) return;
           }
-        } catch {
+          confirmedTasks = fetchedTasks;
+        } catch (unifiedError) {
           if (!isCurrentLoad()) return;
+          if (isTaskReadRateLimited(unifiedError)) throw unifiedError;
           const clientWithLegacyMeta = client as typeof client & {
             listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
           };
@@ -1820,24 +1831,35 @@ export default function JobsScreen() {
             if (!isCurrentLoad()) return;
           }
           fetchedTasks = legacyTasks.map(buildFallbackUnifiedTaskView);
+          confirmedTasks = legacyTasks;
           degraded = true;
         }
 
         if (!isCurrentLoad()) return;
-        const pendingCompletion = await pendingCompletionPromise;
-        if (!isCurrentLoad()) return;
-
-        const nextOrderMap = await loadDriverOrderSummaries(
-          client,
-          fetchedTasks,
-        );
-        if (!isCurrentLoad()) return;
-
-        const completedWithoutDisconnect =
+        const readWithoutDisconnect = () =>
           startedOnline &&
           networkEpochRef.current === startNetworkEpoch &&
           readNavigatorOnline() &&
           !networkOfflineRef.current;
+        let pendingCompletion = storedCompletion;
+        if (storedCompletion && readWithoutDisconnect()) {
+          pendingCompletion = await settlePendingDriverTaskCompletion({
+            pending: storedCompletion,
+            driverId: requestScope.ownerDriverId,
+            tasks: confirmedTasks,
+            refresh: nextRefresh,
+          });
+          if (!isCurrentLoad()) return;
+        }
+
+        const nextOrderMap = await loadDriverOrderSummaries(
+          client,
+          fetchedTasks,
+          requestScope,
+        );
+        if (!isCurrentLoad()) return;
+
+        const completedWithoutDisconnect = readWithoutDisconnect();
         const effectiveRefresh =
           !completedWithoutDisconnect && nextRefresh
             ? { ...nextRefresh, dataFreshness: "stale" as const }

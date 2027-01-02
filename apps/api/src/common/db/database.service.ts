@@ -9,6 +9,43 @@ import {
   type QueryResultRow,
 } from "pg";
 
+import { ApiRequestError } from "../api-envelope";
+
+// pg-pool removes an expired waiter and disposes of a stalled handshake.
+// A Promise.race around query/connect could instead run SQL or leak a late
+// checkout after the caller had already received an error.
+const POOL_ACQUIRE_TIMEOUT_MS = 5_000;
+const STARTUP_CHECKOUT_ATTEMPTS = 3;
+
+type StartupState = { failure?: unknown; lastWarnedAttempt: number };
+
+function isPoolAcquireTimeout(error: unknown) {
+  // pg-pool 3.13 has no error code for either acquisition timeout. Never
+  // translate a PostgreSQL error (including a statement or lock timeout).
+  return (
+    error instanceof Error &&
+    !("code" in error) &&
+    (error.message === "timeout exceeded when trying to connect" ||
+      error.message === "Connection terminated due to connection timeout")
+  );
+}
+
+function rethrowPoolError(error: unknown): never {
+  if (isPoolAcquireTimeout(error)) {
+    const unavailable = new ApiRequestError(
+      503,
+      "SERVICE_DEGRADED",
+      "Timed out acquiring a database connection.",
+      { reason: "DATABASE_POOL_ACQUIRE_TIMEOUT" },
+      true,
+    );
+    // Preserve the recoverable storage classification for delivery intents.
+    unavailable.cause = { code: "ETIMEDOUT" };
+    throw unavailable;
+  }
+  throw error;
+}
+
 export function resolveDatabasePoolMax(rawValue: string | undefined) {
   if (rawValue === undefined || rawValue.trim() === "") {
     return undefined;
@@ -49,11 +86,18 @@ function createSyntheticQueryResult<T extends QueryResultRow>(
 export class DatabaseService implements OnModuleDestroy {
   private readonly logger = new Logger(DatabaseService.name);
   private readonly pool: Pool | null;
+  private startup: StartupState | undefined;
   private readonly ambientTransactionStorage =
     new AsyncLocalStorage<AmbientTransactionContext>();
 
   constructor(@Optional() poolOverride?: Pool) {
     if (poolOverride) {
+      if (
+        poolOverride.options &&
+        !poolOverride.options.connectionTimeoutMillis
+      ) {
+        poolOverride.options.connectionTimeoutMillis = POOL_ACQUIRE_TIMEOUT_MS;
+      }
       this.pool = poolOverride;
       return;
     }
@@ -68,11 +112,26 @@ export class DatabaseService implements OnModuleDestroy {
     this.pool = new Pool({
       connectionString,
       max: resolveDatabasePoolMax(process.env.DATABASE_POOL_MAX),
+      connectionTimeoutMillis: POOL_ACQUIRE_TIMEOUT_MS,
     });
   }
 
   isEnabled() {
     return this.pool !== null;
+  }
+
+  // Only the pre-listen Nest initialization runs inside this boundary.
+  // Some modules log and swallow persistence failures or use allSettled.
+  // A failed checkout must still prevent the instance from serving traffic.
+  async runStartup(initialize: () => Promise<unknown>): Promise<void> {
+    const startup: StartupState = { lastWarnedAttempt: 0 };
+    this.startup = startup;
+    try {
+      await initialize();
+      if ("failure" in startup) rethrowPoolError(startup.failure);
+    } finally {
+      this.startup = undefined;
+    }
   }
 
   private getActiveTransactionContext(): AmbientTransactionContext | undefined {
@@ -174,7 +233,7 @@ export class DatabaseService implements OnModuleDestroy {
       }
     }
 
-    const rawClient = await this.pool.connect();
+    const rawClient = await this.connect();
     let queryChain: Promise<void> = Promise.resolve();
     const enqueueRawQuery = <R extends QueryResultRow = QueryResultRow>(
       textOrConfig: string | QueryConfig,
@@ -248,7 +307,24 @@ export class DatabaseService implements OnModuleDestroy {
       throw new Error("DATABASE_URL is not configured");
     }
 
-    return this.pool.query<T>(text, values as unknown[]);
+    if (this.startup) {
+      // Acquire separately so a retry can never replay submitted SQL.
+      const client = await this.connect();
+      let result: QueryResult<T>;
+      try {
+        result = await client.query<T>(text, values as unknown[]);
+      } catch (error) {
+        // Match Pool.query's disposal of clients after a failed statement.
+        client.release(error instanceof Error ? error : true);
+        throw error;
+      }
+      client.release();
+      return result;
+    }
+
+    return this.pool
+      .query<T>(text, values as unknown[])
+      .catch(rethrowPoolError);
   }
 
   async connect(): Promise<PoolClient> {
@@ -261,7 +337,31 @@ export class DatabaseService implements OnModuleDestroy {
       throw new Error("DATABASE_URL is not configured");
     }
 
-    return this.pool.connect();
+    const startup = this.startup;
+    if (!startup) return this.pool.connect().catch(rethrowPoolError);
+
+    for (let attempt = 1; ; attempt++) {
+      if ("failure" in startup) rethrowPoolError(startup.failure);
+      try {
+        return await this.pool.connect();
+      } catch (error) {
+        if (
+          this.startup === startup &&
+          isPoolAcquireTimeout(error) &&
+          attempt < STARTUP_CHECKOUT_ATTEMPTS
+        ) {
+          if (startup.lastWarnedAttempt < attempt) {
+            startup.lastWarnedAttempt = attempt;
+            this.logger.warn(
+              `Database startup checkout timed out, retrying (${attempt + 1}/${STARTUP_CHECKOUT_ATTEMPTS}).`,
+            );
+          }
+          continue;
+        }
+        startup.failure = error;
+        rethrowPoolError(error);
+      }
+    }
   }
 
   async onModuleDestroy() {

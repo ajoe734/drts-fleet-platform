@@ -2073,17 +2073,27 @@ export class AuthController {
   getPartnerInvitationLoginUrl(
     @Body()
     command: {
-      invitationToken: string;
+      invitationToken?: string;
       redirectUri: string;
       partnerId?: string;
     },
     @Headers("x-request-id") requestId?: string,
+    @Headers("x-oidc-state-token") retryState?: string,
   ) {
-    if (
-      typeof command?.invitationToken !== "string" ||
-      !command.invitationToken.trim() ||
-      command.invitationToken.length > 512
+    const token = command?.invitationToken;
+    let invitation:
+      | { invitationToken: string }
+      | { invitationRetryState: string };
+    if (command && retryState?.trim() && token === undefined) {
+      invitation = { invitationRetryState: retryState.trim() };
+    } else if (
+      retryState === undefined &&
+      typeof token === "string" &&
+      token.trim() &&
+      token.length <= 512
     ) {
+      invitation = { invitationToken: token.trim() };
+    } else {
       throw new ApiRequestError(
         400,
         "FIELD_REQUIRED",
@@ -2094,7 +2104,7 @@ export class AuthController {
       "partner",
       {
         redirectUri: command.redirectUri,
-        invitationToken: command.invitationToken.trim(),
+        ...invitation,
         partnerId:
           typeof command.partnerId === "string" ? command.partnerId : null,
       },

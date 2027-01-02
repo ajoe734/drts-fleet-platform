@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { dirname } from "node:path";
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { StreamableFile } from "../../../apps/api/node_modules/@nestjs/common";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CertificateSupportRepository } from "../../../apps/api/src/modules/certificate-support/certificate-support.repository";
@@ -747,6 +750,49 @@ describe("captured E04 downstream mapping and authorized downloads (SQL fixtures
     }
   });
 
+  it("shows every HTML row in full on the PDF pages the passenger downloads", async () => {
+    const f = await fixture();
+    const tripId = "9d10cd82-3e2f-484c-9545-a80de7c70709";
+    const row = f.row();
+    row.order_id = f.orderId;
+    row.record = {
+      ...(row.record as Record<string, unknown>),
+      tripId,
+      routeSummary:
+        "合成縣合成市𠮷祥路一段七號轉運站東側候車區 → Synthetic Library Accessible Entrance No. 12".repeat(
+          40,
+        ),
+      e04Snapshot: {
+        ...structuredClone(capture),
+        fleetOperatorName:
+          "合成旅運服務股份有限公司 Synthetic Mobility Corporation ".repeat(4),
+        paymentMethodDisplay:
+          "合成企業月結 monthly settlement ••••0042 ".repeat(2),
+      },
+    };
+    const html = (
+      await readBytes(await f.account.html(identity, f.orderId, f.response))
+    ).toString("utf8");
+    const pdf = await f.account.pdf(identity, f.orderId, f.response);
+    const bytes = await readBytes(pdf);
+    expect(bytes).toEqual(
+      (await f.multi.getPassengerReceiptArtifact(f.tokenValue, "pdf")).buffer,
+    );
+    expect(pdf.getHeaders().disposition).toBe(
+      `attachment; filename="${row.receipt_no}.pdf"`,
+    );
+
+    const visible = await visiblePdfPages(bytes);
+    expect(visible[0]).toContain(f.orderId);
+    expect(visible[0]).toContain(tripId);
+    const rows = [
+      ...html.matchAll(/<th scope="row">([^<]*)<\/th><td>([^<]*)<\/td>/g),
+    ].map(([, label, value]) => `${label}:${value}`);
+    expect(rows.length).toBeGreaterThan(15);
+    expect(visible.join("")).toContain(rows.map(compactVisible).join(""));
+    expect(visible.length).toBe(2);
+  });
+
   it.each(["current unavailable", "no current"])(
     "refuses passenger downloads when %s without returning historical success",
     async (scenario) => {
@@ -980,6 +1026,43 @@ function pdfText(buffer: Buffer): string {
   return [...buffer.toString("utf8").matchAll(/<([A-F0-9]+)> Tj/g)]
     .map((m) => Buffer.from(m[1]!, "hex").swap16().toString("utf16le"))
     .join("\n");
+}
+
+/** PDF.js reports only the text that is inside each page. */
+async function visiblePdfPages(bytes: Buffer): Promise<string[]> {
+  const root = dirname(
+    createRequire(import.meta.url).resolve("pdfjs-dist/package.json"),
+  );
+  const task = getDocument({
+    data: new Uint8Array(bytes),
+    cMapUrl: `${root}/cmaps/`,
+    cMapPacked: true,
+    useSystemFonts: false,
+    disableFontFace: true,
+  });
+  try {
+    const document = await task.promise;
+    const pages: string[] = [];
+    for (let number = 1; number <= document.numPages; number += 1) {
+      const { items } = await (await document.getPage(number)).getTextContent();
+      pages.push(
+        compactVisible(
+          items.map((item) => ("str" in item ? item.str : "")).join(""),
+        ),
+      );
+    }
+    return pages;
+  } finally {
+    await task.destroy();
+  }
+}
+
+/** Ignores spacing and HTML escaping. */
+function compactVisible(text: string): string {
+  return text
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replace(/\s+/g, "");
 }
 
 function htmlRowValue(html: string, label: string): string | null {

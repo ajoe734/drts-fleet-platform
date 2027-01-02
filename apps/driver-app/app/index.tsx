@@ -1,5 +1,9 @@
 import { PlatformNoticeBanner } from "../components/platform-notice-banner";
-import { loadDriverOrderSummaries } from "@/lib/task-order-summaries";
+import { getDriverJobsCacheScope } from "../lib/driver-jobs-cache";
+import {
+  isTaskReadRateLimited,
+  loadDriverOrderSummaries,
+} from "@/lib/task-order-summaries";
 import {
   type ReactNode,
   useCallback,
@@ -730,6 +734,7 @@ function dedupeActions(actions: WorkspaceActionModel[]) {
 async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
   const client = getDriverClient();
   const driverId = getDriverId();
+  const requestScope = getDriverJobsCacheScope();
 
   const loadTaskViews = async (): Promise<{
     tasks: UnifiedDriverTaskView[];
@@ -743,7 +748,8 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
         listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
       };
       if (typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function") {
-        const metaResult = await clientWithMeta.listUnifiedDriverTasksWithMeta();
+        const metaResult =
+          await clientWithMeta.listUnifiedDriverTasksWithMeta();
         if (Array.isArray(metaResult)) {
           return {
             tasks: metaResult,
@@ -770,11 +776,14 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
         fallbackMode: false,
       };
     } catch (unifiedError) {
+      if (isTaskReadRateLimited(unifiedError)) throw unifiedError;
       try {
         const clientWithLegacyMeta = client as typeof client & {
           listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
         };
-        if (typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function") {
+        if (
+          typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function"
+        ) {
           const legacyResponse =
             await clientWithLegacyMeta.listDriverTasksWithMeta();
           if (
@@ -833,6 +842,8 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
     next.orderMap = await loadDriverOrderSummaries(
       client,
       tasksResult.value.tasks,
+      requestScope,
+      { includeCompletedFares: !next.taskFallbackMode },
     );
   } else {
     next.taskLoadError = describeTaskLoadError(tasksResult.reason);
@@ -1608,9 +1619,17 @@ export default function WorkspaceIndex() {
   // Bumped whenever home comes back into view (for example from the SOS
   // tab), so the SOS card clears as soon as the SOS has been delivered.
   const [focusSeed, setFocusSeed] = useState(0);
+  // Home stays mounted behind the screens where a driver signs in, so the
+  // sign-in is read again whenever home comes back into view. Only then may it
+  // send the driver to registration: a redirect left waiting in the background
+  // would fire before the new sign-in is read.
+  const [focused, setFocused] = useState(false);
   useFocusEffect(
     useCallback(() => {
       setFocusSeed((current) => current + 1);
+      setProvisioned(isDriverIdentityProvisioned());
+      setFocused(true);
+      return () => setFocused(false);
     }, []),
   );
 
@@ -1623,8 +1642,8 @@ export default function WorkspaceIndex() {
           return;
         }
 
-        setIdentityIssue(() => () =>
-          formatDriverError(error, driverMessage("m1410")),
+        setIdentityIssue(
+          () => () => formatDriverError(error, driverMessage("m1410")),
         );
       })
       .finally(() => {
@@ -1760,10 +1779,10 @@ export default function WorkspaceIndex() {
   }, [workspace.platformSummary]);
   const driverIncidentHeld = Boolean(
     workspace.platformSummary?.driverSuppression?.incidentHeld ||
-      (workspace.platformSummary?.driverSuppression === undefined &&
-        externalPresences.some(
-          (record) => record.bindingState === "incident_hold",
-        )),
+    (workspace.platformSummary?.driverSuppression === undefined &&
+      externalPresences.some(
+        (record) => record.bindingState === "incident_hold",
+      )),
   );
   const driverOnLeave = Boolean(
     workspace.platformSummary?.driverSuppression?.onLeave,
@@ -1772,22 +1791,22 @@ export default function WorkspaceIndex() {
     (workspace.platformSummary?.ownedDispatchBlock?.reason === "busy" &&
       workspace.platformSummary.ownedDispatchBlock.platformCode !==
         PLATFORM_CODE_FORWARDER_SANDBOX) ||
-      externalPresences.some(
-        (record) =>
-          record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
-          record.status === "busy",
-      ),
+    externalPresences.some(
+      (record) =>
+        record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+        record.status === "busy",
+    ),
   );
   const hasOtherOwnedDispatchBlock = Boolean(
     workspace.platformSummary?.ownedDispatchBlock &&
-      workspace.platformSummary.ownedDispatchBlock.platformCode !==
-        PLATFORM_CODE_FORWARDER_SANDBOX,
+    workspace.platformSummary.ownedDispatchBlock.platformCode !==
+      PLATFORM_CODE_FORWARDER_SANDBOX,
   );
   const hasDriverDispatchSuppression = Boolean(
     driverIncidentHeld ||
-      driverOnLeave ||
-      realBusyOwnedBlock ||
-      hasOtherOwnedDispatchBlock,
+    driverOnLeave ||
+    realBusyOwnedBlock ||
+    hasOtherOwnedDispatchBlock,
   );
   const platformDispatchUncertain = Boolean(
     workspace.platformLoadError || workspace.platformSummary === null,
@@ -1952,9 +1971,8 @@ export default function WorkspaceIndex() {
 
   const onlinePlatformCount = useMemo(
     () =>
-      externalPresences.filter((record) =>
-        isExternalPresenceLiveOnline(record),
-      ).length +
+      externalPresences.filter((record) => isExternalPresenceLiveOnline(record))
+        .length +
       (isDriverOnShift &&
       !hasDriverDispatchSuppression &&
       !platformDispatchUncertain
@@ -2837,7 +2855,7 @@ export default function WorkspaceIndex() {
   }
 
   if (!provisioned) {
-    return <Redirect href="/onboarding" />;
+    return focused ? <Redirect href="/onboarding" /> : null;
   }
 
   if (

@@ -37,7 +37,7 @@ export default async function TotpSetupPage() {
             />
           </div>
           <div style={{ marginTop: 20 }}>
-            <a href="/account/security" style={{ fontSize: 13, color: th.textDim }}>
+            <a href="/account/security" style={{ fontSize: 13, color: th.textMuted }}>
               {t("accountSecurity.title", locale)}
             </a>
           </div>

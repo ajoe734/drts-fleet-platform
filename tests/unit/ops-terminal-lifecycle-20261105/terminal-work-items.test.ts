@@ -150,6 +150,7 @@ function harness(rows: Snapshot[]) {
   vi.stubEnv("CONTROL_PLANE_IAP_ENABLED", "false");
   vi.stubEnv("JWT_SECRET", "synthetic-ops-terminal-lifecycle-unit-key");
   const requestPaths: string[] = [];
+  let surface: "board" | "dashboard" | "detail";
   const original = JSON.stringify(rows);
   const lists = new Map<string, unknown[]>([
     ["/api/orders", rows.map((row) => row.order)],
@@ -186,15 +187,25 @@ function harness(rows: Snapshot[]) {
       const url = new URL(String(input));
       const method = init?.method ?? "GET";
       requestPaths.push(url.pathname);
-      // The dashboard and dispatch board read their working lists with the
-      // open-or-recent window; a detail read is restricted to one known order.
+      // A dashboard projection must never leak into the board or detail.
       const scopedOrderRead =
         ["/api/dispatch/tasks", "/api/driver/tasks"].includes(url.pathname) &&
         rows.some((row) => url.search === `?orderId=${row.order.orderId}`);
       const workingList =
-        (url.pathname === "/api/orders" ||
-          url.pathname === "/api/dispatch/tasks") &&
-        url.search === "?recentDays=30";
+        surface !== "detail" &&
+        url.search ===
+          (surface === "dashboard"
+            ? "?recentDays=30&view=dashboard"
+            : "?recentDays=30");
+      const expectedQuery: Record<string, boolean> = {
+        "/api/orders": workingList,
+        "/api/dispatch/tasks":
+          surface === "detail" ? scopedOrderRead : workingList,
+        "/api/driver/tasks":
+          surface === "board" ? !url.search : scopedOrderRead,
+        "/api/reports/jobs":
+          surface === "dashboard" && url.search === "?view=dashboard",
+      };
       const scopedDriverRead =
         url.pathname === "/api/regulatory-registry/drivers" &&
         url.searchParams.has("driverIds") &&
@@ -205,7 +216,7 @@ function harness(rows: Snapshot[]) {
       if (
         url.origin !== ORIGIN ||
         method !== "GET" ||
-        (url.search && !workingList && !scopedOrderRead && !scopedDriverRead)
+        !(expectedQuery[url.pathname] ?? (!url.search || scopedDriverRead))
       ) {
         const detail = `${method} ${url.href}`;
         unexpectedRequests.push(detail);
@@ -220,15 +231,22 @@ function harness(rows: Snapshot[]) {
           timestamp: new Date().toISOString(),
         });
       }
+      const unitIdentity = {
+        realm: "ops",
+        actorType: "ops_user",
+        actorId: "ops-terminal-unit",
+        tenantId: null,
+        roleFamilies: ["ops"],
+        roles: [],
+        scopes: [],
+      };
       if (url.pathname === "/api/identity/context") {
+        return apiWireResponse(unitIdentity);
+      }
+      if (url.pathname === "/api/auth/session") {
         return apiWireResponse({
-          realm: "ops",
-          actorType: "ops_user",
-          actorId: "ops-terminal-unit",
-          tenantId: null,
-          roleFamilies: ["ops"],
-          roles: [],
-          scopes: [],
+          active: true,
+          identity: unitIdentity,
         });
       }
       // The unrelated observability provider is explicitly unavailable; the real
@@ -329,14 +347,21 @@ function harness(rows: Snapshot[]) {
     return dom.window.document;
   }
   return {
-    board: (board: string) =>
-      documentFor(Board({ searchParams: Promise.resolve({ board }) })),
-    dashboard: () => documentFor(Dashboard()),
-    detail: (orderId: string) =>
-      documentFor(
+    board: (board: string) => {
+      surface = "board";
+      return documentFor(Board({ searchParams: Promise.resolve({ board }) }));
+    },
+    dashboard: () => {
+      surface = "dashboard";
+      return documentFor(Dashboard());
+    },
+    detail: (orderId: string) => {
+      surface = "detail";
+      return documentFor(
         Detail({ params: Promise.resolve({ dispatchId: orderId }) }),
         `/api/orders/${orderId}`,
-      ),
+      );
+    },
   };
 }
 

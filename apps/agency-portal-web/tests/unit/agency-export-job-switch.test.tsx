@@ -159,6 +159,130 @@ describe("TripExportPanel active job, scope, and download consistency under over
     vi.restoreAllMocks();
   });
 
+  it("retries an unacknowledged export with the original key until a job ID is returned", async () => {
+    const create = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(503, {
+          error: { code: "AGENCY_ACCESS_AUDIT_UNAVAILABLE" },
+        }),
+      )
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(
+        jsonResponse(200, { data: { job_id: JOB_A, status: "completed" } }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(200, { data: { job_id: JOB_B, status: "running" } }),
+      );
+    global.fetch = create;
+    render(
+      React.createElement(TripExportPanel, {
+        initialScope: { orderId: SHARED_ORDER_A },
+        locale: "en",
+      }),
+    );
+    const purpose = screen.getByLabelText("Export Purpose (Required)");
+    fireEvent.change(purpose, { target: { value: "Trip review" } });
+    const button = screen.getByRole("button", { name: "Create Export Job" });
+    fireEvent.click(button);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.queryByText(JOB_A)).toBeNull();
+    fireEvent.click(button);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    fireEvent.click(button);
+    await screen.findByText(JOB_A);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // A deliberate new export may have the very same filters and purpose.
+    fireEvent.click(button);
+    await screen.findByText(JOB_B);
+    const [first, retry, recovered, next] = create.mock.calls.map(([, init]) =>
+      JSON.parse(String(init?.body)),
+    );
+    expect(first).toEqual({
+      scope: { orderId: SHARED_ORDER_A },
+      purpose: "Trip review",
+      idempotencyKey: expect.any(String),
+    });
+    expect(first.idempotencyKey).toBeTruthy();
+    expect(retry).toEqual(first);
+    expect(recovered).toEqual(first);
+    expect(next.idempotencyKey).not.toBe(first.idempotencyKey);
+  });
+
+  it("submits a fresh request after remounting the form following an audit outage", async () => {
+    const create = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(503, {
+          error: { code: "AGENCY_ACCESS_AUDIT_UNAVAILABLE" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(200, { data: { job_id: JOB_A, status: "pending" } }),
+      );
+    global.fetch = create;
+    const submit = () => {
+      const form = render(
+        React.createElement(TripExportPanel, {
+          initialScope: { orderId: SHARED_ORDER_A },
+          locale: "en",
+        }),
+      );
+      fireEvent.change(screen.getByLabelText("Export Purpose (Required)"), {
+        target: { value: "Trip review" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Create Export Job" }),
+      );
+      return form;
+    };
+    const first = submit();
+    await screen.findByRole("alert");
+    expect(screen.queryByText(JOB_A)).toBeNull();
+    first.unmount();
+    submit();
+    await screen.findByText(JOB_A);
+    const [original, retry] = create.mock.calls.map(([, init]) =>
+      JSON.parse(String(init?.body)),
+    );
+    expect(retry).toEqual({
+      ...original,
+      idempotencyKey: expect.any(String),
+    });
+    expect(retry.idempotencyKey).not.toBe(original.idempotencyKey);
+  });
+
+  it("starts a separate export when the purpose or scope changes after a failed create", async () => {
+    const create = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => jsonResponse(503, {}));
+    global.fetch = create;
+    render(
+      React.createElement(TripExportPanel, {
+        initialScope: { orderId: SHARED_ORDER_A },
+        locale: "en",
+      }),
+    );
+    const purpose = screen.getByLabelText("Export Purpose (Required)");
+    const button = screen.getByRole("button", { name: "Create Export Job" });
+    fireEvent.change(purpose, { target: { value: "Trip review" } });
+    fireEvent.click(button);
+    await screen.findByRole("alert");
+    fireEvent.change(purpose, { target: { value: "Fare review" } });
+    fireEvent.click(button);
+    await screen.findByRole("alert");
+    fireEvent.change(screen.getByLabelText("Order ID (Exact)"), {
+      target: { value: SHARED_ORDER_B },
+    });
+    fireEvent.click(button);
+    await screen.findByRole("alert");
+    const keys = create.mock.calls.map(
+      ([, init]) => JSON.parse(String(init?.body)).idempotencyKey,
+    );
+    expect(new Set(keys).size).toBe(3);
+  });
+
   it("retains job B and job B's CSV download link when job A's download response arrives after job B is already downloadable", async () => {
     const firstDownload = deferredResponse();
     const requests: Array<{

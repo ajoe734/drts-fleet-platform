@@ -3121,7 +3121,10 @@ export const RESERVATION_HOLD_VALID_TRANSITIONS: Record<
 > = {
   none: ["requested"],
   requested: ["released", "redispatch_queue", "exception_hold"],
-  released: [],
+  // Assignment releases the hold before the driver answers. When that offer
+  // is rejected or lapses and nobody else is eligible, the no-supply outcome
+  // takes the hold back. Closed orders are refused before this table is read.
+  released: ["redispatch_queue", "exception_hold"],
   redispatch_queue: ["requested", "released", "exception_hold"],
   exception_hold: ["requested", "released"],
 } as const;
@@ -4274,6 +4277,8 @@ export interface PartnerOrderProgressRecord {
 /** Additive normal GET response; general order records and writers stay unchanged. */
 export interface PartnerOrderReadRecord extends OwnedOrderRecord {
   progress: PartnerOrderProgressRecord;
+  /** Effective airport cancellation window, including the creation grace period. */
+  cancellationWindow?: import("./referral-channel").ReferralPassengerCancellationWindow;
 }
 
 /**
@@ -5974,6 +5979,8 @@ export interface ReimbursementBatchRecord {
   remittanceProofId: string | null;
   items: ReimbursementItemRecord[];
   approvedAt: string | null;
+  /** First approval only. Older batches can have an approval time without a reason. */
+  approvalReason?: string | null;
   paidAt: string | null;
   /**
    * Authoritative Q-ADM12 six-state workflow position. Separate from
@@ -6000,6 +6007,8 @@ export interface ReimbursementBatchRecord {
 
 export interface ApproveReimbursementBatchCommand {
   statementId: string;
+  /** Non-blank when provided. Legacy clients send only the statement ID. */
+  approvalReason?: string;
 }
 
 export interface MarkReimbursementPaidCommand {
@@ -7816,6 +7825,11 @@ export interface UpdatePlatformTenantSettingsCommand {
   name?: string;
   enabledModules?: PlatformTenantModule[];
   quotas?: Partial<PlatformTenantQuotaSummary>;
+  /** Original values for fields changed in an existing settings form. */
+  expectedSettings?: Pick<
+    UpdatePlatformTenantSettingsCommand,
+    "name" | "enabledModules" | "quotas"
+  >;
 }
 
 export type PlatformAdminUserRole =
