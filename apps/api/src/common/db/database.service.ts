@@ -84,7 +84,7 @@ function createSyntheticQueryResult<T extends QueryResultRow>(
 export class DatabaseService implements OnModuleDestroy {
   private readonly logger = new Logger(DatabaseService.name);
   private readonly pool: Pool | null;
-  private startup?: { failure?: unknown };
+  private startup: { failure?: unknown } | undefined;
   private readonly ambientTransactionStorage =
     new AsyncLocalStorage<AmbientTransactionContext>();
 
