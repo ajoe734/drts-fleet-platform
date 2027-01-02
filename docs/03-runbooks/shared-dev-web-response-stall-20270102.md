@@ -6,7 +6,7 @@ SHARED-DEV-WEB-RESPONSE-STALL-20270102 影響 F01 取消與行程讀回、F02 �
 
 1. 兩站都在等共用 API。只保留 11 項讀取、拿掉訂單、司機任務與報表三份大回應後，兩站仍有六筆請求在 48.309 毫秒內一起完成。此時 API 事件迴圈最長延遲 5,864 毫秒，車隊站 85、乘客站 64。
 2. 營運監控只按派遣狀態計數，讀一次卻重算 5,060 次派遣候選，單次同步計算約 4.23 秒。另測兩波派遣清單也算了 6,232 次。即使拿掉這兩項計算，兩波訂單與報表仍可讓行程讀回等 6.298 秒。兩者都會在共用 API 造成等待。
-3. 只移除首頁全量司機任務時，取驗證碼、取消、行程讀回最慢仍需 15.047、16.081、16.830 秒。監控改為只讀狀態，首頁只讀未結訂單、參與計算或顯示的派遣和報表狀態後，兩組都在兩秒內完成三項操作。沒有調整逾時、重試、測試並行度或資格判定。
+3. 只移除首頁全量司機任務時，取驗證碼、取消、行程讀回最慢仍需 15.047、16.081、16.830 秒。監控改為只讀狀態，首頁只讀未結訂單、參與計算或顯示的派遣和報表狀態後，兩組都在五秒內完成三項操作。沒有調整逾時、重試、測試並行度或資格判定。
 4. 雲端只看得到各服務的區間。**本機重現兩站同時放行，也量到進入 API 處理器前的等待。仍未重現一筆 API 在雲端紀錄結束後，又經過 15 秒才收到回應的完整時序。** 不據此推斷所有雲端慢請求成因相同。
 
 ## 核對兩次原始執行與六個時窗
@@ -164,8 +164,34 @@ MODE=web timeout -k 15 180 bash "$E/assign.sh" assign 1 512 0 > "$E/assign.log" 
 | 首頁數字、完整性及反例   | 同時比較完整清單、看板與首頁，並檢查拒絕、逾時和分頁截斷                                        | `verify/compare.log`、`verify/assign.log`、`verify/postgres.log` 與下列回歸，均退出 0                                                                                                                                                              | HTTP 資料為合成案例                 |
 | 同候選獨審、CI、合併 dev | 由原卡鎖定候選及 PR                                                                             | 本機結果不能代替獨審、必要 CI 或合併紀錄                                                                                                                                                                                                           | 待 Claude2 同 SHA 獨審及 GitHub bus |
 
-以下本機檢查以 `de38b21f56` 的應用來源為準，先列通過項，另保留瀏覽器環境設定失敗的紀錄。
+### 第一輪網站修正
 
-- `pnpm --filter @drts/ops-console-web test` 27 檔 252 項。`vitest list --filesOnly` 核對套件不含新測試，故 `ci-integ.yml` 另跑上述首頁命令。`pnpm exec vitest run` 選取 `terminal-work-items.test.ts`、`ops-lists-open-or-recent-20261118.test.ts`、`health-observability-source-truth.test.ts` 共 27 項。見 `package-vitest.log`、`pkg-files.log`、`siblings.log`。
+以下本機檢查以 `de38b21f56` 的應用來源為準。
+
+- `pnpm exec vitest run --dir apps/ops-console-web/app/dashboard` 以正式首頁搭配合成 SDK、健康回覆與語系，驗證 7 筆指標、平均 ETA、前五列司機、403、全關閉與截斷。舊版 4 敗 → 4 過，退出 1 → 0，見 `dashboard-before.log`、`dashboard-suite.log`。
+
+- `pnpm --filter @drts/ops-console-web test` 27 檔 252 項。`vitest list --filesOnly` 核對套件不含新測試，故 `ci-integ.yml` 另跑 `pnpm exec vitest run --dir apps/ops-console-web/app/dashboard`。`pnpm exec vitest run` 選取 `terminal-work-items.test.ts`、`ops-lists-open-or-recent-20261118.test.ts`、`health-observability-source-truth.test.ts` 共 27 項。見 `package-vitest.log`、`pkg-files.log`、`siblings.log`。
 - API、乘客站與車隊站 build，車隊站 typecheck，改動的 TS/TSX ESLint、Prettier 含工作流程。見 `build-*.log`、`ops-types.log`、`lint.log`、`format.log`。
 - `browser.cjs` 沿用 #5064 的 Chromium 實測，將模擬任務 API 改為按訂單查。未指定環境時本機缺 IAP（500），開發模式導覽與舊版測試模式不同，兩次比較均退出 1。改用原 `DRTS_ENV=test` 重新比對，正常中英文與空資料中文經時間正規化後全文同 `329514df12f47e6fbbe24feacd27c13301968e57`。任務或報表逾時有不可用提示，拒絕訂單讀取顯示權限提示。開發模式另以 JS 開啟頁面，模擬客訴逾時再點立即重新整理，數字恢復且無頁面錯誤。見 `browser-test.log`、`interactive.log`，兩項均退出 0，這是合成上游的瀏覽器檢查。
+
+### 第二輪 API 與首頁回歸
+
+下列都是開發 VM 結果。檔名相對 `verify/`，`checks` 記錄各命令啟動版本和退出碼。新增反例先在修改前的產品碼執行，失敗原因均為行為差異。
+
+| 觸發條件與實際入口                                               | 修改前 → 修改後                                                                                                                                                              | 重跑命令與證據                                                                                                                                                                                                                           |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 一筆 matching 派遣，監控只需要狀態                               | `85443c4797` 額外查一次資格 → `b00ddc7b77c2f2c953a117bb6c9cc81c51c5d2bf` 零次，緊接的一般清單仍查一次，2 過                                                                  | `pnpm --filter @drts/api exec vitest run tests/unit/operational-observability.service.test.ts`，退出 1 → 0，`obs-{red,green}.log`。使用真實派遣服務與合成供車來源                                                                        |
+| 舊未結、同單多筆、結案仍待派、資格變動和失敗、報表拒絕或讀取錯誤 | `b00ddc7b77` 回傳 3 筆而非 1 筆訂單且帶完整報表 → `d2dcad017b9bfa3e2488e4db89c121c655941f94` 2 過，供車變更後即時 ETA 4 → 13，保留稽核及匯出排除                             | `pnpm exec vitest run tests/unit/shared-dev-web-response-stall-20270102`，退出 1 → 0，`dashboard-api-{red,green}.log`。記憶體歷史資料及報表儲存邊界為合成資料                                                                            |
+| 首頁、看板、明細的 GET 條件，派遣截斷與報表失敗                  | `d2dcad017b` 首頁仍發三個舊查詢，兩個測試檔各一敗 → `7118d5d394` 首頁 6 過，生命週期、時間窗及健康共 27 過                                                                   | `pnpm exec vitest run --dir apps/ops-console-web/app/dashboard` 和 `pnpm exec vitest run tests/unit/ops-terminal-lifecycle-20261105/terminal-work-items.test.ts`，退出 1 → 0，`dashboard-ui-{red,green}.log`、`terminal-{red,green}.log` |
+| PG 正式 schema 的時間窗、同時間排序與完整訂單串流                | `325503b7ac77c5bebf5c2c68c3ded0d81c7b107c` 增加 PG 反例，透過 `OwnedMobilityRepository.persistChanges` 寫入交易再回滾，與 `bounded-report-memory.test.ts` 合跑 16 過，無略過 | `timeout -k 15 550 bash "$src/verify/pg-tests.sh"`，退出 0，`postgres.log`。啟動遷移時為 `7118d5d394`，Vitest 前列印實測 SHA，兩版只差該測試                                                                                             |
+| Chromium 正常頁面、慢來源及權限                                  | `7118d5d394` 中英文與空資料同第一輪基準，訂單、派遣、任務、報表超時及訂單 403 都有提示。客訴逾時後點重新整理恢復                                                             | 上游為合成伺服器。依下列命令，退出 0，`browser.log`、`interactive.log`。Next 提示 standalone 建置應用獨立 server 啟動，瀏覽器以 `next start` 實測並核對回應 SHA，負載執行 standalone                                                     |
+
+`325503b7ac` 的 `pnpm --filter @drts/api exec vitest run` 選取監控、派遣單筆及取消、訂單合規、controller、repository、service、報表共 8 檔 256 過。`pnpm exec vitest run` 選取前述 27 項及跨實例報表、候選與指派、轉派健康共 6 檔 50 過。`pnpm --filter @drts/ops-console-web test --maxWorkers=1` 27 檔 252 過。三個 Python 套件同第一輪共 143 過。修改的 TS/TSX 通過 ESLint，連工作流程通過 Prettier。見 `regression-{api,root,ops}.log`、`workflow.log`、`lint.log`、`format.log`，均退出 0。這些是相關回歸，未在本機執行全倉 CI。
+
+```bash
+export SHA=$(git rev-parse HEAD)
+DRTS_ENV=test timeout -k 15 130 node "$src/verify/browser.cjs" test normal empty \
+  '/api/orders?recentDays=30&view=dashboard' '/api/dispatch/tasks?recentDays=30&view=dashboard' \
+  '/api/driver/tasks?orderId=t1' '/api/reports/jobs?view=dashboard' denied
+DRTS_ENV=development timeout -k 15 50 node "$src/verify/browser.cjs" interactive
+```
