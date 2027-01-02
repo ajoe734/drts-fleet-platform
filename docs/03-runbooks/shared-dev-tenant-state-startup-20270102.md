@@ -6,6 +6,8 @@ SHARED-DEV-TENANT-STATE-STARTUP-20270102 涉及 F18 後台登入與權限隔離�
 
 [deploy-dev 53262671042，工作 164950062012](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53262671042/job/164950062012) 使用 `79d86eba4a22f72a2272df97a92841e1f80b82c8`。2027-01-02 07:09:13 UTC 的 `POST /api/auth/token` 回 `401 TENANT_SESSION_SUBJECT_INVALID`。清場缺少 zod 發生在 07:09:18。專案主目錄 `.local/deploy-53262671042/164950062012.log` 第 40、791、1002 行，130,951 bytes，SHA-256 `c7224c556b04c7c1bc184774984cab8e5b547f5eeae04e4d342d168dd46b75ef`。
 
+[同一 run 重跑，工作 164956127301](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53262671042/job/164956127301) 使用同一 SHA，07:28:16 UTC 再次回 `401 TENANT_SESSION_SUBJECT_INVALID`，07:28:21 才出現清場的 zod 錯誤。`.local/deploy-53262671042/164956127301.log` 第 40、819、1030 行，132,691 bytes，SHA-256 `46f28e49dc095f05e2250ef78549cd7de50da22bd7f22100e8eceebb714cfed1`。[該版 API 部署設定](https://github.com/ajoe734/drts-fleet-platform/blob/79d86eba4a22f72a2272df97a92841e1f80b82c8/.github/workflows/deploy-dev.yml#L1689-L1706) 的最少與最多執行個體數均為 1。重跑驗收未必會使 API 重啟或重讀名單，兩次 401 仍無法區分名單未載入與帳號被停用。
+
 [AuthController.issueToken](../../apps/api/src/modules/auth/auth.controller.ts) 驗證身分後，以 `TenantPartnerService.findTenantUser` 查記憶體中租戶與使用者的組合。找不到、`invited`、`suspended` 都會得到上述 401。只有 `active` 才繼續檢查角色。此路徑載入 [V0013](../../infra/migrations/V0013__phase1_source_of_truth_snapshots.sql) 的 JSONB `record`。[V0029](../../infra/migrations/V0029__tenant_user_roles_demo_seed.sql) 和 [V0085](../../infra/migrations/V0085__reconcile_tenant_acceptance_roles.sql) 描述遷移時的狀態，無法證明當時站上仍啟用。
 
 - GitHub 變數核對為 `drts-dev-devcc-20260825`、`us-central1`、`drts-dev-api`。VM 查 07:00–07:10 UTC 的 `gcloud logging read` 和唯讀 `gcloud sql instances list` 均退出 1，既有登入需要重新驗證。**應用程式有無 module init 失敗、帳號是否停用皆未知**。沒有取得站上 SQL 結果。
@@ -22,9 +24,10 @@ WHERE tenant_id = '10000000-0000-0000-0000-000000000201'
 ## 啟動與部署行為
 
 1. [main.ts](../../apps/api/src/main.ts) 在監聽前以 [DatabaseService.runStartup](../../apps/api/src/common/db/database.service.ts) 執行 `app.init()`。Nest 逐一初始化模組，單一模組內可並行。租戶 `loadState` 單獨就有 18 筆並行查詢，足以讓後面的角色查詢在池 6 排隊。毋須假設所有模組同時啟動。
-2. 每次取連線仍限 5 秒。啟動時只重試 pg-pool 的排隊或握手逾時，每次取連線最多 3 次。先取得 client 才執行 SQL，失敗的 statement 會歸還並淘汰該 client。交易只重試外層取得連線，不重送 SQL、交易 callback 或 COMMIT。任何最終取連線失敗都會阻止啟動，即使模組自行捕捉。這個上限不涵蓋已送出的 SQL 或整個啟動時間。一般請求沿用原本的單次取得和可重試 `503 SERVICE_DEGRADED / DATABASE_POOL_ACQUIRE_TIMEOUT`。
+2. 每次取連線仍限 5 秒。啟動時只重試 pg-pool 的排隊或握手逾時，每次取連線最多 3 次。先取得 client 才執行 SQL，失敗的 statement 會歸還並淘汰該 client。交易只重試外層取得連線，不重送 SQL、交易 callback 或 COMMIT。啟動期間各模組等待的載入若最終取連線失敗，即使模組自行捕捉也會阻止啟動。這個上限不涵蓋已送出的 SQL 或整個啟動時間。一般請求沿用原本的單次取得和可重試 `503 SERVICE_DEGRADED / DATABASE_POOL_ACQUIRE_TIMEOUT`。
 3. [TenantPartnerRepository.loadState](../../apps/api/src/modules/tenant-partner/tenant-partner.repository.ts) 必須讀到角色表，該表的 42P01 不走選用資料表的空清單處理。[TenantPartnerService.onModuleInit](../../apps/api/src/modules/tenant-partner/tenant-partner.service.ts) 若載入或套用狀態失敗就拋出。成功讀取空表時保留既有初始化規則。就緒只反映持久化狀態載入，與任何單一帳號是否存在或啟用分開判斷。
 4. 在設定資料庫或 Cloud Run 有 `K_SERVICE` 的環境，未就緒就不開埠。`/health` 與 `/api/health` 都不能提前回成功。無資料庫的本機記憶體模式仍可使用，`tenantStateReady` 為 false。[deploy-dev.yml](../../.github/workflows/deploy-dev.yml) 的 `health-check` 保留原探測，新增 `Verify API tenant state`，要求 `/api/health` 回 HTTP 200、單一 API JSON、`status=ok`、本次完整 `candidateSha` 及布林 `tenantStateReady=true`。舊執行個體的 200 也不能通過。檢查失敗會擋住後續驗收，沒有自動回滾。
+5. 租戶角色以 `admin.phase1_tenant_user_roles` 為準。HTTP API 在 Nest 發出 `HttpAdapterHost.listen$` 後，才由 `syncIdentityTenantUserRoles` 逐筆呼叫 [IdentityRepository.syncLegacyTenantUserRole](../../apps/api/src/modules/identity/identity.repository.ts)，在 IAM 補上身分與角色。這批工作每次最多用一條連線，取連線仍限 5 秒。失敗會記錄並繼續下一位，不會把錯誤記進已結束的 `runStartup`。模組關閉後不取下一筆。沒有 HTTP 介面的獨立程序直接逐筆執行。原本須等待身分寫入的角色變更仍會等待並傳回錯誤。
 
 ## 其他啟動載入
 
@@ -42,9 +45,9 @@ WHERE tenant_id = '10000000-0000-0000-0000-000000000201'
 
 ## VM 複驗
 
-2027-01-02 使用 Node 22.23.2、pnpm 10.33.0、PostgreSQL 16.4、PostGIS 16-3.4、150 筆正式遷移及編譯後 API。舊版為上述部署 SHA，首版探針在 `f85b885a85dbf8f225b01f625771221683545cc8`。修正與完整探針驗證版為 `1d5d075bc9541be9fdc09e72c9c91b9da46655c2`。機器紀錄在專案主目錄 `.local/shared-dev-tenant-state-startup-20270102/`，含 `commands.txt` 和 `environment.txt`。
+2027-01-02 使用 Node 22.23.2、pnpm 10.33.0、PostgreSQL 16.4、PostGIS 16-3.4、150 筆正式遷移及編譯後 API。舊版為上述部署 SHA，首版探針在 `f85b885a85dbf8f225b01f625771221683545cc8`。下表是第一輪驗證版 `1d5d075bc9541be9fdc09e72c9c91b9da46655c2` 的結果。機器紀錄在專案主目錄 `.local/shared-dev-tenant-state-startup-20270102/`，含 `commands.txt` 和 `environment.txt`。
 
-[啟動探針](../../tests/unit/shared-dev-tenant-state-startup-20270102/startup.mjs) 每例建立隔離資料庫，鎖住正式 repository 前六張表，從 `pg_locks` 確認讀取在等鎖。[計時器](../../tests/unit/shared-dev-tenant-state-startup-20270102/observe-checkouts.mjs) 只記錄真正 pg-pool 的失敗回呼或 Promise。HTTP 沿用開發環境身分標頭，驗證真正的 token 與 session 路徑。沒有模擬或重播 Google WIF，未驗證線上身分交換。
+[啟動探針](../../tests/unit/shared-dev-tenant-state-startup-20270102/startup.mjs) 每例建立隔離資料庫。鎖表案例鎖住正式 repository 前六張表，從 `pg_locks` 確認讀取在等鎖。[計時器](../../tests/unit/shared-dev-tenant-state-startup-20270102/observe-checkouts.mjs) 只記錄真正 pg-pool 的失敗回呼或 Promise。HTTP 沿用開發環境身分標頭，驗證真正的 token 與 session 路徑。沒有模擬或重播 Google WIF，未驗證線上身分交換。
 
 | 驗收或觸發情境                | 原始碼與舊版 → 修正版                                                                                                                                          | 命令、退出碼與證據                                                                                                           | 限制或待辦                                         |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
@@ -59,7 +62,7 @@ WHERE tenant_id = '10000000-0000-0000-0000-000000000201'
 
 ### 重跑方式
 
-在已備妥工作區套件的 repo 根目錄執行。測舊版時在舊版建置後使用同一探針目錄，只跑 `transient`。PostGIS 映像缺 Python 時，db-common 的密碼解析會警告。psql 使用完整本機 URL，務必核對遷移筆數。
+在已備妥工作區套件的 repo 根目錄執行。比較舊版時，在該版建置目錄的 repo 根目錄執行同一支新版探針的絕對路徑。`79d86eba4a` 跑 `transient`，退修版 `f85a97f170` 跑 `many-users`。兩者各自的缺陷會令探針退出 1。PostGIS 映像缺 Python 時，db-common 的密碼解析會警告。psql 使用完整本機 URL，務必核對遷移筆數。
 
 ```bash
 set -euo pipefail
@@ -79,6 +82,10 @@ probe=tests/unit/shared-dev-tenant-state-startup-20270102
 for scenario in transient suspended exhausted billing missing unconfigured; do
   timeout -k 5 60 node "$probe/startup.mjs" "$scenario"
 done
+# 兩個參數分別為額外加入的使用者數與每次資料庫往返增加的毫秒數
+timeout -k 5 65 node "$probe/startup.mjs" many-users 100 100
+timeout -k 5 65 node "$probe/startup.mjs" many-users 60 100
+timeout -k 5 65 node "$probe/startup.mjs" many-users 2000 3
 timeout 100 pnpm --filter @drts/api exec vitest run tests/unit/shared-dev-tenant-state-startup-20270102.test.ts tests/unit/database.service.test.ts
 timeout 90 pnpm exec vitest run "$probe/deploy.test.ts"
 ```
