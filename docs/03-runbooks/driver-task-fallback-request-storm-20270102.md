@@ -37,7 +37,11 @@ Claude2 核准的上一版 `d7efa3c7107ed86c87f1fae28d65982d185c30b3` 在 [ci-in
 
 開發 VM 上的程式與測試提交為 `c36a936c9aeb428d94fee206e73b53c85e41048a`，`apps/driver-app` 的 Git tree 為 `16bf044e5c1bb3135c4483f718729d98de3d8a70`。Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、Chromium 147。最初 Expo 找不到工作樹外的路由套件。指定工具重建本地依賴後，仍缺少部分已安裝套件的連結，Expo 與型別檢查分別退出 1、2。依宣告版本補回工作樹內的連結，依賴檢查、匯出和型別檢查均退出 0。見 `node-repair.log`、`missing-links.log`、`node-health.log`、`expo-ready.log` 及 `typecheck-local.log`。
 
-下列指令從工單工作樹執行。司機端 67 檔 1,740 例與根目錄相關 15 檔 82 例全數通過，無略過，見 `driver-regression.log`、`root-regression.log`。lint 退出 0，見 `lint.log`。最後兩行需要本機證據目錄的腳本。`web.sh` 啟動儲存庫的靜態伺服器，使用 Playwright 攔截合成 API，退出時關閉。`baseline.mjs` 的原版測試預期因 822 次請求退出 1。
+在只更新本文件的 `13db7d0efafaaa21b5e0911cfe05efd6bbb3095a` 上複驗，司機端 Git tree 相同。相關根測試 82 例、靜態檢查、Expo 與 Chromium 均退出 0，詳 `candidate-{root,static,expo,web}.log` 和 `13db7d0efa/` 截圖。點入行程後 1.344 秒看見兩組座標，無「缺少座標」提示。
+
+兩次三個 worker 的司機端複驗各有 1 例失敗。`driver-root-navigator.test.ts` 第一次在第 3556 行讀到空的離線定位佇列，第二次在第 2450 行讀到空的心跳任務編號。該檔單獨執行 45 例通過，完整套件以 `--maxWorkers=1` 重跑 1,740 例全過，沒有變更斷言或測試逾時。其 29 個司機端靜態相依檔案未含本次改動，間歇失敗原因未確認。詳 `candidate-driver.log`、`candidate-driver-rerun.log`（各退出 1）、`candidate-navigator.log`、`candidate-driver-serial.log`、`navigator-deps.log`（各退出 0）。
+
+下列指令從工單工作樹執行。程式提交的司機端 67 檔 1,740 例與根目錄相關 15 檔 82 例全數通過，無略過，見 `driver-regression.log`、`root-regression.log`。lint 退出 0，見 `lint.log`。最後兩行需要本機證據目錄的腳本。`web.sh` 啟動儲存庫的靜態伺服器，使用 Playwright 攔截合成 API，退出時關閉。`baseline.mjs` 的原版測試預期因 822 次請求退出 1。
 
 ```bash
 timeout 100s pnpm --filter @drts/control-plane-auth build
