@@ -268,6 +268,105 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     vi.restoreAllMocks();
   });
 
+  it("limits Jobs detail reads after one task-views 503 with 820 past tasks and restores summaries on the next poll", async () => {
+    vi.useFakeTimers();
+    const tasks = [
+      ...Array.from({ length: 820 }, (_, index) => ({
+        taskId: `past-${index}`,
+        status: "completed",
+      })),
+      { taskId: "offer", status: "pending_acceptance" },
+      { taskId: "trip", status: "on_trip" },
+    ].map((task) => ({
+      ...task,
+      driverId: "drv-proxy-001",
+      orderId: `order-${task.taskId}`,
+      sourcePlatform: null,
+      routeProvided: true,
+    }));
+    const summary = (taskId: string, amountMinor: number) => ({
+      orderId: `order-${taskId}`,
+      serviceBucket: "standard_taxi",
+      serviceProductCode: "taxi_reservation",
+      dispatchSemantics: "reservation",
+      businessDispatchSubtype: null,
+      fixedPrice: false,
+      quotedFare: { currency: "TWD", amountMinor },
+    });
+    let batches = 0;
+    let legacyReads = 0;
+    const details: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.includes("/api/admin/flags/")) {
+        return Response.json({ data: { enabled: true } });
+      }
+      if (path === "/api/driver/task-views") {
+        if (++batches === 1) return new Response(null, { status: 503 });
+        const items = tasks.map((task) => ({
+          ...task,
+          sourcePlatform: "drts",
+          orderDomain: "owned",
+          localStatus: task.status,
+          driverActionState:
+            task.taskId === "trip"
+              ? "in_progress"
+              : task.taskId === "offer"
+                ? "action_required"
+                : "completed",
+          allowedActions: [],
+          updatedAt: "2027-01-02T00:00:00.000Z",
+          orderSummary: summary(task.taskId, 98765),
+        }));
+        return Response.json({ data: { items } });
+      }
+      if (path === "/api/driver/tasks") {
+        legacyReads++;
+        return Response.json({ data: { items: tasks } });
+      }
+      const id = path.match(/^\/api\/driver\/tasks\/([^/]+)\/order$/)?.[1];
+      if (id) {
+        details.push(id);
+        return Response.json({
+          data: summary(id, id === "trip" ? 12345 : 23456),
+        });
+      }
+      return Response.json({ data: {} });
+    });
+
+    let renderer!: ScreenTestRenderer;
+    try {
+      await initializeDriverIdentity();
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      await flush();
+      expect(legacyReads).toBe(1);
+      expect(details).toHaveLength(2);
+      expect(details).toEqual(["trip", "offer"]);
+      const degraded = visibleScreenText(renderer);
+      expect(degraded).toContain("123.45");
+      expect(degraded).toContain("234.56");
+      expect(degraded).not.toContain("987.65");
+      expect(
+        getDriverJobsSnapshot()?.orderMap["order-past-819"],
+      ).toBeUndefined();
+
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      await flush();
+      expect(batches).toBe(2);
+      expect(legacyReads).toBe(1);
+      expect(details).toHaveLength(2);
+      expect(Object.keys(getDriverJobsSnapshot()!.orderMap)).toHaveLength(822);
+      const recovered = visibleScreenText(renderer);
+      expect(recovered).toContain("987.65");
+      expect(recovered).not.toContain("123.45");
+    } finally {
+      act(() => renderer?.unmount());
+      vi.useRealTimers();
+    }
+  });
+
   it("supports `in` on real getDriverClient Proxy, preserves task-views metadata on Jobs screen, and writes metadata to offline snapshot (Finding 4)", async () => {
     const requestedUrls: string[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
