@@ -43,30 +43,31 @@ const admin = new Client({
 });
 const db = new Client({ connectionString: dbUrl.href });
 // Delay only API traffic. Keep the real driver, server, SQL and pool queue.
+const addedRoundTripMs = Number(process.argv[4] ?? 100);
 const proxy = createServer((downstream) => {
   const upstream = createConnection(Number(template.port), "127.0.0.1");
   const close = () => {
     downstream.destroy();
     upstream.destroy();
   };
-  for (const [source, target] of [
-    [downstream, upstream],
-    [upstream, downstream],
+  for (const [source, target, ms] of [
+    [downstream, upstream, Math.floor(addedRoundTripMs / 2)],
+    [upstream, downstream, Math.ceil(addedRoundTripMs / 2)],
   ]) {
     source.setNoDelay();
     source.on("error", close).on("close", close);
     source.on("data", (chunk) => {
       setTimeout(() => {
         if (!target.destroyed) target.write(chunk);
-      }, 50);
+      }, ms);
     });
   }
 });
 const reserve = createServer();
+reserve.unref();
 reserve.listen(0, "127.0.0.1");
 await once(reserve, "listening");
 const port = String(reserve.address().port);
-reserve.close();
 const origin = "http://127.0.0.1:" + port;
 const get = (path) =>
   fetch(origin + path, { signal: AbortSignal.timeout(1500) });
@@ -146,6 +147,7 @@ try {
   if (scenario === "many-users") {
     const additionalUsers = Number(process.argv[3] ?? 100);
     assert(Number.isSafeInteger(additionalUsers) && additionalUsers > 0);
+    assert(Number.isSafeInteger(addedRoundTripMs) && addedRoundTripMs >= 2);
     const { rowCount } = await db.query(
       `INSERT INTO admin.phase1_tenant_user_roles
          (user_id, tenant_id, role_code, status, invited_at, updated_at, record)
@@ -160,7 +162,7 @@ try {
     proxy.listen(0, "127.0.0.1");
     await once(proxy, "listening");
     dbUrl.port = String(proxy.address().port);
-    console.log({ additionalUsers: rowCount, addedRoundTripMs: 100 });
+    console.log({ additionalUsers: rowCount, addedRoundTripMs });
   }
   if (scenario === "missing") {
     await db.query(
@@ -183,6 +185,7 @@ try {
     );
   }
   const observer = new URL("./observe-checkouts.mjs", import.meta.url);
+  reserve.close();
   api = spawn(
     process.execPath,
     ["--import", observer.href, "apps/api/dist/main.js"],
@@ -278,11 +281,28 @@ try {
     console.log("startup rejected and both routes unreachable");
   } else {
     assert.equal(api.exitCode, null, "API exited instead of accepting login");
-    if (scenario === "many-users")
+    if (scenario === "many-users") {
+      // A missing listen subscription would also avoid pool contention.
+      // Confirm that a new viewer actually got a committed identity binding.
+      for (;;) {
+        const result = await db.query(
+          `SELECT 1 FROM iam.identity_role_bindings
+           WHERE source_ref LIKE 'tenant_user_role:load-%:role_binding'
+             AND role_code = 'tenant_viewer' LIMIT 1`,
+        );
+        if (result.rowCount) break;
+        assert(
+          api.exitCode === null && Date.now() < deadline,
+          "backfill did not run",
+        );
+        await delay(100);
+      }
+      console.log("committed tenant_viewer backfill confirmed");
       assert(
         !log.includes("checkout failed"),
         "role backfill starved the pool",
       );
+    }
   }
 } finally {
   if (api) {

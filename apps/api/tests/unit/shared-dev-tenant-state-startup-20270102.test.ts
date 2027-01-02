@@ -181,10 +181,10 @@ describe("tenant startup authority", () => {
       expect(peak).toBe(1);
       expect(pool.connect).toHaveBeenCalledTimes(users.length);
       expect(sync.mock.calls.map(([user]) => user)).toEqual(users);
-      expect(failures).toHaveBeenCalledWith(
-        expect.objectContaining(unavailable),
-        "module init rehydrate",
-      );
+      for (const [error, context] of failures.mock.calls) {
+        expect(error).toMatchObject(unavailable);
+        expect(context).toBe("module init rehydrate");
+      }
       expect(tenants.isTenantStateReady()).toBe(true);
       expect(tenants.findTenantUser("startup", "viewer-7")).toEqual(users[7]);
     } finally {
