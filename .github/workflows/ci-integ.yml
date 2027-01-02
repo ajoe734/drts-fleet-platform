@@ -2548,6 +2548,47 @@ jobs:
           retention-days: 14
       - name: Apply migrations
         run: pnpm db:migrate
+      - name: Verify bounded API checkout and recovery with all six pool slots occupied
+        working-directory: apps/api
+        env:
+          DATABASE_POOL_MAX: "6"
+        run: |
+          timeout 30s node --require tsx/cjs <<'JS'
+          const assert = require("node:assert/strict");
+          const { DatabaseService } = require("./src/common/db/database.service.ts");
+          const { PassengerOtpRepository } = require("./src/modules/passenger-app/otp/passenger-otp.repository.ts");
+          const db = new DatabaseService();
+          const otp = new PassengerOtpRepository(db);
+          async function verify() {
+            const held = await Promise.all(Array.from({length: 6}, () => db.connect()));
+            let entered = 0;
+            const work = [
+              () => db.query("SELECT 1"),
+              () => db.withTransaction(async () => { entered++; }),
+              () => otp.transaction(async () => { entered++; }),
+            ];
+            try {
+              const start = performance.now();
+              await Promise.all(Array.from({length: 14}, (_, i) =>
+                assert.rejects(work[i % work.length](), error =>
+                  error.getStatus() === 503 && error.code === "SERVICE_DEGRADED" &&
+                  error.getResponse().error.details.reason === "DATABASE_POOL_ACQUIRE_TIMEOUT")));
+              assert(performance.now() - start < 7000);
+              assert.equal(db.pool.waitingCount, 0);
+            } finally {
+              held.forEach(client => client.release());
+            }
+            await Promise.all(Array.from({length: 6}, () =>
+              db.withTransaction(() => otp.transaction(tx => tx.now()))));
+            assert.equal(entered, 0);
+            assert.equal(db.pool.idleCount, db.pool.totalCount);
+            await assert.rejects(db.query("SELECT 1 / 0"), {code: "22012"});
+          }
+          verify().finally(() => db.onModuleDestroy()).catch(error => {
+            console.error(error.code ?? error.name);
+            process.exitCode = 1;
+          });
+          JS
       - name: Run integration tests
         run: pnpm run test:integration
       - name: Run PostgreSQL UAT gates serially
