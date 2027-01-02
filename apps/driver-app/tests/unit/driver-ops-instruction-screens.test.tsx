@@ -183,6 +183,7 @@ vi.mock("expo-secure-store", () => ({
 }));
 
 import Earnings from "../../app/earnings";
+import WorkspaceIndex from "../../app/index";
 import Jobs from "../../app/jobs";
 import Sos from "../../app/sos";
 import Trip from "../../app/trip";
@@ -363,6 +364,83 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
       expect(recovered).toContain("987.65");
       expect(recovered).not.toContain("產品待同步");
       expect(recovered).not.toContain("123.45");
+    } finally {
+      act(() => renderer?.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads a missing completed fare on Home only from successful task views, never on fallback", async () => {
+    vi.useFakeTimers();
+    const past = {
+      taskId: "past",
+      orderId: "order-past",
+      driverId: "drv-proxy-001",
+      status: "completed",
+      sourcePlatform: null,
+      completedAt: new Date().toISOString(),
+    };
+    const view = {
+      ...past,
+      sourcePlatform: "drts",
+      orderDomain: "owned",
+      localStatus: past.status,
+      driverActionState: "completed",
+      allowedActions: [],
+      updatedAt: past.completedAt,
+    };
+    const summary = {
+      orderId: past.orderId,
+      quotedFare: { currency: "TWD", amountMinor: 8500 },
+    };
+    const paths: string[] = [];
+    let batches = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.startsWith("/api/driver/task")) paths.push(path);
+      if (path === "/api/driver/task-views") {
+        batches++;
+        if (batches === 1) return new Response(null, { status: 503 });
+        if (batches === 2) return new Response(null, { status: 429 });
+        const item = batches === 3 ? view : { ...view, orderSummary: summary };
+        return Response.json({ data: { items: [item] } });
+      }
+      if (path === "/api/driver/tasks")
+        return Response.json({ data: { items: [past] } });
+      if (path === "/api/driver/tasks/past/order")
+        return Response.json({ data: summary });
+      if (path === "/api/platform-presence")
+        return Response.json({ data: { presences: [], adapterStatuses: [] } });
+      return Response.json({ data: { items: [], enabled: false } });
+    });
+
+    let renderer!: ScreenTestRenderer;
+    const poll = async () => {
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      await flush();
+    };
+    try {
+      await initializeDriverIdentity();
+      await act(async () => {
+        renderer = createScreen(<WorkspaceIndex />);
+      });
+      await flush();
+      expect(paths.splice(0)).toEqual([
+        "/api/driver/task-views",
+        "/api/driver/tasks",
+      ]);
+      expect(visibleScreenText(renderer)).not.toContain("今日預估車資");
+      await poll();
+      expect(paths.splice(0)).toEqual(["/api/driver/task-views"]);
+      await poll();
+      expect(paths.splice(0)).toEqual([
+        "/api/driver/task-views",
+        "/api/driver/tasks/past/order",
+      ]);
+      expect(visibleScreenText(renderer)).toContain("已完成 1 趟");
+      await poll();
+      expect(paths).toEqual(["/api/driver/task-views"]);
+      expect(visibleScreenText(renderer)).toContain("已完成 1 趟");
     } finally {
       act(() => renderer?.unmount());
       vi.useRealTimers();
