@@ -5,6 +5,7 @@ import { Injectable, Logger, OnModuleInit, Optional } from "@nestjs/common";
 import { DatabaseError } from "pg";
 
 import type {
+  ApiErrorEnvelope,
   AuditLogRecord,
   CreateEvidenceDeletionExceptionCommand,
   CreateEvidenceLegalHoldCommand,
@@ -181,12 +182,19 @@ function isDefinitePreConnectSystemError(error: unknown): boolean {
 }
 
 function isDefinitePreCommitWriteRejection(error: unknown): boolean {
-  if (
-    error instanceof ApiRequestError &&
-    error.getStatus() >= 400 &&
-    error.getStatus() < 500
-  ) {
-    return true;
+  if (error instanceof ApiRequestError) {
+    const status = error.getStatus();
+    if (status >= 400 && status < 500) {
+      return true;
+    }
+    // DatabaseService emits this timeout before sending the INSERT. Other
+    // 503s can leave the commit outcome unknown and still require confirmation.
+    return (
+      status === 503 &&
+      error.code === "SERVICE_DEGRADED" &&
+      (error.getResponse() as ApiErrorEnvelope).error?.details?.reason ===
+        "DATABASE_POOL_ACQUIRE_TIMEOUT"
+    );
   }
   if (error instanceof AggregateError) {
     return (
