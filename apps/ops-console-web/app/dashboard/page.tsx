@@ -60,8 +60,9 @@ import {
   resolveOpsStaleLocationKpi,
 } from "./observability-read-state";
 import {
-  OPS_DISPATCH_TASKS_WORKING_LIST,
-  OPS_ORDERS_WORKING_LIST,
+  OPS_DASHBOARD_DISPATCH_TASKS,
+  OPS_DASHBOARD_ORDERS,
+  OPS_DASHBOARD_REPORTS,
 } from "@/lib/working-lists";
 
 type IdentitySummary = { realm?: string; actorType?: string } | null;
@@ -833,9 +834,9 @@ export default async function DashboardPage() {
   // other cards run concurrently and all reads share the render deadline.
   async function loadQueue() {
     const [ordersResponse, dispatchJobsResponse] = await Promise.all([
-      list<OwnedOrderRecord>(OPS_ORDERS_WORKING_LIST, "dashboard.activeOrders"),
+      list<OwnedOrderRecord>(OPS_DASHBOARD_ORDERS, "dashboard.activeOrders"),
       list<DispatchJobRecord>(
-        OPS_DISPATCH_TASKS_WORKING_LIST,
+        OPS_DASHBOARD_DISPATCH_TASKS,
         "dashboard.queueDepth",
       ),
     ]);
@@ -928,7 +929,7 @@ export default async function DashboardPage() {
     ),
     list<IncidentRecord>("/api/incidents", "nav.incidents"),
     list<MaintenanceRecord>("/api/maintenance", "nav.maintenance"),
-    list<ReportJobRecord>("/api/reports/jobs", "nav.reports"),
+    list<Pick<ReportJobRecord, "status">>(OPS_DASHBOARD_REPORTS, "nav.reports"),
     loadOpsObservabilityReadState(() =>
       read("operational-observability", () =>
         client.getEnvelope<OperationalObservabilitySnapshot>(
@@ -983,7 +984,8 @@ export default async function DashboardPage() {
     shifts,
     incidents,
     maintenance,
-    reportJobs,
+    // The shared overview only inspects status when counting failed reports.
+    reportJobs: reportJobs as ReportJobRecord[],
   });
   const criticalIncidentCount = incidents.filter(
     (incident: IncidentRecord) =>

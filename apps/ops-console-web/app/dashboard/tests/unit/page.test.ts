@@ -63,7 +63,19 @@ async function render(scenario = "ok") {
           };
         return envelope(scenario === "closed" ? orders.slice(0, 2) : orders);
       }
-      if (pathname === "/api/dispatch/tasks") return envelope(jobs);
+      if (pathname === "/api/dispatch/tasks") {
+        if (scenario === "partialJobs")
+          return {
+            data: {
+              items: jobs.slice(1),
+              pageInfo: { page: 2, totalPages: 2, totalItems: jobs.length },
+            },
+            meta: { timestamp },
+          };
+        return envelope(jobs);
+      }
+      if (pathname === "/api/reports/jobs" && scenario === "reportFailure")
+        throw new Error("report read unavailable");
       if (pathname === "/api/driver/tasks") {
         if (id === "order-8" && scenario === "denied") throw { status: 403 };
         return envelope(tasks.filter((task) => !id || task.orderId === id));
@@ -92,12 +104,20 @@ async function render(scenario = "ok") {
   return {
     text,
     rows,
+    requests,
     taskReads: requests.filter((path) => path.startsWith("/api/driver/tasks")),
   };
 }
 
 it("counts every active order and pending job before selecting the five visible assignments", async () => {
-  const { text, taskReads } = await render();
+  const { text, requests, taskReads } = await render();
+  expect(requests).toEqual(
+    expect.arrayContaining([
+      "/api/orders?recentDays=30&view=dashboard",
+      "/api/dispatch/tasks?recentDays=30&view=dashboard",
+      "/api/reports/jobs?view=dashboard",
+    ]),
+  );
   expect(text).toContain("In-Progress Orders7");
   expect(text).toContain("Dispatch Queue7");
   expect(text).toContain("Avg ETA 7 min");
@@ -131,4 +151,18 @@ it("does not present a partial page as a complete count or queue", async () => {
   expect(text).toContain("In-Progress Orders—");
   expect(text).not.toContain("ORDER-2");
   expect(taskReads).toEqual([]);
+});
+
+it("does not use a partial dispatch page for counts, ETA or queue ranking", async () => {
+  const { text, taskReads } = await render("partialJobs");
+  expect(text).toContain("In-Progress Orders7");
+  expect(text).toContain("Dispatch Queue—");
+  expect(text).not.toContain("Avg ETA");
+  expect(taskReads).toEqual([]);
+});
+
+it("reports failed status reads without discarding the queue", async () => {
+  const { text } = await render("reportFailure");
+  expect(text).toContain("Reports · Unavailable");
+  expect(text).toContain("Dispatch Queue7");
 });
