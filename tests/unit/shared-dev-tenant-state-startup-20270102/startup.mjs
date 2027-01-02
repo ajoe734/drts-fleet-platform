@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
 const { Client } = createRequire(
@@ -22,6 +22,7 @@ const scenario = process.argv[2] ?? "transient";
 assert(
   [
     "transient",
+    "many-users",
     "exhausted",
     "suspended",
     "missing",
@@ -41,6 +42,26 @@ const admin = new Client({
   connectionString: new URL("/postgres", template).href,
 });
 const db = new Client({ connectionString: dbUrl.href });
+// Delay only API traffic. Keep the real driver, server, SQL and pool queue.
+const proxy = createServer((downstream) => {
+  const upstream = createConnection(Number(template.port), "127.0.0.1");
+  const close = () => {
+    downstream.destroy();
+    upstream.destroy();
+  };
+  for (const [source, target] of [
+    [downstream, upstream],
+    [upstream, downstream],
+  ]) {
+    source.setNoDelay();
+    source.on("error", close).on("close", close);
+    source.on("data", (chunk) => {
+      setTimeout(() => {
+        if (!target.destroyed) target.write(chunk);
+      }, 50);
+    });
+  }
+});
 const reserve = createServer();
 reserve.listen(0, "127.0.0.1");
 await once(reserve, "listening");
@@ -122,6 +143,25 @@ try {
   assert.equal(row.status, scenario === "suspended" ? "suspended" : "active");
   assert.equal(row.loaded_status, row.status);
   console.log({ sha, scenario, ...row });
+  if (scenario === "many-users") {
+    const additionalUsers = Number(process.argv[3] ?? 100);
+    assert(Number.isSafeInteger(additionalUsers) && additionalUsers > 0);
+    const { rowCount } = await db.query(
+      `INSERT INTO admin.phase1_tenant_user_roles
+         (user_id, tenant_id, role_code, status, invited_at, updated_at, record)
+       SELECT 'load-' || n, tenant_id, 'tenant_viewer', status, invited_at, updated_at,
+         record || jsonb_build_object('userId', 'load-' || n,
+           'email', 'load' || n || '@acme.example', 'roleCode', 'tenant_viewer')
+       FROM admin.phase1_tenant_user_roles CROSS JOIN generate_series(1, $3::int) AS n
+       WHERE tenant_id = $1 AND user_id = $2`,
+      [tenantId, actorId, additionalUsers],
+    );
+    assert.equal(rowCount, additionalUsers);
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    dbUrl.port = String(proxy.address().port);
+    console.log({ additionalUsers: rowCount, addedRoundTripMs: 100 });
+  }
   if (scenario === "missing") {
     await db.query(
       "ALTER TABLE admin.phase1_tenant_user_roles RENAME TO unavailable_roles",
@@ -237,12 +277,21 @@ try {
     await checkClosed();
     console.log("startup rejected and both routes unreachable");
   } else {
-    assert.equal(api.exitCode, null);
+    assert.equal(api.exitCode, null, "API exited instead of accepting login");
+    if (scenario === "many-users")
+      assert(
+        !log.includes("checkout failed"),
+        "role backfill starved the pool",
+      );
   }
 } finally {
   if (api) {
     if (api.exitCode === null) api.kill("SIGKILL");
     await exited;
+  }
+  if (proxy.listening) {
+    proxy.close();
+    await once(proxy, "close");
   }
   const timeouts =
     log.match(/checkout failed \d+ timeout exceeded when trying to connect/g) ??
