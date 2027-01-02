@@ -7,6 +7,10 @@ import { ApiRequestError } from "../../../common/api-envelope";
 import type { EncryptedPaymentToken } from "./payment-token-cipher";
 import { deriveEcpayMerchantTradeNo } from "./ecpay-cipher";
 
+// The command digest remains unique across scenarios. Store the opt-in on
+// the original bind claim so 3DS callbacks and new API replicas see it too.
+export const REVIEW_RETRY_BIND_PREFIX = "pax:bind:review-retry:";
+
 export const MAX_BOUND_CARDS_PER_MEMBER = 5;
 
 export const PAYMENT_IDEMPOTENCY_ERROR_CODES = [
@@ -62,12 +66,17 @@ export async function requireActivePaymentMethod(
   id: string,
   allowExpired = false,
   lock = false,
+  provider?: string | null,
 ): Promise<void> {
+  if (provider === null) notFound();
+  const params: unknown[] = [id, passengerId, allowExpired];
+  const providerClause =
+    provider !== undefined ? ` AND provider=$${params.push(provider)}` : "";
   const result = await client.query(
     `SELECT payment_method_id FROM passenger.psp_tokens WHERE payment_method_id=$1 AND drts_passenger_id=$2
-     AND status='active' AND ($3 OR expiry_year::int>EXTRACT(YEAR FROM now()) OR
+     AND status='active'${providerClause} AND ($3 OR expiry_year::int>EXTRACT(YEAR FROM now()) OR
       (expiry_year::int=EXTRACT(YEAR FROM now()) AND expiry_month::int>=EXTRACT(MONTH FROM now())))${lock ? " FOR UPDATE" : ""}`,
-    [id, passengerId, allowExpired],
+    params,
   );
   if (!result.rows[0]) notFound();
 }
@@ -122,13 +131,20 @@ export class PaymentMethodRepository {
     }
   }
 
-  async list(passengerId: string): Promise<PassengerPaymentMethod[]> {
+  async list(
+    passengerId: string,
+    provider?: string | null,
+  ): Promise<PassengerPaymentMethod[]> {
     return this.withAccount(passengerId, async (client) => {
+      if (provider === null) return [];
+      const params: unknown[] = [passengerId];
+      const providerClause =
+        provider !== undefined ? ` AND provider=$${params.push(provider)}` : "";
       const result = await client.query(
         `SELECT payment_method_id,last4,card_type,expiry_month,expiry_year,is_default
-         FROM passenger.psp_tokens WHERE drts_passenger_id=$1 AND status='active'
+         FROM passenger.psp_tokens WHERE drts_passenger_id=$1 AND status='active'${providerClause}
          ORDER BY is_default DESC,created_at,payment_method_id`,
-        [passengerId],
+        params,
       );
       return result.rows.map(method);
     });
@@ -164,16 +180,20 @@ export class PaymentMethodRepository {
     passengerId: string,
     provider: string,
     credential: string,
+    reviewCapture?: "retry_once",
   ): Promise<BindingClaim> {
     const digest = createHash("sha256")
       .update(JSON.stringify([provider, credential]))
       .digest("hex");
-    const idempotencyKey = `pax:bind:${digest}`;
+    const idempotencyKey =
+      (reviewCapture === "retry_once"
+        ? REVIEW_RETRY_BIND_PREFIX
+        : "pax:bind:") + digest;
     return this.withAccount(passengerId, async (client) => {
       await client.query(
         `INSERT INTO passenger.payment_idempotency_keys
           (idempotency_key,operation,drts_passenger_id,entity_id,credential_digest)
-         VALUES ($1,'bind',$2,$3,$4) ON CONFLICT (idempotency_key) DO NOTHING`,
+         VALUES ($1,'bind',$2,$3,$4) ON CONFLICT DO NOTHING`,
         [idempotencyKey, passengerId, randomUUID(), digest],
       );
       const claim = await client.query(
@@ -192,8 +212,8 @@ export class PaymentMethodRepository {
       if (row.outcome === "completed") {
         const stored = await client.query(
           `SELECT payment_method_id,last4,card_type,expiry_month,expiry_year,is_default
-           FROM passenger.psp_tokens WHERE payment_method_id=$1 AND drts_passenger_id=$2 AND status='active'`,
-          [row.entity_id, passengerId],
+           FROM passenger.psp_tokens WHERE payment_method_id=$1 AND drts_passenger_id=$2 AND status='active' AND provider=$3`,
+          [row.entity_id, passengerId, provider],
         );
         if (!stored.rows[0]) notFound();
         completed = method(stored.rows[0]);
@@ -218,8 +238,8 @@ export class PaymentMethodRepository {
       // without making a second method or overwriting another default.
       if (claim.rows[0].outcome !== "completed") {
         const countResult = await client.query(
-          `SELECT COUNT(*)::int AS count FROM passenger.psp_tokens WHERE drts_passenger_id=$1 AND status='active'`,
-          [passengerId],
+          `SELECT COUNT(*)::int AS count FROM passenger.psp_tokens WHERE drts_passenger_id=$1 AND status='active' AND provider=$2`,
+          [passengerId, value.provider],
         );
         const activeCount = Number(countResult.rows[0]?.count ?? 0);
         if (
@@ -232,13 +252,23 @@ export class PaymentMethodRepository {
             "每個會員最多只能綁定 5 張信用卡，請先移除既有卡片後再新增。",
           );
         }
+        const existingProviderDefault = await client.query(
+          `SELECT 1 FROM passenger.psp_tokens WHERE drts_passenger_id=$1::varchar AND status='active' AND provider=$2 AND is_default LIMIT 1`,
+          [passengerId, value.provider],
+        );
+        const shouldBeDefault = existingProviderDefault.rows.length === 0;
+        if (shouldBeDefault) {
+          await client.query(
+            `UPDATE passenger.psp_tokens SET is_default=false WHERE drts_passenger_id=$1::varchar AND status='active' AND is_default AND provider<>$2`,
+            [passengerId, value.provider],
+          );
+        }
         // Both uses must infer varchar; leave the 100-character limit to the
         // column constraint instead of a length-qualified cast that truncates.
         await client.query(
           `INSERT INTO passenger.psp_tokens
            (payment_method_id,drts_passenger_id,provider,token_envelope,last4,card_type,expiry_month,expiry_year,is_default)
-           VALUES ($1,$2::varchar,$3,$4::jsonb,$5,$6,$7,$8,
-             NOT EXISTS(SELECT 1 FROM passenger.psp_tokens WHERE drts_passenger_id=$2::varchar AND status='active' AND is_default))`,
+           VALUES ($1,$2::varchar,$3,$4::jsonb,$5,$6,$7,$8,$9)`,
           [
             value.paymentMethodId,
             passengerId,
@@ -248,6 +278,7 @@ export class PaymentMethodRepository {
             value.cardType,
             value.expiryMonth,
             value.expiryYear,
+            shouldBeDefault,
           ],
         );
         await client.query(
@@ -258,8 +289,8 @@ export class PaymentMethodRepository {
       }
       const stored = await client.query(
         `SELECT payment_method_id,last4,card_type,expiry_month,expiry_year,is_default
-         FROM passenger.psp_tokens WHERE payment_method_id=$1 AND drts_passenger_id=$2 AND status='active'`,
-        [value.paymentMethodId, passengerId],
+         FROM passenger.psp_tokens WHERE payment_method_id=$1 AND drts_passenger_id=$2 AND status='active' AND provider=$3`,
+        [value.paymentMethodId, passengerId, value.provider],
       );
       if (!stored.rows[0]) notFound();
       return method(stored.rows[0]);
@@ -445,9 +476,10 @@ export class PaymentMethodRepository {
   async setDefault(
     passengerId: string,
     id: string,
+    provider?: string | null,
   ): Promise<PassengerPaymentMethod> {
     return this.withAccount(passengerId, async (client) => {
-      await this.requireActive(client, passengerId, id);
+      await this.requireActive(client, passengerId, id, false, provider);
       await client.query(
         "UPDATE passenger.psp_tokens SET is_default=false WHERE drts_passenger_id=$1 AND is_default",
         [passengerId],
@@ -464,12 +496,13 @@ export class PaymentMethodRepository {
   async findRemovableToken(
     passengerId: string,
     id: string,
+    provider?: string | null,
   ): Promise<{
     provider: string;
     tokenEnvelope: EncryptedPaymentToken | null;
   }> {
     return this.withAccount(passengerId, async (client) => {
-      await this.requireActive(client, passengerId, id, true);
+      await this.requireActive(client, passengerId, id, true, provider);
       const used = await client.query(
         `SELECT 1 FROM passenger.booking_histories h
          JOIN ops.phase1_owned_orders o ON o.order_id=h.order_id::text
@@ -512,9 +545,10 @@ export class PaymentMethodRepository {
       provider: string;
       tokenEnvelope: EncryptedPaymentToken | null;
     }) => Promise<void>,
+    provider?: string | null,
   ): Promise<void> {
     await this.withAccount(passengerId, async (client) => {
-      await this.requireActive(client, passengerId, id, true);
+      await this.requireActive(client, passengerId, id, true, provider);
       const assertNoUnsettledRides = async () => {
         const used = await client.query(
           `SELECT 1 FROM passenger.booking_histories h
@@ -566,7 +600,15 @@ export class PaymentMethodRepository {
     passengerId: string,
     id: string,
     allowExpired = false,
+    provider?: string | null,
   ): Promise<void> {
-    await requireActivePaymentMethod(client, passengerId, id, allowExpired);
+    await requireActivePaymentMethod(
+      client,
+      passengerId,
+      id,
+      allowExpired,
+      false,
+      provider,
+    );
   }
 }

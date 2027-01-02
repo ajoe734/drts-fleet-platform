@@ -13,6 +13,8 @@ import {
 import { Throttle } from "@nestjs/throttler";
 
 import type {
+  ApiListData,
+  ApiSuccessEnvelope,
   CreateReportJobCommand,
   GenerateFilingPackageCommand,
 } from "@drts/contracts";
@@ -30,6 +32,14 @@ import {
 } from "../../common/idempotency";
 import { REPORT_JOBS_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
 import { ReportingFilingService } from "./reporting-filing.service";
+
+type ListedReportJob = Awaited<
+  ReturnType<ReportingFilingService["listReportJobsForRead"]>
+>[number];
+type ReportJobList = ApiSuccessEnvelope<ApiListData<ListedReportJob>>;
+type DashboardReportList = ApiSuccessEnvelope<
+  ApiListData<Pick<ListedReportJob, "status">>
+>;
 
 @Controller()
 export class ReportingFilingController {
@@ -149,16 +159,40 @@ export class ReportingFilingController {
     return toApiSuccessEnvelope(result.data, requestId);
   }
 
+  listReportJobs(
+    identity: BootstrapRequestIdentity | null,
+    requestId?: string,
+    view?: undefined,
+  ): Promise<ReportJobList>;
+  listReportJobs(
+    identity: BootstrapRequestIdentity | null,
+    requestId: string | undefined,
+    view: "dashboard",
+  ): Promise<DashboardReportList>;
+  listReportJobs(
+    identity: BootstrapRequestIdentity | null,
+    requestId?: string,
+    view?: string,
+  ): Promise<ReportJobList | DashboardReportList>;
   @Get("reports/jobs")
   @RequireRealms("platform", "ops")
   async listReportJobs(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Headers("x-request-id") requestId?: string,
+    @Query("view") view?: string,
   ) {
     const items = await this.reportingFilingService.listReportJobsForRead(
       requestId,
       identity,
     );
+    // Access policy, export exclusions and the list audit all apply before
+    // projection. Do not send report rows or artifacts to the dashboard.
+    if (view === "dashboard") {
+      return toApiSuccessEnvelope(
+        toApiListData(items.map(({ status }) => ({ status }))),
+        requestId,
+      );
+    }
     return toApiSuccessEnvelope(toApiListData(items), requestId);
   }
 

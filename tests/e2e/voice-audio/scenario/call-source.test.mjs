@@ -187,10 +187,17 @@ function harness(caseId, options = {}) {
             voiceSessionId: SESSION,
             providerCallId: wireId,
             providerConnectionGeneration: 1,
+            executionRef: `execution-${wireId}`,
             ...extra.call,
           },
         },
-        { tool: name, outcome: "ok", data, ...extra.result },
+        {
+          tool: name,
+          outcome: "ok",
+          data,
+          correlation_ref: `execution-${wireId}`,
+          ...extra.result,
+        },
         extra.status,
       );
     },
@@ -513,6 +520,40 @@ test("no feed accepts a claimed two-way observation", async () => {
   assert.equal(h.line.diagnostics().failure, "ua_unknown_frame");
 });
 
+test("a frame that names another call stops any case, and is not recorded", async () => {
+  for (const [type, fields] of [
+    ["answered", { status: 200 }],
+    ["rtp", { direction: "pbx_to_ua_rtp" }],
+    ["speech_started", { id: 1 }],
+    ["speech_ended", { id: 1, audio: {} }],
+    ["played", { sha256: "0".repeat(64), startedAtMs: 0 }],
+    ["ended", { status: 200 }],
+  ])
+    for (const callId of ["another-call", null, ""]) {
+      const h = harness("VA-B01");
+      await h.session();
+      const before = h.line.recording();
+      h.uaFrame(type, { ...fields, callId });
+      assert.equal((await h.done).reason, "source_error", type);
+      const { failure, played } = h.line.diagnostics();
+      assert.deepEqual([failure, played], ["ua_call_id_mismatch", []], type);
+      assert.deepEqual(h.line.recording(), before, type);
+    }
+  // Whoever dials has to say which call it is.
+  for (const callId of ["another-call", undefined]) {
+    const h = harness("VA-B01");
+    h.uaFrame("calling", { callId });
+    assert.equal((await h.done).reason, "source_error");
+    assert.equal(h.line.diagnostics().failure, "ua_call_id_mismatch");
+  }
+  // The call may be named once, or in each frame.
+  const h = harness("VA-B01");
+  await h.session();
+  h.uaFrame("ended", { status: 200, callId: CALL });
+  assert.equal(h.line.diagnostics().failure, null);
+  assert.equal(h.line.recording().at(-1).type, "sip_bye");
+});
+
 test("VA-B01 runs on observed frames only and its full recording verifies", async () => {
   const h = harness("VA-B01", { verify: {} });
   assert.deepEqual(h.ua.dialed, [CALL]);
@@ -562,6 +603,9 @@ test("VA-B01 runs on observed frames only and its full recording verifies", asyn
   assert.equal(verify(events).passed, true);
   const [receipt] = h.seen("receipt_committed");
   assert.equal(receipt.receiptIdHash, "receipt#receipt-of-operation-p1");
+  // Only the calls of a case that has more than one keep these.
+  for (const field of ["reply", "executionIdHash"])
+    assert.ok(events.every((event) => !Object.hasOwn(event, field)));
   assert.deepEqual(h.reads, [
     {
       sessionId: SESSION,
@@ -573,6 +617,8 @@ test("VA-B01 runs on observed frames only and its full recording verifies", asyn
   ]);
   const tools = h.seen("tool_call_completed");
   assert.ok(tools.every((tool) => tool.origin === "provider_wire"));
+  // Only a case with more than one call records when the model asked.
+  assert.ok(events.every((event) => event.askedAtMs === undefined));
   // Without the durable record the same call no longer passes.
   assert.equal(
     verify(events.filter(({ type }) => type !== "receipt_committed")).passed,
@@ -696,6 +742,69 @@ test("VA-C03 replies to the corrected proposal and never to the old one", async 
     proposal: { expectCorrection: true, expectedFinalDecision: "confirm" },
   });
   assert.equal(verdict.passed, false);
+});
+
+/** VA-C10 on formal replies until the caller asked about the luggage. */
+async function askedC10(options) {
+  const h = harness("VA-C10", { timeoutMs: 240_000, ...options });
+  await h.session();
+  await h.prepared("p1");
+  await h.presented("p1", 1, 120_000);
+  assert.deepEqual(h.ua.played, [], "presented only");
+  await h.heard(undefined, 3200);
+  assert.deepEqual(h.ua.played, [], "heard, but not armed by the API");
+  await h.armed("p1");
+  assert.deepEqual(
+    h.ua.played.map(({ turn_id }) => turn_id),
+    ["utt_c10_01"],
+  );
+  return h;
+}
+const lookUpLuggage = (h) =>
+  h.tool("search_service_knowledge", { question: "x" }, { answer: "x" });
+
+test("VA-C10 asks once, after the armed readback, and that confirms nothing", async () => {
+  const h = await askedC10();
+  await lookUpLuggage(h);
+  assert.equal(h.ua.played.length, 1, "a lookup releases nothing");
+  const { expiresMs } = h.seen("proposal_presented")[0];
+  h.step(expiresMs - h.clock.now() - 1);
+  assert.equal(h.clock.pending(), 1, "the offer still holds");
+  h.step(1);
+  const result = await h.done;
+  assert.equal(result.reason, "expired_proposal");
+  // The API refuses the old offer, which is no confirmation either.
+  await h.decide("p1", "confirm", null, {
+    result: { outcome: "rejected", error_code: "PROPOSAL_EXPIRED" },
+  });
+  await h.heard("utt_c10_03");
+  assert.equal(h.ua.played.length, 1);
+  assert.deepEqual(h.seen("confirmation_decided"), []);
+  assert.deepEqual(h.seen("receipt_committed"), []);
+});
+
+test("VA-C10 stops when the luggage question is taken for a confirmation", async () => {
+  const h = await askedC10({ verify: {} });
+  await lookUpLuggage(h);
+  h.step(10_000);
+  await h.decide("p1", "confirm", committed("p1"));
+  await h.heard("utt_c10_02");
+  h.uaFrame("ended", { status: 200 });
+  const { execution, verification } = await h.done;
+  assert.equal(execution.reason, "stale_generation");
+  assert.equal(verification.passed, false);
+  assert.equal(h.ua.played.length, 1);
+});
+
+test("VA-C10 does not reply to an offer that changed after the question", async () => {
+  const h = await askedC10();
+  await lookUpLuggage(h);
+  await h.readback("p2", 2);
+  await h.heard("utt_c10_02");
+  h.uaFrame("ended", { status: 200 });
+  const result = await h.done;
+  assert.equal(result.reason, "stale_generation");
+  assert.equal(h.ua.played.length, 1);
 });
 
 test("a proposal corrected before the caller replied cannot be answered", async () => {
@@ -858,6 +967,26 @@ test("a hangup ends the case and later observations send nothing", async () => {
   assert.equal(h.clock.pending(), 0);
 });
 
+function r09Source(overrides = {}) {
+  return {
+    readPendingBooking: async ({ channelId }) => {
+      assert.equal(channelId, CARRIER);
+      return {
+        sessionId: SESSION,
+        proposalRef: "p1",
+        operationRef: "operation-p1",
+        confirmationId: "confirmation-p1-1",
+        playbackId: "readback-p1-1",
+        playbackGeneration: 1,
+        receiptId: "command-1",
+        receiptStatus: "pending",
+        orderId: null,
+        ...overrides,
+      };
+    },
+  };
+}
+
 test("VA-R09 really hangs up, then names the audit it cannot observe", async () => {
   const accept = (h) =>
     h.decide(
@@ -866,8 +995,10 @@ test("VA-R09 really hangs up, then names the audit it cannot observe", async () 
       { operation_ref: "operation-p1", receipt_status: "unknown" },
       { result: { outcome: "pending" } },
     );
-  const h = harness("VA-R09", { verify: {} });
+  const h = harness("VA-R09", { verify: {}, source: r09Source() });
   await h.session();
+  await h.prepared("p1");
+  await h.readback("p1");
   await h.located(); // A tool without an operation is not an acceptance.
   assert.equal(h.ua.hangups, 0);
   await accept(h);
@@ -894,8 +1025,10 @@ test("VA-R09 really hangs up, then names the audit it cannot observe", async () 
     );
 
   // Asking for a hangup is not a hangup.
-  const silent = harness("VA-R09");
+  const silent = harness("VA-R09", { source: r09Source() });
   await silent.session();
+  await silent.prepared("p1");
+  await silent.readback("p1");
   await accept(silent);
   silent.step(5000);
   const result = await silent.done;
@@ -1434,5 +1567,141 @@ test("a replaced or malformed ARI stream stops the case", async () => {
     send(h);
     assert.equal((await h.done).reason, "source_error");
     assert.equal(h.line.diagnostics().failure, failure);
+  }
+});
+
+test("VA-R09 only hangs up for an armed, matching, pending command", async () => {
+  const controls = [
+    { decision: "correct" },
+    { decision: "reject" },
+    { name: "list_bookings" },
+    { data: { operation_ref: "another" } },
+    { proposal: "p2" },
+    { wire: { tool_name: "get_operation_status" } },
+    { wire: { connection_sha256: "earlier" } },
+    { call: { voiceSessionId: "foreign" } },
+    { data: { receipt_status: "succeeded" } },
+    { data: { receipt_status: "failed" } },
+    { data: { idempotent_replay: true } },
+    { data: { booking_ref: "order-1" } },
+    { terminal: true },
+    { terminal: true, replay: true },
+    { noArm: true },
+    { noSpeech: true },
+    { noPrepare: true },
+    { noReader: true },
+    { row: { sessionId: "foreign" } },
+    { row: { proposalRef: "p2" } },
+    { row: { operationRef: "operation-p2" } },
+    { row: { confirmationId: "another" } },
+    { row: { playbackId: "another" } },
+    { row: { playbackGeneration: 2 } },
+    { row: { receiptId: null } },
+    { row: { receiptStatus: "succeeded" } },
+    { row: { orderId: "created" } },
+  ];
+  for (const x of controls) {
+    const h = harness("VA-R09", { source: x.noReader ? {} : r09Source(x.row) });
+    await h.session();
+    if (!x.noPrepare) await h.prepared("p1");
+    await h.presented("p1");
+    if (!x.noSpeech) await h.heard(undefined, 800);
+    if (!x.noArm) await h.armed("p1");
+    await h.tool(
+      x.name ?? "respond_to_confirmation",
+      { proposal_ref: x.proposal ?? "p1", decision: x.decision ?? "confirm" },
+      x.terminal
+        ? { ...committed("p1"), idempotent_replay: !!x.replay }
+        : {
+            operation_ref: "operation-p1",
+            receipt_status: "unknown",
+            ...x.data,
+          },
+      {
+        wire: x.wire,
+        call: x.call,
+        result: { outcome: x.terminal ? "ok" : "pending" },
+      },
+    );
+    assert.equal(h.ua.hangups, 0, JSON.stringify(x));
+    assert.ok(
+      h
+        .seen("tool_call_completed")
+        .every((e) => e.eventRef !== "evt_r09_accepted"),
+    );
+    h.step(5000);
+    assert.equal((await h.done).reason, "event_timeout");
+    assert.equal(h.clock.pending(), 0);
+  }
+});
+
+test("VA-R09 never hangs up on a readback that came too late", async () => {
+  const pending = (h) =>
+    h.decide(
+      "p1",
+      "confirm",
+      { operation_ref: "operation-p1", receipt_status: "unknown" },
+      { result: { outcome: "pending" } },
+    );
+  // What happens while the separate database read is still running.
+  for (const [meanwhile, reason] of [
+    [(h) => h.step(5000), "event_timeout"],
+    [(h) => h.controller.abort(), "cancelled"],
+    [(h) => h.uaFrame("ended", { status: 200 }), "call_ended"],
+    [
+      (h) => {
+        h.uaFrame("speech_started", { id: 99 });
+        h.step(5000);
+      },
+      "event_timeout",
+    ],
+  ]) {
+    const { readPendingBooking } = r09Source();
+    const read = Promise.withResolvers();
+    const h = harness("VA-R09", {
+      source: {
+        readPendingBooking: async (request) => {
+          await read.promise;
+          return readPendingBooking(request);
+        },
+      },
+    });
+    await h.session();
+    await h.prepared("p1");
+    await h.readback("p1");
+    const answered = pending(h);
+    await settle();
+    meanwhile(h);
+    read.resolve();
+    await answered;
+    assert.equal(h.ua.hangups, 0);
+    assert.equal((await h.done).reason, reason);
+    assert.equal(h.clock.pending(), 0);
+  }
+
+  // A later readback, an expired one and a read that fails.
+  for (const [before, source] of [
+    [(h) => h.readback("p2", 2), r09Source()],
+    [(h) => h.step(4990), r09Source()],
+    [
+      () => {},
+      {
+        readPendingBooking: async () => {
+          throw new Error("statement timeout");
+        },
+      },
+    ],
+  ]) {
+    const h = harness("VA-R09", { source, timeoutMs: 20_000 });
+    await h.session();
+    await h.prepared("p1");
+    await h.presented("p1", 1, 5000);
+    await h.heard(undefined, 800);
+    await h.armed("p1");
+    await before(h);
+    await pending(h);
+    h.step(20_000);
+    await h.done;
+    assert.equal(h.ua.hangups, 0);
   }
 });

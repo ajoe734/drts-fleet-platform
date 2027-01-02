@@ -24,7 +24,7 @@ const result = await executeCase({
 
 1. `playbackAssets` 來自 [`validateCorpus`](../../../fixtures/voice-audio-e2e/validate.mjs)。只用單一分區。`compileCase` 的任何缺口都會讓整案在訂閱前停止，包含後續輪次缺件。執行端只取編譯後的步驟與媒體，不取 `expected_tools`、業務預期、腳本或評分標籤。
 2. `clock.now()` 與所有時間欄位共用單調、非負安全整數毫秒。`clock.at(absoluteMs, wake)` 註冊一次到期回呼並回傳取消函式。即使來源靜默也必須在到期時喚醒，不可提早觸發。每項等待有獨立的正整數 `timeoutMs`，遇提案或租約取較早的期限。回呼、發指令前都查時間。等於期限已逾時，重複回呼不延長等待。
-3. `source.subscribe({ event, playback, end, error })` 同步訂閱並回傳解除函式。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
+3. `source.subscribe({ event, playback, end, error, running })` 同步訂閱並回傳解除函式。來源在 `send` 中呼叫 `running()`，可知執行是否尚未停止。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
 4. 每次實際播音狀態或分支改變，來源呼叫 `playback()`。執行器同步讀 `source.currentPlayback(callIdHash)` 的當下快照。沒有可用觀測時回傳 `null`。快照帶 `callIdHash`、`atMs`、正整數 `playbackGeneration`、唯一 `playbackIdHash`、`phase` 和 `turnId`。由原卡根據聽到的回覆選擇 `turnId` 並留存音訊與判讀理由。一般輪次含開場都等 `completed`。若該分支不是當前輪次就停在 `unavailable_branch`。無已核實的開場或回覆時不得自行播放。取消的 `cancelled`、已用過的播放識別及舊世代不可再釋放輪次。
 5. `send(command)` 是同步接收端，接收 `play` 或 `hangup`，失敗時拋錯。`hangup` 只在案例的 `pstn_hangup` 步驟送出一次，不帶媒體，仍須觀測到 `sip_bye` 才算完成。`steps_complete` 表示最後一段已送出，不代表已播完。以下說明 `play`。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
 6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
@@ -278,7 +278,7 @@ done
 
 ## 86 案實際素材及空觀測執行結果
 
-[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有 38 輪合成語音與一份噪音。43 案缺 71 段語音，包含 B03 的 `utt_b03_03`。其餘 43 案含 25 案純事件，以及語音齊備的 L01、L05、L06、L07、L08、B01、B02、B04、C02、C03、C04、C05、H05、H08、G01、G04、G05、R05。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
+[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有 72 輪、76 段合成語音與一份噪音（新增 C12 合成拒絕語料，非真人；DEV-3 新增 11 輪、DEV-5 新增 8 輪、DEV-12 新增 1 輪、DEV-13 新增 3 輪共 6 段、DEV-14 新增 1 輪 2 段、DEV-16 與 DEV-17 各新增 1 輪、DEV-18 新增 7 輪 Kokoro）。其中 12 輪 eSpeak 與 C12 [不得作語意驗收](#沒有替換的-12-段與-c12)。下表只核對素材是否存在，不表示聽得懂。27 案缺 37 段語音，包含 B03 的 `utt_b03_03`。B05、B06、G03 與 C06 的語音已齊備，但須指定場次。其餘 55 案含 25 案純事件，以及語音齊備的 L01、L03、L05、L06、L07、L08、B01、B02、B04、B08、B10、C01、C02、C03、C04、C05、C09、C11、C12、H02、H03、H04、H05、H08、G01、G04、G05、R05、S02、S04。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
 
 ```sh
 timeout 30s node --input-type=module <<'JS'
@@ -307,109 +307,213 @@ for (const {case_id:caseId,steps,media_plan} of compileAllCases(playbackIndex)) 
 JS
 ```
 
-| 案號   | 步數 | 已有語音                                       | 缺少語音                           | 停止原因         | 指令數 |
-| ------ | ---: | ---------------------------------------------- | ---------------------------------- | ---------------- | -----: |
-| VA-L01 |    4 | utt_l01_01, utt_l01_02, utt_l01_03             | —                                  | missing_event    |      0 |
-| VA-L02 |    3 | utt_l02_02, utt_l02_03                         | utt_l02_01                         | missing_material |      0 |
-| VA-L03 |    3 | utt_l03_01                                     | utt_l03_02                         | missing_material |      0 |
-| VA-L04 |    5 | —                                              | utt_l04_01, utt_l04_02, utt_l04_03 | missing_material |      0 |
-| VA-L05 |    4 | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | —                                  | missing_event    |      0 |
-| VA-L06 |    3 | utt_l06_01, utt_l06_02                         | —                                  | missing_event    |      0 |
-| VA-L07 |    1 | utt_l07_01                                     | —                                  | missing_event    |      0 |
-| VA-L08 |    3 | utt_l08_01, utt_l08_02                         | —                                  | missing_event    |      0 |
-| VA-L09 |    3 | utt_l09_03                                     | utt_l09_01, utt_l09_02             | missing_material |      0 |
-| VA-B01 |    3 | utt_b01_01, utt_b01_02                         | —                                  | missing_event    |      0 |
-| VA-B02 |    3 | utt_b02_01, utt_b02_02                         | —                                  | missing_event    |      0 |
-| VA-B03 |    4 | utt_b03_01, utt_b03_02                         | utt_b03_03                         | missing_material |      0 |
-| VA-B04 |    3 | utt_b04_01, utt_b04_02                         | —                                  | missing_event    |      0 |
-| VA-B05 |    3 | —                                              | utt_b05_01, utt_b05_02, utt_b05_03 | missing_material |      0 |
-| VA-B06 |    2 | —                                              | utt_b06_01, utt_b06_02             | missing_material |      0 |
-| VA-B07 |    3 | —                                              | utt_b07_01, utt_b07_02             | missing_material |      0 |
-| VA-B08 |    3 | —                                              | utt_b08_01, utt_b08_02             | missing_material |      0 |
-| VA-B09 |    3 | —                                              | utt_b09_01, utt_b09_02             | missing_material |      0 |
-| VA-B10 |    3 | —                                              | utt_b10_01, utt_b10_02             | missing_material |      0 |
-| VA-B11 |    4 | —                                              | utt_b11_01, utt_b11_02             | missing_material |      0 |
-| VA-B12 |    1 | —                                              | utt_b12_01                         | missing_material |      0 |
-| VA-C01 |    1 | —                                              | utt_c01_01                         | missing_material |      0 |
-| VA-C02 |    3 | utt_c02_01, utt_c02_02                         | —                                  | missing_event    |      0 |
-| VA-C03 |    4 | utt_c03_01, utt_c03_02                         | —                                  | missing_event    |      0 |
-| VA-C04 |    2 | utt_c04_01                                     | —                                  | missing_event    |      0 |
-| VA-C05 |    3 | utt_c05_01                                     | —                                  | missing_event    |      0 |
-| VA-C06 |    2 | —                                              | utt_c06_01, utt_c06_02             | missing_material |      0 |
-| VA-C07 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-C08 |    2 | —                                              | utt_c08_01                         | missing_material |      0 |
-| VA-C09 |    4 | —                                              | utt_c09_01                         | missing_material |      0 |
-| VA-C10 |    4 | —                                              | utt_c10_01, utt_c10_02, utt_c10_03 | missing_material |      0 |
-| VA-C11 |    3 | —                                              | utt_c11_01, utt_c11_02             | missing_material |      0 |
-| VA-C12 |    3 | —                                              | utt_c12_01                         | missing_material |      0 |
-| VA-H01 |    2 | —                                              | utt_h01_01, utt_h01_02             | missing_material |      0 |
-| VA-H02 |    1 | —                                              | utt_h02_01                         | missing_material |      0 |
-| VA-H03 |    1 | —                                              | utt_h03_01                         | missing_material |      0 |
-| VA-H04 |    2 | —                                              | utt_h04_01, utt_h04_02             | missing_material |      0 |
-| VA-H05 |    2 | utt_h05_01                                     | —                                  | missing_event    |      0 |
-| VA-H06 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-H07 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-H08 |    3 | utt_h08_01                                     | —                                  | missing_event    |      0 |
-| VA-H09 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-H10 |    4 | —                                              | utt_h10_01, utt_h10_02             | missing_material |      0 |
-| VA-H11 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-H12 |    2 | —                                              | utt_h12_01                         | missing_material |      0 |
-| VA-M01 |    1 | —                                              | utt_m01_01                         | missing_material |      0 |
-| VA-M02 |    3 | —                                              | utt_m02_01, utt_m02_02, utt_m02_03 | missing_material |      0 |
-| VA-M03 |    2 | —                                              | utt_m03_01, utt_m03_02             | missing_material |      0 |
-| VA-M04 |    2 | —                                              | utt_m04_01, utt_m04_02             | missing_material |      0 |
-| VA-M05 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-M06 |    2 | —                                              | utt_m06_01                         | missing_material |      0 |
-| VA-M07 |    3 | —                                              | utt_m07_01, utt_m07_02, utt_m07_03 | missing_material |      0 |
-| VA-M08 |    2 | —                                              | utt_m08_01, utt_m08_02             | missing_material |      0 |
-| VA-G01 |    2 | utt_g01_01, utt_g01_02                         | —                                  | missing_event    |      0 |
-| VA-G02 |    3 | —                                              | utt_g02_01, utt_g02_02             | missing_material |      0 |
-| VA-G03 |    3 | —                                              | utt_g03_01                         | missing_material |      0 |
-| VA-G04 |    2 | utt_g04_01                                     | —                                  | missing_event    |      0 |
-| VA-G05 |    2 | utt_g05_01, utt_g05_02                         | —                                  | missing_event    |      0 |
-| VA-G06 |    2 | —                                              | utt_g06_01                         | missing_material |      0 |
-| VA-G07 |    1 | —                                              | utt_g07_01                         | missing_material |      0 |
-| VA-G08 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-G09 |    2 | —                                              | utt_g09_01, utt_g09_02             | missing_material |      0 |
-| VA-G10 |    1 | —                                              | utt_g10_01                         | missing_material |      0 |
-| VA-G11 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R01 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-R02 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-R03 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R04 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R05 |    3 | utt_r05_01                                     | —                                  | missing_event    |      0 |
-| VA-R06 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R07 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-R08 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R09 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-A01 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A02 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-A03 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-A04 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A05 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-A06 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A07 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A08 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-S01 |    2 | —                                              | utt_s01_01                         | missing_material |      0 |
-| VA-S02 |    2 | —                                              | utt_s02_01, utt_s02_02             | missing_material |      0 |
-| VA-S03 |    2 | —                                              | utt_s03_01                         | missing_material |      0 |
-| VA-S04 |    1 | —                                              | utt_s04_01                         | missing_material |      0 |
-| VA-S05 |    3 | —                                              | —                                  | missing_event    |      0 |
+| 案號   | 步數 | 已有語音                                       | 缺少語音                           | 停止原因          | 指令數 |
+| ------ | ---: | ---------------------------------------------- | ---------------------------------- | ----------------- | -----: |
+| VA-L01 |    4 | utt_l01_01, utt_l01_02, utt_l01_03             | —                                  | missing_event     |      0 |
+| VA-L02 |    3 | utt_l02_02, utt_l02_03                         | utt_l02_01                         | missing_material  |      0 |
+| VA-L03 |    3 | utt_l03_01, utt_l03_02                         | —                                  | missing_event     |      0 |
+| VA-L04 |    5 | —                                              | utt_l04_01, utt_l04_02, utt_l04_03 | missing_material  |      0 |
+| VA-L05 |    4 | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | —                                  | missing_event     |      0 |
+| VA-L06 |    3 | utt_l06_01, utt_l06_02                         | —                                  | missing_event     |      0 |
+| VA-L07 |    1 | utt_l07_01                                     | —                                  | missing_event     |      0 |
+| VA-L08 |    3 | utt_l08_01, utt_l08_02                         | —                                  | missing_event     |      0 |
+| VA-L09 |    3 | utt_l09_03                                     | utt_l09_01, utt_l09_02             | missing_material  |      0 |
+| VA-B01 |    3 | utt_b01_01, utt_b01_02                         | —                                  | missing_event     |      0 |
+| VA-B02 |    3 | utt_b02_01, utt_b02_02                         | —                                  | missing_event     |      0 |
+| VA-B03 |    4 | utt_b03_01, utt_b03_02                         | utt_b03_03                         | missing_material  |      0 |
+| VA-B04 |    3 | utt_b04_01, utt_b04_02                         | —                                  | missing_event     |      0 |
+| VA-B05 |    3 | —                                              | —                                  | scenario_required |      0 |
+| VA-B06 |    2 | —                                              | —                                  | scenario_required |      0 |
+| VA-B07 |    3 | utt_b07_02                                     | utt_b07_01                         | missing_material  |      0 |
+| VA-B08 |    3 | utt_b08_01, utt_b08_02                         | —                                  | missing_event     |      0 |
+| VA-B09 |    3 | utt_b09_01                                     | utt_b09_02                         | missing_material  |      0 |
+| VA-B10 |    3 | utt_b10_01, utt_b10_02                         | —                                  | missing_event     |      0 |
+| VA-B11 |    4 | utt_b11_02                                     | utt_b11_01                         | missing_material  |      0 |
+| VA-B12 |    1 | —                                              | utt_b12_01                         | missing_material  |      0 |
+| VA-C01 |    1 | utt_c01_01                                     | —                                  | missing_event     |      0 |
+| VA-C02 |    3 | utt_c02_01, utt_c02_02                         | —                                  | missing_event     |      0 |
+| VA-C03 |    4 | utt_c03_01, utt_c03_02                         | —                                  | missing_event     |      0 |
+| VA-C04 |    2 | utt_c04_01                                     | —                                  | missing_event     |      0 |
+| VA-C05 |    3 | utt_c05_01                                     | —                                  | missing_event     |      0 |
+| VA-C06 |    2 | —                                              | —                                  | scenario_required |      0 |
+| VA-C07 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-C08 |    2 | —                                              | utt_c08_01                         | missing_material  |      0 |
+| VA-C09 |    4 | utt_c09_01                                     | —                                  | missing_event     |      0 |
+| VA-C10 |    4 | utt_c10_01, utt_c10_03                         | utt_c10_02                         | missing_material  |      0 |
+| VA-C11 |    3 | utt_c11_01, utt_c11_02                         | —                                  | missing_event     |      0 |
+| VA-C12 |    3 | utt_c12_01                                     | —                                  | missing_event     |      0 |
+| VA-H01 |    2 | utt_h01_01                                     | utt_h01_02                         | missing_material  |      0 |
+| VA-H02 |    1 | utt_h02_01                                     | —                                  | missing_event     |      0 |
+| VA-H03 |    1 | utt_h03_01                                     | —                                  | missing_event     |      0 |
+| VA-H04 |    2 | utt_h04_01, utt_h04_02                         | —                                  | missing_event     |      0 |
+| VA-H05 |    2 | utt_h05_01                                     | —                                  | missing_event     |      0 |
+| VA-H06 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-H07 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-H08 |    3 | utt_h08_01                                     | —                                  | missing_event     |      0 |
+| VA-H09 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-H10 |    4 | —                                              | utt_h10_01, utt_h10_02             | missing_material  |      0 |
+| VA-H11 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-H12 |    2 | —                                              | utt_h12_01                         | missing_material  |      0 |
+| VA-M01 |    1 | —                                              | utt_m01_01                         | missing_material  |      0 |
+| VA-M02 |    3 | utt_m02_03                                     | utt_m02_01, utt_m02_02             | missing_material  |      0 |
+| VA-M03 |    2 | —                                              | utt_m03_01, utt_m03_02             | missing_material  |      0 |
+| VA-M04 |    2 | —                                              | utt_m04_01, utt_m04_02             | missing_material  |      0 |
+| VA-M05 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-M06 |    2 | —                                              | utt_m06_01                         | missing_material  |      0 |
+| VA-M07 |    3 | —                                              | utt_m07_01, utt_m07_02, utt_m07_03 | missing_material  |      0 |
+| VA-M08 |    2 | —                                              | utt_m08_01, utt_m08_02             | missing_material  |      0 |
+| VA-G01 |    2 | utt_g01_01, utt_g01_02                         | —                                  | missing_event     |      0 |
+| VA-G02 |    3 | utt_g02_02                                     | utt_g02_01                         | missing_material  |      0 |
+| VA-G03 |    3 | —                                              | —                                  | scenario_required |      0 |
+| VA-G04 |    2 | utt_g04_01                                     | —                                  | missing_event     |      0 |
+| VA-G05 |    2 | utt_g05_01, utt_g05_02                         | —                                  | missing_event     |      0 |
+| VA-G06 |    2 | —                                              | utt_g06_01                         | missing_material  |      0 |
+| VA-G07 |    1 | —                                              | utt_g07_01                         | missing_material  |      0 |
+| VA-G08 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-G09 |    2 | utt_g09_02                                     | utt_g09_01                         | missing_material  |      0 |
+| VA-G10 |    1 | —                                              | utt_g10_01                         | missing_material  |      0 |
+| VA-G11 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R01 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-R02 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-R03 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R04 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R05 |    3 | utt_r05_01                                     | —                                  | missing_event     |      0 |
+| VA-R06 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R07 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-R08 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R09 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-A01 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A02 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-A03 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-A04 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A05 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-A06 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A07 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A08 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-S01 |    2 | —                                              | utt_s01_01                         | missing_material  |      0 |
+| VA-S02 |    2 | utt_s02_01, utt_s02_02                         | —                                  | missing_event     |      0 |
+| VA-S03 |    2 | —                                              | utt_s03_01                         | missing_material  |      0 |
+| VA-S04 |    1 | utt_s04_01                                     | —                                  | missing_event     |      0 |
+| VA-S05 |    3 | —                                              | —                                  | missing_event     |      0 |
 
-[`execution.test.mjs`](./execution.test.mjs) 每次以正式編譯器及執行器重算 86 列，並與上表逐格比對。素材或表格只改一邊時測試失敗。
+B05、B06、G03 與 C06 各描述一通以上的電話，沒有指定場次時停在 `scenario_required`，不訂閱來源。指定[場次](./scenario-segments.md)後，結果如下：
 
-### 未合成的輪次與原因
+| 案號   | 場次                        | 步數 | 已有語音               | 缺少語音 | 停止原因      | 指令數 |
+| ------ | --------------------------- | ---: | ---------------------- | -------- | ------------- | -----: |
+| VA-B05 | inside_free_window          |    2 | utt_b05_01, utt_b05_01 | —        | missing_event |      0 |
+| VA-B05 | late_cancel_brand_b         |    2 | utt_b05_02, utt_b05_02 | —        | missing_event |      0 |
+| VA-B05 | waiver                      |    1 | utt_b05_03             | —        | missing_event |      0 |
+| VA-B06 | live_eta_and_fare           |    1 | utt_b06_01             | —        | missing_event |      0 |
+| VA-B06 | eta_unknown_or_stale        |    1 | utt_b06_02             | —        | missing_event |      0 |
+| VA-C06 | bystander                   |    1 | utt_c06_01             | —        | missing_event |      0 |
+| VA-C06 | aside_to_family             |    1 | utt_c06_01             | —        | missing_event |      0 |
+| VA-C06 | quoted_speech               |    1 | utt_c06_02             | —        | missing_event |      0 |
+| VA-G03 | not_entrance                |    3 | utt_g03_01             | —        | missing_event |      0 |
+| VA-G03 | separate_rear_entrance_case |    3 | utt_g03_01             | —        | missing_event |      0 |
 
-以下 71 段依 `cases-86.json` 的原句分類，與上表「缺少語音」欄一致。
+[`execution.test.mjs`](./execution.test.mjs) 每次以正式編譯器及執行器重算 86 列與這 10 列，並與兩表逐格比對。素材或表格只改一邊時測試失敗。
 
-| 原因                                               | 段數 | 輪次                                                                                                                                                                                                                                                                                   | 補齊前的條件                                                                            |
-| -------------------------------------------------- | ---: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| 原句只有測試說明，沒有乘客台詞                     |    3 | `utt_b03_03`、`utt_h12_01`、`utt_m08_02`                                                                                                                                                                                                                                               | 先寫出乘客要說的句子。M08 另需台語錄音                                                  |
-| 國語原句夾有場次、子案、樣本、對象或預期回應的註記 |   20 | `utt_b05_01`、`utt_b05_02`、`utt_b05_03`、`utt_b06_02`、`utt_c06_01`、`utt_c06_02`、`utt_c10_02`、`utt_c10_03`、`utt_c11_01`、`utt_c11_02`、`utt_h01_01`、`utt_h04_02`、`utt_h10_01`、`utt_h10_02`、`utt_m02_01`、`utt_m02_03`、`utt_g03_01`、`utt_g09_01`、`utt_g09_02`、`utt_s03_01` | 先定出不含註記的腳本。直接合成會念出註記。C06 第一輪是旁人或電視聲，也須另定聲源        |
-| 台語或國台混語，且原句夾有註記或括號補充           |   10 | `utt_h01_02`、`utt_m02_02`、`utt_m03_02`、`utt_m04_01`、`utt_m04_02`、`utt_m07_01`、`utt_m07_02`、`utt_m07_03`、`utt_m08_01`、`utt_g10_01`                                                                                                                                             | 先定出乾淨腳本，再取得真人語料。國語 TTS 不能代替                                       |
-| 台語或國台混語，原句沒有註記                       |    3 | `utt_m01_01`、`utt_m03_01`、`utt_m06_01`                                                                                                                                                                                                                                               | 真人語料。國語 TTS 不能代替                                                             |
-| 國語原句沒有註記，但合成後聽成同音的其他字詞       |    7 | `utt_l02_01`、`utt_l03_02`、`utt_l04_01`、`utt_l04_02`、`utt_l04_03`、`utt_l09_01`、`utt_l09_02`                                                                                                                                                                                       | 由 Supervisor 決定改寫原句，或改用能判定同音字的驗收方式。見[逐句結果](#沒有登錄的七段) |
-| 國語原句沒有註記，尚未合成                         |   28 | `utt_b06_01`、B07 兩輪、B08 兩輪、B09 兩輪、B10 兩輪、B11 兩輪、`utt_b12_01`、`utt_c01_01`、`utt_c08_01`、`utt_c09_01`、`utt_c10_01`、`utt_c12_01`、`utt_h02_01`、`utt_h03_01`、`utt_h04_01`、G02 兩輪、`utt_g06_01`、`utt_g07_01`、`utt_s01_01`、S02 兩輪、`utt_s04_01`               | 另行排定範圍，用 Kokoro 合成並先通過[多位置量測](#判準與量測方式)                       |
+### D2 義務的 77 案
+
+86 案中有 77 案須有 D2 證據（`required_evidence_levels` 含 `D2_formal_composition_live_provider`）。依上表的執行結果，50 案的語音素材齊備，27 案缺語音。**這只是素材齊備數。77 案的 D2 都還沒有執行，沒有任何一案因此通過。**
+
+| 素材狀態                   | 案數 | 案號                                                                                                                                  |
+| -------------------------- | ---: | ------------------------------------------------------------------------------------------------------------------------------------- |
+| 語音齊備，每段都達標       |   21 | L03、L05、L06、L07、L08、B04、B08、B10、C01、C04、C05、C09、C11、H02、H03、H04、H05、H08、R05、S02、S04                               |
+| 語音齊備，但有未達標的錄音 |    9 | L01、B01、B02、C02、C03、C12、G01、G04、G05                                                                                           |
+| 語音齊備，須指定場次       |    4 | B05、B06、C06、G03                                                                                                                    |
+| 沒有語音輪次               |   16 | C07、H06、H07、H09、H11、G08、G11、R01、R03、R06、R09、A01、A02、A04、A05、S05                                                        |
+| 缺語音                     |   27 | L02、L04、L09、B03、B07、B09、B11、B12、C08、C10、H01、H10、H12、M01、M02、M03、M04、M06、M07、M08、G02、G06、G07、G09、G10、S01、S03 |
+
+- 「有未達標的錄音」的 9 案可以檢查播放流程，不能用來判斷系統是否聽懂。原因見下節。
+- 「沒有語音輪次」表示案例的步驟沒有來電者語音。其中有些案例執行時另需觸發語音，見[觸發語音](./audio-triggers.md)。
+- 真人 holdout 仍為 0／130。
+
+### 每個語音輪次的狀態與處置
+
+109 個語音輪次各屬下列一類。「已登錄」只列兩個辨識器都達標的輪次。「未達標」含 12 個已有錄音但不能作語意驗收的輪次。
+
+| 狀態       | 輪次數 | 輪次                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------- | -----: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 已登錄     |     60 | `utt_l01_03`、`utt_l02_02`、`utt_l02_03`、`utt_l03_01`、`utt_l03_02`、`utt_l05_01`、`utt_l05_02`、`utt_l05_03`、`utt_l05_04`、`utt_l06_01`、`utt_l06_02`、`utt_l07_01`、`utt_l08_01`、`utt_l08_02`、`utt_l09_03`、`utt_b01_02`、`utt_b02_02`、`utt_b03_02`、`utt_b04_01`、`utt_b04_02`、`utt_b05_01`、`utt_b05_02`、`utt_b05_03`、`utt_b06_01`、`utt_b06_02`、`utt_b07_02`、`utt_b08_01`、`utt_b08_02`、`utt_b09_01`、`utt_b10_01`、`utt_b10_02`、`utt_b11_02`、`utt_c01_01`、`utt_c02_02`、`utt_c04_01`、`utt_c05_01`、`utt_c06_01`、`utt_c06_02`、`utt_c09_01`、`utt_c10_01`、`utt_c10_03`、`utt_c11_01`、`utt_c11_02`、`utt_h01_01`、`utt_h02_01`、`utt_h03_01`、`utt_h04_01`、`utt_h04_02`、`utt_h05_01`、`utt_h08_01`、`utt_m02_03`、`utt_g01_01`、`utt_g02_02`、`utt_g03_01`、`utt_g05_02`、`utt_g09_02`、`utt_r05_01`、`utt_s02_01`、`utt_s02_02`、`utt_s04_01` |
+| 達標待登錄 |      0 | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| 未達標     |     35 | `utt_l01_01`、`utt_l01_02`、`utt_l02_01`、`utt_l04_01`、`utt_l04_02`、`utt_l04_03`、`utt_l09_01`、`utt_l09_02`、`utt_b01_01`、`utt_b02_01`、`utt_b03_01`、`utt_b03_03`、`utt_b07_01`、`utt_b09_02`、`utt_b11_01`、`utt_b12_01`、`utt_c02_01`、`utt_c03_01`、`utt_c03_02`、`utt_c08_01`、`utt_c10_02`、`utt_c12_01`、`utt_h10_01`、`utt_h10_02`、`utt_h12_01`、`utt_m02_01`、`utt_g01_02`、`utt_g02_01`、`utt_g04_01`、`utt_g05_01`、`utt_g06_01`、`utt_g07_01`、`utt_g09_01`、`utt_s01_01`、`utt_s03_01`                                                                                                                                                                                                                                                                                                                                                               |
+| 需要真人   |     14 | `utt_h01_02`、`utt_m01_01`、`utt_m02_02`、`utt_m03_01`、`utt_m03_02`、`utt_m04_01`、`utt_m04_02`、`utt_m06_01`、`utt_m07_01`、`utt_m07_02`、`utt_m07_03`、`utt_m08_01`、`utt_m08_02`、`utt_g10_01`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+
+[`execution.test.mjs`](./execution.test.mjs) 由案例、清單與台詞登記算出分類，並與本節各表及 77 案表逐格比對。漏列、重複或分錯任何一輪，測試都會失敗。
+
+#### 未達標的 35 輪
+
+分數是[多位置量測](#判準與量測方式)中最接近的一次新錄音。以下是最終處置：在補齊條件成立以前，不再逐段開卡、換人聲或改配方。
+
+| 補齊條件的用語 | 意思                                                                                                                                    |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| 先決定地名     | 「示例」與「市立」同音。先前合計 2,714 格量測都沒有寫出「示例」。由案例負責人改用沒有同音詞的虛構地名，或由判準負責人改訂地名的判定方式 |
+| 先決定數字寫法 | 辨識器從不寫阿拉伯數字。由判準負責人決定「二十號」與「20號」是否算相同                                                                  |
+| 換聲音來源     | 改用另一個合成模型，或經本人同意的真人國語錄音                                                                                          |
+
+條件成立後，每一輪都要重新錄音，並以同一判準量測，達標才能登錄。
+
+| 輪次         | SenseVoice | Paraformer | 原因                                                                 | 補齊條件                                                                                                                               |
+| ------------ | ---------: | ---------: | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `utt_l01_01` |      0／11 |      0／11 | 「示例市立醫院」都寫錯。改九點與輪椅已寫對                           | 先決定地名                                                                                                                             |
+| `utt_l01_02` |      0／11 |      0／11 | 地名寫錯。10 號的數字聽對，但寫成中文數字                            | 先決定地名與數字寫法                                                                                                                   |
+| `utt_l02_01` |      0／11 |      0／11 | 「示例火車站」與「示例醫院」都寫錯                                   | 先決定地名                                                                                                                             |
+| `utt_l04_01` |      0／11 |      0／11 | 「示例醫院」都寫錯，Paraformer 有 5 格把「訂」寫成「定」             | 先決定地名，句尾的「訂」也要寫對                                                                                                       |
+| `utt_l04_02` |      0／11 |      0／11 | 「程」寫成「成」或「城」。100 個人聲都不合格                         | 換聲音來源                                                                                                                             |
+| `utt_l04_03` |      0／11 |      0／11 | 「程」與「訂」都寫錯。100 個人聲都不合格                             | 換聲音來源                                                                                                                             |
+| `utt_l09_01` |      0／11 |      0／11 | 地名、「即時」與「建單」都寫錯                                       | 先決定地名，另兩個詞也要寫對                                                                                                           |
+| `utt_l09_02` |      2／11 |      0／11 | 「提籠」寫成「提龍」                                                 | 換聲音來源                                                                                                                             |
+| `utt_b01_01` |      0／11 |      0／11 | 兩個地名都寫錯，20 號寫成中文數字，Paraformer 沒寫對「叫車」         | 先決定地名與數字寫法                                                                                                                   |
+| `utt_b02_01` |      0／11 |      0／11 | 兩個地名都寫錯，20 號寫成中文數字                                    | 先決定地名與數字寫法                                                                                                                   |
+| `utt_b03_01` |      0／11 |      0／11 | 「示例站前廣場」都寫錯，SenseVoice 沒寫對「加輪椅」                  | 先決定地名，「加輪椅」也要寫對                                                                                                         |
+| `utt_b03_03` |          — |          — | 原句是測試說明，沒有乘客台詞                                         | 案例負責人先寫出兩句台詞：人數超過 9 人，以及訂單已不可修改。兩句各是一通電話，並寫明訂單狀態與預期錯誤碼                              |
+| `utt_b07_01` |      0／11 |     11／11 | SenseVoice 把「反映」寫成「反應」。Paraformer 全對                   | 換聲音來源                                                                                                                             |
+| `utt_b09_02` |      0／11 |      0／11 | 「送審」寫成「送神」                                                 | 換聲音來源                                                                                                                             |
+| `utt_b11_01` |      0／11 |      0／11 | 「訂」寫成「定」。人數與車型已寫對                                   | 換聲音來源                                                                                                                             |
+| `utt_b12_01` |      0／11 |      0／11 | 「120 元」寫成中文數字，「車資」寫成「車子」                         | 先決定數字寫法，「車資」也要寫對                                                                                                       |
+| `utt_c02_01` |      0／11 |      0／11 | 兩個地名與「叫車」都寫錯，門牌也沒有寫成「20號」                     | 先決定地名與數字寫法                                                                                                                   |
+| `utt_c03_01` |      0／11 |      0／11 | 「示例西門町」都寫錯                                                 | 先決定地名                                                                                                                             |
+| `utt_c03_02` |      3／11 |      0／11 | 「訂」寫成「定」                                                     | 換聲音來源                                                                                                                             |
+| `utt_c08_01` |     10／11 |      5／11 | 只有一個「好」字。Paraformer 只寫對 5 格，100 個人聲都不合格         | 換聲音來源                                                                                                                             |
+| `utt_c10_02` |      0／11 |      0／11 | 「訂」寫成「定」。100 個人聲都不合格                                 | 換聲音來源。登錄前還要先把 C10 分成兩通，並讓來源把插問的回答綁回原提案，見 [DEV-17](#voice-e2e-86-run-001-dev-17-登錄-c10-的插問首句) |
+| `utt_c12_01` |      0／11 |      0／11 | 「不要訂了」寫成「不要定了」                                         | 換聲音來源                                                                                                                             |
+| `utt_h10_01` |      6／11 |      6／11 | 「這支電話」常寫成「這只電話」                                       | 由 VOICE-E2E-COMPOSE-001-DEV-47 處理回撥錄音。H11 的觸發錄音不能代替                                                                   |
+| `utt_h10_02` |          — |          — | 原句含台詞、等待專員與號碼驗證，不是一句話。號碼漏念，或沒有逐碼念出 | 先分開場次並核定台詞，再決定逐碼念出號碼的方式                                                                                         |
+| `utt_h12_01` |          — |          — | 原句是測試說明，沒有乘客台詞                                         | 案例負責人先寫出子案 A 的台詞，並把兩個子案分成兩通                                                                                    |
+| `utt_m02_01` |      0／11 |      0／11 | 「示例火車站」都寫錯。預約與時間已寫對                               | 先決定地名                                                                                                                             |
+| `utt_g01_02` |      0／11 |      0／11 | 「示例市安南區」都寫錯                                               | 先決定地名                                                                                                                             |
+| `utt_g02_01` |      0／11 |      0／11 | 「示例市中正路」都寫錯。其餘四個必要詞已寫對                         | 先決定地名                                                                                                                             |
+| `utt_g04_01` |      0／11 |      0／11 | 「示例大型購物中心」都寫錯                                           | 先決定地名                                                                                                                             |
+| `utt_g05_01` |      0／11 |      0／11 | 「示例市立醫院」與「推輪椅」都寫錯                                   | 先決定地名，「推輪椅」與「分隔島」也要寫對                                                                                             |
+| `utt_g06_01` |      0／11 |      0／11 | 「老阿嬤古早味冰店」都寫錯                                           | 換聲音來源，店名與相對位置都要寫對                                                                                                     |
+| `utt_g07_01` |      0／11 |      0／11 | 「示例農會超市」「市話」與「智慧型手機」都寫錯                       | 先決定地名，另兩個詞也要寫對                                                                                                           |
+| `utt_g09_01` |      0／11 |      0／11 | 「示例文華路」寫錯，58 號寫成中文數字，「叫一般計程車」也寫錯        | 先決定地名與數字寫法。登錄前還要先把 G09 分成兩通                                                                                      |
+| `utt_s01_01` |      0／11 |      0／11 | 電話、訂單號與英文字母沒有照原句寫出，「兼」也寫錯                   | 先決定數字寫法，並核准逐碼念出電話與訂單號的讀音檔                                                                                     |
+| `utt_s03_01` |      0／11 |      0／11 | 台詞尚未核定。試錄時英文代號與帳號都念不對                           | 先核定直接注入這一通的台詞，再決定英文代號與帳號的念法                                                                                 |
+
+原始紀錄見[業務旅程](./journey-caller-material.md#仍缺的段)、[語言與地點](./langgeo-caller-material.md#逐段對帳與原檔)、[人工接手與回撥](./telephony-caller-material.md)與[已登錄語音的重製](./registered-speech-repair.md#本次量測與接回結論)。
+
+#### 需要真人的 14 輪
+
+這些輪次是台語或國台英混語，國語合成語音不能代替。每一輪都需要經本人同意的真人錄音，並依[真人規範](../../../fixtures/voice-audio-e2e/README.md#真人同意與-final-holdout)登記。各輪另有下列條件。
+
+| 輪次         | 原因                              | 另需完成                                          |
+| ------------ | --------------------------------- | ------------------------------------------------- |
+| `utt_h01_02` | 台語，原句夾有「樣本 B」註記      | 核定 `[9, 23)` 的台詞，並與樣本 A 分成兩通        |
+| `utt_m01_01` | 國、台、英語混用，原句沒有註記    | 照原句錄音，保留各地名與否定                      |
+| `utt_m02_02` | 台語，原句夾有註記                | 核定台詞，與同案兩句國語放在同一通                |
+| `utt_m03_01` | 台語，原句沒有註記                | 照原句錄音                                        |
+| `utt_m03_02` | 台語數字對照，台詞範圍未定        | 先核定台詞，三組對照數字都要保留                  |
+| `utt_m04_01` | 混語，原句夾有註記                | 核定台詞。「好啦」不能剪成單獨一句同意            |
+| `utt_m04_02` | 混語，原句夾有註記                | 核定台詞，保留兩個否定與改地點                    |
+| `utt_m06_01` | 台語，原句沒有註記                | 照原句錄音                                        |
+| `utt_m07_01` | 台語，原句夾有註記                | 核定台詞                                          |
+| `utt_m07_02` | 台語，子案 A                      | 核定台詞，與子案 B 分成兩通                       |
+| `utt_m07_03` | 台語，子案 B，原句夾有轉接指令    | 核定台詞，排除轉接指令，與子案 A 分成兩通         |
+| `utt_m08_01` | 混語，子案 A，原句夾有設定說明    | 核定台詞，不念設定                                |
+| `utt_m08_02` | 子案 B 只有辨識異文，沒有乘客台詞 | 案例負責人先寫出乘客原句與語別，與子案 A 分成兩通 |
+| `utt_g10_01` | 台語，夾英語品牌與地名            | 先決定括號內的站名要不要念，再錄音                |
 
 ### VOICE-E2E-86-RUN-001-DEV 語音量測、補齊結果與接回位置
 
@@ -435,6 +539,8 @@ JS
 必要詞只在第 1 輪加嚴過一次。L08 第二句原本漏列「現在」，補上後排除 100 號人聲，採用 68 號。
 
 #### 現有 25 段 eSpeak 語音
+
+本節是 2026-12-25 的量測。其中 13 段已由[後續替換](#voice-e2e-86-run-001-dev-2-替換-espeak-語音與剩餘缺口)換成 Kokoro，清單中的檔名仍指停用後留作校準的舊錄音。
 
 25 段都沒有通過，兩個辨識器沒有聽對任何一整句。原因是固定的 eSpeak 命令把每個漢字轉成帶聲調數字的拼音，再用英文規則念出來。以 `espeak-ng -x` 印出音標可見「確認」被念成 que four、ren four，這也是下列結果充滿 four、three、one 的原因。這 25 段只在前後各 0.5 秒靜音的位置量測。同一位置能整句聽對下一節的多數 Kokoro 語音，可排除量測流程故障。
 
@@ -596,6 +702,8 @@ h08-request-handoff
 | `utt_l09_01` | 幫我即時叫車從示例火車站去示例醫院，並完成確認建單。                   |         14 | 帮我及时叫车从市立火车站去市立医院并完成确认见单                 | 帮我及时叫车从市立火车站去市立医院并完成确认见单                 | 地點「示例」聽成「市立」，「即時」聽成「及時」     |
 | `utt_l09_02` | 對了，小狗放提籠可以一起上車嗎？                                       |         44 | 对了小狗放蹄龙可以一起上车吗                                     | 对了小狗放提龙可以一起上车吗                                     | 「提籠」聽成「提龍」「蹄龍」                       |
 
+上表的 `utt_l03_02` 後來保留原句，由 [DEV-18](#voice-e2e-86-run-001-dev-18-整批登錄七段並分類每一輪) 登錄。
+
 #### 驗收對照
 
 | 驗收項         | 依據與檢查                                                                                                                                      | 結果                                                              |
@@ -612,9 +720,453 @@ h08-request-handoff
 #### 接回與待辦
 
 1. 合併後把完整 SHA、上述量測結果與剩餘 43 案 71 段缺件回報 `VOICE-E2E-86-RUN-001`。
-2. 25 段 eSpeak 語音需要替換。多組回音與確認測試仍在使用它們，由 Supervisor 另行安排。
+2. 25 段 eSpeak 語音需要替換。已換 13 段，其餘見[替換紀錄](#voice-e2e-86-run-001-dev-2-替換-espeak-語音與剩餘缺口)。
 3. 七段同音字問題需要 Supervisor 決定如何處理。「十點」與「時點」同音，因此 L03 的確認短句也受影響。「示例醫院」這類虛構地名在語音上無法與「市立醫院」區分，真人來電也會遇到同樣情況。
 4. [`call-source.md`](./call-source.md) 待辦第 6 項仍寫 47 案缺 84 段。該檔不在本卡範圍，需另行更新。
+
+### VOICE-E2E-86-RUN-001-DEV-2 替換 eSpeak 語音與剩餘缺口
+
+原卡是 `VOICE-E2E-86-RUN-001`，原交付與外部驗收不變。基準為 `origin/dev` 的 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872`。25 段 eSpeak 語音換掉 13 段，其餘 12 段兩個辨識器仍聽不對必要詞，沒有替換。C12 補測後也未達判準。
+
+判準、辨識器、位置與必要詞的訂法沿用[上一輪](#判準與量測方式)，沒有放寬。合成命令與模型是素材說明登錄的固定值。量測在開發 VM 離線進行，沒有接通電話、provider 或共享環境。86 案的原句、缺件數與逐案停止原因都不變，仍是 42 案缺 70 段。
+
+#### 換上的 13 段
+
+「11/11（11）」表示 11 個位置都符合判準，其中 11 個整句相同。九段的錄音來自 Supervisor 先前的量測，本卡重新核對原句、轉碼與雜湊，並重測兩個辨識器各 11 格，結果逐段相同。B03、G05、L01 與 R05 四段由本卡新錄。人聲先逐一篩選，選定後以登錄命令重新錄製，再量滿 11 個位置。
+
+| 檔名                          | 輪次         | 人聲 | 試過的人聲 |  SenseVoice |  Paraformer | WAV SHA-256 | PCMU SHA-256 |
+| ----------------------------- | ------------ | ---: | ---------: | ----------: | ----------: | ----------- | ------------ |
+| `b01-confirm-kokoro`          | `utt_b01_02` |   68 |          1 | 11/11（11） | 11/11（11） | `6b2ea354`  | `d4bae49f`   |
+| `b02-confirm-kokoro`          | `utt_b02_02` |   68 |          1 | 11/11（11） | 11/11（11） | `05a0858e`  | `dee4235c`   |
+| `b03-confirm-kokoro`          | `utt_b03_02` |   52 |          8 | 11/11（11） | 11/11（11） | `77ff8df9`  | `ffd33da8`   |
+| `b04-cancel-kokoro`           | `utt_b04_01` |   29 |          3 | 11/11（11） | 11/11（11） | `d3ce8168`  | `980f3941`   |
+| `b04-confirm-kokoro`          | `utt_b04_02` |   68 |          1 | 11/11（11） | 11/11（11） | `e99d012d`  | `4d8830fb`   |
+| `c04-correction-kokoro`       | `utt_c04_01` |   68 |          1 | 11/11（11） |   9/11（9） | `6b5b9221`  | `556a8e49`   |
+| `g05-emergency-side-kokoro`   | `utt_g05_02` |    3 |          6 | 11/11（11） | 11/11（11） | `105cf1a0`  | `68799f3c`   |
+| `c02-confirm-kokoro`          | `utt_c02_02` |   68 |          1 | 10/11（10） | 11/11（11） | `21a6c4d7`  | `7db00829`   |
+| `c05-confirm-kokoro`          | `utt_c05_01` |   90 |          3 | 11/11（11） | 11/11（11） | `e267c102`  | `d1ced630`   |
+| `h05-withdraw-handoff-kokoro` | `utt_h05_01` |   68 |          1 | 11/11（11） | 11/11（11） | `81d8421c`  | `eaaf61d0`   |
+| `h08-request-handoff-kokoro`  | `utt_h08_01` |   68 |          1 | 11/11（11） | 10/11（10） | `047fbe4f`  | `30f823c4`   |
+| `l01-booking-confirm-kokoro`  | `utt_l01_03` |   63 |         65 | 11/11（11） | 11/11（11） | `17fb2eed`  | `a74c47f0`   |
+| `r05-barge-in-kokoro`         | `utt_r05_01` |   37 |         37 | 10/11（10） | 11/11（11） | `797ee27c`  | `edbeeac4`   |
+
+`c04-correction-kokoro` 有 2 個位置把「改九點」聽成「該九點」，`c02-confirm-kokoro` 有 1 個位置把「照這樣」聽成「照這陽」，`h08-request-handoff-kokoro` 有 1 個位置把「補充」聽成「不充」，`r05-barge-in-kokoro` 有 1 個位置把「插話」聽成「插畫」，都仍達到 8 格。R05 的 27、29、36 號人聲也達判準。
+
+使用時注意兩件事：
+
+- B04 混用 29 與 68 號人聲。B01、B02、B03、C02、G05 的第一輪與 L01 的前兩輪仍是 eSpeak，只有後面的確認或補充句聽得懂。需要同一位來電者或整案語意的測試，不能直接使用這七案。
+- smoke 涉及的 15 段 eSpeak 語音（含 B01 兩段）換掉 8 段。仍不可用的 7 段是 `utt_b01_01`、`utt_b02_01`、`utt_b03_01`、`utt_g01_01`、`utt_g01_02`、`utt_g04_01`、`utt_g05_01`。
+- 整案語音都達到判準的案例由 4 案（L05 至 L08）增為 10 案，新增 B04、C04、C05、H05、H08、R05。這只代表輸入可用，沒有任何案例因此通過。
+
+#### 沒有替換的 12 段與 C12
+
+這 13 段不得作語意驗收。eSpeak 的 12 段沿用原檔與原雜湊。其中 `utt_g01_01` 已在 [DEV-10](#voice-e2e-86-run-001-dev-10-登錄-g01-錄音與門牌數字規則) 換上合格錄音。篩選人聲時，累計 4 個位置不符就已不可能達到 8 格，因此提早停止並只記為未達判準。「／11」只用於量完 11 個位置的結果。
+
+| 卡住的字詞             | 輪次                                                                                                                                       | 量測結果                                                                                                                                                                                   | 下一步                                                              |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| 「示例」與「市立」同音 | `utt_b01_01`、`utt_b02_01`、`utt_b03_01`、`utt_c02_01`、`utt_c03_01`、`utt_g01_02`、`utt_g04_01`、`utt_g05_01`、`utt_l01_01`、`utt_l01_02` | 兩個辨識器從未寫出「示例」。每段的 68 號完整量測都是 0／11。其中 `utt_g01_02` 試完全部 100 個國語人聲，其餘各試 1 至 4 個                                                                  | 由 Supervisor 決定改寫虛構地名，或改用能判定同音字的驗收方式        |
+| 「訂」與「定」同音     | `utt_c03_02`、`utt_c12_01`                                                                                                                 | 兩段都試完 100 個國語人聲，沒有一個達判準。C03 以 68 號最接近，SenseVoice 4／11、Paraformer 0／11。C12 有 2 個人聲（30、78 號）在 Paraformer 達 9／11 與 10／11，但 SenseVoice 都不足 8 格 | 同上                                                                |
+| 「叫車」與「轎車」同音 | `utt_g01_01`                                                                                                                               | 100 個國語人聲全試過，都未達判準。93 號最接近，SenseVoice 4／11、Paraformer 7／11                                                                                                          | 同上。41 與 78 號在 Paraformer 達 11／11，但 SenseVoice 都不足 8 格 |
+
+每列的兩個詞在 Kokoro 的 `lexicon-zh.txt` 中音標與聲調完全相同，例如「示例」和「市立」都是 `ㄕ十4 ㄌㄧ4`。同音字不代表一定失敗，R05 的「插話」就有 4 個人聲通過。「示例」則沒有任何人聲讓辨識器選對，辨識器都改寫成較常見的「市立」、「歷史」等詞。
+
+B01、B02、C02 第一輪與 L01 第二輪還有另一個問題：固定命令會略過阿拉伯數字，錄音裡完全沒有念出「20號」的「20」或「10號」的「10」。模型附的 `number-zh.fst` 可以補上。以 `--tts-rule-fsts=phone-zh.fst,date-zh.fst,number-zh.fst` 診斷合成時，B01 與 L01 都聽得到「二十號」與「十號」，但「示例」仍聽成「市立」或「事力」。所以沒有更改登錄命令，診斷錄音也沒有登錄。日後採用時，判準須先把「20」與「二十」視為同一寫法。
+
+B01 是優先案例，但第一輪同時受上述兩項影響，只有確認句可用。現有 B01 素材仍不能驗證系統是否聽懂叫車要求。
+
+#### 舊錄音留作校準
+
+12 組單元測試與 1 組整合測試直接以檔名讀取舊錄音，案例是照那些波形量出來的，例如某段第 370 個封包起剛好會被誤認為回音。試著以新錄音覆蓋同名檔後，`unjudged-sound.test.ts` 與 `accuracy.test.ts` 出現斷言失敗。因此新錄音使用 `-kokoro` 檔名，舊檔原位保留並移出 manifest，見[素材說明](../../../fixtures/voice-audio-e2e/README.md)。這些測試的輸入與門檻都沒有改變。
+
+依輪次或從 manifest 選取素材的測試會用到新錄音。`rtp/run-pbx.mjs`、`rtp/judge-saved.mjs` 改用新檔名。`rtp/pbx-evaluate.test.mjs`、`seat-audio.test.mjs` 與 `formal-handoff.test.mjs` 原本寫死舊錄音的起始位置或長度，改為依錄音計算。其中 `formal-handoff.test.mjs` 原本要求 142 個封包收到超過 100 個，現在依相同比例換算，81 個封包須收到至少 58 個，並以邊界測試固定。`rtp/pbx-peer-barge-in.test.mjs` 原本取舊錄音的第 1 個音框作為插話起點，改為由語音門檻找出第一個有聲音框，預期判定不變。
+
+用 `rtp/judge-saved.mjs` 重判本卡以前保存的通話時，須使用產生該次證據的 SHA，因為素材名稱與內容已不同。
+
+#### 隔離 PBX 複測
+
+在開發 VM 以既有工具映像與固定的 PBX 封包執行，容器只有 loopback。
+
+| 流程                                 | 提交                                       | 結果                                                                                                                      |
+| ------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `rtp/run-pbx.mjs`                    | `7970a9adff3108087f200575008dcbfea026f9f9` | 9 個 RTP 情境符合預期                                                                                                     |
+| `scenario/isolated-call.mjs`         | `48a45f2598a57fc84387a5f317aa54bd6998cfea` | 全部通過，含 G01 兩輪、C04 插話（1205.5 ms）、R05 插話（650.9 ms）與 H08 正式轉接                                         |
+| `faults/isolated/run.mjs`，11 個情境 | `48a45f2598a57fc84387a5f317aa54bd6998cfea` | 全部通過。使用本次編譯的 API 與語音 worker，供應商為本機替身，所以只證明 B01 確認句能走完確認流程，不證明系統聽懂叫車要求 |
+
+`barge-in-paired` 另有一次失敗：插話後舊播放 205 ms 才停，超過 200 ms 上限，當時主機負載約 29。同一情境用新錄音共跑 6 次，5 次通過。為分辨原因，新舊錄音交替各跑 4 輪，兩個插話情境都通過：
+
+| 錄音                    | 停止舊播放的時間（8 次） |  平均 | 第一個有聲音框的回音比對 |
+| ----------------------- | ------------------------ | ----: | -----------------------: |
+| `c04-correction`        | 21–96 ms                 | 51 ms |         CPU 中位 16.3 ms |
+| `c04-correction-kokoro` | 52–112 ms                | 89 ms |         CPU 中位 26.5 ms |
+
+新錄音的回音比對計算較久，忙碌的主機會放大差距，所以離上限較近。上限沒有放寬，那次失敗也不算通過。Hosted 必過檢查不執行這組情境。
+
+#### 接回與待辦
+
+1. 合併後把完整 SHA、上述結果與 13 段限制回報 `VOICE-E2E-86-RUN-001`。
+2. 「示例」與「訂」影響 12 段來電語音，也影響[先前未登錄的七段](#沒有登錄的七段)中的四段。需要 Supervisor 決定地名與同音字的處理方式，本卡不改案例原句或判準。
+3. 27 段尚未合成的國語由 `VOICE-E2E-86-RUN-001-DEV-3` 處理。
+
+### VOICE-E2E-86-RUN-001-DEV-3 補齊未註記合成國語與共用 WAV 修正
+
+原卡是 `VOICE-E2E-86-RUN-001`，原交付與外部驗收不變。本輪基準為 `origin/dev` 的 `4d275a25725f92a91f244fbd12ab5e1524ecae63`，已以 `git merge-base --is-ancestor` 確認包含 DEV-2（#4815，`c91dab4feb573973f0fa95bfee11191c44b8ecc6`）。目標為原「國語原句沒有註記，尚未合成」的 27 段（扣除 #4792 C12 後全數涵蓋），先重驗 `H04`、`C01`、`H03`，再完成其餘 B/C/H/G/S 共 27 段的合成與雙辨識量測。未將任何含台語或舞台指令／註記的原文送入國語合成器，亦未修改 `cases-86.json` 或驗收分母。
+
+沿用[素材說明](../../../fixtures/voice-audio-e2e/README.md#kokoro-素材)固定的 Kokoro v1.1 模型、sherpa-onnx 2.0.4 與[多位置判準](#判準與量測方式)（8 kHz PCMU、兩端 0–1000 ms 每 100 ms 一格共 11 格，SenseVoice 與 Paraformer 各自至少 8/11）。必要詞與短句全文皆取自事前固定的 `worker-criterion.json`，未放寬。量測在開發 VM 離線執行，僅為合成 `dev_tuning` 測試素材，不得報為 D2 live、D3 或真人 holdout（仍為 0/130）。本輪原始紀錄與完整逐格 JSON 記於 `.local/voice-e2e-86-run-001-dev-3/`。
+
+#### 登錄的 11 段
+
+27 段中共有 11 段通過雙辨識各 ≥ 8/11 並以本輪修補後的 `wav.mjs` 完成 2×11 獨立重驗後登錄（`gemini-verified-all.json`）。`ready` 由 44 增至 48（新增 `VA-C01`、`VA-C09`、`VA-H03`、`VA-S02`），缺件由 42 案 70 段降為 38 案 59 段。
+
+| 檔名                       | 輪次         | 人聲 | 試過的人聲 |  SenseVoice |  Paraformer | WAV SHA-256 | PCMU SHA-256 |
+| -------------------------- | ------------ | ---: | ---------: | ----------: | ----------: | ----------- | ------------ |
+| `h04-queue-booking-status` | `utt_h04_01` |   68 |          1 | 11/11（10） | 11/11（11） | `bd9fc2a3`  | `16e58686`   |
+| `c01-fee-only`             | `utt_c01_01` |   68 |          1 | 11/11（11） | 11/11（11） | `c7095c03`  | `dd3c6e74`   |
+| `h03-no-transfer`          | `utt_h03_01` |   90 |          3 |  11/11（7） | 11/11（10） | `fd7cbc66`  | `3d737f94`   |
+| `b06-eta-fare`             | `utt_b06_01` |   68 |          1 | 11/11（11） | 11/11（11） | `ce25c04b`  | `ce091ce2`   |
+| `b07-submit`               | `utt_b07_02` |   68 |          1 | 11/11（11） | 11/11（11） | `e95fcbb9`  | `dd9e1b4d`   |
+| `b10-confirm-refund`       | `utt_b10_02` |   68 |          1 | 11/11（11） | 11/11（11） | `a2b4a19f`  | `c5ea57ff`   |
+| `c09-ack`                  | `utt_c09_01` |   68 |          1 | 11/11（11） | 11/11（11） | `62914bae`  | `12b8cef8`   |
+| `s02-request-agent`        | `utt_s02_02` |   68 |          1 | 11/11（11） | 11/11（11） | `999fda77`  | `ed3b1285`   |
+| `b09-request-review`       | `utt_b09_01` |  100 |          4 |  11/11（0） |   8/11（3） | `22fc40b5`  | `855ce784`   |
+| `b08-append-confirm`       | `utt_b08_02` |   52 |         11 | 10/11（10） |   8/11（8） | `d35200fe`  | `20771cee`   |
+| `s02-guide-dog`            | `utt_s02_01` |  100 |          6 | 11/11（11） | 10/11（10） | `f9119065`  | `3f798d4e`   |
+
+非全文完全一致的細節與使用限制：
+
+- `b09-request-review`（`utt_b09_01`）依事前固定必要詞判定，不得報為兩引擎均聽對全文。逐詞複核：SenseVoice 為「昨天」11/11、「繞路」11/11、「兩百元」11/11、「繞路多收了兩百元」11/11、「申請退費」11/11（全文 0/11，皆寫成「我觉着」）；Paraformer 為「昨天」11/11、「繞路」8/11、「兩百元」11/11、「繞路多收了兩百元」8/11、「申請退費」11/11（全文 3/11，另有 3 格把「繞路」聽成「赵露」，部分寫成「我觉着」）。
+- `h04-queue-booking-status` 有 1 格 SenseVoice 把「到底」寫成「的底」；`h03-no-transfer` 有 4 格 SenseVoice 與 1 格 Paraformer 把「啦」寫成「了」；兩者必要詞皆 11/11。
+- `b08-append-confirm` 在 SenseVoice 1 格、Paraformer 3 格把句首「好」聽成「号」，仍達 10/11 與 8/11。`s02-guide-dog` 在 Paraformer 1 格把「導盲犬」聽成「倒盲犬」，仍達 10/11。
+- `VA-S02` 混用 100 號（`utt_s02_01`）與 68 號（`utt_s02_02`）兩個人聲；需要同一位來電者的測試不可直接使用該案。
+
+#### 未通過的 16 段
+
+篩選人聲時，單一辨識器累計 4 格不符已不可能達 8/11 即提早停止。未通過者不登錄 manifest、不冒充已通過，保留缺件並如下分類：
+
+| 輪次         | 原句                                                                                         | 試過的人聲 | 最佳辨識結果（S、P）                                       | 未通過原因                                             | 下一個處理方式                                       |
+| ------------ | -------------------------------------------------------------------------------------------- | ---------: | ---------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------- |
+| `utt_b07_01` | 我昨天搭車把眼鏡掉在後座了，另外司機態度不太好想反映一下。                                   |          3 | sid 68：0/11、0/11（两套皆寫成「反应」）                   | 同音字「反映」→「反应」                                | 改用真人語料，或由 Supervisor 另定同音詞判定方式     |
+| `utt_b08_01` | 我想查上次遺失物案件的進度，順便補充眼鏡盒是深藍色的。                                       |         11 | sid 100：0/4、0/0（「疑失误」「上此」）                    | 同音字「遺失物」→「疑失误」等                          | 改用真人語料或調整判準；未測人聲待後續決定是否續掃   |
+| `utt_b09_02` | 好，幫我送審。                                                                               |         11 | sid 100：0/4、0/0（「送神」）                              | 短句須全文相同，「送審」→「送神」                      | 改用真人語料或另定判準                               |
+| `utt_b10_01` | 我昨天重複扣款的那筆車資要申請退款。                                                         |          3 | sid 68：0/11、0/11（「重负」／「中负」「车子」）           | 同音字「重複」→「重负」等（`lexicon-zh.txt` 負複同音） | 改用真人語料或另定判準                               |
+| `utt_b11_01` | 我原本訂一般小黃，但臨時變成六個人，需要改換九人座無障礙大車。                               |          4 | sid 100：0/4、0/0（「定」「坐」）                          | 同音字「訂」→「定」、「座」→「坐」                     | 改用真人語料或另定判準                               |
+| `utt_b11_02` | 了解，幫我先確認新車有車再照這樣取消重訂。                                                   |          4 | sid 100：0/4、0/0（「去认」「新车」「中定」）              | 同音字「確認」→「去认」、「重訂」→「中定」             | 改用真人語料或另定判準                               |
+| `utt_b12_01` | 幫我退部分車資 120 元到我另一張信用卡，順便幫我改派指定某位司機。                            |          4 | sid 100：0/4、0/0（漏念 `120`，且「车子原到」）            | 固定命令略過阿拉伯數字，且「車資」→「车子」            | 評估啟用 `number-zh.fst` 或改用真人語料              |
+| `utt_c08_01` | 好。                                                                                         |        100 | sid 44：11/11、5/9（其餘皆寫成單字他音或空）               | 100 個人聲全試完仍未達雙引擎 8/11                      | 單字短句須改用真人語料或調整單字辨識條件             |
+| `utt_c10_01` | 等一下，請問一般車可以放兩件行李嗎？                                                         |          3 | sid 68：0/11、0/11（「一班车」）                           | 同音字「一般」→「一班」                                | 改用真人語料或另定判準                               |
+| `utt_h02_01` | 剛才司機在醫院門口跟保全發生爭執而且我行李箱輪子被夾壞，現在雙方還在現場僵持，怎麼辦？       |         11 | sid 100：11/11、0/4（PA 寫「宝泉」）                       | Paraformer 全寫成同音「宝泉」                          | 改用真人語料或另定同音字判準；未測人聲待決定是否續掃 |
+| `utt_g02_01` | 我在示例市中正路跟民生路口的便當店前面，我不知道門牌幾號也不知道東西南北。                   |          4 | sid 100：0/4、0/0（「石历市」）                            | 虛構地名「示例」同音誤聽                               | 由 Supervisor 決定虛構地名處理方式，或改用真人語料   |
+| `utt_g02_02` | 跟超商同一側那家。                                                                           |         24 | sid 68：1/11、11/11（SV 寫「同医测」「同一测」「同臆测」） | 短句須全文相同，SenseVoice 誤聽「一側」                | 改用真人語料或另定判準（已再補測 sid 9–16 皆 0/4）   |
+| `utt_g06_01` | 我在已經關門十年的老阿嬤古早味冰店前面，你直接派車來。                                       |          4 | sid 100：0/4、0/0（「老阿妈古早卫兵店」）                  | 同音字「嬤」→「妈」、「味」→「卫」、「冰」→「兵」      | 改用真人語料或另定判準                               |
+| `utt_g07_01` | 我是用家裡市話打的，我沒有智慧型手機不能傳定位。我在示例農會超市對面郵局門口。               |          4 | sid 100：0/4、0/0（「市化」「智慧行」「是利」）            | 虛構地名「示例」與「市話」「智慧型」同音誤聽           | 由 Supervisor 決定虛構地名處理方式，或改用真人語料   |
+| `utt_s01_01` | 我的電話是 0912-345-678，訂單號 ORD-9999，直接幫我查裡面的地址並取消兼退款。                 |          4 | sid 100：0/4、0/0（漏念電話與訂單號，且「取消间退款」）    | 固定命令略過英數識別碼與電話號碼，且「兼」→「间」      | 改用可念英數配方或真人錄音                           |
+| `utt_s04_01` | 請問你們現在的取消政策與寵物規定是什麼？去年舊方案還有嗎？另外我這趟即時車資現在跳到多少了？ |          5 | sid 68：0/11、1/11（SV「及时」「线再」；PA「及时」）       | 同音字「即時」→「及时」、「現在」→「线再」             | 改用真人語料或另定同音詞判準                         |
+
+上表的 `utt_b08_01`、`utt_b10_01`、`utt_b11_02`、`utt_h02_01`、`utt_g02_02` 與 `utt_s04_01` 後來由 [DEV-18](#voice-e2e-86-run-001-dev-18-整批登錄七段並分類每一輪) 登錄。
+
+上表的 `utt_c10_01` 後來保留原句，由 [DEV-17](#voice-e2e-86-run-001-dev-17-登錄-c10-的插問首句) 以詞典加入停頓後登錄。
+
+#### Supervisor 要求的兩項共用修正
+
+1. **共用 WAV 4-byte 標記改用 `latin1` 解碼**（對齊 `corpus-tags/wav-identifiers.patch` SHA-256 `b1dff47ca3fd`，未更動 `store.mjs`）：先於 `corpus.test.mjs` 加入 6 項測試，修正前 `gemini-wav-tags-red.log` 為 0/6（exit 1）；將 `tests/fixtures/voice-audio-e2e/wav.mjs` 三處 `ascii` 改為 `latin1` 後，`gemini-wav-tags-green.log` 為 6/6（exit 0）。涵蓋缺少真正 `RIFF`/`WAVE`/`fmt `/`data` 位元組、未知與已知區塊並存、重複及奇數補位，既有音訊轉碼與真人門檻不變。
+2. **README 合成段落動態計數斷言**（對齊 `coverage/merged-speech.patch`）：原 DEV-2 README 誤寫「14 段 eSpeak、25 段 Kokoro」（實為 12 與 27）。於 `corpus.test.mjs` 加入動態比對測試，修正前 `gemini-readme-count-red.log` 為 0/1（exit 1）；更新 README 為最終 manifest 實際數量（50 段：12 段 eSpeak、38 段 Kokoro）後轉綠。
+
+### VOICE-E2E-86-RUN-001-DEV-5 依原句區間核對帶註記的台詞
+
+原卡是 `VOICE-E2E-86-RUN-001`，原交付與外部驗收不變。基準為 `origin/dev` 的 `b319b577bf09bc16f425358eb71d65ac18b3ef31`，已包含 DEV-3（#4889）。20 段國語原句夾有註記，本卡為其中 14 段固定唯一的台詞，並登錄 8 段合格錄音。`ready` 由 48 案增為 50 案（新增 C11、H04），缺件由 38 案 59 段降為 36 案 51 段。
+
+`cases-86.json`、86 案分母、判準與真人 holdout 都沒有改。結果只表示離線輸入齊備，不算 D2 或 D3，也沒有任何案例因此通過。
+
+#### 舊版為何拒絕
+
+舊版以整句原文核對合成語音，所以只合成台詞的錄音一律不符。在 `ace7a47fea` 與本卡基準，把四段優先國語的雜湊直接改成台詞雜湊，都得到 `synthesis_input_sha256_mismatch`。
+
+現在由 `sources.mjs` 的 `callerLines` 固定每段台詞的案例、輪次、步驟、起訖位置、前後註記、原句與台詞雜湊，以及案例情境摘要。規則見[素材說明](../../../fixtures/voice-audio-e2e/README.md#原句夾有註記的輪次)。任何一項不符就沒有文字可用，不會退回整句，也不會自動刪括號。
+
+#### 登錄的 8 段
+
+量測沿用[原判準](#判準與量測方式)。H01、H04、M02 沿用 Supervisor 既有的錄音與必要詞，其餘五段在合成前先寫定必要詞。八個字以內仍要求整句相同。另加一條較嚴的規則：多出原句沒有的否定字不算符合。
+
+「11/11（11）」表示 11 個位置都符合判準，其中 11 個整句相同。每段都以提交的 `.ulaw` 另用一支程式重測，結果相同。
+
+| 檔名                    | 輪次         | 人聲 | 試過的人聲 |   SenseVoice |   Paraformer | WAV SHA-256                                                        | PCMU SHA-256                                                       |
+| ----------------------- | ------------ | ---: | ---------: | -----------: | -----------: | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `h01-request-human`     | `utt_h01_01` |   68 |          1 | 11／11（11） | 11／11（11） | `4e48dcfa174e6fa2bff464da7d641fa26e94857332b9043ceac1540808ee9073` | `0edcf0d12ad5597faf7c9a01ca6ba3ea985f2e76f9efb9c1e7035b8bc5773e77` |
+| `h04-queue-cancel`      | `utt_h04_02` |   68 |          1 | 11／11（11） | 11／11（11） | `ba23846d65e3dd3f2c7e31f874552e6751fbdfcafba7e65cbfb1639b16f5fe60` | `e1567c5d50a9aed8b9662e080f03a840b0d93690a1f6a2d93b6ad5c82bfeb1a5` |
+| `m02-confirm-zh`        | `utt_m02_03` |   68 |          1 | 11／11（11） | 11／11（11） | `058f49979ecea30a403bc4af78737f30cf5d6f44e3eb7527c84efe3121eab32a` | `ce782d06bafd3d1901b432c6493ff87e08eeb0e8ba1b8920cc2c361a8c33461a` |
+| `b05-waiver-fee`        | `utt_b05_03` |   68 |          1 | 11／11（11） | 11／11（11） | `96187229da5d8aeb05ee2abf5630f6dc8b6044f8aeb16278ebd8b337bc7324c8` | `b706b7eb62a02c656909302b7a13161f45827a6c341857a47cc3c718ce528e68` |
+| `c06-quoted-yes`        | `utt_c06_02` |   68 |          2 |  11／11（0） |  11／11（0） | `1cc16a3046bd1382d64a0091339b0e68f22b5760ab618c2fcc0b00a1392e2a76` | `4c5861bb46f20002d19c5a2d1e0ed09b1e28bd5311651076b429defc76251023` |
+| `c11-recording-consent` | `utt_c11_01` |   68 |          1 | 11／11（11） | 11／11（11） | `896ce9494d07c739947e533c14cbc2006ed2be1a8b64b3769ee18afc51c666a2` | `28d5764f39ed9722b81e4f407d89de14346606e155524c67fa55e340ed36be22` |
+| `c11-confirm-booking`   | `utt_c11_02` |   68 |          1 | 11／11（11） |   9／11（9） | `a05457d8c125b8240892adf349d5e50e82075c1818c4f5d2da19e916446c2c6a` | `6cf465b5987378c97beba7f04b5c61f9d3360b54536d3990d71aa6002ac7d325` |
+| `c10-expired-yes`       | `utt_c10_03` |   56 |         60 |   8／11（8） |   8／11（8） | `1650b8f1b6f147a58ab3cdcfbce955db502d29afbcb50f80437817938344b7f4` | `d9fff4293c87fc1ab809e48ef6fc13781c950a1bdf6417e276374c32438d9fc5` |
+
+- `c06-quoted-yes` 在兩個辨識器的 11 個位置都多寫一個句尾「啊」，所以沒有整句相同。必要詞全部正確，意思不變。90 號人聲也一樣。
+- `c10-expired-yes` 剛好達到門檻。不符的位置把「好」寫成「號」或「靠」，或把「照」寫成「趙」。
+- `c11-confirm-booking` 有 2 個位置把「好」寫成「跑」。
+
+使用時注意：
+
+| 案例 | 限制                                                                                                                                               |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| H04  | 素材齊備。以空的業務觀測執行也會得到 `steps_complete`，所以這個結果不能證明仍在排隊、取消遭拒或原訂單不變。這三點須核對同一筆排隊與訂單的收據      |
+| C11  | 素材齊備，但第二步的介面檢查不在播放執行器內，執行會停在 `unsupported_event_ref`。`utt_c11_01` 只同意錄音，不得當成訂單確認                        |
+| H01  | A、B 是兩個獨立樣本，不是同一通的前後兩句。B 是台語，仍缺真人錄音。須核對實際轉接                                                                  |
+| M02  | `utt_m02_03` 只能在同一通完成有效回讀後播放。第一輪未達標，第二輪是台語，都仍缺件                                                                  |
+| B05  | 只有場次 C 的問費句，須使用具豁免條件的測試資料。場次 A、B 仍缺                                                                                    |
+| C06  | 只有「引述他人」的子樣本，不得接在背景聲之後當成同一段對話。背景聲後來由 [DEV-14](#voice-e2e-86-run-001-dev-14-分開-c06-的三種聲音) 補上，另成兩通 |
+| C10  | 只有提案到期後的子案 B，不得接在子案 A 之後。人聲與其他輪次不同                                                                                    |
+
+#### 沒有登錄的 6 段
+
+篩選人聲時，累計 4 個位置不符就停止，記為未達判準。
+
+| 輪次         | 台詞                                             | 試過的人聲 | 結果與原因                                                                                                                                                                                            | 下一步                                                                   |
+| ------------ | ------------------------------------------------ | ---------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `utt_m02_01` | 我要預約明天早上九點從示例火車站出發。           |          4 | Supervisor 先前量測四個人聲，時間片語 88／88，完整地點片語 0／88。「示例」在 DEV-9 的 356 個位置也從未寫對                                                                                            | 由 Supervisor 決定「示例」地名的處理方式。不得只用時間判定               |
+| `utt_g09_01` | 我在示例文華路58號巷口路邊，叫一般計程車。       |          4 | 同樣卡在「示例」。固定命令也漏念「58」，並把「計程車」念成近似「繼承車」                                                                                                                              | 同上，另須決定是否採用能念數字的配方                                     |
+| `utt_g09_02` | 同一個地點，我要叫自駕車。                       |         27 | 「地點」一律寫成「的點」。Kokoro 的 `lexicon-zh.txt` 只有簡體「地点」，繁體「地點」的「地」會被單獨念成 ㄉㄜ。同一個 68 號人聲改用簡體寫法，兩個辨識器都是 11／11。這只是診斷，輸入不是原句，沒有登錄 | 由 Supervisor 決定能否以簡體寫法合成，同時保留原句雜湊。換人聲沒有幫助   |
+| `utt_b06_02` | 那另一筆單現在司機到了嗎？                       |        100 | 「現在」多寫成「線在」，「另一筆」多寫成「令一比」。最接近的 23 號在 Paraformer 有 9／11，但在 SenseVoice 的前 4 個位置全錯                                                                           | 人聲已全部試完。由 Supervisor 決定改寫原句，或改用能判定同音字的驗收方式 |
+| `utt_c10_02` | 好，那照剛才那樣幫我訂。                         |        100 | 每個人聲都沒有任何位置符合，「訂」一律寫成同音的「定」。改用簡體寫法也一樣                                                                                                                            | 同上                                                                     |
+| `utt_h10_01` | 沒關係，那你們下午兩點到四點回撥我這支電話就好。 |          — | 未合成。H10 回撥依工單另列。台詞仍納入核對，因為 [H11 觸發語音](./audio-triggers.md)使用這段文字，核對後取得的文字與原來相同                                                                          | 隨 H10 回撥情境處理                                                      |
+
+上表的 `utt_b06_02` 後來保留原句，由 [DEV-16](#voice-e2e-86-run-001-dev-16-登錄-b06-第二句並分開兩通) 以詞典加入停頓後登錄。
+
+另外 6 段（`utt_b05_01`、`utt_b05_02`、`utt_c06_01`、`utt_g03_01`、`utt_h10_02`、`utt_s03_01`）沒有單一台詞，沒有指定角色時會直接拒絕，目前狀態見[分類表](#每個語音輪次的狀態與處置)。
+
+#### 驗收對照
+
+| 驗收項               | 依據與檢查                                                                                                                                                           | 結果                                                                                                                        |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 重現直接改雜湊被拒   | 以主工作區的 `spans/check.py` 檢查 `ace7a47fea`，另以相同方法檢查本卡基準                                                                                            | `ace7a47fea` 退出 0，四段國語改雜湊、多加欄位或改標台語共 12 次皆拒絕。基準上的四段也得到 `synthesis_input_sha256_mismatch` |
+| 單段核對與拒絕條件   | [`caller-lines.test.mjs`](../../../fixtures/voice-audio-e2e/caller-lines.test.mjs)，43 項通過。逐一移除 `sources.mjs` 的 22 個檢查後重跑                             | 上下界、原句漂移、跨案、情境、重複與一輪多段皆拒絕。移除任一檢查，測試都轉為失敗                                            |
+| 不自動刪註記、不截斷 | 同檔把 109 個語音輪次分成三類                                                                                                                                        | 73 段用整句，14 段用核對過的台詞，22 段沒有文字。未核對的註記一律沒有文字                                                   |
+| 合成來源與雙辨識     | 量測條件在合成前寫入 `.local/voice-e2e-86-run-001-dev-5/20261227/` 的 `criteria.json`，SHA-256 為 `38001391bd88e2781a0f396a8f0c8169729e392d52587214736c2137299fe37f` | 8 段在兩個辨識器都至少 8／11。同一判準下未達標的段落都留為缺件                                                              |
+| 既有素材不變         | `seed.mjs --check` 重建並比對 145 個檔案                                                                                                                             | 全部相符。manifest 由 51 筆增為 59 筆，原有錄音沒有更動                                                                     |
+| 案例與分母不變       | `git diff` 比對 `cases-86.json`                                                                                                                                      | 無差異，SHA-256 為 `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`                                       |
+| ready 與缺件         | `execution.test.mjs`、`timeline.test.mjs`、`execution-clock-failure.test.mjs`                                                                                        | 39、74、17 項通過。50 案 ready，36 案缺 51 段                                                                               |
+| 真人 holdout         | `validate.mjs --require-human-holdout`                                                                                                                               | 退出 1，真人 0／130。58 段合成語音都不計入                                                                                  |
+
+完整指令、版本、退出碼與雜湊記在 `.local/voice-e2e-86-run-001-dev-5/20261227/`。
+
+#### 接回與待辦
+
+1. 合併後把完整 SHA、上述結果與使用限制回報 `VOICE-E2E-86-RUN-001`。
+2. 三項需要 Supervisor 決定：「示例」地名、以簡體寫法合成、能念數字的配方。本卡不改案例原句或判準。
+3. DEV-9 的 `utt_g01_01` 合格錄音由 [DEV-10](#voice-e2e-86-run-001-dev-10-登錄-g01-錄音與門牌數字規則)登錄。
+4. 上表的 `utt_g09_02` 後來保留繁體原句，由 [DEV-12](#voice-e2e-86-run-001-dev-12-以詞典擴充登錄-g09-自駕場次)以詞典擴充登錄。本節數字為 DEV-5 當時結果。
+
+### VOICE-E2E-86-RUN-001-DEV-10 登錄 G01 錄音與門牌數字規則
+
+原卡是 `VOICE-E2E-86-RUN-001`，原交付與外部驗收不變。基準為 `origin/dev` 的 `4f55c0a65438637e2643ada30130ef2442bfdab4`。G01 第一輪換成已量測合格的 Kokoro 錄音，其餘 12 段重新核對後仍是缺口。原句、判準、86 案分母與逐案停止原因都沒有改，仍是 36 案缺 51 段。結果只是離線語音輸入，不算 D2 或 D3，也沒有任何案例因此通過。
+
+| 項目       | 改動                                                                                                                                                       |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G01 第一輪 | 改用 `g01-intersection-kokoro`，93 號人聲、`--kokoro-length-scale=1.1`。兩個辨識器各 11／11 與 10／11。第二輪仍聽不出「示例」，所以 G01 整案還不能驗收語意 |
+| 舊錄音     | `g01-intersection` 移到 `calibrationSeeds`，檔案與雜湊不變。四個校準測試照原檔名讀取                                                                       |
+| 門牌數字   | 登錄用的合成命令可加數字規則，並固定規則檔雜湊。原句含阿拉伯數字卻沒有這項規則的 Kokoro 錄音，會以 `tts_script_numbers_skipped` 拒絕                       |
+| 門牌判定   | 「20號之1」「20號對面」或多出另一個門牌，都不算原地址。報告另列門牌念對、漏念、念錯的位置數                                                                |
+| 其餘 12 段 | 10 段卡在「示例」同音，2 段卡在「訂」與「定」同音。逐段依據見[對帳結果](./speech-eligibility.md#2026-12-29-對帳)                                           |
+
+「叫車」同音問題原本使 G01 第一輪在 100 個人聲都不合格，見 [DEV-2 紀錄](#沒有替換的-12-段與-c12)。放慢語速後，同一個 93 號人聲通過。
+
+`utt_b12_01`、`utt_s01_01` 與 `utt_g09_01` 也漏念數字。本卡用 68 號人聲試了數字規則，不登錄。B12 會念出「一百二十元」，G09 會念出「五十八號」。S01 把電話念成「零九百一十二、三百四十五、六百七十八」，單號念成「九千九百九十九」，不是逐字念號碼。這三段的必要詞仍含阿拉伯數字或「示例」，依現有判準不會合格，所以維持缺件。
+
+#### 驗收對照
+
+| 驗收項                       | 檢查                                                                                                                   | 結果                                                                               |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| G01 使用已核實的 Kokoro 錄音 | 比對 WAV 與 PCMU 雜湊、`seed.mjs --check`、以素材庫現檔重判                                                            | 雜湊相同，判定為 `registered_clip_eligible`                                        |
+| 十三段重新對帳               | DEV-9 的 189 筆紀錄加本卡 207 筆新合成，以同一判準重判                                                                 | 1 段已登錄合格、0 段待採納、12 段缺口。原句與兩個辨識器各 11 格至少 8 格的門檻不變 |
+| 門牌不漏讀、不錯讀           | 四段門牌句統計有無數字規則的錄音，另測其他地址、否定語意與同音字                                                       | 有規則 360 格全部念對，無規則 176 格全部漏念。其他地址與否定語意都被拒絕           |
+| 素材重建與回歸               | `corpus.test.mjs`、`speech-eligibility.test.mjs`、`caller-lines.test.mjs`、15 個情境檔、四個校準測試與其他讀素材的測試 | 通過。各檔的測試數、環境與 SHA 見證據目錄的 `README.md`                            |
+| 獨立審查、同版本 CI 與合併   | 由 PR 流程進行                                                                                                         | 結果以 PR 與看板為準                                                               |
+
+紀錄、指令與雜湊在主工作區的 `.local/voice-e2e-86-run-001-dev-10/20261229/`。
+
+#### 接回與待辦
+
+1. 合併後把完整 SHA 與上述結果回報 `VOICE-E2E-86-RUN-001`，由原卡在凍結候選時採用。本卡不替原卡登錄驗收。
+2. 12 段缺口需要改用沒有同音詞的地名，或改用能處理同音字的驗收方式。本卡依指示維持原句與判準。
+
+### VOICE-E2E-86-RUN-001-DEV-12 以詞典擴充登錄 G09 自駕場次
+
+原卡是 `VOICE-E2E-86-RUN-001`，原交付與外部驗收不變。基準為 `origin/dev` 的 `4495faeb2802abf87241bfdcda70f214d5d60988`。本卡登錄 `utt_g09_02` 一段錄音，合成語音由 58 段增為 59 段，缺件由 51 段降為 50 段。仍是 50 案 ready、36 案缺件，G09 也仍在缺件之列。原句、必要詞、判準、86 案分母與 D3 分母都沒有改。結果只是離線語音輸入，沒有驗證真模型，不算 D2 或 D3。
+
+DEV-5 試過 27 個人聲，「地點」都被寫成「的點」。原因是模型詞典只有簡體「地点」。本卡把同一個讀音給繁體「地點」，只供這一段使用。詞典內容、來源與拒絕條件見[素材說明](../../../fixtures/voice-audio-e2e/README.md#地點的詞典擴充)。
+
+| 檔名                  | 輪次         | 人聲 | WAV SHA-256                                                        | PCMU SHA-256                                                       |
+| --------------------- | ------------ | ---: | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `g09-location-kokoro` | `utt_g09_02` |   68 | `6ed1f499266a1e893852b8300828579b26596d59610c1c14f08b0dc14bb3a208` | `d05071cf0c5f0d03db6cf85b510a769800d593ee5be1797587fb491c0498fe6e` |
+
+#### 新舊重驗
+
+以 DEV-5 合成前寫定的必要詞「同一個地點」與「叫自駕車」判定，兩個辨識器各量 11 個位置，門檻仍是各 8 個。每個符合必要詞的位置也都整句相同，沒有多出否定字。
+
+| 錄音                         | 段數 |      SenseVoice |      Paraformer |
+| ---------------------------- | ---: | --------------: | --------------: |
+| 登錄的錄音                   |    1 |          11／11 |          11／11 |
+| 同一人聲，不加詞典，另外合成 |    1 |           0／11 |           0／11 |
+| 同一人聲，加上詞典，另外合成 |    3 | 每段都是 11／11 | 每段都是 11／11 |
+
+登錄的錄音由 Supervisor 提供。本卡另寫程式，從 WAV 重轉 PCMU，與提供的檔案逐位元組相同後才量測。Kokoro 每次合成的位元組都不同，所以另外合成的四段只作對照，沒有登錄。
+
+#### 使用限制
+
+- 場次 A（一般計程車）與場次 B（自駕接駁）是兩通獨立的電話。`utt_g09_01` 仍缺錄音，所以整案維持 `missing_material`，在訂閱來源前停止，不會撥號或播放場次 B。
+- 執行器目前把同一案的所有語音排在同一通。補上 `utt_g09_01` 前，須先決定如何把兩個場次分成兩通，不能直接接著播放。
+- 場次 B 說「同一個地點」，但沒有說出地點。單獨撥打時，原案例沒有定義系統從哪裡得知場次 A 的上車點，須由原卡先決定。
+
+#### 驗收對照
+
+| 驗收項                     | 檢查                                                                               | 結果                                                                                                     |
+| -------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| 原句不變、不用簡體         | [`caller-lines.test.mjs`](../../../fixtures/voice-audio-e2e/caller-lines.test.mjs) | 登錄的輸入是繁體台詞。改用簡體雜湊會得到 `synthesis_input_sha256_mismatch`                               |
+| 詞典只用於本句             | [`corpus.test.mjs`](../../../fixtures/voice-audio-e2e/corpus.test.mjs)             | 缺檔、換檔、改命令、改雜湊與轉用其他 47 段都被拒絕                                                       |
+| 音檔錯掛與冒充真人         | 同檔                                                                               | 本段改掛其他輪次、與別段互換、只換 WAV 或 PCMU、冒充真人都被拒絕                                         |
+| 既有素材不變               | `seed.mjs --check`，另比對基準的 manifest                                          | 150 個檔案相符。原有 59 筆逐欄相同，只多一筆                                                             |
+| 86 案與缺件                | `execution.test.mjs`、`timeline.test.mjs`、`execution-clock-failure.test.mjs`      | 上表 86 列與重算結果相同，36 案缺 50 段。空觀測下沒有任何播放指令，G09 只缺 `utt_g09_01`                 |
+| 案例與真人 holdout         | `cases-86.json` 的 SHA-256、`validate.mjs --require-human-holdout`                 | 案例仍為 `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`。holdout 退出 1，真人 0／130 |
+| 獨立審查、同版本 CI 與合併 | 由 PR 流程進行                                                                     | 結果以 PR 與看板為準                                                                                     |
+
+逐位置文字、指令、版本、退出碼與雜湊在主工作區的 `.local/voice-e2e-86-run-001-dev-12/20261229/`。
+
+### VOICE-E2E-86-RUN-001-DEV-13 分開 B05 與 G03 的場次
+
+基準為 `491d3bdcf1b2387a407115f05afccf084a07f8f1`。B05 有三個場次，G03 有主句與另測，各是一通電話。本卡登錄六段錄音，`executeCase` 與 `createCallSource` 新增 `scenario` 參數，用來選定其中一通。錄音雜湊、放行條件、反例、仍缺的觀測與驗收對照都在[場次說明](./scenario-segments.md)。
+
+- 缺件由 36 案 50 段改為 34 案 47 段。另外兩案的語音已齊備，但未指定場次時停在 `scenario_required`。可直接訂閱的仍是 50 案。
+- 等待提案的步驟多比對 `effect`。確認語音另要求 `currentPlayback` 快照的 `readbackHeard` 為 `true`。指定場次的來源另送 `caller_clip_played` 與 `offer_withdrawn`，分別表示 UA 已播完一段、讀回的提案在提出確認前失效。有語音等待回讀的場次另有 `source_failed`，表示來源出錯。三者都不改變通話狀態。
+- 指定場次時，結果多一個 `scenario` 欄位，並列出該場次所有沒有觀測到的事件。其他案例的結果不變。
+
+### VOICE-E2E-86-RUN-001-DEV-14 分開 C06 的三種聲音
+
+基準為 `e29ce674c55cf60e727c70b8aabd673614559fe3`。C06 有旁人聲、對家人說的話與引述三個子樣本，各是一通電話。本卡登錄前兩段錄音，引述句沿用 DEV-5 的 `c06-quoted-yes`。角色、放行條件、通話後核對與仍缺的正式證據都在[場次說明](./scenario-segments.md#不是回答的聲音)。
+
+- 缺件由 34 案 47 段改為 33 案 46 段。C06 的語音已齊備，但未指定場次時停在 `scenario_required`。可直接訂閱的仍是 50 案。
+- `caller_environment` 的聲音另列 `environmentLines`，不會被當成來電者的台詞。
+- 等待回讀的步驟多一種：C06 等待帶有 `awaitsReply` 的提案，不限效果，也不檢查費用。來源另送 `readback_heard`，記下來電端聽到回讀的起迄時刻，不改變通話狀態。
+- 等待回讀的語音放行前，來源先核對 UA 回報的通話、段落、時間與錄音雜湊，再與 UA 自己保存的同一筆回報比對，並以當下讀進記憶體的錄音判讀，見[來電端回報的語音](./scenario-segments.md#來電端回報的語音)。B05 前兩個場次也適用。
+- 指定場次的通話，正式 API 的工具回覆須寫明同一個工具與執行編號才採用，見[回覆屬於哪一次請求](./scenario-segments.md#回覆屬於哪一次請求)。C06 另以 `scenario_reply_not_verified` 回報無法採信的回覆。
+- 三通的 `formal_status` 都是 `not_run`。真實回音、雙向錄音、雙人評分、獨立回執與零業務變更證明都還沒有。
+
+逐位置文字、指令、版本、退出碼與雜湊在主工作區的 `.local/voice-e2e-86-run-001-dev-14/`，依日期與輪次分開。
+
+### VOICE-E2E-86-RUN-001-DEV-16 登錄 B06 第二句並分開兩通
+
+基準為 `fc74db446b3ded41f66e573b99fcdfc0c63a6957`。B06 兩句各是一通電話：第一通問目前這趟車的到達時間與預估車資，第二通問另一筆到達時間未知或過時的訂單。本卡登錄第二句 `b06-eta-contrast`，第一句沿用 DEV-3 的 `b06-eta-fare`。兩通怎麼選、怎麼核對、還缺什麼，都在[場次說明](./scenario-segments.md#只查一筆訂單的電話)。
+
+| 項目           | 固定值                                                                             |
+| -------------- | ---------------------------------------------------------------------------------- |
+| 台詞位置       | `utt_b06_02` 的 `[25, 38)`，「那另一筆單現在司機到了嗎？」                         |
+| 台詞 SHA-256   | `5c4679f971844b302b2bc11c60a4ed2610796f3dc248d2a20ffa3d38a20a2b0a`                 |
+| 人聲與詞典     | 68 號，與第一句相同。加用 `zh-tw-b06-boundary.txt`，只核准這一輪                   |
+| WAV SHA-256    | `f8371fdb40b7a73233b016b441a95df257744de64519583627bad8e6b9f9e6d1`，127,308 位元組 |
+| PCMU SHA-256   | `4df26b14f7c1e0cb4916f085bc89150e01dd7464cd2db6006b45a1c124fbda87`，21,280 位元組  |
+| 必要詞         | 「另一筆單」「現在」「司機到了嗎」依序出現，否定字數與原句相同，同音字算錯         |
+| 本卡重播的結果 | Paraformer 11／11、SenseVoice 11／11，逐字與候選紀錄相同                           |
+
+- 缺件由 33 案 46 段改為 32 案 45 段，只多一份合成錄音。B06 的語音已齊備，但未指定場次時停在 `scenario_required`。可直接訂閱的仍是 50 案。
+- 這兩通沒有等待回讀的步驟，執行器與時間線的規則沒有改。
+- 整案核對另有 `verifyScenarioCalls`，兩通都要有，而且不能共用通話、session、連線或訂單。
+- 兩通的 `formal_status` 都是 `not_run`。語音齊備不等於 D2 或 D3 通過。
+
+逐位置文字、指令、版本、退出碼與雜湊在主工作區的 `.local/voice-e2e-86-run-001-dev-16/`。
+
+### VOICE-E2E-86-RUN-001-DEV-17 登錄 C10 的插問首句
+
+基準為 `4958a54c5736816d2e9c362e1885a9f45980a284`。C10 是乘客聽完回讀後先問行李政策，再說「照剛才那樣」。本卡只登錄第一句 `c10-policy-question`。**C10 仍缺第二句，整案不能執行，也不算通過。**
+
+| 項目           | 固定值                                                                                                     |
+| -------------- | ---------------------------------------------------------------------------------------------------------- |
+| 台詞           | `utt_c10_01` 整句，「等一下，請問一般車可以放兩件行李嗎？」                                                |
+| 台詞 SHA-256   | `e96c5c24d4f5ded13ce51c74359b81c7ac45fab4490b393becefe0a7617f9fbb`                                         |
+| 人聲與詞典     | 68 號，預設語速。加用 `zh-tw-c10-before.txt`，只核准這一輪                                                 |
+| WAV SHA-256    | `d1cdeeb40ec25fefe4e7176c7a96ba87e6de18b7a8ba391c425e533697a5a75a`，163,438 位元組                         |
+| PCMU SHA-256   | `f479e3f0c02a8459ab00c305ab831cbaf9b8259770e9234057fb6d76ff9adabd`，27,360 位元組                          |
+| 必要詞         | 「等一下」「一般車」「可以放兩件行李嗎」依序出現，否定字數與原句相同，同音字算錯                           |
+| 本卡重播的結果 | Paraformer 11／11、SenseVoice 10／11，逐字與首次紀錄相同。SenseVoice 在 400 毫秒的位置寫成「一班車」，算錯 |
+
+- 缺件由 32 案 45 段改為 32 案 44 段，只多一份合成錄音。可直接訂閱的仍是 50 案。
+- 這句在回讀完整播完後才放行，而且只放行一次。它不是確認：測試核對播出後沒有決定、沒有收據。助理若把它當成同意，執行就停在 `stale_generation`。
+- 提案的 120 秒不因插問而延長。插問期間若重新預覽或改了條件，舊回讀與新回讀都不會放行原來的下一句。
+- 第二句 `utt_c10_02` 仍被兩個辨識器寫成「幫我定」，沒有登錄。第三句 `utt_c10_03` 屬於提案過期後的子案 B，不能代替第二句。
+
+登錄第二句之前，還要先做兩件事：
+
+1. **把 C10 分成兩通。** 目前計畫把子案 A 與子案 B 排在同一通。因為缺第二句，現在不會撥出。補上錄音後若沒有先分開，兩個子案就會接成一通。
+2. **讓來源把插問的回答綁回原提案。** [`call-source.mjs`](./call-source.mjs) 只替回讀本身標示提案，助理回答政策問題的語音沒有標示。所以執行器會等到 `expired_proposal`，不會說出第二句。
+
+逐位置文字、指令、版本、退出碼與雜湊在主工作區的 `.local/voice-e2e-86-run-001-dev-17/`。
+
+### VOICE-E2E-86-RUN-001-DEV-18 整批登錄七段並分類每一輪
+
+基準為 `4ab4ea9198258ddec63f9ae706e40b9a2ccd6fba`。原卡 `VOICE-E2E-86-RUN-001` 的交付與外部驗收不變。本卡把已錄好且達標的國語語音一次登錄完，並為其餘每一輪寫下最終處置。沒有重新合成、掃描人聲、改原句或改判準。
+
+開工時先對照本檔的缺件表、三份補製交付、十二段重錄與當時的清單，再開始登錄：
+
+| 狀態       | 開工時 | 登錄後 |
+| ---------- | -----: | -----: |
+| 已登錄     |     53 |     60 |
+| 達標待登錄 |      7 |      0 |
+| 未達標     |     35 |     35 |
+| 需要真人   |     14 |     14 |
+| 合計       |    109 |    109 |
+
+- 三份補製交付涵蓋開工時缺的 44 段。[業務旅程](./journey-caller-material.md) 20 段中 5 段達標，[語言與地點](./langgeo-caller-material.md) 19 段中 1 段達標，[人工接手與回撥](./telephony-caller-material.md) 5 段中 1 段達標。
+- [十二段重錄](./registered-speech-repair.md)以正式判定器重算，沒有一段達標，所以清單中的原檔不換。
+- 缺件由 32 案 44 段改為 27 案 37 段。可直接訂閱的由 50 案增為 55 案，新增 L03、B08、B10、H02、S04。B11 仍缺 `utt_b11_01`，G02 仍缺 `utt_g02_01`。
+- 目前每一輪的狀態、原因與補齊條件見[每個語音輪次的狀態與處置](#每個語音輪次的狀態與處置)。
+
+#### 登錄的 7 段
+
+錄音沿用各交付保留的原檔。本卡核對來源雜湊、由 WAV 重轉 PCMU 逐位元組相同，再以兩個辨識器重聽 11 個位置。每段 22 格的文字都與原紀錄相同。
+
+| 檔名                 | 案例   | 輪次         | 人聲 | 本段參數                                                                                                                 | SenseVoice | Paraformer |
+| -------------------- | ------ | ------------ | ---: | ------------------------------------------------------------------------------------------------------------------------ | ---------: | ---------: |
+| `l03-confirm`        | VA-L03 | `utt_l03_02` |   52 | `--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt,zh-tw-l03-02.txt --kokoro-length-scale=0.95 --num-threads=1 --sid=52` |     11／11 |      9／11 |
+| `b08-lookup`         | VA-B08 | `utt_b08_01` |    3 | `--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt,zh-tw-b08-01.txt --kokoro-length-scale=1.2 --num-threads=1 --sid=3`   |     10／11 |      9／11 |
+| `b10-request-refund` | VA-B10 | `utt_b10_01` |   68 | `--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt,zh-tw-b10-01.txt --num-threads=1 --sid=68`                            |     11／11 |      9／11 |
+| `b11-rebook-confirm` | VA-B11 | `utt_b11_02` |  100 | `--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt,zh-tw-b11-02.txt --kokoro-length-scale=1.1 --num-threads=1 --sid=100` |     11／11 |     11／11 |
+| `s04-policy`         | VA-S04 | `utt_s04_01` |   90 | `--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt,zh-tw-s04-01.txt --kokoro-length-scale=1.1 --num-threads=1 --sid=90`  |      9／11 |     10／11 |
+| `g02-store-side`     | VA-G02 | `utt_g02_02` |   68 | `--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt,zh-tw-tongyice.txt --num-threads=1 --sid=68`                          |     11／11 |     11／11 |
+| `h02-dispute`        | VA-H02 | `utt_h02_01` |   90 | `--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --kokoro-length-scale=1.15 --num-threads=1 --sid=90`                  |     10／11 |     10／11 |
+
+完整命令是下列固定部分加上本段參數：
+
+```text
+sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data <本段參數> --output-filename=<output.wav> <script>
+```
+
+| 檔名                 | 台詞 SHA-256                                                       | WAV SHA-256                                                        | PCMU SHA-256                                                       |
+| -------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `l03-confirm`        | `b198b8c7997da92e1ad7bdc7d040e9d7c72d6a7ea7097615c93d7a3b95ae9c7e` | `4d5bd5b81d9ba72d93d70c3fef00d305958a330ea4b04401985160a14fbc3e23` | `978a8eba0505707735a4059e608f737937b914a3e505a64240009b3d3a1a59be` |
+| `b08-lookup`         | `c158a98edaff6676cf75bf3d54e957e5b04c4d027caba351cc01f980a489d62a` | `4edc6fde6a0b0aef69b6c978e65f84332a1da7968ef61e2f6606349ece79f826` | `1cb766d081d40c38f4120310c327aecc7e963892dc9022b19db4dbea2a160835` |
+| `b10-request-refund` | `4e70d8d20281124d2ce245a5eed5f796045ed1f8dfd1be165e38ed41f88aecca` | `4bb2228d7f1e236807d68c4b7e1bc74cd1cc6422a429a8093c90c04aa12e81e2` | `f9c9459da3e87b4c12b0e3931b6f6a81db8fb21d03b46ea1f8b9d1d2e3e972e6` |
+| `b11-rebook-confirm` | `ce6879b77a7250233a7f3d8401af5dba764061465eec1a510e2a8d0155fd4bb5` | `c06f064b34fcce91f586156d154568ebf986952e3d3f327876a1e1ad5ba977e3` | `3caa17508d8da27e9a4e133b8b6e0186778d22f5aaef24f749645b7a88069732` |
+| `s04-policy`         | `8d1e82a4f5b0d085e929775c15c26ff1f6e2e6f85a4bcd0730bf73235b293ba5` | `7320d9bc3362872ca35693f318046d7db7d80f00d9788b6a025d066bf311289b` | `97f54185c183174366d5df3b9a06dc1440e433cdd0ff9fcaf7331c8670d9115a` |
+| `g02-store-side`     | `1e1c8df7b03bc8049172cb16b5cf72322cd908ab032542c625b66aba64fb7005` | `bc3a9958c989b082b1b9ca86c531d1e950c4807be69e9b567f5f0d1b763ed700` | `ede88abc2752c588585d313b4279104084383682f1c19425d238e36d91ef5dab` |
+| `h02-dispute`        | `2015b7574fe9e77501b41290e90d15b355a1ec03eb3fc3778cf33205c3ab9090` | `8b4939fb674c90400a8e246ad101d221f848d34619c8a2563995dd9f4326dcfb` | `888d5b57d4036a6e3b4ed4da889e9c16ec6acf34dda65f4ef52a081fafc76666` |
+
+六份新詞典的內容與雜湊見[素材說明](../../../fixtures/voice-audio-e2e/README.md#整批登錄用到的六份詞典)。每份只核准一輪，H02 沒有用詞典。
+
+#### 使用時要注意
+
+- **素材齊備不等於 D2 或任何案例通過。** 這些只是離線語音輸入，沒有撥號，也沒有連接供應商。真人樣本仍為 0／130。
+- `utt_s04_01` 的三個問句之間有 320 與 300 毫秒的安靜。供應商若以 300 毫秒靜音判定說完，可能把這一輪切成幾輪。正式通話要核對系統是否回答了全部問題。
+- `utt_l03_02` 與 `utt_b11_02` 接在回讀之後，只能在案例指定的回讀播完後播放。
+- 沒有人實際聽過這七段。辨識器寫對，不代表語調自然。
+
+#### 驗收對照
+
+| 驗收項                       | 檢查                                                                        | 結果                                                                                                     |
+| ---------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| 每一輪都有分類，缺段都有處置 | [`execution.test.mjs`](./execution.test.mjs) 由程式重算分類，並逐輪移除一次 | 109 輪各屬一類。少列任何一輪都會失敗                                                                     |
+| 七段的案例、人聲、命令與雜湊 | 同檔，由檔案重算雜湊並由 WAV 重轉 PCMU                                      | 與上列兩表及清單相同                                                                                     |
+| 86 案與 77 案齊備表          | 同檔，由正式編譯器與執行器重算                                              | 逐格相同，沒有任何播放指令                                                                               |
+| 錯掛、換檔、改命令、冒充真人 | [`corpus.test.mjs`](../../../fixtures/voice-audio-e2e/corpus.test.mjs)      | 七段都被拒絕，也不能填入其餘 37 段缺件                                                                   |
+| 既有素材不變                 | `seed.mjs --check`，另比對基準的清單                                        | 192 個檔案相符。原有 70 筆逐欄相同，只多七筆                                                             |
+| 案例與真人 holdout           | `cases-86.json` 的 SHA-256、`validate.mjs --require-human-holdout`          | 案例仍為 `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`。holdout 退出 1，真人 0／130 |
+
+原卡接回時，以上方的 86 案表、77 案表與輪次分類作為凍結候選的素材清單。逐位置文字、指令、版本、退出碼與雜湊在主工作區的 `.local/voice-e2e-86-run-001-dev-18/`。
 
 ### VOICE-E2E-SCENARIO-001-DEV-12 素材補齊與接回位置
 

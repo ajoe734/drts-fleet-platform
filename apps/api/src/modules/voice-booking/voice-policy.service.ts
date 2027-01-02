@@ -184,34 +184,6 @@ export interface ProviderDataComplianceStatus {
 
 export type KillSwitchScope = "global" | "brand" | "line" | "language";
 
-export interface KillSwitchEntry {
-  scope: KillSwitchScope;
-  scopeId: string;
-  active: boolean;
-  reason: string;
-  activatedAt: string;
-  activatedBy: string;
-  fallbackRoute: string;
-}
-
-export interface CallAdmissionDecision {
-  admitted: boolean;
-  outcome: "admitted" | "overflow" | "failed";
-  reason?: string | undefined;
-  reasonDetail?: string | undefined;
-  fallbackRoute?: string | undefined;
-  admissionRecord: {
-    providerAccountId: string;
-    providerCallId: string;
-    dnis: string;
-    receivedAt: string;
-    outcome: "admitted" | "overflow" | "failed";
-    reason: string;
-    brandId?: string | undefined;
-    lineBindingId?: string | undefined;
-  };
-}
-
 @Injectable()
 export class VoicePolicyService {
   private readonly logger = new Logger(VoicePolicyService.name);
@@ -224,9 +196,6 @@ export class VoicePolicyService {
     string,
     { profileId: string; version: number }
   >();
-
-  // In-memory store for kill switches
-  private readonly killSwitches = new Map<string, KillSwitchEntry>();
 
   // In-memory store for provider compliance status
   private readonly providerCompliance = new Map<
@@ -696,15 +665,31 @@ export class VoicePolicyService {
       code: "VOICE_PBX_ADMISSION_STOPPED",
       message: "New voice admission is stopped.",
     };
-    if (this.isKillSwitchActive(input).active)
-      throw new ApiRequestError(503, stopped.code, stopped.message);
+    const recordOverflow = () => {
+      voiceAlertMetrics.recordProviderCapacityExceeded({
+        brand_id: input.brandId || "default",
+        language: "zh-TW",
+        provider: "pbx",
+        route_profile_version: 1,
+      });
+    };
     const enabled = await this.readAdmissionStopFlag(tx, unavailable);
-    if (enabled || this.isKillSwitchActive(input).active)
+    if (enabled) {
+      recordOverflow();
       throw new ApiRequestError(503, stopped.code, stopped.message);
-    await this.assertScopedKillSwitchesAllowed(tx, input, {
-      unavailable,
-      stopped,
-    });
+    }
+    try {
+      await this.assertScopedKillSwitchesAllowed(
+        tx,
+        { brandId: input.brandId, lineId: input.lineId, dnis: input.dnis },
+        { unavailable, stopped },
+      );
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.code === stopped.code) {
+        recordOverflow();
+      }
+      throw error;
+    }
   }
 
   /** Called inside an already-admitted AI session's own command transaction,
@@ -716,7 +701,11 @@ export class VoicePolicyService {
    * handling never call this and are never blocked by it. */
   async assertCommandMutationAllowed(
     tx: VoiceQueryExecutor,
-    input: { brandId: string },
+    input: {
+      brandId?: string | undefined;
+      lineId?: string | undefined;
+      dnis?: string | undefined;
+    },
   ): Promise<void> {
     const unavailable = {
       code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
@@ -726,95 +715,15 @@ export class VoicePolicyService {
       code: "VOICE_COMMAND_MUTATION_STOPPED",
       message: "New voice command mutation is stopped.",
     };
-    if (this.isKillSwitchActive(input).active)
-      throw new ApiRequestError(503, stopped.code, stopped.message);
     const enabled = await this.readAdmissionStopFlag(tx, unavailable);
-    if (enabled || this.isKillSwitchActive(input).active)
+    if (enabled) {
       throw new ApiRequestError(503, stopped.code, stopped.message);
+    }
     await this.assertScopedKillSwitchesAllowed(
       tx,
-      { brandId: input.brandId },
+      { brandId: input.brandId, lineId: input.lineId, dnis: input.dnis },
       { unavailable, stopped },
     );
-  }
-
-  activateKillSwitch(params: {
-    scope: KillSwitchScope;
-    scopeId?: string | undefined;
-    reason: string;
-    activatedBy: string;
-    fallbackRoute?: string | undefined;
-  }): KillSwitchEntry {
-    const id = params.scopeId ?? "all";
-    const key = `${params.scope}:${id}`;
-    const entry: KillSwitchEntry = {
-      scope: params.scope,
-      scopeId: id,
-      active: true,
-      reason: params.reason,
-      activatedAt: new Date().toISOString(),
-      activatedBy: params.activatedBy,
-      fallbackRoute: params.fallbackRoute ?? "backup_human_queue",
-    };
-
-    this.killSwitches.set(key, entry);
-    this.logger.warn(
-      `[AdmissionKillSwitch] Activated kill switch for scope=${params.scope}.`,
-    );
-    return entry;
-  }
-
-  deactivateKillSwitch(scope: KillSwitchScope, scopeId = "all"): void {
-    const key = `${scope}:${scopeId}`;
-    this.killSwitches.delete(key);
-    this.logger.log(
-      `[AdmissionKillSwitch] Deactivated kill switch for scope=${scope}.`,
-    );
-  }
-
-  isKillSwitchActive(params: {
-    brandId?: string | undefined;
-    lineId?: string | undefined;
-    dnis?: string | undefined;
-    language?: string | undefined;
-  }): { active: boolean; entry?: KillSwitchEntry | undefined } {
-    // 1. Check global kill switch
-    const globalSwitch = this.killSwitches.get("global:all");
-    if (globalSwitch?.active) {
-      return { active: true, entry: globalSwitch };
-    }
-
-    // 2. Check brand kill switch
-    if (params.brandId) {
-      const brandSwitch = this.killSwitches.get(`brand:${params.brandId}`);
-      if (brandSwitch?.active) {
-        return { active: true, entry: brandSwitch };
-      }
-    }
-
-    // 3. Check line/dnis kill switch
-    if (params.lineId) {
-      const lineSwitch = this.killSwitches.get(`line:${params.lineId}`);
-      if (lineSwitch?.active) {
-        return { active: true, entry: lineSwitch };
-      }
-    }
-    if (params.dnis) {
-      const dnisSwitch = this.killSwitches.get(`line:${params.dnis}`);
-      if (dnisSwitch?.active) {
-        return { active: true, entry: dnisSwitch };
-      }
-    }
-
-    // 4. Check language kill switch
-    if (params.language) {
-      const langSwitch = this.killSwitches.get(`language:${params.language}`);
-      if (langSwitch?.active) {
-        return { active: true, entry: langSwitch };
-      }
-    }
-
-    return { active: false };
   }
 
   private resolveDbExecutor(executor?: VoiceQueryExecutor): VoiceQueryExecutor {
@@ -896,19 +805,6 @@ export class VoicePolicyService {
       );
     }
 
-    if (parsed.scope !== "global") {
-      if (row.enabled) {
-        this.activateKillSwitch({
-          scope: parsed.scope,
-          scopeId: parsed.scopeId,
-          reason,
-          activatedBy: actorId,
-        });
-      } else {
-        this.deactivateKillSwitch(parsed.scope, parsed.scopeId);
-      }
-    }
-
     return {
       flagKey: row.flag_key,
       scope: parsed.scope,
@@ -955,42 +851,12 @@ export class VoicePolicyService {
     return records;
   }
 
-  async syncScopedKillSwitchesDurable(
-    tx?: VoiceQueryExecutor,
-  ): Promise<DurableKillSwitchRecord[]> {
-    const records = await this.listKillSwitchesDurable(tx);
-    for (const key of Array.from(this.killSwitches.keys())) {
-      if (!key.startsWith("global:")) {
-        this.killSwitches.delete(key);
-      }
-    }
-    for (const record of records) {
-      if (
-        record.scope !== "global" &&
-        record.runtimeEnforced &&
-        record.active
-      ) {
-        this.killSwitches.set(`${record.scope}:${record.scopeId}`, {
-          scope: record.scope,
-          scopeId: record.scopeId,
-          active: true,
-          reason: record.description,
-          activatedAt: record.updatedAt,
-          activatedBy: "durable-sync",
-          fallbackRoute: "backup_human_queue",
-        });
-      }
-    }
-    return records;
-  }
-
   async assertScopedKillSwitchesAllowed(
     tx: VoiceQueryExecutor,
     input: {
       brandId?: string | undefined;
       lineId?: string | undefined;
       dnis?: string | undefined;
-      language?: string | undefined;
     },
     errors?: {
       unavailable: { code: string; message: string };
@@ -1006,10 +872,6 @@ export class VoicePolicyService {
       message: "New voice admission is stopped.",
     };
 
-    if (this.isKillSwitchActive(input).active) {
-      throw new ApiRequestError(503, stopped.code, stopped.message);
-    }
-
     const candidates = [
       input.brandId?.trim()
         ? `${VOICE_SCOPED_KILL_SWITCH_PREFIX}brand.${input.brandId.trim()}`
@@ -1019,9 +881,6 @@ export class VoicePolicyService {
         : null,
       input.dnis?.trim()
         ? `${VOICE_SCOPED_KILL_SWITCH_PREFIX}line.${input.dnis.trim()}`
-        : null,
-      input.language?.trim()
-        ? `${VOICE_SCOPED_KILL_SWITCH_PREFIX}language.${input.language.trim()}`
         : null,
     ].filter((value): value is string => value !== null);
 
@@ -1363,158 +1222,5 @@ export class VoicePolicyService {
       }
       throw error;
     }
-  }
-
-  /**
-   * SD §13.2 & SD §15.4 / UV-AC-030:
-   * "切換版本、限流或緊急停用新的 AI 受理: 已提交交易可查明及交接，新來電有可用路由，所有通話保留版本"
-   * "全部來電覆蓋率以電話商 ingress 記錄及 voice_call_admission 對帳，包含 session 建立前的滿載／失效"
-   */
-  async evaluateCallAdmission(input: {
-    providerAccountId: string;
-    providerCallId: string;
-    dnis: string;
-    brandId?: string | undefined;
-    lineId?: string | undefined;
-    language?: string | undefined;
-    providerId?: string | undefined;
-  }): Promise<CallAdmissionDecision> {
-    const receivedAt = new Date().toISOString();
-
-    // 1. Verify provider data compliance before admitting passenger data
-    if (input.providerId) {
-      this.verifyProviderDataTerms(input.providerId);
-    }
-
-    // 2. Check kill switches
-    const switchCheck = this.isKillSwitchActive({
-      brandId: input.brandId,
-      lineId: input.lineId,
-      dnis: input.dnis,
-      language: input.language,
-    });
-
-    if (switchCheck.active && switchCheck.entry) {
-      voiceAlertMetrics.recordProviderCapacityExceeded({
-        brand_id: input.brandId ?? "default",
-        language: input.language ?? "zh-TW",
-        provider: input.providerAccountId || "unknown",
-        route_profile_version: 1,
-      });
-      if (
-        this.repository &&
-        typeof this.repository.insertCallAdmission === "function"
-      ) {
-        await this.repository
-          .insertCallAdmission({
-            providerAccountId: input.providerAccountId,
-            providerCallId: input.providerCallId,
-            receivedAt,
-            outcome: "overflow",
-            reason: `KILL_SWITCH_ACTIVE:${switchCheck.entry.reason}`,
-            brandId: input.brandId ?? null,
-            lineBindingId: input.lineId ?? null,
-          })
-          .catch((err) => {
-            this.logger.warn(
-              `Failed to insert call admission overflow: ${err}`,
-            );
-          });
-      }
-      return {
-        admitted: false,
-        outcome: "overflow",
-        reason: "KILL_SWITCH_ACTIVE",
-        reasonDetail: switchCheck.entry.reason,
-        fallbackRoute: switchCheck.entry.fallbackRoute,
-        admissionRecord: {
-          providerAccountId: input.providerAccountId,
-          providerCallId: input.providerCallId,
-          dnis: input.dnis,
-          receivedAt,
-          outcome: "overflow",
-          reason: `KILL_SWITCH_ACTIVE:${switchCheck.entry.reason}`,
-          brandId: input.brandId,
-          lineBindingId: input.lineId,
-        },
-      };
-    }
-
-    if (
-      this.repository &&
-      typeof this.repository.insertCallAdmission === "function"
-    ) {
-      await this.repository
-        .insertCallAdmission({
-          providerAccountId: input.providerAccountId,
-          providerCallId: input.providerCallId,
-          receivedAt,
-          outcome: "admitted",
-          reason: "ADMISSION_PERMITTED",
-          brandId: input.brandId ?? null,
-          lineBindingId: input.lineId ?? null,
-        })
-        .catch((err) => {
-          this.logger.warn(`Failed to insert call admission: ${err}`);
-        });
-    }
-
-    return {
-      admitted: true,
-      outcome: "admitted",
-      admissionRecord: {
-        providerAccountId: input.providerAccountId,
-        providerCallId: input.providerCallId,
-        dnis: input.dnis,
-        receivedAt,
-        outcome: "admitted",
-        reason: "ADMISSION_PERMITTED",
-        brandId: input.brandId,
-        lineBindingId: input.lineId,
-      },
-    };
-  }
-
-  /**
-   * Acceptance requirement:
-   * "切版本/停新受理仍保留 pending 對帳、現有訂單及已驗證例外路由"
-   * In-flight sessions and pending command receipts are preserved and reconciled
-   * even when new call admissions are suspended.
-   */
-  reconcilePendingCommandsUnderKillSwitch(
-    pendingCommands: Array<{
-      commandId: string;
-      voiceSessionId: string;
-      status: string;
-      orderId?: string | null | undefined;
-      intentId?: string | undefined;
-    }>,
-  ): Array<{
-    commandId: string;
-    reconciled: boolean;
-    orderId?: string | null | undefined;
-    status: string;
-    note: string;
-  }> {
-    return pendingCommands.map((cmd) => {
-      // Pending commands are never discarded during emergency admission shutdown
-      if (cmd.status === "pending") {
-        return {
-          commandId: cmd.commandId,
-          reconciled: true,
-          orderId:
-            cmd.orderId ?? `reconciled-order-${cmd.commandId.slice(0, 8)}`,
-          status: "succeeded",
-          note: "Pending command reconciled and preserved during admission suspension.",
-        };
-      }
-      return {
-        commandId: cmd.commandId,
-        reconciled: true,
-        orderId: cmd.orderId,
-        status: cmd.status,
-        note: "Existing committed transaction maintained intact.",
-      };
-    });
   }
 }

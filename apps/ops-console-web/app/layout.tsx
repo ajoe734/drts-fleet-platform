@@ -4,6 +4,10 @@ import type { ReactNode } from "react";
 import type { IdentityContext } from "@drts/contracts";
 import { RuntimeConfigScript } from "@/lib/runtime-config";
 import { getServerOpsClient } from "@/lib/api-client.server";
+import {
+  getOpsReadContext,
+  opsUnavailableLabel,
+} from "./dashboard/observability-read-state";
 import { LanguageProvider } from "@/lib/i18n";
 import { getServerLocale } from "@/lib/server-locale";
 import { t } from "@/lib/translations";
@@ -17,7 +21,11 @@ import {
   resolveOpsAssistantIdentity,
   seedOpsAssistantHealth,
 } from "@/lib/ops-assistant-context.server";
-import { normalizeServerRuntimeEnv } from "@drts/ui-web";
+import {
+  CanvasBanner,
+  buildCanvasTheme,
+  normalizeServerRuntimeEnv,
+} from "@drts/ui-web";
 
 import "./globals.css";
 
@@ -33,15 +41,22 @@ export default async function RootLayout({
 }: {
   children: ReactNode;
 }) {
-  const [client, locale] = await Promise.all([
-    getServerOpsClient(),
+  const [{ client, read }, locale] = await Promise.all([
+    getOpsReadContext(getServerOpsClient),
     getServerLocale(),
   ]);
-  const identity = await client
-    .get<IdentityContext>("/api/identity/context")
-    .catch(() => null as IdentityContext | null);
+  const session = client
+    ? await read("session", () =>
+        client.get<{
+          active?: boolean;
+          identity?: IdentityContext | null;
+        }>("/api/auth/session"),
+      ).catch(() => null)
+    : null;
+  const identity =
+    session?.active === true && session.identity ? session.identity : null;
   const nav = buildOpsShellNav(locale, identity?.roles ?? []);
-  const assistantIdentity = await resolveOpsAssistantIdentity();
+  const assistantIdentity = resolveOpsAssistantIdentity(identity);
   const assistantHealth = seedOpsAssistantHealth();
 
   const envRaw = process.env.DRTS_ENV;
@@ -77,6 +92,18 @@ export default async function RootLayout({
               versionLabel={t("app.versionLabel", locale)}
               env={envLabel}
             >
+              {!session && (
+                <CanvasBanner
+                  theme={buildCanvasTheme({
+                    surface: "ops",
+                    dark: true,
+                    density: "compact",
+                  })}
+                  tone="warn"
+                  title={t("opsAssistant.session.title", locale)}
+                  body={opsUnavailableLabel(locale)}
+                />
+              )}
               <PlatformNoticeBanner />
               {children}
             </OpsShell>

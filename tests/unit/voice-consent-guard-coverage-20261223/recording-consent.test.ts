@@ -245,6 +245,9 @@ describe.each(Object.keys(providers) as (keyof typeof providers)[])(
       "不要錄音",
       "先不要",
       "拒絕",
+      // consent to a cancellation only, never to the recording
+      "確認取消",
+      "好，幫我取消",
       // conditions and corrections
       "好，但是不要錄音",
       "可以，不過不要錄",

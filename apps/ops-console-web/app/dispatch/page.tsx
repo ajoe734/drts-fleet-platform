@@ -18,8 +18,13 @@ import type {
   UiRefreshMetadata,
 } from "@drts/contracts";
 import { DispatchAutoRefresh } from "@/components/dispatch-auto-refresh";
-import { GoogleMapBaseLayer } from "@/components/google-map-base-layer";
 import { PublishAssistantScope } from "@/components/ops-assistant";
+import {
+  DispatchBasemapNotice,
+  DispatchBasemapProvider,
+  DispatchMapStatus,
+  DispatchTileLayer,
+} from "./dispatch-tile-layer";
 import { ForwardedOrderBoard } from "./forwarded-order-board";
 import { getServerOpsClient } from "@/lib/api-client.server";
 import { CanvasEmptyPanel } from "@/lib/canvas-workflow";
@@ -34,16 +39,19 @@ import {
 import type { Locale } from "@/lib/translations";
 import { t } from "@/lib/translations";
 import {
+  OPS_MAP_VISIBLE_ORDER_LIMIT,
   buildOpsMapBoardModel,
   buildOpsMapTileViewport,
   getDefaultOpsMapZoom,
+  getOpsMapOrderFocusView,
   normalizeOpsMapBounds,
   projectOpsMapPointToViewport,
+  resolveOpsMapOrderPlacement,
   resolveOpsMapTileUrlTemplate,
   shiftOpsMapCenter,
   type OpsMapBoardModel,
+  type OpsMapOrderPlacement,
   type OpsMapPointKind,
-  type OpsMapProviderStatus,
   type OpsMapRouteSegment,
   type OpsMapTileViewport,
 } from "./ops-map-board";
@@ -320,25 +328,6 @@ const spatialMapStyle: CSSProperties = {
   borderRadius: 16,
   border: `1px solid ${theme.infoBorder}`,
   background: `linear-gradient(135deg, ${theme.infoBg} 0%, ${theme.surfaceHi} 52%, ${theme.surfaceLo} 100%)`,
-};
-
-const spatialTileStyle: CSSProperties = {
-  position: "absolute",
-  width: "35.56%",
-  height: "71.12%",
-  objectFit: "cover",
-};
-
-const spatialMapFallbackStyle: CSSProperties = {
-  position: "absolute",
-  inset: 0,
-  display: "grid",
-  placeItems: "center",
-  color: theme.textMuted,
-  fontSize: 12,
-  padding: 18,
-  textAlign: "center",
-  background: `linear-gradient(135deg, ${theme.surfaceHi}, ${theme.infoBg})`,
 };
 
 const spatialRouteOverlayStyle: CSSProperties = {
@@ -1713,27 +1702,6 @@ function renderActionButton(
   );
 }
 
-function getOpsMapStatusStyle(status: OpsMapProviderStatus): CSSProperties {
-  const base: CSSProperties = {
-    display: "inline-flex",
-    alignItems: "center",
-    borderRadius: 999,
-    padding: "5px 10px",
-    border: "1px solid currentColor",
-    fontSize: 11,
-    fontWeight: 700,
-  };
-
-  switch (status) {
-    case "ready":
-      return { ...base, color: theme.success, background: theme.successBg };
-    case "degraded_projection":
-      return { ...base, color: theme.warn, background: theme.warnBg };
-    case "no_spatial_data":
-      return { ...base, color: theme.neutral, background: theme.neutralBg };
-  }
-}
-
 function getOpsMapPointVisual(kind: OpsMapPointKind): {
   background: string;
   label: string;
@@ -1751,6 +1719,7 @@ function getOpsMapPointVisual(kind: OpsMapPointKind): {
 function renderOpsMapRouteLine(
   route: OpsMapRouteSegment,
   viewport: OpsMapTileViewport,
+  focused: boolean,
 ) {
   const pickup = projectOpsMapPointToViewport(
     {
@@ -1784,14 +1753,15 @@ function renderOpsMapRouteLine(
       data-ops-map-job-id={route.jobId ?? ""}
       data-ops-map-order-id={route.orderId}
       data-ops-map-route-line={route.key}
+      data-ops-map-focused={focused || undefined}
       x1={pickup.leftPct}
       x2={dropoff.leftPct}
       y1={pickup.topPct}
       y2={dropoff.topPct}
-      stroke={theme.info}
+      stroke={focused ? theme.accent : theme.info}
       strokeDasharray="8 7"
       strokeLinecap="round"
-      strokeWidth="3"
+      strokeWidth={focused ? "5" : "3"}
       vectorEffect="non-scaling-stroke"
     />
   );
@@ -1836,6 +1806,50 @@ function orderMatchesMapFilters(
   return serviceAreaMatches && policyMatches;
 }
 
+type OrderMapPosition = {
+  orderId: string;
+  orderNo: string;
+  placement: OpsMapOrderPlacement;
+  locateHref: string | null;
+};
+
+const ORDER_PLACEMENT_TONE: Record<
+  OpsMapOrderPlacement,
+  "success" | "warn" | "neutral"
+> = {
+  on_map: "success",
+  pickup_missing: "warn",
+  outside_view: "neutral",
+  excluded_by_filter: "neutral",
+  over_limit: "neutral",
+  missing_coordinates: "warn",
+};
+
+function renderOrderMapPosition(position: OrderMapPosition, locale: Locale) {
+  return (
+    <>
+      <Pill theme={theme} tone={ORDER_PLACEMENT_TONE[position.placement]} dot>
+        {t(`dispatch.workflow.map.placement.${position.placement}`, locale, {
+          limit: OPS_MAP_VISIBLE_ORDER_LIMIT,
+        })}
+      </Pill>
+      {position.locateHref ? (
+        <Link
+          href={position.locateHref}
+          style={{ color: theme.accent, fontSize: 11, textDecoration: "none" }}
+        >
+          {t(
+            position.placement === "excluded_by_filter"
+              ? "dispatch.workflow.map.locateClearingFilters"
+              : "dispatch.workflow.map.locate",
+            locale,
+          )}
+        </Link>
+      ) : null}
+    </>
+  );
+}
+
 function renderDispatchSpatialBoard({
   model,
   viewport,
@@ -1846,7 +1860,9 @@ function renderDispatchSpatialBoard({
   selectedServiceArea,
   selectedPolicyCode,
   buildMapHref,
-  resetMapViewHref,
+  buildMapFilterHref,
+  focus,
+  missingFocusOrderId,
 }: {
   model: OpsMapBoardModel;
   viewport: OpsMapTileViewport | null;
@@ -1857,15 +1873,13 @@ function renderDispatchSpatialBoard({
   selectedServiceArea: string;
   selectedPolicyCode: string;
   buildMapHref: (
-    overrides: Partial<{
-      mapZoom: number;
-      mapLat: number;
-      mapLng: number;
-      mapServiceArea: string;
-      mapPolicyCode: string;
-    }>,
+    overrides: Partial<{ mapZoom: number; mapLat: number; mapLng: number }>,
   ) => string;
-  resetMapViewHref: string;
+  buildMapFilterHref: (
+    overrides: Partial<{ mapServiceArea: string; mapPolicyCode: string }>,
+  ) => string;
+  focus: OrderMapPosition | null;
+  missingFocusOrderId: string | null;
 }) {
   const overlayCount =
     model.overlays.serviceAreaCodes.length +
@@ -1892,11 +1906,19 @@ function renderDispatchSpatialBoard({
         east: shiftOpsMapCenter(viewport, "east"),
       }
     : null;
+  // The focused pins are drawn last, on top of the others.
+  const points = [...model.points].sort(
+    (left, right) =>
+      Number(left.orderId === focus?.orderId) -
+      Number(right.orderId === focus?.orderId),
+  );
 
   return (
     <section
       className="spatial-board"
-      style={spatialBoardStyle}
+      id="dispatch-map"
+      // Keeps the board clear of the sticky page header after "Locate on map".
+      style={{ ...spatialBoardStyle, scrollMarginTop: 80 }}
       data-ops-map-fallback-reason={model.fallbackReason}
       data-ops-map-policy-codes={model.overlays.policyCodes.join("|")}
       data-ops-map-provider-status={model.providerStatus}
@@ -1945,12 +1967,10 @@ function renderDispatchSpatialBoard({
 
       <div style={spatialBoardNoteStyle}>
         <span>{t("dispatch.workflow.map.projectionNote", locale)}</span>
-        <span
-          className={`spatial-map-status spatial-map-status-${model.providerStatus}`}
-          style={getOpsMapStatusStyle(model.providerStatus)}
-        >
-          {t(`dispatch.workflow.map.status.${model.providerStatus}`, locale)}
-        </span>
+        <DispatchMapStatus
+          coordinateStatus={model.providerStatus}
+          locale={locale}
+        />
       </div>
 
       {hasOverlays ? (
@@ -1985,7 +2005,7 @@ function renderDispatchSpatialBoard({
         {["all", ...serviceAreaOptions].map((serviceArea) => (
           <Link
             key={`service-area:${serviceArea}`}
-            href={buildMapHref({ mapServiceArea: serviceArea })}
+            href={buildMapFilterHref({ mapServiceArea: serviceArea })}
             style={{ textDecoration: "none", color: "inherit" }}
           >
             <Pill
@@ -2002,7 +2022,7 @@ function renderDispatchSpatialBoard({
         {["all", ...policyCodeOptions].map((policyCode) => (
           <Link
             key={`policy:${policyCode}`}
-            href={buildMapHref({ mapPolicyCode: policyCode })}
+            href={buildMapFilterHref({ mapPolicyCode: policyCode })}
             style={{ textDecoration: "none", color: "inherit" }}
           >
             <Pill
@@ -2018,6 +2038,33 @@ function renderDispatchSpatialBoard({
         ))}
       </div>
 
+      {missingFocusOrderId ? (
+        <div role="status" style={{ color: theme.warn, fontSize: 12 }}>
+          {t("dispatch.workflow.map.focus.notInQueue", locale, {
+            id: missingFocusOrderId,
+          })}
+        </div>
+      ) : null}
+      {focus ? (
+        <div
+          data-dispatch-map-focus={focus.orderId}
+          data-dispatch-map-focus-placement={focus.placement}
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 12,
+            color: theme.textMuted,
+          }}
+        >
+          <span>{t("dispatch.workflow.map.focus.label", locale)}</span>
+          <strong style={{ color: theme.text }}>{focus.orderNo}</strong>
+          {renderOrderMapPosition(focus, locale)}
+        </div>
+      ) : null}
+      {viewport ? <DispatchBasemapNotice locale={locale} /> : null}
+
       {viewport ? (
         <div style={spatialMapShellStyle}>
           <div
@@ -2032,32 +2079,10 @@ function renderDispatchSpatialBoard({
             }
             data-ops-map-zoom={viewport.zoom}
           >
-            {viewport.tiles.length > 0 ? (
-              viewport.tiles.map((tile) => (
-                <img
-                  key={tile.key}
-                  alt=""
-                  aria-hidden="true"
-                  src={tile.src}
-                  style={{
-                    ...spatialTileStyle,
-                    left: `${(tile.leftPx / viewport.width) * 100}%`,
-                    top: `${(tile.topPx / viewport.height) * 100}%`,
-                  }}
-                />
-              ))
-            ) : (
-              <div style={spatialMapFallbackStyle}>
-                {t("dispatch.workflow.map.tileFallback", locale)}
-              </div>
-            )}
-            <GoogleMapBaseLayer
+            <DispatchTileLayer
               ariaLabel={t("dispatch.workflow.map.title", locale)}
-              center={{
-                lat: viewport.centerLat,
-                lng: viewport.centerLng,
-              }}
-              zoom={viewport.zoom}
+              locale={locale}
+              viewport={viewport}
             />
             {model.routeSegments.length > 0 ? (
               <svg
@@ -2069,16 +2094,21 @@ function renderDispatchSpatialBoard({
                 preserveAspectRatio="none"
               >
                 {model.routeSegments.map((route) =>
-                  renderOpsMapRouteLine(route, viewport),
+                  renderOpsMapRouteLine(
+                    route,
+                    viewport,
+                    route.orderId === focus?.orderId,
+                  ),
                 )}
               </svg>
             ) : null}
-            {model.points.map((point) => {
+            {points.map((point) => {
               const visual = getOpsMapPointVisual(point.kind);
               const coords = projectOpsMapPointToViewport(point, viewport);
               const stale =
                 point.freshness === "stale" ||
                 point.freshness === "low_accuracy";
+              const focused = point.orderId === focus?.orderId;
               if (!coords.visible) {
                 return null;
               }
@@ -2089,6 +2119,7 @@ function renderDispatchSpatialBoard({
                   className={`spatial-point spatial-point-${point.kind}${
                     stale ? " spatial-point-stale" : ""
                   }`}
+                  data-ops-map-focused={focused || undefined}
                   data-ops-map-freshness={point.freshness ?? "governed"}
                   data-ops-map-job-id={point.jobId ?? ""}
                   data-ops-map-order-id={point.orderId ?? ""}
@@ -2099,6 +2130,11 @@ function renderDispatchSpatialBoard({
                     top: `${coords.topPct}%`,
                     background: visual.background,
                     opacity: stale ? 0.72 : 1,
+                    ...(focused
+                      ? {
+                          boxShadow: `0 0 0 4px ${theme.accent}, ${theme.shadowSm}`,
+                        }
+                      : {}),
                   }}
                   title={`${point.label} · ${point.subtitle ?? ""}`}
                 >
@@ -2195,7 +2231,10 @@ function renderDispatchSpatialBoard({
                   {t("dispatch.workflow.map.zoomOut", locale)}
                 </Pill>
               </Link>
-              <Link href={resetMapViewHref} style={spatialMapControlStyle}>
+              <Link
+                href={buildMapFilterHref({})}
+                style={spatialMapControlStyle}
+              >
                 <Pill theme={theme} tone="neutral">
                   {t("dispatch.workflow.map.resetView", locale)}
                 </Pill>
@@ -2750,7 +2789,12 @@ export default async function DispatchPage({
       "/api/ops/partner/eligibility/reviews",
     ),
     client
-      .get<IdentityContext>("/api/identity/context")
+      .get<{ active?: boolean; identity?: IdentityContext | null }>(
+        "/api/auth/session",
+      )
+      .then((session) =>
+        session?.active === true && session.identity ? session.identity : null,
+      )
       .catch(() => null as IdentityContext | null),
     loadHealthPayload(),
   ]);
@@ -3032,6 +3076,12 @@ export default async function DispatchPage({
     ]),
   );
   const mapBoardCandidateRecord = Object.fromEntries(candidatesByJobId);
+  const requestedOwnedOrder =
+    visibleOwnedByBoard.find((item) => item.orderId === focusWorkItemId) ??
+    null;
+  // The map follows the same record as the highlighted row and the tray.
+  const selectedOwnedOrder =
+    requestedOwnedOrder ?? visibleOwnedByBoard[0] ?? null;
   const opsMapOverlaySource =
     board === "forwarded"
       ? null
@@ -3039,7 +3089,7 @@ export default async function DispatchPage({
           orders: visibleOwnedByBoard,
           orderJobMap: mapBoardJobRecord,
           candidatesByJobId: mapBoardCandidateRecord,
-          visibleLimit: Math.min(visibleOwnedByBoard.length, 10),
+          focusOrderId: selectedOwnedOrder?.orderId ?? null,
         });
   const mapFilteredOwnedRecords = visibleOwnedByBoard.filter((order) =>
     orderMatchesMapFilters(
@@ -3055,7 +3105,7 @@ export default async function DispatchPage({
           orders: mapFilteredOwnedRecords,
           orderJobMap: mapBoardJobRecord,
           candidatesByJobId: mapBoardCandidateRecord,
-          visibleLimit: Math.min(mapFilteredOwnedRecords.length, 10),
+          focusOrderId: selectedOwnedOrder?.orderId ?? null,
         });
   const opsMapBounds = opsMapBoard
     ? normalizeOpsMapBounds(opsMapBoard.points)
@@ -3074,6 +3124,7 @@ export default async function DispatchPage({
       : null;
   const buildOpsMapHref = (
     overrides: Partial<{
+      workItemId: string;
       mapZoom: number;
       mapLat: number;
       mapLng: number;
@@ -3090,24 +3141,63 @@ export default async function DispatchPage({
       approval: selectedApproval,
       eligibility: selectedEligibility,
       facet: selectedFacet,
+      workItemId: overrides.workItemId ?? focusWorkItemId,
       mapZoom: overrides.mapZoom ?? opsMapViewport?.zoom,
       mapLat: overrides.mapLat ?? opsMapViewport?.centerLat,
       mapLng: overrides.mapLng ?? opsMapViewport?.centerLng,
       mapServiceArea: overrides.mapServiceArea ?? selectedMapServiceArea,
       mapPolicyCode: overrides.mapPolicyCode ?? selectedMapPolicyCode,
     });
-  const resetOpsMapViewHref = buildDispatchHref({
-    board,
-    product: selectedProduct,
-    timing: selectedTiming,
-    license: selectedLicense,
-    fleet: selectedFleet,
-    approval: selectedApproval,
-    eligibility: selectedEligibility,
-    facet: selectedFacet,
-    mapServiceArea: selectedMapServiceArea,
-    mapPolicyCode: selectedMapPolicyCode,
-  });
+  // No position or zoom: the map then fits the orders that match the filter,
+  // instead of staying on an order that was located before.
+  const buildOpsMapFilterHref = (
+    overrides: Partial<{ mapServiceArea: string; mapPolicyCode: string }>,
+  ) =>
+    buildDispatchHref({
+      board,
+      product: selectedProduct,
+      timing: selectedTiming,
+      license: selectedLicense,
+      fleet: selectedFleet,
+      approval: selectedApproval,
+      eligibility: selectedEligibility,
+      facet: selectedFacet,
+      workItemId: focusWorkItemId,
+      mapServiceArea: overrides.mapServiceArea ?? selectedMapServiceArea,
+      mapPolicyCode: overrides.mapPolicyCode ?? selectedMapPolicyCode,
+    });
+  const mapPositionByOrderId = new Map<string, OrderMapPosition>(
+    opsMapBoard
+      ? visibleOwnedByBoard.map((order) => {
+          const placement = resolveOpsMapOrderPlacement({
+            order,
+            matchesMapFilters: mapFilteredOwnedRecords.includes(order),
+            model: opsMapBoard,
+            viewport: opsMapViewport,
+          });
+          const view = getOpsMapOrderFocusView(order);
+          return [
+            order.orderId,
+            {
+              orderId: order.orderId,
+              orderNo: order.orderNo,
+              placement,
+              locateHref: view
+                ? `${buildOpsMapHref({
+                    workItemId: order.orderId,
+                    mapLat: view.lat,
+                    mapLng: view.lng,
+                    mapZoom: view.zoom,
+                    ...(placement === "excluded_by_filter"
+                      ? { mapServiceArea: "all", mapPolicyCode: "all" }
+                      : {}),
+                  })}#dispatch-map`
+                : null,
+            },
+          ] as const;
+        })
+      : [],
+  );
 
   const currentRefresh =
     board === "forwarded"
@@ -3172,9 +3262,7 @@ export default async function DispatchPage({
         ) ??
         visibleForwardedOrders[0] ??
         null)
-      : (visibleOwnedByBoard.find((item) => item.orderId === focusWorkItemId) ??
-        visibleOwnedByBoard[0] ??
-        null);
+      : selectedOwnedOrder;
 
   const selectedActions = selectedRecord
     ? buildActionContexts(
@@ -3872,6 +3960,31 @@ export default async function DispatchPage({
     ];
   }
 
+  if (board !== "forwarded") {
+    boardRows = boardRows.map((row, index) => {
+      const position = mapPositionByOrderId.get(
+        visibleOwnedByBoard[index]!.orderId,
+      )!;
+      return {
+        ...row,
+        mapPosition: (
+          <div
+            data-dispatch-map-row={position.orderId}
+            data-dispatch-map-placement={position.placement}
+            style={{ display: "grid", gap: 4, justifyItems: "start" }}
+          >
+            {renderOrderMapPosition(position, locale)}
+          </div>
+        ),
+      };
+    });
+    boardColumns.splice(1, 0, {
+      h: t("dispatch.workflow.map.placement.column", locale),
+      k: "mapPosition",
+      w: 170,
+    });
+  }
+
   return (
     <>
       <PublishAssistantScope
@@ -4429,8 +4542,9 @@ export default async function DispatchPage({
                 <span>{formatRefreshSummary(currentRefresh, locale)}</span>
               </div>
 
-              {opsMapBoard
-                ? renderDispatchSpatialBoard({
+              {opsMapBoard ? (
+                <DispatchBasemapProvider tiles={opsMapViewport?.tiles ?? []}>
+                  {renderDispatchSpatialBoard({
                     model: opsMapBoard,
                     viewport: opsMapViewport,
                     locale,
@@ -4444,9 +4558,18 @@ export default async function DispatchPage({
                     selectedServiceArea: selectedMapServiceArea,
                     selectedPolicyCode: selectedMapPolicyCode,
                     buildMapHref: buildOpsMapHref,
-                    resetMapViewHref: resetOpsMapViewHref,
-                  })
-                : null}
+                    buildMapFilterHref: buildOpsMapFilterHref,
+                    focus: selectedOwnedOrder
+                      ? (mapPositionByOrderId.get(selectedOwnedOrder.orderId) ??
+                        null)
+                      : null,
+                    missingFocusOrderId:
+                      focusWorkItemId && !requestedOwnedOrder
+                        ? focusWorkItemId
+                        : null,
+                  })}
+                </DispatchBasemapProvider>
+              ) : null}
             </div>
 
             {boardEmptyState ? (

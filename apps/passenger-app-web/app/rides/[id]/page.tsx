@@ -15,13 +15,14 @@ export default async function RideDetailPage({
 
   return (
     <>
-      <ReviewRideControls orderId={id} />
       <TrialAutoDriver orderId={id} />
       <PassengerRidePage
+        key={id}
         token={id}
         searchParams={await searchParams}
         kind="ride"
         authMode="id"
+        reviewControls={<ReviewRideControls key={id} orderId={id} />}
       />
     </>
   );

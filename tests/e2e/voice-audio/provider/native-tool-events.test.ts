@@ -10,6 +10,7 @@
  * zero existing automated coverage before this task.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { Socket } from "node:net";
 import { readFileSync } from "node:fs";
 import {
@@ -916,7 +917,10 @@ describe("conformance with tests/e2e/voice-audio/evidence/format.mjs", () => {
 // --- The two tool-name identity sources this module does not reconcile ----
 
 describe("VOICE_AGENT_TOOL_NAMES vs. the 86-case fixture's expected_tools union", () => {
-  it("is equal today, but is not statically guaranteed to stay equal", () => {
+  it("preserves all 19 frozen fixture tools, adds only contact_driver, and format.mjs accepts all 20", () => {
+    const { toolName } = createRequire(import.meta.url)(
+      "../evidence/format.mjs",
+    ) as { toolName: (value: unknown, path: string) => void };
     const fixtureBytes = readFileSync(
       new URL(
         "../../../fixtures/voice-customer-service/cases-86.json",
@@ -931,11 +935,18 @@ describe("VOICE_AGENT_TOOL_NAMES vs. the 86-case fixture's expected_tools union"
     );
     const fromContracts = new Set(VOICE_AGENT_TOOL_NAMES);
 
-    // If this assertion ever fails, `native-tool-events.md`'s identity-gap
-    // note needs updating: a tool name the real wire projection accepts
-    // (because it is in VOICE_AGENT_TOOL_NAMES) would then be rejected by
-    // `format.mjs`'s `toolName` the moment a consumer validates this
-    // module's output with `observedShape`.
-    expect(fromContracts).toStrictEqual(fromFixture);
+    for (const name of fromFixture) {
+      expect(
+        fromContracts.has(name as (typeof VOICE_AGENT_TOOL_NAMES)[number]),
+      ).toBe(true);
+    }
+    const additions = [...fromContracts].filter(
+      (name) => !fromFixture.has(name),
+    );
+    expect(additions).toStrictEqual(["contact_driver"]);
+
+    for (const name of fromContracts) {
+      expect(() => toolName(name, "toolName")).not.toThrow();
+    }
   });
 });

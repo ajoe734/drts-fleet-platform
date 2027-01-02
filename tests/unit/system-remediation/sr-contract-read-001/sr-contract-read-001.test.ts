@@ -114,7 +114,7 @@ describe("SR-CONTRACT-READ-001: Ops 合約 read model 補真營運條款", () =>
         versionNumber: 1,
         versionTag: "v1.0",
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveTo: "2026-12-31T23:59:59.000Z",
+        effectiveTo: "2036-12-31T23:59:59.000Z",
       });
       expect(view.dataStatus.effectiveVersion).toBe("available");
 
@@ -190,7 +190,7 @@ describe("SR-CONTRACT-READ-001: Ops 合約 read model 補真營運條款", () =>
         versionNumber: 1,
         versionTag: "v1.0",
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveTo: "2026-12-31T23:59:59.000Z",
+        effectiveTo: "2036-12-31T23:59:59.000Z",
       });
       expect(view.dataStatus.effectiveVersion).toBe("available");
     });

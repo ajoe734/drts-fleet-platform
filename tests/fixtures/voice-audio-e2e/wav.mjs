@@ -25,8 +25,8 @@ export const TRANSCODE_PROFILE = Object.freeze({
 export function inspectWav(bytes) {
   if (
     bytes.length < 12 ||
-    bytes.toString("ascii", 0, 4) !== "RIFF" ||
-    bytes.toString("ascii", 8, 12) !== "WAVE" ||
+    bytes.toString("latin1", 0, 4) !== "RIFF" ||
+    bytes.toString("latin1", 8, 12) !== "WAVE" ||
     bytes.readUInt32LE(4) !== bytes.length - 8
   ) {
     throw new Error("invalid_riff_wave");
@@ -36,7 +36,7 @@ export function inspectWav(bytes) {
   let pcm;
   for (let offset = 12; offset < bytes.length; ) {
     if (offset + 8 > bytes.length) throw new Error("truncated_wav_chunk");
-    const kind = bytes.toString("ascii", offset, offset + 4);
+    const kind = bytes.toString("latin1", offset, offset + 4);
     const size = bytes.readUInt32LE(offset + 4);
     const start = offset + 8;
     const end = start + size;

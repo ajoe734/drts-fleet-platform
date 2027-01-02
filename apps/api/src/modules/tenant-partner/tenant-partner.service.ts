@@ -18,6 +18,7 @@ import {
   OnModuleInit,
   Optional,
 } from "@nestjs/common";
+import { HttpAdapterHost } from "@nestjs/core";
 
 import type { PoolClient } from "pg";
 import type {
@@ -1420,6 +1421,8 @@ export class TenantPartnerService
   implements OnModuleInit, OnModuleDestroy, TenantRoleAuthority
 {
   private readonly logger = new Logger(TenantPartnerService.name);
+  private tenantStateLoaded = false;
+  private stopping = false;
 
   private notificationPreferences = new Map<
     string,
@@ -1583,6 +1586,9 @@ export class TenantPartnerService
     @Optional()
     @Inject(IdempotencyRepository)
     private readonly idempotencyRepository: IdempotencyRepository = new IdempotencyRepository(),
+    @Optional()
+    @Inject(HttpAdapterHost)
+    private readonly httpAdapterHost?: HttpAdapterHost,
   ) {
     this.securityEventsService =
       securityEventsService instanceof SecurityEventsService
@@ -1606,6 +1612,7 @@ export class TenantPartnerService
   }
 
   async onModuleInit() {
+    this.tenantStateLoaded = false;
     if (!this.tenantPartnerRepository) {
       return;
     }
@@ -1697,7 +1704,8 @@ export class TenantPartnerService
           },
           "module init bootstrap",
         );
-        this.syncIdentityTenantUserRoles("module init bootstrap");
+        await this.syncIdentityTenantUserRoles("module init bootstrap");
+        this.tenantStateLoaded = true;
         return;
       }
 
@@ -1833,7 +1841,7 @@ export class TenantPartnerService
       this.apiKeys = sanitizedState.apiKeys.map((apiKey) =>
         this.cloneStoredApiKey(apiKey),
       );
-      this.syncIdentityTenantUserRoles("module init rehydrate");
+      await this.syncIdentityTenantUserRoles("module init rehydrate");
       if (
         sanitizedState.partnerEntries.length === 0 &&
         !isStrictAuthEnvironment()
@@ -1897,12 +1905,18 @@ export class TenantPartnerService
           `Module-init approval timeout notification poll failed: ${message}`,
         );
       });
+      this.tenantStateLoaded = true;
     } catch (error) {
       this.tenantPartnerRepository.reportPersistenceFailure(
         error,
         "module init",
       );
+      throw error;
     }
+  }
+
+  isTenantStateReady() {
+    return this.tenantStateLoaded && this.isPersistenceEnabled();
   }
 
   registerOrderFeedProvider(provider: OrderFeedProvider) {
@@ -2132,6 +2146,7 @@ export class TenantPartnerService
   }
 
   onModuleDestroy() {
+    this.stopping = true;
     for (const timer of this.retryTimers.values()) {
       clearTimeout(timer);
     }
@@ -5409,7 +5424,9 @@ export class TenantPartnerService
       membershipId: accepted.membership.membershipId,
       roleCode:
         accepted.roleBindings.find((binding) => Boolean(binding.validTo))
-          ?.roleCode ?? accepted.roleBindings[0]?.roleCode ?? "",
+          ?.roleCode ??
+        accepted.roleBindings[0]?.roleCode ??
+        "",
     };
   }
 
@@ -5471,7 +5488,7 @@ export class TenantPartnerService
       );
     }
 
-    this.syncIdentityTenantUserRoles(`bind subject ${trimmedSubject}`);
+    void this.syncIdentityTenantUserRoles(`bind subject ${trimmedSubject}`);
     return this.cloneUserRole(userRole);
   }
 
@@ -5867,7 +5884,10 @@ export class TenantPartnerService
     periodMonth?: string,
     requestId?: string,
   ): Promise<PartnerReferralDashboardRecord> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     const statements = await billingSettlementService.listReferralStatements(
       entry.entrySlug,
     );
@@ -5901,7 +5921,10 @@ export class TenantPartnerService
     billingSettlementService: BillingSettlementService,
     requestId?: string,
   ): Promise<PartnerReferralUsagePeriodRecord[]> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     const statements = await billingSettlementService.listReferralStatements(
       entry.entrySlug,
     );
@@ -5915,7 +5938,10 @@ export class TenantPartnerService
     billingSettlementService: BillingSettlementService,
     requestId?: string,
   ): Promise<PartnerReferralRevenuePeriodRecord[]> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     const statements = await billingSettlementService.listReferralStatements(
       entry.entrySlug,
     );
@@ -5929,7 +5955,10 @@ export class TenantPartnerService
     billingSettlementService: BillingSettlementService,
     requestId?: string,
   ): Promise<ReferralStatementRecord[]> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     return billingSettlementService.listReferralStatements(entry.entrySlug);
   }
 
@@ -5939,7 +5968,10 @@ export class TenantPartnerService
     periodMonth: string,
     requestId?: string,
   ): Promise<ReferralStatementRecord> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     return billingSettlementService.getReferralStatement(
       entry.entrySlug,
       periodMonth,
@@ -7006,7 +7038,11 @@ export class TenantPartnerService
         : "";
     const jti = typeof decoded.jti === "string" ? decoded.jti.trim() : "";
 
-    if (!claimedPartnerUserRef || !jti || claimedEntrySlug !== entry.entrySlug) {
+    if (
+      !claimedPartnerUserRef ||
+      !jti ||
+      claimedEntrySlug !== entry.entrySlug
+    ) {
       this.recordPartnerIngressAttempt(entry, requestId, "rejected", {
         reason: "issuer_session_invalid",
       });
@@ -14627,7 +14663,7 @@ export class TenantPartnerService
     );
   }
 
-  private requirePartnerReferralPortalEntry(
+  private async requirePartnerReferralPortalEntry(
     identity: IdentityContext | null,
     requestId?: string,
   ) {
@@ -14645,7 +14681,7 @@ export class TenantPartnerService
       );
     }
 
-    const entry = this.requireAccessiblePartnerEntry(
+    const entry = await this.requireCanonicalAccessiblePartnerEntry(
       identity.partnerEntrySlug,
       requestId,
       "authenticate",
@@ -18173,12 +18209,32 @@ export class TenantPartnerService
     this.applyMergedApiKeysToCache(changes.apiKeys);
   }
 
-  private syncIdentityTenantUserRoles(context: string) {
-    for (const userRole of this.userRoles) {
-      void this.syncIdentityTenantUserRole(userRole, context).catch(() => {
-        // Startup backfill is best-effort; request mutations await this path.
-      });
+  private syncIdentityTenantUserRoles(context: string): MaybePromise<void> {
+    if (!this.identityRepository) return;
+
+    const backfill = async () => {
+      // Each sync holds one connection for a transaction. Never queue the
+      // entire directory ahead of other modules or requests.
+      for (const userRole of [...this.userRoles]) {
+        if (this.stopping) return;
+        try {
+          await this.syncIdentityTenantUserRole(userRole, context);
+        } catch {
+          // Already reported. Only the background pass may skip a failed user.
+        }
+      }
+    };
+
+    // Nest emits listen$ once, after runStartup has checked required loads.
+    // Even a single failed backfill checkout inside that boundary is fatal.
+    if (this.httpAdapterHost?.httpAdapter && !this.httpAdapterHost.listening) {
+      this.httpAdapterHost.listen$.subscribe(() => void backfill());
+      return;
     }
+
+    // Standalone callers can look up an invitation issuer immediately after
+    // onModuleInit, even when that user is last in the directory.
+    return backfill();
   }
 
   private async issueTenantInvitation(

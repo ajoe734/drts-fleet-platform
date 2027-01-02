@@ -157,6 +157,14 @@ add host timers or scripts for them; change `supervisor.scratch_cleanup`.
   paths named in the board or runtime state are kept until
   `protected_idle_hours`. `exclude` adds name patterns to the built-in list.
 - The newest `pytest_keep_runs` pytest runs are kept.
+- With `docker_volumes` configured, the same run also removes unnamed Docker
+  volumes that no container refers to, `min_age_hours` after their creation.
+  These are what `docker rm -f` leaves of a test database; `docker rm -fv`
+  leaves nothing. Named volumes, volumes of stopped containers and volumes an
+  open card mentions are always kept. `exclude` takes volume name patterns.
+- With `docker_build_cache` configured, it also drops build cache that no build
+  has used for `min_idle_hours`. Images, containers and volumes are not touched;
+  the next build of something idle for that long takes longer.
 
 The section is off when absent and is read at supervisor start. The last result
 is `disk_guard.scratch_cleanup` in the runtime state, and removed entries are

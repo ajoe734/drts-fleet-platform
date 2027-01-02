@@ -15,6 +15,7 @@ import {
   type RecordedConfirmationReceipt,
 } from "../../../apps/voice-media-worker/src/recording/confirmation-coverage";
 import type { RecordingManifest } from "../../../apps/voice-media-worker/src/recording/immutable-manifest";
+import { AriHttpClient } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import { decodePbxPairedCapture } from "../../../apps/voice-media-worker/src/recording/pbx-paired-pcm";
 import {
   bindBookingReadbackToCapture,
@@ -1033,6 +1034,160 @@ describe("UV-NATIVE-003 binding the canonical readback to the carrier", () => {
       expect(events.listenerCount("call.carrier_dtmf")).toBe(0);
     },
   );
+});
+
+describe("UV-NATIVE-003 opening the paired capture cursor", () => {
+  const channelId = "carrier-a";
+  const pending = () =>
+    Response.json(
+      { message: "Unable to read provided function" },
+      { status: 500 },
+    );
+
+  function fixture() {
+    const captureId = randomUUID();
+    const bytes = new Uint8Array(160 * 4);
+    const cursor = () =>
+      Response.json({
+        value: JSON.stringify({
+          captureId,
+          carrierChannelId: channelId,
+          sampleZeroUtc: "2026-01-01T00:00:00.000Z",
+          committedSamples: 160,
+          rateHz: 8000,
+          gapFree: true,
+          prefixSha256: createHash("sha256").update(bytes).digest("hex"),
+        }),
+      });
+    const controller = new AbortController();
+    const { signal } = controller;
+    const observe = vi.fn(pending);
+    const spool = vi.fn(() => new Response(bytes));
+    const set = vi.fn(() => new Response(null, { status: 204 }));
+    const client = new AriHttpClient({
+      baseUrl: "https://ari.invalid",
+      ariUsername: "fixture",
+      ariPassword: "fixture",
+      fetchImpl: async (url, init) => {
+        const request = new Request(url, init);
+        const target = new URL(request.url);
+        if (request.method === "POST") return set();
+        if (target.pathname.startsWith("/ari/recordings/stored/"))
+          return spool();
+        expect(request.method).toBe("GET");
+        expect(target.searchParams.get("variable")).toBe(
+          "DRTS_PAIRED_RECORDING()",
+        );
+        return observe();
+      },
+    });
+    const arm = (id = captureId) =>
+      client.armPairedRecording(channelId, id, signal);
+    const read = (channel = channelId, id = captureId) =>
+      client.readPairedRecording(channel, id, signal);
+    return { arm, read, cursor, observe, spool, set, controller };
+  }
+
+  it("waits for the first slot, then checks the PCM digest and second cursor exactly once", async () => {
+    const f = fixture();
+    await f.arm();
+    f.observe
+      .mockImplementationOnce(pending)
+      .mockImplementationOnce(pending)
+      .mockImplementationOnce(f.cursor)
+      .mockImplementationOnce(f.cursor);
+    await expect(f.read()).resolves.toMatchObject({
+      carrierChannelId: channelId,
+      endMs: 20,
+    });
+    expect(f.observe).toHaveBeenCalledTimes(4);
+    expect(f.spool).toHaveBeenCalledTimes(1);
+    await expect(f.read()).rejects.toMatchObject({ status: 500 });
+    expect(f.observe).toHaveBeenCalledTimes(5);
+  });
+
+  it("bounds an uncommitted initial cursor and consumes the opportunity even on failure", async () => {
+    const f = fixture();
+    await f.arm();
+    await expect(f.read()).rejects.toMatchObject({ status: 500 });
+    const attempts = f.observe.mock.calls.length;
+    expect(attempts).toBeGreaterThan(1);
+    expect(attempts).toBeLessThanOrEqual(17);
+    await expect(f.read()).rejects.toMatchObject({ status: 500 });
+    expect(f.observe).toHaveBeenCalledTimes(attempts + 1);
+    expect(f.spool).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [500, '{"message":"Unable to read provided function!"}'],
+    [500, '{"message":"Unable to read provided function","extra":true}'],
+    [500, "Unable to read provided function"],
+    [404, '{"message":"Unable to read provided function"}'],
+    [503, '{"message":"Unable to read provided function"}'],
+  ] as const)(
+    "does not retry unrelated errors (%i %s)",
+    async (status, body) => {
+      const f = fixture();
+      await f.arm();
+      f.observe.mockImplementation(() => new Response(body, { status }));
+      await expect(f.read()).rejects.toMatchObject({ status });
+      expect(f.observe).toHaveBeenCalledTimes(1);
+      expect(f.spool).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not retry a malformed cursor, a failed spool, or a post-commit observation", async () => {
+    for (const stage of ["malformed", "spool", "post-commit"]) {
+      const f = fixture();
+      await f.arm();
+      f.observe.mockImplementationOnce(
+        stage === "malformed" ? () => Response.json({ value: "{}" }) : f.cursor,
+      );
+      if (stage === "spool") f.spool.mockImplementation(pending);
+      await expect(f.read()).rejects.toMatchObject({
+        status: stage === "malformed" ? 409 : 500,
+      });
+      expect(f.observe).toHaveBeenCalledTimes(stage === "post-commit" ? 2 : 1);
+      expect(f.spool).toHaveBeenCalledTimes(stage === "malformed" ? 0 : 1);
+    }
+  });
+
+  it("isolates the successful arm by both carrier and capture and expires abandoned arms", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    await expect(f.read()).rejects.toMatchObject({ status: 500 });
+    await f.arm();
+    await expect(f.read("carrier-b")).rejects.toMatchObject({ status: 500 });
+    await expect(f.read(channelId, randomUUID())).rejects.toMatchObject({
+      status: 500,
+    });
+    vi.advanceTimersByTime(1001);
+    await expect(f.read()).rejects.toMatchObject({ status: 500 });
+    expect(f.observe).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not arm retries if the second POST failed", async () => {
+    const f = fixture();
+    f.set
+      .mockImplementationOnce(() => new Response(null, { status: 204 }))
+      .mockImplementation(pending);
+    await expect(f.arm()).rejects.toMatchObject({ status: 500 });
+    await expect(f.read()).rejects.toMatchObject({ status: 500 });
+    expect(f.set).toHaveBeenCalledTimes(2);
+    expect(f.observe).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops on cancellation during the initial polling delay", async () => {
+    const f = fixture();
+    await f.arm();
+    f.observe.mockImplementation(() => {
+      setTimeout(() => f.controller.abort(), 1);
+      return pending();
+    });
+    await expect(f.read()).rejects.toMatchObject({ name: "AbortError" });
+    expect(f.observe).toHaveBeenCalledTimes(1);
+    expect(f.spool).not.toHaveBeenCalled();
+  });
 });
 
 describe("UV-NATIVE-003 durable paired recording evidence", () => {

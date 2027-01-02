@@ -15,6 +15,10 @@ import type {
 
 import { MapGeofenceObservabilityService } from "../../src/modules/operational-observability/map-geofence-observability.service";
 import { OperationalObservabilityService } from "../../src/modules/operational-observability/operational-observability.service";
+import {
+  buildOwnedMobilityServiceForTest,
+  createTestPassengerOrder,
+} from "../../../../tests/unit/system-remediation/sr-qa-dispatch-001/test-support";
 
 function createDriver(
   overrides: Partial<DriverRegistryRecord>,
@@ -41,6 +45,7 @@ function createDriver(
 
 function createServiceFixture(
   mapGeofenceObservabilityService?: MapGeofenceObservabilityService,
+  mobility?: ReturnType<typeof buildOwnedMobilityServiceForTest>["service"],
 ) {
   const orders: OwnedOrderRecord[] = [
     {
@@ -749,7 +754,7 @@ function createServiceFixture(
   };
 
   const service = new OperationalObservabilityService(
-    ownedMobilityService as never,
+    (mobility ?? ownedMobilityService) as never,
     callcenterService as never,
     regulatoryRegistryService as never,
     forwarderService as never,
@@ -769,6 +774,30 @@ function createServiceFixture(
 }
 
 describe("OperationalObservabilityService", () => {
+  it("counts pending jobs without resolving live candidates for a status read", async () => {
+    const { service: mobility, regulatoryRegistryService } =
+      buildOwnedMobilityServiceForTest({
+        candidates: [
+          {
+            driverId: "near",
+            vehicleId: "taxi",
+            operatingArea: "taipei",
+            serviceBuckets: ["standard_taxi"],
+            etaMinutes: 4,
+          },
+        ],
+      });
+    const order = createTestPassengerOrder(mobility);
+    mobility.dispatchOrder(order.orderId, { mode: "auto" });
+    const { service } = createServiceFixture(undefined, mobility);
+    const lookup = regulatoryRegistryService.getEligibleCandidates;
+    lookup.mockClear();
+    expect((await service.getSnapshot()).dispatch.queueDepth).toBe(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(mobility.listDispatchJobs()[0]?.latestEtaMinutes).toBe(4);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
   it("aggregates workflow metrics and raises role-routed alerts", async () => {
     const mapGeofenceObservabilityService =
       new MapGeofenceObservabilityService();

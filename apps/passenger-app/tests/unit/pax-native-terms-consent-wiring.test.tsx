@@ -353,6 +353,7 @@ function createAccountScreenFixture(initialAccount: PassengerAccount) {
     session,
     patches,
     onSignedOut: vi.fn(),
+    onDeleteAccount: vi.fn(async () => {}),
     onAccountChanged: vi.fn(),
   };
 }
@@ -379,6 +380,7 @@ async function mountAccountScreen(
         session={fixture.session}
         mode="configured"
         onSignedOut={fixture.onSignedOut}
+        onDeleteAccount={fixture.onDeleteAccount}
         onAccountChanged={fixture.onAccountChanged}
         {...props}
       />,

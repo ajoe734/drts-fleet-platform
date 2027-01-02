@@ -49,6 +49,7 @@ import type {
   DriverMatchingSuppression,
   DriverTrackingStatus,
   DriverMasterLifecycleStatus,
+  DriverProfileRecord,
   DriverRegistryRecord,
   InitiateVehicleOffboardingCommand,
   InsurancePolicyLifecycleStatus,
@@ -82,6 +83,7 @@ import type {
 import {
   PHASE1_SERVICE_BUCKETS,
   isSupplyRenewalSubmissionType,
+  mapServiceProductCodesToBuckets,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
@@ -126,10 +128,19 @@ import {
 const EARTH_RADIUS_KM = 6371;
 const AVERAGE_SPEED_KMH = 30;
 const SEED_TIMESTAMP = "2026-01-01T00:00:00.000Z";
+const SEED_EXPIRY_DATE = "2036-12-31";
+const SEED_EXPIRY_TIMESTAMP = `${SEED_EXPIRY_DATE}T23:59:59.000Z`;
 
 type EtaDestination = {
   lat: number;
   lng: number;
+};
+
+type VehicleOperatorContext = {
+  requestingOperatorId?: string | null;
+  operatingAuthorizationId?: string | null;
+  auditRefusal?: boolean;
+  requestId?: string;
 };
 
 type DriverHeartbeatContext = DriverHeartbeatEventSnapshot;
@@ -158,6 +169,16 @@ export type SubmissionProvisioningResult = ProvisionedCanonicalRecordIds & {
   vehicleAffiliation: VehicleFleetAffiliationRecord | null;
   supplyPair: RegulatorySupplyPair | null;
   stagedChanges?: PersistRegulatoryRegistryChanges | undefined;
+  stagedDriverProfiles?:
+    | ReadonlyArray<{
+        driverId: string;
+        persisted: DriverProfileRecord | null;
+        cacheVersionsBeforeRead: {
+          profileWriteVersion: number;
+          deviceBindingWriteVersion: number;
+        };
+      }>
+    | undefined;
   commitVolatileRenewal?: (() => Promise<void>) | undefined;
 };
 
@@ -222,11 +243,11 @@ function createSeedDriver(
     taxiDriverRegistrationExpiry?: string | null;
   },
 ): DriverRegistryRecord {
-  const licenseExpiry = input.licenseExpiry ?? "2027-12-31T23:59:59.000Z";
+  const licenseExpiry = input.licenseExpiry ?? SEED_EXPIRY_TIMESTAMP;
   const professionalDriverLicenseExpiry =
-    input.professionalDriverLicenseExpiry ?? "2027-12-31T23:59:59.000Z";
+    input.professionalDriverLicenseExpiry ?? SEED_EXPIRY_TIMESTAMP;
   const taxiDriverRegistrationExpiry =
-    input.taxiDriverRegistrationExpiry ?? "2027-12-31T23:59:59.000Z";
+    input.taxiDriverRegistrationExpiry ?? SEED_EXPIRY_TIMESTAMP;
   const lifecycleStatus: DriverMasterLifecycleStatus =
     input.workState === "suspended" ? "suspended" : "active";
   const eligibilityBlockedReasons: DriverEligibilityBlockReason[] = [];
@@ -429,7 +450,7 @@ const CONTRACT_SEED: VehicleContractRecord[] = [
     operatingAreaId: "taichung-port",
     serviceScope: "standard_taxi",
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     approvedBy: "platform-admin-demo-001",
@@ -446,7 +467,7 @@ const CONTRACT_SEED: VehicleContractRecord[] = [
     operatingAreaId: "taichung-port",
     serviceScope: "business_dispatch",
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     approvedBy: "platform-admin-demo-001",
@@ -463,7 +484,7 @@ const CONTRACT_SEED: VehicleContractRecord[] = [
     operatingAreaId: "taichung-port",
     serviceScope: "business_dispatch",
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     approvedBy: "platform-admin-demo-001",
@@ -482,7 +503,7 @@ const POLICY_SEED: InsurancePolicyRecord[] = [
     insurerName: "Demo Insurance",
     coverageAmount: 3000000,
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -510,7 +531,7 @@ const POLICY_SEED: InsurancePolicyRecord[] = [
     insurerName: "Demo Insurance",
     coverageAmount: 3000000,
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -524,7 +545,7 @@ const POLICY_SEED: InsurancePolicyRecord[] = [
     insurerName: "Demo Insurance",
     coverageAmount: 3000000,
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -544,7 +565,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-001",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-01-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
@@ -559,7 +580,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-001",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-04-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-04-01T00:00:00.000Z",
   },
@@ -574,7 +595,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-004",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-01-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
@@ -589,7 +610,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-004",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-01-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
@@ -664,12 +685,28 @@ export class RegulatoryRegistryService
   // row, after the preceding command's storage ACK (or rejection).
   private readonly driverMasterWrites = new Map<string, Promise<void>>();
 
+  // Per-ambient-transaction driver cache so authoritative reads inside an
+  // active DB transaction stay isolated from shared `this.drivers` across
+  // rollbacks and concurrent out-of-tx master writes.
+  private readonly txDrivers = new WeakMap<
+    object,
+    Map<string, DriverRegistryRecord | null>
+  >();
+
+  // Counts authoritative committed writes to `this.drivers` per driver so an
+  // out-of-transaction read refresh never clobbers a newer local commit.
+  private readonly driverMasterWriteVersions = new Map<string, number>();
+
+  private persistedDriversInitialized = false;
+
   private readonly driverWorkStateChanges = new Map<
     string,
     Pick<DriverRegistryRecord, "workState" | "updatedAt"> & { revision: number }
   >();
 
   private latestDriverLocations = new Map<string, DriverLocationSnapshot>();
+
+  private dispatchListSupply: { reconciled: boolean } | undefined;
 
   private latestDriverHeartbeatUploads = new Map<
     string,
@@ -790,6 +827,9 @@ export class RegulatoryRegistryService
         liveMapFixture?.status === "unchanged";
       const persistedState =
         await this.regulatoryRegistryRepository.loadState();
+      if (this.regulatoryRegistryRepository.isEnabled()) {
+        this.persistedDriversInitialized = true;
+      }
       if (liveMapFixtureReady) {
         const fixtures = persistedState.drivers.filter(
           (driver) => driver.driverId === LIVE_MAP_FIXTURE_DRIVER_ID,
@@ -1016,12 +1056,18 @@ export class RegulatoryRegistryService
         .filter((driver) => selected.has(driver.driverId))
         .map((driver) => this.cloneDriver(this.decorateDriver(driver)));
     }
+    const inTransaction = this.hasActiveDriverTransaction();
     const rows = await Promise.all(
       ids.map(async (driverId) => {
-        await this.driverMasterWrites.get(driverId);
+        if (!inTransaction) {
+          await this.driverMasterWrites.get(driverId);
+        }
         const driver = await repository.lockDriver(driverId);
         if (!driver) return null;
         await this.prepareMatchingSuppressions(driverId);
+        if (this.shouldRefreshProfileAuthority()) {
+          await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        }
         // Decorate the committed row directly. Missing/error must never revive
         // a driver from this process's startup snapshot.
         return this.cloneDriver(this.decorateDriver(driver));
@@ -1039,12 +1085,71 @@ export class RegulatoryRegistryService
   async prepareDriverAuthority(driverId: string) {
     const repository = this.regulatoryRegistryRepository;
     if (!repository?.isEnabled()) return;
-    await this.driverMasterWrites.get(driverId);
+    const txToken = this.getActiveDriverTransactionToken();
+    const inTransaction = Boolean(txToken || this.hasActiveDriverTransaction());
+    if (!inTransaction) {
+      await this.driverMasterWrites.get(driverId);
+    }
+    const writeVersionBeforeRead = this.getDriverMasterWriteVersion(driverId);
     const driver = await repository.lockDriver(driverId);
-    this.drivers = this.drivers.filter((d) => d.driverId !== driverId);
-    if (driver) this.drivers.unshift(driver);
+    if (txToken) {
+      this.getOrCreateTxDriverMap(txToken).set(
+        driverId,
+        driver ? this.cloneDriver(driver) : null,
+      );
+      // Missing/error never falls back to the shared or startup snapshot.
+      this.requireDriver(driverId);
+      return;
+    }
+    if (inTransaction) {
+      if (!driver) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "DRIVER_NOT_FOUND",
+          "The driver could not be found.",
+          { driverId },
+        );
+      }
+      return;
+    }
+    if (this.getDriverMasterWriteVersion(driverId) === writeVersionBeforeRead) {
+      this.drivers = this.drivers.filter((d) => d.driverId !== driverId);
+      if (driver) this.drivers.unshift(this.cloneDriver(driver));
+    }
     // Missing/error never falls back to the startup snapshot.
     this.requireDriver(driverId);
+  }
+
+  private getActiveDriverTransactionToken(): object | undefined {
+    return this.regulatoryRegistryRepository?.getActiveTransactionToken?.();
+  }
+
+  private hasActiveDriverTransaction(): boolean {
+    return Boolean(
+      this.getActiveDriverTransactionToken() ??
+      this.regulatoryRegistryRepository?.hasActiveTransaction?.(),
+    );
+  }
+
+  private getOrCreateTxDriverMap(
+    txToken: object,
+  ): Map<string, DriverRegistryRecord | null> {
+    let map = this.txDrivers.get(txToken);
+    if (!map) {
+      map = new Map<string, DriverRegistryRecord | null>();
+      this.txDrivers.set(txToken, map);
+    }
+    return map;
+  }
+
+  private getDriverMasterWriteVersion(driverId: string): number {
+    return this.driverMasterWriteVersions.get(driverId) ?? 0;
+  }
+
+  private bumpDriverMasterWriteVersion(driverId: string): number {
+    const next = this.getDriverMasterWriteVersion(driverId) + 1;
+    this.driverMasterWriteVersions.set(driverId, next);
+    return next;
   }
 
   private matchingSuppressions = new Map<
@@ -1052,11 +1157,103 @@ export class RegulatoryRegistryService
     PersistedDriverMatchingSuppression[]
   >();
 
-  prepareMatchingSuppressions(driverId?: string) {
+  prepareMatchingSuppressions(
+    driverId?: string,
+    options?: { refreshDriverMaster?: boolean },
+  ) {
     if (!this.regulatoryRegistryRepository?.isEnabled()) return;
     return this.regulatoryRegistryRepository
       .loadDriverMatchingSuppressions(driverId)
-      .then((rows) => this.applyMatchingSuppressions(rows, driverId));
+      .then(async (rows) => {
+        this.applyMatchingSuppressions(rows, driverId);
+        if (driverId === undefined) {
+          if (options?.refreshDriverMaster !== false) {
+            await this.prepareAllDriversAuthority();
+          }
+          if (
+            this.shouldRefreshProfileAuthority() &&
+            typeof this.driverProfileService?.prepareAllProfilesAuthority ===
+              "function"
+          ) {
+            await this.driverProfileService.prepareAllProfilesAuthority();
+          }
+        }
+      });
+  }
+
+  prepareDispatchMatchingSuppressions() {
+    return this.prepareMatchingSuppressions(undefined, {
+      refreshDriverMaster: false,
+    });
+  }
+
+  private async prepareAllDriversAuthority(): Promise<void> {
+    const repository = this.regulatoryRegistryRepository;
+    const canReadCommitted =
+      Boolean(repository?.isEnabled()) &&
+      typeof repository?.listCommittedDrivers === "function" &&
+      (typeof repository.hasCommittedDriverReadSupport !== "function" ||
+        repository.hasCommittedDriverReadSupport() ||
+        Object.prototype.hasOwnProperty.call(
+          repository,
+          "listCommittedDrivers",
+        ));
+    if (!canReadCommitted) {
+      return;
+    }
+    if (this.hasActiveDriverTransaction()) {
+      return;
+    }
+    const pendingWrites = Array.from(this.driverMasterWrites.values());
+    if (pendingWrites.length > 0) {
+      await Promise.all(pendingWrites);
+    }
+    const writeVersionsBeforeRead = new Map(this.driverMasterWriteVersions);
+    const rows = await repository.listCommittedDrivers();
+    if (rows.length === 0 && !this.persistedDriversInitialized) {
+      return;
+    }
+    const existingById = new Map(
+      this.drivers.map((driver) => [driver.driverId, driver] as const),
+    );
+    const merged: DriverRegistryRecord[] = [];
+    const seenIds = new Set<string>();
+    for (const row of rows) {
+      seenIds.add(row.driverId);
+      const versionBefore = writeVersionsBeforeRead.get(row.driverId) ?? 0;
+      const existing = existingById.get(row.driverId);
+      if (
+        existing &&
+        this.getDriverMasterWriteVersion(row.driverId) !== versionBefore
+      ) {
+        merged.push(existing);
+      } else {
+        merged.push(this.cloneDriver(row));
+      }
+    }
+    for (const existing of this.drivers) {
+      if (seenIds.has(existing.driverId)) {
+        continue;
+      }
+      const versionBefore = writeVersionsBeforeRead.get(existing.driverId) ?? 0;
+      if (
+        this.getDriverMasterWriteVersion(existing.driverId) !== versionBefore
+      ) {
+        merged.push(existing);
+      }
+    }
+    this.drivers = merged;
+  }
+
+  private shouldRefreshProfileAuthority(): boolean {
+    const profileService = this.driverProfileService;
+    if (!profileService) {
+      return false;
+    }
+    if (typeof profileService.hasPersistedProfileAuthority === "function") {
+      return profileService.hasPersistedProfileAuthority();
+    }
+    return typeof profileService.prepareProfileAuthority === "function";
   }
 
   private applyMatchingSuppressions(
@@ -1140,13 +1337,15 @@ export class RegulatoryRegistryService
   async prepareDispatchSupply(serviceBucket: Phase1ServiceBucket) {
     const repository = this.regulatoryRegistryRepository;
     if (!repository?.isEnabled()) return;
-    await this.prepareMatchingSuppressions();
+    await this.prepareDispatchMatchingSuppressions();
     await this.syncFleetPartnerOperatorMappings();
-    await Promise.all(
-      this.drivers
-        .filter((d) => d.supportedServiceBuckets.includes(serviceBucket))
-        .map((d) => this.driverMasterWrites.get(d.driverId)),
-    );
+    if (!this.hasActiveDriverTransaction()) {
+      await Promise.all(
+        this.drivers
+          .filter((d) => d.supportedServiceBuckets.includes(serviceBucket))
+          .map((d) => this.driverMasterWrites.get(d.driverId)),
+      );
+    }
     const { state, locations } =
       await repository.findDispatchSupplyContext(serviceBucket);
     const vehicleIds = new Set([
@@ -1204,7 +1403,40 @@ export class RegulatoryRegistryService
     driverId: string,
     command: UpdateDriverWorkStateCommand,
   ) {
+    const repository = this.regulatoryRegistryRepository;
+    if (
+      repository?.isEnabled() &&
+      typeof repository.hasDriverMasterWriteTransactionSupport === "function" &&
+      repository.hasDriverMasterWriteTransactionSupport()
+    ) {
+      return this.enqueueDriverMasterWrite(
+        driverId,
+        async (workStateRevision) => {
+          const { driver, updated, profileOverride } =
+            await this.executeDriverMasterUpdate(
+              driverId,
+              "update_driver_work_state",
+              (staged) => {
+                staged.workState = command.workState;
+                staged.updatedAt = new Date().toISOString();
+              },
+            );
+          const published = this.publishDriverMaster(driver, workStateRevision);
+          const finalRecord =
+            published === driver
+              ? updated
+              : this.decorateDriver(published, undefined, profileOverride);
+          return this.cloneDriver(finalRecord);
+        },
+      );
+    }
     await this.prepareDriverAuthority(driverId);
+    if (
+      this.regulatoryRegistryRepository?.isEnabled() &&
+      this.shouldRefreshProfileAuthority()
+    ) {
+      await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+    }
     const { updated, save } = this.setDriverWorkState(driverId, command);
     await save;
     return updated;
@@ -1266,7 +1498,9 @@ export class RegulatoryRegistryService
         )
       : null;
     if (canonicalDriver) {
-      changes.drivers = [this.cloneDriver(canonicalDriver)];
+      changes.drivers = [
+        { ...this.cloneDriver(canonicalDriver), licensesValid: true },
+      ];
     }
 
     const canonicalVehicle = command.vehicleDraft
@@ -1538,6 +1772,19 @@ export class RegulatoryRegistryService
    * to in-memory state only after the approval transaction or volatile submission write has committed. */
   async publishCommittedProvisioning(result: SubmissionProvisioningResult) {
     this.publishCommittedSupplyPair(result.supplyPair);
+    if (
+      result.stagedDriverProfiles?.length &&
+      typeof this.driverProfileService?.syncCommittedProfileToCache ===
+        "function"
+    ) {
+      for (const stagedProfile of result.stagedDriverProfiles) {
+        this.driverProfileService.syncCommittedProfileToCache(
+          stagedProfile.driverId,
+          stagedProfile.persisted,
+          stagedProfile.cacheVersionsBeforeRead,
+        );
+      }
+    }
     const changes = result.stagedChanges;
     if (changes) {
       if (changes.drivers?.length) {
@@ -1546,6 +1793,9 @@ export class RegulatoryRegistryService
           ...changes.drivers.map((d) => this.cloneDriver(d)),
           ...this.drivers.filter((d) => !updatedIds.has(d.driverId)),
         ];
+        for (const id of updatedIds) {
+          this.bumpDriverMasterWriteVersion(id);
+        }
       }
 
       if (changes.contracts?.length) {
@@ -1663,6 +1913,41 @@ export class RegulatoryRegistryService
         );
       }
 
+      let profileOverride: DriverProfileRecord | null | undefined;
+      let stagedDriverProfiles:
+        | SubmissionProvisioningResult["stagedDriverProfiles"]
+        | undefined;
+      if (
+        useDbTransaction &&
+        this.shouldRefreshProfileAuthority() &&
+        typeof this.driverProfileService
+          ?.refreshProfileAuthorityInTransaction === "function"
+      ) {
+        const cacheVersionsBeforeRead =
+          !this.hasActiveDriverTransaction() &&
+          typeof this.driverProfileService.captureProfileCacheVersions ===
+            "function"
+            ? this.driverProfileService.captureProfileCacheVersions(driverId)
+            : undefined;
+        const refreshedProfile =
+          await this.driverProfileService.refreshProfileAuthorityInTransaction(
+            driverId,
+            executor!,
+          );
+        if (refreshedProfile.loaded) {
+          profileOverride = refreshedProfile.profile;
+          if (cacheVersionsBeforeRead) {
+            stagedDriverProfiles = [
+              {
+                driverId,
+                persisted: refreshedProfile.persisted,
+                cacheVersionsBeforeRead,
+              },
+            ];
+          }
+        }
+      }
+
       const licenseDoc = command.documents.find(
         (doc) => doc.documentType === "professional_driver_license",
       );
@@ -1689,7 +1974,7 @@ export class RegulatoryRegistryService
           name: command.driverDraft?.name?.trim() || existingDriver.name,
           supportedServiceBuckets: command.driverDraft
             ?.supportedServiceProductCodes?.length
-            ? this.mapServiceBuckets(
+            ? mapServiceProductCodesToBuckets(
                 command.driverDraft.supportedServiceProductCodes,
               )
             : [...existingDriver.supportedServiceBuckets],
@@ -1705,9 +1990,12 @@ export class RegulatoryRegistryService
           profileUpdatedAt: command.approvedAt,
         },
         Date.parse(command.approvedAt),
+        profileOverride,
       );
 
-      changes.drivers = [this.cloneDriver(updatedDriver)];
+      changes.drivers = [
+        { ...this.cloneDriver(updatedDriver), licensesValid: true },
+      ];
 
       const existingCred = useDbTransaction
         ? ((await this.regulatoryRegistryRepository!.findDriverPublicRegistrationCredential(
@@ -1762,9 +2050,10 @@ export class RegulatoryRegistryService
         );
       } else if (!deferVolatileCommit) {
         this.drivers = [
-          this.cloneDriver(updatedDriver),
+          { ...this.cloneDriver(updatedDriver), licensesValid: true },
           ...this.drivers.filter((d) => d.driverId !== driverId),
         ];
+        this.bumpDriverMasterWriteVersion(driverId);
         this.driverCredentials = [
           ...this.driverCredentials.filter((c) => c.driverId !== driverId),
           { ...updatedCredential },
@@ -1787,6 +2076,9 @@ export class RegulatoryRegistryService
         vehicleAffiliation: null,
         supplyPair: null,
         stagedChanges: stageInMemoryUpdates ? changes : undefined,
+        ...(stageInMemoryUpdates && stagedDriverProfiles
+          ? { stagedDriverProfiles }
+          : {}),
         commitVolatileRenewal: deferVolatileCommit
           ? async () => {
               this.persistChanges(changes, "provision_driver_renewal");
@@ -2000,8 +2292,24 @@ export class RegulatoryRegistryService
         "2099-12-31T23:59:59.000Z";
       this.assertTimeRange(startAt, endAt);
 
+      // The new contract and the official vehicle must carry the same service
+      // categories: dispatch reads them from the vehicle, not the contract.
+      const submittedServiceCodes =
+        command.vehicleDraft?.supportedServiceProductCodes;
+      const renewedServiceBuckets = submittedServiceCodes?.length
+        ? mapServiceProductCodesToBuckets(submittedServiceCodes)
+        : null;
+      if (renewedServiceBuckets) {
+        state.vehicle.supportedServiceBuckets = renewedServiceBuckets;
+      }
+
       const newContractId = `contract_${randomUUID()}`;
-      const priorContract = state.contracts[0] ?? null;
+      const currentContractId =
+        state.vehicle.supplyLifecycle.contract.contractId;
+      const priorContract =
+        state.contracts.find((c) => c.contractId === currentContractId) ??
+        state.contracts[0] ??
+        null;
       createdContract = this.applyContractLifecycle(
         {
           contractId: newContractId,
@@ -2013,13 +2321,10 @@ export class RegulatoryRegistryService
             command.vehicleDraft?.businessArea ??
             priorContract?.operatingAreaId ??
             state.vehicle.operatingArea,
-          serviceScope: command.vehicleDraft?.supportedServiceProductCodes
-            ?.length
-            ? this.mapServiceBuckets(
-                command.vehicleDraft.supportedServiceProductCodes,
-              ).join(",")
-            : priorContract?.serviceScope ||
-              state.vehicle.supportedServiceBuckets.join(","),
+          serviceScope:
+            renewedServiceBuckets?.join(",") ||
+            priorContract?.serviceScope ||
+            state.vehicle.supportedServiceBuckets.join(","),
           startAt,
           endAt,
           status: "active",
@@ -2278,9 +2583,15 @@ export class RegulatoryRegistryService
   async createDriver(command: CreateDriverMasterCommand, requestId?: string) {
     const driverId = command.driverId?.trim() || `drv_${randomUUID()}`;
     this.assertNonBlank(driverId, "driverId");
+    const repository = this.regulatoryRegistryRepository;
+    const useDriverCreateTransaction =
+      typeof repository?.hasDriverCreateTransactionSupport === "function" &&
+      repository.hasDriverCreateTransactionSupport();
+
     if (
-      this.pendingDriverCreations.has(driverId) ||
-      this.drivers.some((candidate) => candidate.driverId === driverId)
+      !useDriverCreateTransaction &&
+      (this.pendingDriverCreations.has(driverId) ||
+        this.drivers.some((candidate) => candidate.driverId === driverId))
     ) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
@@ -2293,6 +2604,7 @@ export class RegulatoryRegistryService
     this.assertNonBlank(command.name, "name");
     const lifecycleStatus = command.lifecycleStatus ?? "draft";
     const now = new Date().toISOString();
+    const declaredLicensesValid = command.licensesValid ?? false;
     const created = this.decorateDriver({
       driverId,
       name: command.name.trim(),
@@ -2300,7 +2612,7 @@ export class RegulatoryRegistryService
         ? [...command.supportedServiceBuckets]
         : ["standard_taxi"],
       workState: lifecycleStatus === "active" ? "available" : "offline",
-      licensesValid: command.licensesValid ?? false,
+      licensesValid: declaredLicensesValid,
       licenseExpiry: command.licenseExpiry ?? null,
       professionalDriverLicenseExpiry:
         command.professionalDriverLicenseExpiry ?? null,
@@ -2330,24 +2642,113 @@ export class RegulatoryRegistryService
         ? {}
         : { bankAccount: command.bankAccount }),
     };
-    this.pendingDriverCreations.add(driverId);
+
+    if (!useDriverCreateTransaction) {
+      this.pendingDriverCreations.add(driverId);
+    }
     try {
+      let txClient: PoolClient | undefined;
       // Preserve C060's caller ordering: enqueue the profile immediately,
       // before a later canonical profile/device caller can overtake it.
-      const profileSave = this.driverProfileService.upsertAdminProfile(
-        driverId,
-        profileCommand,
-        requestId,
-      );
+      // Attach settlement handlers immediately so an early rejection while this
+      // command waits behind an earlier driverMasterWrites entry never triggers
+      // an unhandledRejection before its queued turn rethrows the exact error.
+      const profileSaveOutcome = this.driverProfileService
+        .upsertAdminProfile(
+          driverId,
+          profileCommand,
+          requestId,
+          useDriverCreateTransaction
+            ? {
+                runInTransaction: (work) =>
+                  repository!.withDriverCreateTransaction(
+                    driverId,
+                    async (client) => {
+                      txClient = client;
+                      return work();
+                    },
+                  ),
+                beforeWrite: async () => {
+                  const existing =
+                    await repository!.findDriverMasterWithExecutor(
+                      driverId,
+                      txClient!,
+                    );
+                  if (existing) {
+                    throw new ApiRequestError(
+                      HttpStatus.CONFLICT,
+                      "DRIVER_ALREADY_EXISTS",
+                      "A driver master record already exists for this driver.",
+                      { driverId },
+                    );
+                  }
+                },
+                afterWrite: async (profile) => {
+                  created.profileUpdatedAt = profile.updatedAt;
+                  created.deviceBindings = profile.deviceBindings.map(
+                    (binding) => ({
+                      ...binding,
+                    }),
+                  );
+                  try {
+                    const inserted =
+                      await repository!.insertDriverMasterWithExecutor(
+                        {
+                          ...this.cloneDriver(created),
+                          licensesValid: declaredLicensesValid,
+                        },
+                        txClient!,
+                      );
+                    if (!inserted) {
+                      throw new ApiRequestError(
+                        HttpStatus.CONFLICT,
+                        "DRIVER_ALREADY_EXISTS",
+                        "A driver master record already exists for this driver.",
+                        { driverId },
+                      );
+                    }
+                  } catch (error) {
+                    if (!(error instanceof ApiRequestError)) {
+                      repository!.reportPersistenceFailure(
+                        error,
+                        "create_driver",
+                      );
+                    }
+                    throw error;
+                  }
+                },
+              }
+            : undefined,
+        )
+        .then(
+          (profile) => ({ ok: true as const, profile }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
       return await this.enqueueDriverMasterWrite(driverId, async () => {
-        const profile = await profileSave;
+        const outcome = await profileSaveOutcome;
+        if (!outcome.ok) {
+          throw outcome.error;
+        }
+        const profile = outcome.profile;
         created.profileUpdatedAt = profile.updatedAt;
         created.deviceBindings = profile.deviceBindings.map((binding) => ({
           ...binding,
         }));
 
-        await this.saveDriverMaster(created, "create_driver");
-        this.drivers = [this.cloneDriver(created), ...this.drivers];
+        const persistedCreated: DriverRegistryRecord = {
+          ...this.cloneDriver(created),
+          licensesValid: declaredLicensesValid,
+        };
+        if (!useDriverCreateTransaction) {
+          await this.saveDriverMaster(persistedCreated, "create_driver");
+        }
+        this.drivers = [
+          persistedCreated,
+          ...this.drivers.filter(
+            (candidate) => candidate.driverId !== driverId,
+          ),
+        ];
+        this.bumpDriverMasterWriteVersion(driverId);
         this.recordAudit(
           {
             actorId: "platform-admin",
@@ -2365,7 +2766,9 @@ export class RegulatoryRegistryService
         return this.cloneDriver(created);
       });
     } finally {
-      this.pendingDriverCreations.delete(driverId);
+      if (!useDriverCreateTransaction) {
+        this.pendingDriverCreations.delete(driverId);
+      }
     }
   }
 
@@ -2383,38 +2786,41 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
-        const driver = this.stageDriverMaster(driverId);
-        const previous = this.decorateDriver(driver);
-        const buckets = command.supportedServiceBuckets;
+        const { driver, previous, updated, profileOverride } =
+          await this.executeDriverMasterUpdate(
+            driverId,
+            "update_driver_service_buckets",
+            (staged) => {
+              const buckets = command.supportedServiceBuckets;
+              if (!Array.isArray(buckets) || buckets.length === 0) {
+                throw new ApiRequestError(
+                  HttpStatus.BAD_REQUEST,
+                  "SERVICE_BUCKETS_REQUIRED",
+                  "At least one service bucket is required; a driver with none can never be dispatched.",
+                  { driverId },
+                );
+              }
+              const unknown = buckets.filter(
+                (bucket) => !PHASE1_SERVICE_BUCKETS.includes(bucket),
+              );
+              if (unknown.length > 0) {
+                throw new ApiRequestError(
+                  HttpStatus.BAD_REQUEST,
+                  "SERVICE_BUCKET_UNKNOWN",
+                  `Unknown service bucket(s): ${unknown.join(", ")}.`,
+                  { driverId, unknown, supported: [...PHASE1_SERVICE_BUCKETS] },
+                );
+              }
 
-        if (!Array.isArray(buckets) || buckets.length === 0) {
-          throw new ApiRequestError(
-            HttpStatus.BAD_REQUEST,
-            "SERVICE_BUCKETS_REQUIRED",
-            "At least one service bucket is required; a driver with none can never be dispatched.",
-            { driverId },
+              staged.supportedServiceBuckets = [...new Set(buckets)];
+              staged.updatedAt = new Date().toISOString();
+            },
           );
-        }
-        const unknown = buckets.filter(
-          (bucket) => !PHASE1_SERVICE_BUCKETS.includes(bucket),
-        );
-        if (unknown.length > 0) {
-          throw new ApiRequestError(
-            HttpStatus.BAD_REQUEST,
-            "SERVICE_BUCKET_UNKNOWN",
-            `Unknown service bucket(s): ${unknown.join(", ")}.`,
-            { driverId, unknown, supported: [...PHASE1_SERVICE_BUCKETS] },
-          );
-        }
-
-        driver.supportedServiceBuckets = [...new Set(buckets)];
-        driver.updatedAt = new Date().toISOString();
-
-        let updated = this.decorateDriver(driver);
-        await this.saveDriverMaster(updated, "update_driver_service_buckets");
-        updated = this.decorateDriver(
-          this.publishDriverMaster(driver, workStateRevision),
-        );
+        const published = this.publishDriverMaster(driver, workStateRevision);
+        const finalRecord =
+          published === driver
+            ? updated
+            : this.decorateDriver(published, undefined, profileOverride);
         this.recordAudit(
           {
             actorId: "platform-admin",
@@ -2428,14 +2834,14 @@ export class RegulatoryRegistryService
               supportedServiceBuckets: [...previous.supportedServiceBuckets],
             },
             newValuesSummary: {
-              supportedServiceBuckets: [...updated.supportedServiceBuckets],
+              supportedServiceBuckets: [...finalRecord.supportedServiceBuckets],
               reason: command.reason ?? null,
             },
           },
           requestId,
         );
 
-        return this.cloneDriver(updated);
+        return this.cloneDriver(finalRecord);
       },
     );
   }
@@ -2448,54 +2854,58 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
-        const driver = this.stageDriverMaster(driverId);
-        const previous = this.decorateDriver(driver);
-        const now = new Date().toISOString();
+        const { driver, previous, updated, profileOverride } =
+          await this.executeDriverMasterUpdate(
+            driverId,
+            "update_driver_lifecycle",
+            (staged) => {
+              const now = new Date().toISOString();
 
-        driver.lifecycleStatus = command.lifecycleStatus;
-        driver.updatedAt = now;
-        if (command.lifecycleStatus === "active") {
-          driver.activatedAt = now;
-          driver.suspendedAt = null;
-          driver.retiredAt = null;
-          if (
-            driver.workState === "suspended" ||
-            driver.workState === "offline"
-          ) {
-            driver.workState = "available";
-          }
-        } else if (command.lifecycleStatus === "suspended") {
-          driver.suspendedAt = now;
-          driver.retiredAt = null;
-          driver.workState = "suspended";
-        } else if (command.lifecycleStatus === "retired") {
-          driver.suspendedAt = null;
-          driver.retiredAt = now;
-          driver.workState = "offline";
-        } else {
-          driver.workState = "offline";
-          driver.activatedAt = null;
-          driver.suspendedAt = null;
-          driver.retiredAt = null;
-        }
+              staged.lifecycleStatus = command.lifecycleStatus;
+              staged.updatedAt = now;
+              if (command.lifecycleStatus === "active") {
+                staged.activatedAt = now;
+                staged.suspendedAt = null;
+                staged.retiredAt = null;
+                if (
+                  staged.workState === "suspended" ||
+                  staged.workState === "offline"
+                ) {
+                  staged.workState = "available";
+                }
+              } else if (command.lifecycleStatus === "suspended") {
+                staged.suspendedAt = now;
+                staged.retiredAt = null;
+                staged.workState = "suspended";
+              } else if (command.lifecycleStatus === "retired") {
+                staged.suspendedAt = null;
+                staged.retiredAt = now;
+                staged.workState = "offline";
+              } else {
+                staged.workState = "offline";
+                staged.activatedAt = null;
+                staged.suspendedAt = null;
+                staged.retiredAt = null;
+              }
 
-        if (command.licenseExpiry !== undefined) {
-          driver.licenseExpiry = command.licenseExpiry;
-        }
-        if (command.professionalDriverLicenseExpiry !== undefined) {
-          driver.professionalDriverLicenseExpiry =
-            command.professionalDriverLicenseExpiry;
-        }
-        if (command.taxiDriverRegistrationExpiry !== undefined) {
-          driver.taxiDriverRegistrationExpiry =
-            command.taxiDriverRegistrationExpiry;
-        }
-
-        let updated = this.decorateDriver(driver);
-        await this.saveDriverMaster(updated, "update_driver_lifecycle");
-        updated = this.decorateDriver(
-          this.publishDriverMaster(driver, workStateRevision),
-        );
+              if (command.licenseExpiry !== undefined) {
+                staged.licenseExpiry = command.licenseExpiry;
+              }
+              if (command.professionalDriverLicenseExpiry !== undefined) {
+                staged.professionalDriverLicenseExpiry =
+                  command.professionalDriverLicenseExpiry;
+              }
+              if (command.taxiDriverRegistrationExpiry !== undefined) {
+                staged.taxiDriverRegistrationExpiry =
+                  command.taxiDriverRegistrationExpiry;
+              }
+            },
+          );
+        const published = this.publishDriverMaster(driver, workStateRevision);
+        const finalRecord =
+          published === driver
+            ? updated
+            : this.decorateDriver(published, undefined, profileOverride);
         this.recordAudit(
           {
             actorId: "platform-admin",
@@ -2507,14 +2917,14 @@ export class RegulatoryRegistryService
             resourceId: driverId,
             oldValuesSummary: this.buildDriverAuditSummary(previous, null),
             newValuesSummary: this.buildDriverAuditSummary(
-              updated,
+              finalRecord,
               command.reason ?? null,
             ),
           },
           requestId,
         );
 
-        return this.cloneDriver(updated);
+        return this.cloneDriver(finalRecord);
       },
     );
   }
@@ -2527,31 +2937,35 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
-        const driver = this.stageDriverMaster(driverId);
-        const previous = this.decorateDriver(driver);
-        const now = new Date().toISOString();
+        const { driver, previous, updated, profileOverride } =
+          await this.executeDriverMasterUpdate(
+            driverId,
+            "update_driver_licenses",
+            (staged) => {
+              const now = new Date().toISOString();
 
-        if (command.licenseExpiry !== undefined) {
-          driver.licenseExpiry = command.licenseExpiry;
-        }
-        if (command.professionalDriverLicenseExpiry !== undefined) {
-          driver.professionalDriverLicenseExpiry =
-            command.professionalDriverLicenseExpiry;
-        }
-        if (command.taxiDriverRegistrationExpiry !== undefined) {
-          driver.taxiDriverRegistrationExpiry =
-            command.taxiDriverRegistrationExpiry;
-        }
-        if (command.licensesValid !== undefined) {
-          driver.licensesValid = command.licensesValid;
-        }
-        driver.updatedAt = now;
-
-        let updated = this.decorateDriver(driver);
-        await this.saveDriverMaster(updated, "update_driver_licenses");
-        updated = this.decorateDriver(
-          this.publishDriverMaster(driver, workStateRevision),
-        );
+              if (command.licenseExpiry !== undefined) {
+                staged.licenseExpiry = command.licenseExpiry;
+              }
+              if (command.professionalDriverLicenseExpiry !== undefined) {
+                staged.professionalDriverLicenseExpiry =
+                  command.professionalDriverLicenseExpiry;
+              }
+              if (command.taxiDriverRegistrationExpiry !== undefined) {
+                staged.taxiDriverRegistrationExpiry =
+                  command.taxiDriverRegistrationExpiry;
+              }
+              if (command.licensesValid !== undefined) {
+                staged.licensesValid = command.licensesValid;
+              }
+              staged.updatedAt = now;
+            },
+          );
+        const published = this.publishDriverMaster(driver, workStateRevision);
+        const finalRecord =
+          published === driver
+            ? updated
+            : this.decorateDriver(published, undefined, profileOverride);
         this.recordAudit(
           {
             actorId: "platform-admin",
@@ -2563,7 +2977,7 @@ export class RegulatoryRegistryService
             resourceId: driverId,
             oldValuesSummary: this.buildDriverAuditSummary(previous, null),
             newValuesSummary: this.buildDriverAuditSummary(
-              updated,
+              finalRecord,
               command.reason ?? null,
             ),
           },
@@ -2584,9 +2998,180 @@ export class RegulatoryRegistryService
           );
         }
 
-        return this.cloneDriver(updated);
+        return this.cloneDriver(finalRecord);
       },
     );
+  }
+
+  private async executeDriverMasterUpdate(
+    driverId: string,
+    context: string,
+    mutate: (driver: DriverRegistryRecord) => void,
+    options?: {
+      requireStorage?: boolean;
+      reportPersistenceError?: boolean;
+    },
+  ): Promise<{
+    driver: DriverRegistryRecord;
+    previous: DriverRegistryRecord;
+    updated: DriverRegistryRecord;
+    profileOverride?: DriverProfileRecord | null | undefined;
+  }> {
+    const repository = this.regulatoryRegistryRepository;
+    const callerInTransaction = this.hasActiveDriverTransaction();
+
+    if (
+      repository?.isEnabled() &&
+      typeof repository.hasDriverMasterWriteTransactionSupport === "function" &&
+      repository.hasDriverMasterWriteTransactionSupport()
+    ) {
+      // Refresh profile authority before opening the transaction or acquiring
+      // the driver master row lock so local non-tx profile writes flush without
+      // holding a row lock. After acquiring the row lock below, re-read the
+      // committed profile on the same transactional client so concurrent
+      // commits that raced ahead of our lock are reflected consistently.
+      if (this.shouldRefreshProfileAuthority()) {
+        await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+      }
+      const cacheVersionsBeforeLock =
+        !callerInTransaction &&
+        this.shouldRefreshProfileAuthority() &&
+        typeof this.driverProfileService?.captureProfileCacheVersions ===
+          "function"
+          ? this.driverProfileService.captureProfileCacheVersions(driverId)
+          : undefined;
+      try {
+        const txResult = await repository.withDriverMasterWriteTransaction(
+          async (client) => {
+            const persisted = await repository.lockDriver(driverId, client);
+            let committed: DriverRegistryRecord;
+            if (persisted) {
+              committed = persisted;
+            } else if (
+              this.persistedDriversInitialized ||
+              callerInTransaction
+            ) {
+              throw new ApiRequestError(
+                HttpStatus.NOT_FOUND,
+                "DRIVER_NOT_FOUND",
+                "The driver could not be found.",
+                { driverId },
+              );
+            } else {
+              committed = this.requireDriver(driverId);
+            }
+            let profileOverride: DriverProfileRecord | null | undefined;
+            let refreshedProfile:
+              | {
+                  loaded: boolean;
+                  persisted: DriverProfileRecord | null;
+                  profile: DriverProfileRecord | null;
+                }
+              | undefined;
+            if (
+              this.shouldRefreshProfileAuthority() &&
+              typeof this.driverProfileService
+                ?.refreshProfileAuthorityInTransaction === "function"
+            ) {
+              refreshedProfile =
+                await this.driverProfileService.refreshProfileAuthorityInTransaction(
+                  driverId,
+                  client,
+                );
+              if (refreshedProfile.loaded) {
+                profileOverride = refreshedProfile.profile;
+              }
+            }
+            const driver = this.stageDriverMasterRecord(
+              committed,
+              profileOverride,
+            );
+            const previous = this.decorateDriver(
+              driver,
+              undefined,
+              profileOverride,
+            );
+            mutate(driver);
+            const updated = this.decorateDriver(
+              driver,
+              undefined,
+              profileOverride,
+            );
+            // Persist derived metadata/arrays/profile summary while keeping the
+            // declared licensesValid flag intact so expiry evaluation never
+            // permanently flips a valid license flag to false (or hides an
+            // explicit false declaration on renewal).
+            const toPersist: DriverRegistryRecord = {
+              ...this.cloneDriver(updated),
+              licensesValid: driver.licensesValid,
+            };
+            await repository.saveDriverMasterWithExecutor(toPersist, client);
+            return {
+              driver,
+              previous,
+              updated,
+              profileOverride,
+              refreshedProfile,
+            };
+          },
+        );
+        if (
+          !callerInTransaction &&
+          cacheVersionsBeforeLock &&
+          txResult.refreshedProfile?.loaded &&
+          typeof this.driverProfileService?.syncCommittedProfileToCache ===
+            "function"
+        ) {
+          this.driverProfileService.syncCommittedProfileToCache(
+            driverId,
+            txResult.refreshedProfile.persisted,
+            cacheVersionsBeforeLock,
+          );
+        }
+        return {
+          driver: txResult.driver,
+          previous: txResult.previous,
+          updated: txResult.updated,
+          profileOverride: txResult.profileOverride,
+        };
+      } catch (error) {
+        if (
+          !(error instanceof ApiRequestError) &&
+          options?.reportPersistenceError !== false
+        ) {
+          repository.reportPersistenceFailure(error, context);
+        }
+        throw error;
+      }
+    }
+
+    const committed = await this.loadCommittedDriverForMasterWrite(driverId);
+    if (repository?.isEnabled() && this.shouldRefreshProfileAuthority()) {
+      await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+    }
+    const driver = this.stageDriverMasterRecord(committed);
+    const previous = this.decorateDriver(driver);
+    mutate(driver);
+    const updated = this.decorateDriver(driver);
+    const toPersist: DriverRegistryRecord = {
+      ...this.cloneDriver(updated),
+      licensesValid: driver.licensesValid,
+    };
+    if (options?.requireStorage !== false) {
+      await this.saveDriverMaster(toPersist, context);
+    } else if (repository?.isEnabled()) {
+      try {
+        await repository.persistChanges({
+          drivers: [toPersist],
+        });
+      } catch (error) {
+        if (options?.reportPersistenceError !== false) {
+          repository.reportPersistenceFailure(error, context);
+        }
+        throw error;
+      }
+    }
+    return { driver, previous, updated };
   }
 
   private enqueueDriverMasterWrite<T>(
@@ -2597,6 +3182,9 @@ export class RegulatoryRegistryService
     // behind an earlier master write, before its snapshot is even built.
     const workStateRevision =
       this.driverWorkStateChanges.get(driverId)?.revision ?? 0;
+    if (this.hasActiveDriverTransaction()) {
+      return Promise.resolve().then(() => operation(workStateRevision));
+    }
     const result = (
       this.driverMasterWrites.get(driverId) ?? Promise.resolve()
     ).then(() => operation(workStateRevision));
@@ -2646,21 +3234,78 @@ export class RegulatoryRegistryService
       local && local.revision > workStateRevision
         ? { ...driver, workState: local.workState, updatedAt: local.updatedAt }
         : driver;
-    this.drivers = this.drivers.map((current) =>
-      current.driverId === driver.driverId
-        ? this.cloneDriver(published)
-        : current,
+    const txToken = this.getActiveDriverTransactionToken();
+    if (txToken) {
+      this.getOrCreateTxDriverMap(txToken).set(
+        driver.driverId,
+        this.cloneDriver(published),
+      );
+      return published;
+    }
+    const existingIndex = this.drivers.findIndex(
+      (current) => current.driverId === driver.driverId,
     );
+    if (existingIndex >= 0) {
+      this.drivers = this.drivers.map((current) =>
+        current.driverId === driver.driverId
+          ? this.cloneDriver(published)
+          : current,
+      );
+    } else {
+      this.drivers = [this.cloneDriver(published), ...this.drivers];
+    }
+    this.bumpDriverMasterWriteVersion(driver.driverId);
     return published;
   }
 
+  private async loadCommittedDriverForMasterWrite(
+    driverId: string,
+  ): Promise<DriverRegistryRecord> {
+    const repository = this.regulatoryRegistryRepository;
+    const canReadCommitted =
+      Boolean(repository?.isEnabled()) &&
+      typeof repository?.findCommittedDriver === "function" &&
+      (typeof repository.hasCommittedDriverReadSupport !== "function" ||
+        repository.hasCommittedDriverReadSupport() ||
+        Object.prototype.hasOwnProperty.call(
+          repository,
+          "findCommittedDriver",
+        ));
+    if (canReadCommitted) {
+      const persisted = await repository!.findCommittedDriver(driverId);
+      if (persisted) {
+        return persisted;
+      }
+      if (
+        this.persistedDriversInitialized ||
+        this.hasActiveDriverTransaction()
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "DRIVER_NOT_FOUND",
+          "The driver could not be found.",
+          { driverId },
+        );
+      }
+    }
+    return this.requireDriver(driverId);
+  }
+
   private stageDriverMaster(driverId: string): DriverRegistryRecord {
-    const committed = this.requireDriver(driverId);
+    return this.stageDriverMasterRecord(this.requireDriver(driverId));
+  }
+
+  private stageDriverMasterRecord(
+    committed: DriverRegistryRecord,
+    profileOverride?: DriverProfileRecord | null,
+  ): DriverRegistryRecord {
     // Historical repository rows can predate derived arrays/profile metadata.
     // Use the existing decorator to fill those, while retaining the declared
     // license flag so expiry evaluation never becomes a permanent local flag.
     return {
-      ...this.cloneDriver(this.decorateDriver(committed)),
+      ...this.cloneDriver(
+        this.decorateDriver(committed, undefined, profileOverride),
+      ),
       licensesValid: committed.licensesValid,
     };
   }
@@ -4098,15 +4743,43 @@ export class RegulatoryRegistryService
     if (repository) {
       save = this.enqueueDriverMasterWrite(driverId, async () => {
         // Keep the inherited synchronous local effect and best-effort error
-        // policy; defer only storage, using the last committed master fields.
+        // policy; defer only storage, using the committed row under a row lock
+        // when transactional storage is available.
+        if (
+          repository.isEnabled() &&
+          typeof repository.hasDriverMasterWriteTransactionSupport ===
+            "function" &&
+          repository.hasDriverMasterWriteTransactionSupport()
+        ) {
+          const { driver } = await this.executeDriverMasterUpdate(
+            driverId,
+            "update_driver_work_state",
+            (staged) => {
+              staged.workState = local.workState;
+              staged.updatedAt = local.updatedAt;
+            },
+            { reportPersistenceError: false },
+          );
+          this.publishDriverMaster(driver, local.revision);
+          return;
+        }
+        if (repository.isEnabled() && this.shouldRefreshProfileAuthority()) {
+          await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        }
         const committed = this.stageDriverMaster(driverId);
-        const snapshot = this.decorateDriver({
+        const rawNext: DriverRegistryRecord = {
           ...committed,
           workState: local.workState,
           updatedAt: local.updatedAt,
-        });
+        };
+        const snapshot = this.decorateDriver(rawNext);
         await repository.persistChanges({
-          drivers: [this.cloneDriver(snapshot)],
+          drivers: [
+            {
+              ...this.cloneDriver(snapshot),
+              licensesValid: rawNext.licensesValid,
+            },
+          ],
         });
       });
       void save.catch((error: unknown) => {
@@ -4276,12 +4949,24 @@ export class RegulatoryRegistryService
 
   evaluateVehicleOperatorExclusivity(
     vehicleId: string,
-    context?: {
-      requestingOperatorId?: string | null;
-      operatingAuthorizationId?: string | null;
-      auditRefusal?: boolean;
-      requestId?: string;
-    },
+    context?: VehicleOperatorContext,
+  ) {
+    const evaluatedAt = new Date().toISOString();
+    this.reconcileSupplyLifecycleForAll({
+      emitEvent: false,
+      persistContext: null,
+    });
+    return this.evaluateReconciledVehicleExclusivity(
+      this.requireVehicle(vehicleId),
+      context,
+      evaluatedAt,
+    );
+  }
+
+  private evaluateReconciledVehicleExclusivity(
+    vehicle: VehicleRegistryRecord,
+    context?: VehicleOperatorContext,
+    evaluatedAt = new Date().toISOString(),
   ): {
     allowed: boolean;
     reasonCode: SupplyDispatchBlockReason | null;
@@ -4291,12 +4976,7 @@ export class RegulatoryRegistryService
     boundOperatorId: string | null;
     evaluatedAt: string;
   } {
-    const evaluatedAt = new Date().toISOString();
-    this.reconcileSupplyLifecycleForAll({
-      emitEvent: false,
-      persistContext: null,
-    });
-    const vehicle = this.requireVehicle(vehicleId);
+    const { vehicleId } = vehicle;
     const exclusivity = this.selectPrimaryExclusivity(vehicleId, evaluatedAt);
     const boundOperatorId = this.normalizeNullableText(
       exclusivity?.exclusiveOperatorId ??
@@ -4412,22 +5092,34 @@ export class RegulatoryRegistryService
     );
   }
 
+  // A list builds its snapshots synchronously, after all database reads.
+  // Share only the fleet lifecycle pass, never a candidate or ETA decision.
+  withDispatchListSupply<T>(read: () => T[]): T[] {
+    const previous = this.dispatchListSupply;
+    this.dispatchListSupply = { reconciled: false };
+    try {
+      return read();
+    } finally {
+      this.dispatchListSupply = previous;
+    }
+  }
+
   getEligibleCandidates(
     serviceBucket: Phase1ServiceBucket,
     destination?: EtaDestination | null,
-    operatorContext?: {
-      requestingOperatorId?: string | null;
-      operatingAuthorizationId?: string | null;
+    operatorContext?: VehicleOperatorContext & {
       platformCode?: string | null;
       failClosedOnUnknownScope?: boolean;
-      auditRefusal?: boolean;
-      requestId?: string;
     },
   ) {
-    this.reconcileSupplyLifecycleForAll({
-      emitEvent: false,
-      persistContext: null,
-    });
+    const batch = this.dispatchListSupply;
+    if (!batch?.reconciled) {
+      this.reconcileSupplyLifecycleForAll({
+        emitEvent: false,
+        persistContext: null,
+      });
+      if (batch) batch.reconciled = true;
+    }
     const hasOperatorContext = Boolean(
       this.normalizeNullableText(operatorContext?.requestingOperatorId) ||
       this.normalizeNullableText(operatorContext?.operatingAuthorizationId),
@@ -4470,8 +5162,9 @@ export class RegulatoryRegistryService
           return null;
         }
         if (hasOperatorContext) {
-          const exclusivityDecision = this.evaluateVehicleOperatorExclusivity(
-            vehicle.vehicleId,
+          // The fleet was reconciled before this synchronous scan.
+          const exclusivityDecision = this.evaluateReconciledVehicleExclusivity(
+            vehicle,
             operatorContext,
           );
           if (!exclusivityDecision.allowed) {
@@ -4506,12 +5199,7 @@ export class RegulatoryRegistryService
   getVehicleDispatchability(
     vehicleId: string,
     serviceBucket?: Phase1ServiceBucket,
-    operatorContext?: {
-      requestingOperatorId?: string | null;
-      operatingAuthorizationId?: string | null;
-      auditRefusal?: boolean;
-      requestId?: string;
-    },
+    operatorContext?: VehicleOperatorContext,
   ) {
     this.reconcileSupplyLifecycleForAll({
       emitEvent: false,
@@ -4761,7 +5449,7 @@ export class RegulatoryRegistryService
     const created = this.decorateDriver({
       driverId,
       name: draft.name.trim(),
-      supportedServiceBuckets: this.mapServiceBuckets(
+      supportedServiceBuckets: mapServiceProductCodesToBuckets(
         draft.supportedServiceProductCodes,
       ),
       workState: "available",
@@ -4782,7 +5470,13 @@ export class RegulatoryRegistryService
       deviceBindings: [],
     });
 
-    if (publish) this.drivers = [this.cloneDriver(created), ...this.drivers];
+    if (publish) {
+      this.drivers = [
+        { ...this.cloneDriver(created), licensesValid: true },
+        ...this.drivers,
+      ];
+      this.bumpDriverMasterWriteVersion(created.driverId);
+    }
     return created;
   }
 
@@ -4806,7 +5500,7 @@ export class RegulatoryRegistryService
       plateNo: draft.plateNo.trim(),
       licenseType: this.normalizeVehicleLicenseType(draft.licenseType),
       operatingArea: draft.businessArea.trim(),
-      supportedServiceBuckets: this.mapServiceBuckets(
+      supportedServiceBuckets: mapServiceProductCodesToBuckets(
         draft.supportedServiceProductCodes,
       ),
       dispatchableFlag: false,
@@ -4844,7 +5538,7 @@ export class RegulatoryRegistryService
         partnerType: "fleet_partner",
         contractType: contractDocument.documentType,
         operatingAreaId: command.vehicleDraft?.businessArea ?? null,
-        serviceScope: this.mapServiceBuckets(
+        serviceScope: mapServiceProductCodesToBuckets(
           command.vehicleDraft?.supportedServiceProductCodes ??
             command.driverDraft?.supportedServiceProductCodes ??
             [],
@@ -4990,20 +5684,6 @@ export class RegulatoryRegistryService
       return "contracted_under";
     }
     return "owned_by";
-  }
-
-  private mapServiceBuckets(
-    serviceProductCodes: readonly string[],
-  ): Phase1ServiceBucket[] {
-    if (
-      serviceProductCodes.some((code) =>
-        /business|airport|premium|dispatch/i.test(code),
-      )
-    ) {
-      return ["business_dispatch"];
-    }
-
-    return ["standard_taxi"];
   }
 
   private dateOnlyToIso(value: string | null): string | null {
@@ -5547,9 +6227,15 @@ export class RegulatoryRegistryService
   private cloneDriver(driver: DriverRegistryRecord): DriverRegistryRecord {
     return {
       ...driver,
-      supportedServiceBuckets: [...driver.supportedServiceBuckets],
-      eligibilityBlockedReasons: [...driver.eligibilityBlockedReasons],
-      deviceBindings: driver.deviceBindings.map((binding) => ({ ...binding })),
+      supportedServiceBuckets: Array.isArray(driver.supportedServiceBuckets)
+        ? [...driver.supportedServiceBuckets]
+        : [],
+      eligibilityBlockedReasons: Array.isArray(driver.eligibilityBlockedReasons)
+        ? [...driver.eligibilityBlockedReasons]
+        : [],
+      deviceBindings: Array.isArray(driver.deviceBindings)
+        ? driver.deviceBindings.map((binding) => ({ ...binding }))
+        : [],
       ...(driver.matchingSuppression !== undefined
         ? {
             matchingSuppression: driver.matchingSuppression
@@ -5559,9 +6245,9 @@ export class RegulatoryRegistryService
         : {}),
       ...(driver.matchingSuppressions !== undefined
         ? {
-            matchingSuppressions: driver.matchingSuppressions.map((item) => ({
-              ...item,
-            })),
+            matchingSuppressions: Array.isArray(driver.matchingSuppressions)
+              ? driver.matchingSuppressions.map((item) => ({ ...item }))
+              : [],
           }
         : {}),
     };
@@ -5570,10 +6256,12 @@ export class RegulatoryRegistryService
   private decorateDriver(
     driver: DriverRegistryRecord,
     referenceDateMs: number = Date.now(),
+    profileOverride?: DriverProfileRecord | null,
   ): DriverRegistryRecord {
-    const profile = this.driverProfileService.findProfileForDriver(
-      driver.driverId,
-    );
+    const profile =
+      profileOverride !== undefined
+        ? profileOverride
+        : this.driverProfileService.findProfileForDriver(driver.driverId);
     const licensesValid =
       driver.licensesValid !== false &&
       areDriverLicensesValid(driver, referenceDateMs);
@@ -5609,7 +6297,9 @@ export class RegulatoryRegistryService
 
     return {
       ...candidate,
-      supportedServiceBuckets: [...driver.supportedServiceBuckets],
+      supportedServiceBuckets: Array.isArray(driver.supportedServiceBuckets)
+        ? [...driver.supportedServiceBuckets]
+        : [],
       eligibilityBlockedReasons,
       dispatchEligible: eligibilityBlockedReasons.length === 0,
       profileUpdatedAt: profile?.updatedAt ?? null,
@@ -6071,6 +6761,22 @@ export class RegulatoryRegistryService
   }
 
   private requireDriver(driverId: string) {
+    const txToken = this.getActiveDriverTransactionToken();
+    const txMap = txToken ? this.txDrivers.get(txToken) : undefined;
+    if (txMap?.has(driverId)) {
+      const txDriver = txMap.get(driverId);
+      if (!txDriver) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "DRIVER_NOT_FOUND",
+          "The driver could not be found.",
+          {
+            driverId,
+          },
+        );
+      }
+      return txDriver;
+    }
     const driver = this.drivers.find(
       (candidateDriver) => candidateDriver.driverId === driverId,
     );
@@ -6713,17 +7419,17 @@ export class RegulatoryRegistryService
       {
         driverId: "drv-demo-001",
         taxiRegistrationNo: "REG-TAXI-0001",
-        taxiRegistrationExpiry: "2027-12-31",
+        taxiRegistrationExpiry: SEED_EXPIRY_DATE,
       },
       {
         driverId: "drv-demo-002",
         taxiRegistrationNo: "REG-TAXI-0002",
-        taxiRegistrationExpiry: "2027-12-31",
+        taxiRegistrationExpiry: SEED_EXPIRY_DATE,
       },
       {
         driverId: "drv-demo-003",
         taxiRegistrationNo: "REG-BIZ-0001",
-        taxiRegistrationExpiry: "2027-12-31",
+        taxiRegistrationExpiry: SEED_EXPIRY_DATE,
       },
     ];
 

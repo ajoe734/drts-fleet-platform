@@ -23,7 +23,10 @@ import type {
 
 import { CallcenterService } from "../callcenter/callcenter.service";
 import { ForwarderService } from "../forwarder/forwarder.service";
-import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import {
+  OwnedMobilityService,
+  PENDING_DISPATCH_JOB_STATUSES,
+} from "../owned-mobility/owned-mobility.service";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
 import { ReportingFilingService } from "../reporting-filing/reporting-filing.service";
 import { RegulatoryReportJobsService } from "../regulatory-reporting/regulatory-report-jobs.service";
@@ -61,13 +64,6 @@ const ACTIVE_ORDER_STATUSES = new Set<OwnedOrderRecord["status"]>([
   "redispatch_required",
   "dispatch_failed",
   "exception_hold",
-]);
-
-const PENDING_DISPATCH_JOB_STATUSES = new Set<DispatchJobRecord["status"]>([
-  "matching",
-  "reserved",
-  "queued",
-  "redispatch_required",
 ]);
 
 const DISPATCH_LAG_THRESHOLDS: OperationalAlertThresholds = {
@@ -142,7 +138,7 @@ export class OperationalObservabilityService {
   ): Promise<OperationalObservabilitySnapshot> {
     const generatedAt = referenceDate.toISOString();
     const orders = this.ownedMobilityService.listOrders();
-    const dispatchJobs = this.ownedMobilityService.listDispatchJobs();
+    const dispatchJobs = this.ownedMobilityService.listDispatchJobs("status");
     const callSessions = this.callcenterService.listCallSessions(
       undefined,
       SYSTEM_IDENTITY,
@@ -422,7 +418,7 @@ export class OperationalObservabilityService {
 
   private buildDispatchMetrics(
     orders: OwnedOrderRecord[],
-    dispatchJobs: DispatchJobRecord[],
+    dispatchJobs: Pick<DispatchJobRecord, "status">[],
     referenceDate: Date,
   ) {
     const readyOrders = orders.filter(

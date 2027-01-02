@@ -287,9 +287,11 @@ describe("public runtime wrapper composed with real Fleet handler", () => {
     expect(nextCalls[0]?.headers.get("x-drts-runtime-origin")).toBe(
       externalOrigin,
     );
+    expect(nextCalls[0]?.headers.get("x-forwarded-host")).toBe(
+      new URL(externalOrigin).host,
+    );
     for (const header of [
       "forwarded",
-      "x-forwarded-host",
       "x-forwarded-for",
       "x-forwarded-port",
       "x-forwarded-proto",
@@ -613,7 +615,10 @@ describe("public runtime wrapper composed with real Fleet handler", () => {
         forwarded.get("cookie") ===
           `drts_session=${bearer}; drts_csrf=original-csrf`,
       ).toBe(true);
-      expect(forwarded.has("x-forwarded-host")).toBe(false);
+      // Next refuses a Server Action unless these two agree.
+      expect(forwarded.get("x-forwarded-host")).toBe(
+        new URL(externalOrigin).host,
+      );
       const originConsumer =
         app === "fleet-partner-portal-web" || app === "tenant-console-web";
       expect(forwarded.get("x-drts-runtime-origin")).toBe(

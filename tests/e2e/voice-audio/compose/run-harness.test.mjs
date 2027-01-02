@@ -3,7 +3,14 @@
 // selection, request preflight, pins and lifecycle are the real modules.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -911,6 +918,7 @@ const argv = (changes = {}) =>
 
 function cli(args, path = entry) {
   const ran = spawnSync(process.execPath, [path, ...args], {
+    env: {},
     encoding: "utf8",
     timeout: 20_000,
   });
@@ -921,7 +929,7 @@ const drifted = json("drifted.json", { ...control, checkoutSha: otherSha });
 const garbled = join(scratch, "garbled.json");
 writeFileSync(garbled, `{"password": "${SECRET}`);
 const commands = [
-  ["no real stage is wired yet", argv(), "missing_stage"],
+  ["an empty scope", argv({ scope: json("empty.json", {}) }), "invalid_scope"],
   ["another checkout", argv({ control: drifted }), "candidate_mismatch"],
   ["a live profile", argv({ profile: LIVE }), "live_not_authorized"],
   ["no arguments", [], "invalid_request"],
@@ -941,12 +949,100 @@ for (const [name, args, reason] of commands) {
   });
 }
 
+// Loaded into run.mjs before its own modules. Every way to start a process, to
+// reach a database or to open a port is reported instead of carried out.
+const guard = `data:text/javascript,${encodeURIComponent(`
+  import childProcess from "node:child_process";
+  import { writeSync } from "node:fs";
+  import { syncBuiltinESMExports } from "node:module";
+  import net from "node:net";
+  const refuse = (name) => () => {
+    writeSync(2, "STARTED " + name + "\\n");
+    throw new Error("refused by the test");
+  };
+  for (const name of ["exec", "execFile", "execFileSync", "execSync", "fork", "spawn", "spawnSync"])
+    childProcess[name] = refuse(name);
+  net.Socket.prototype.connect = refuse("connect");
+  net.Server.prototype.listen = refuse("listen");
+  syncBuiltinESMExports();
+`)}`;
+const isolated = new URL("isolated-wiring.mjs", import.meta.url).href;
+
+test("a wired request refuses a shared host network before any process or socket", () => {
+  const work = join(scratch, "work");
+  const logs = join(scratch, "logs");
+  for (const path of [work, logs]) mkdirSync(path);
+  const digestRef = `127.0.0.1:5000/image@sha256:${id("image")}`;
+  const ran = spawnSync(
+    process.execPath,
+    ["--import", guard, entry, ...argv()],
+    {
+      encoding: "utf8",
+      timeout: 20_000,
+      // The isolation check must run before the first real dependency.
+      env: {
+        ...process.env,
+        VOICE_AUDIO_HOSTED_PG: "1",
+        VOICE_AUDIO_PG_CONTROL_URL:
+          "postgresql://postgres:hunter2@127.0.0.1:5432/voice_audio_control",
+        VOICE_COMPOSE_API_IMAGE: digestRef,
+        VOICE_COMPOSE_WORKER_IMAGE: digestRef,
+        VOICE_COMPOSE_PBX_IMAGE: digestRef,
+        VOICE_COMPOSE_PBX_PACKAGE: controlFile,
+        VOICE_COMPOSE_NETWORK: "host",
+        VOICE_COMPOSE_WORK: work,
+        VOICE_COMPOSE_LOGS: logs,
+      },
+    },
+  );
+  assert.equal(ran.status, EXIT_CODES.failed);
+  const report = JSON.parse(ran.stdout);
+  assert.equal(report.firstFailure.phase, "acquire");
+  assert.equal(report.firstFailure.stageId, "api_db");
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
+  assertNoLiveCredit(report);
+  assert.deepEqual(
+    report.stages.map((s) => s.status),
+    ["failed", "skipped", "skipped", "skipped"],
+  );
+  assert.deepEqual(report.cleanup, []);
+  assert.doesNotMatch(ran.stderr, /STARTED /u);
+  assert.ok(!(ran.stdout + ran.stderr).includes("hunter2"));
+  assert.deepEqual([...readdirSync(work), ...readdirSync(logs)], []);
+});
+
+test("the guard of the test above sees every start that the wiring can make", () => {
+  const code = `
+    import { isolatedSystem as system } from ${JSON.stringify(isolated)};
+    import { connect } from "node:net";
+    for (const start of [
+      () => system.spawn("docker", []),
+      () => system.command("docker", []),
+      () => system.commandSync("docker", []),
+      () => system.claimPort(18080),
+      () => connect(5432, "127.0.0.1"),
+    ]) try { await start(); } catch {}
+  `;
+  const ran = spawnSync(
+    process.execPath,
+    ["--import", guard, "--input-type=module", "--eval", code],
+    { encoding: "utf8", timeout: 20_000 },
+  );
+  assert.deepEqual(ran.stderr.match(/STARTED \w+/gu), [
+    "STARTED spawn",
+    "STARTED execFile",
+    "STARTED execFileSync",
+    "STARTED listen",
+    "STARTED connect",
+  ]);
+});
+
 test("run.mjs still runs when it is started through a symlink", () => {
   const link = join(scratch, "linked-run.mjs");
   symlinkSync(entry, link);
   const { status, report } = cli(argv(), link);
-  assert.equal(status, EXIT_CODES.blocked);
-  assert.equal(report.firstFailure.reason, "missing_stage");
+  assert.equal(status, EXIT_CODES.failed);
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
 });
 
 // A child process that imports run.mjs and supplies simulated resources. The
@@ -976,7 +1072,12 @@ function child(driveCall) {
   const ran = spawn(
     process.execPath,
     ["--input-type=module", "--eval", script],
-    { stdio: ["ignore", "pipe", "pipe"], timeout: 20_000 },
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 20_000,
+      // Node warns that infra/gcp/voice-pbx has no module type of its own.
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    },
   );
   ran.stdout.setEncoding("utf8");
   ran.stderr.setEncoding("utf8");
@@ -1034,3 +1135,165 @@ for (const name of ["SIGTERM", "SIGINT"]) {
     assert.ok(report.cleanup.every(({ status }) => status === "released"));
   });
 }
+
+async function sharedTriggerFixture(
+  onTrigger,
+  { triggerDelay, ...options } = {},
+) {
+  const { driveCall } = await import("./drive-call.mjs");
+  const seen = [];
+  const fixture = setup({
+    request: { candidateSha, profile: "media_only_deterministic" },
+    control: {
+      event: "workflow_dispatch",
+      candidateSha,
+      checkoutSha: candidateSha,
+    },
+    approvedScope: scope({ profile: "media_only_deterministic" }),
+    ...options,
+    driveCall: () => driveCall,
+    stages: {
+      provider: () => ({
+        acquireResource: () => ({
+          stageId: "provider",
+          runId: "run-harness-test",
+          candidateSha,
+          diagnose() {
+            seen.push("sip");
+          },
+          book() {
+            seen.push("book");
+            return { status: "passed" };
+          },
+          dispatch() {
+            seen.push("dispatch");
+            return { status: "passed" };
+          },
+          triggerScenario(id, signal, race) {
+            signal.throwIfAborted();
+            seen.push(race ? id + "/" + race : id);
+            return onTrigger(id, signal);
+          },
+          triggerDelay,
+        }),
+      }),
+    },
+  });
+  return { fixture, seen, result: await runHarness(fixture.options) };
+}
+
+test("the shared SIP driver runs all three H11 races and each other trigger once after smoke, without changing any smoke verdict", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  const { fixture, seen, result } = await sharedTriggerFixture(() => ({
+    status: "passed",
+  }));
+  assert.equal(result.firstFailure, null);
+  assert.deepEqual(seen, [
+    "sip",
+    "book",
+    "dispatch",
+    ...triggerRows().flatMap(({ id }) =>
+      id === "VA-H11"
+        ? [
+            "VA-H11/callback_first",
+            "VA-H11/agent_first",
+            "VA-H11/withdrawal_failed",
+          ]
+        : [id],
+    ),
+  ]);
+  assert.equal(result.status, "blocked");
+  assert.deepEqual(ids(result.results.passed), SMOKE_STEP_IDS.slice(0, 3));
+  assert.deepEqual(
+    result.results.blocked,
+    SMOKE_STEP_IDS.slice(3).map((id) => ({
+      id,
+      reason: "live_not_authorized",
+    })),
+  );
+  assertNoLiveCredit(result);
+  assert.deepEqual(fixture.released(), reverseReleases());
+});
+
+test("the wait before a trigger call spends the shared budget, not the call's own deadline", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  const manual = createManualScheduler();
+  // Time passes only during the wait before a call.
+  let waiting = false;
+  const scheduler = {
+    ...manual,
+    setTimer(ms, callback) {
+      const timer = manual.setTimer(ms, callback);
+      if (waiting) queueMicrotask(() => manual.advance(ms));
+      waiting = false;
+      return timer;
+    },
+  };
+  const dialed = [];
+  const { result, fixture } = await sharedTriggerFixture(
+    (id, signal) => {
+      assert.equal(signal.aborted, false);
+      dialed.push([id, manual.now()]);
+    },
+    {
+      scheduler,
+      triggerDelay() {
+        waiting = true;
+        return 900;
+      },
+    },
+  );
+  // Ten calls of 1000 ms are the whole budget. Eleven waits of 900 ms fit,
+  // the twelfth is cut short and the call after it is never dialed.
+  assert.deepEqual(
+    dialed.map(([, at]) => at),
+    Array.from({ length: 11 }, (_, n) => 900 * (n + 1)),
+  );
+  assert.equal(manual.now(), 10_000);
+  assert.equal(result.firstFailure.reason, "call_deadline_elapsed");
+  assert.equal(result.firstFailure.stepId, triggerRows()[9].id);
+  assert.deepEqual(fixture.released(), reverseReleases());
+});
+
+test("cancelling the run ends the wait before a trigger call at once", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  const cancellation = createLifecycleCancellation();
+  let dialed = 0;
+  const { result, fixture } = await sharedTriggerFixture(() => dialed++, {
+    cancellation,
+    scheduler: createManualScheduler(),
+    triggerDelay() {
+      queueMicrotask(() => cancellation.cancel("SIGTERM"));
+      return 900;
+    },
+  });
+  assert.equal(dialed, 0);
+  assert.equal(result.firstFailure.reason, "SIGTERM");
+  assert.equal(result.firstFailure.stepId, triggerRows()[0].id);
+  assert.deepEqual(fixture.released(), reverseReleases());
+});
+
+test("the shared SIP driver releases all stages after a trigger deadline or source failure and never starts a later call", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  for (const reason of ["call_deadline_elapsed", "call_rejected"]) {
+    let active;
+    const scheduler = createManualScheduler();
+    const { fixture, result, seen } = await sharedTriggerFixture(
+      (id, signal) => {
+        active = signal;
+        if (reason === "call_rejected") throw Error("source lost");
+        scheduler.advance(1000);
+      },
+      { scheduler },
+    );
+    assert.deepEqual(seen, ["sip", "book", "dispatch", triggerRows()[0].id]);
+    assert.equal(active.aborted, reason === "call_deadline_elapsed");
+    assert.equal(result.firstFailure.reason, reason);
+    assert.equal(result.firstFailure.stepId, triggerRows()[0].id);
+    assert.equal(result.status, "failed");
+    assertNoLiveCredit(result);
+    assert.deepEqual(fixture.released(), reverseReleases());
+    assert.equal(result.results.blocked.length, 7);
+    assert.equal(result.unsettledStepId, null);
+  }
+});

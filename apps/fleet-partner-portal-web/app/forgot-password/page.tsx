@@ -35,7 +35,7 @@ export default async function ForgotPasswordPage() {
             />
           </div>
           <div style={{ marginTop: 20 }}>
-            <a href="/login" style={{ fontSize: 13, color: th.textDim }}>
+            <a href="/login" style={{ fontSize: 13, color: th.textMuted }}>
               {t("passwordSetup.backToLogin", locale)}
             </a>
           </div>

@@ -1,3 +1,4 @@
+import { json } from "node:stream/consumers";
 import {
   afterAll,
   afterEach,
@@ -60,11 +61,17 @@ describe.skipIf(!hostedPaymentEnabled)(
           peer.owned,
         ),
       );
-      expect((await ops.listOrders()).data.items).toEqual([]);
+      const listed = async () =>
+        (
+          (await json((await ops.listOrders()).getStream())) as {
+            data: { items: unknown[] };
+          }
+        ).data.items;
+      expect(await listed()).toEqual([]);
       const f = await bookedRide(h);
       own(f.actor);
-      expect((await ops.listOrders()).data.items).toContainEqual(
-        expect.objectContaining({ orderId: f.orderId }),
+      expect(await listed()).toContainEqual(
+        expect.objectContaining({ order_id: f.orderId }),
       );
       expect((await ops.getOrder(f.orderId)).data.orderId).toBe(f.orderId);
       const job = (

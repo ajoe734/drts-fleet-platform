@@ -1,5 +1,5 @@
 import { Injectable, Logger, Optional } from "@nestjs/common";
-import { Client } from "pg";
+import { Client, type PoolClient } from "pg";
 
 import type {
   FilingPackageRecord,
@@ -16,7 +16,25 @@ import type { ControlledDownloadMetadata } from "./download-signing.util";
 
 type JsonRecordRow = {
   record: unknown;
+  job_id?: string;
 };
+
+const VALID_REPORT_JOB_STATUSES = new Set([
+  "pending",
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "expired",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
 
 export type MultiTaxiTripExportJobMetadata = {
   scope: MultiTaxiTripOperationalRecordQuery;
@@ -126,7 +144,13 @@ export class ReportingFilingRepository {
     client.release();
   }
 
-  async enqueueMultiTaxiTripExportJob(job: StoredReportJobRecord): Promise<{
+  async enqueueMultiTaxiTripExportJob(
+    job: StoredReportJobRecord,
+    beforeCommit?: (
+      existing: StoredReportJobRecord | null,
+      client: PoolClient,
+    ) => Promise<void>,
+  ): Promise<{
     job: StoredReportJobRecord;
     idempotentReplay: boolean;
   }> {
@@ -164,7 +188,7 @@ export class ReportingFilingRepository {
       if (found.rows.length > 1)
         throw new Error("Ambiguous multi-taxi export replay");
       const existing = found.rows[0]
-        ? this.parseRecord<StoredReportJobRecord>(
+        ? this.parseReportJobRecord(
             found.rows[0].record,
             "admin.phase1_report_jobs",
           )
@@ -193,6 +217,7 @@ export class ReportingFilingRepository {
           ],
         );
       }
+      await beforeCommit?.(existing, client);
       await client.query("COMMIT");
       client.release();
       return { job: existing ?? job, idempotentReplay: Boolean(existing) };
@@ -220,13 +245,14 @@ export class ReportingFilingRepository {
   async listReportJobs(): Promise<StoredReportJobRecord[]> {
     if (!this.isEnabled()) return [];
     const result = await this.databaseService!.query<JsonRecordRow>(
-      `SELECT record FROM admin.phase1_report_jobs
+      `SELECT job_id, record FROM admin.phase1_report_jobs
        ORDER BY updated_at DESC, created_at DESC`,
     );
     return result.rows.map((row) =>
-      this.parseRecord<StoredReportJobRecord>(
+      this.parseReportJobRecord(
         row.record,
         "admin.phase1_report_jobs",
+        row.job_id,
       ),
     );
   }
@@ -237,12 +263,11 @@ export class ReportingFilingRepository {
       [jobId],
     );
     if (!result.rows[0]) return null;
-    const job = this.parseRecord<StoredReportJobRecord>(
+    return this.parseReportJobRecord(
       result.rows[0].record,
       "admin.phase1_report_jobs",
+      jobId,
     );
-    if (job.jobId !== jobId) throw new Error("Report readback ID mismatch");
-    return job;
   }
 
   /** Narrow committed lookup for an already-signed multi-taxi artifact. */
@@ -258,7 +283,7 @@ export class ReportingFilingRepository {
     if (result.rows.length > 1)
       throw new Error("Ambiguous multi-taxi export artifact");
     if (!result.rows[0]) return null;
-    const job = this.parseRecord<StoredReportJobRecord>(
+    const job = this.parseReportJobRecord(
       result.rows[0].record,
       "admin.phase1_report_jobs",
     );
@@ -280,11 +305,12 @@ export class ReportingFilingRepository {
       [jobIds],
     );
     return result.rows.map((row) => {
-      const job = this.parseRecord<StoredReportJobRecord>(
+      const job = this.parseReportJobRecord(
         row.record,
         "admin.phase1_report_jobs",
+        row.job_id,
       );
-      if (job.jobId !== row.job_id || !jobIds.includes(job.jobId))
+      if (!jobIds.includes(job.jobId))
         throw new Error("Report readback ID mismatch");
       return job;
     });
@@ -341,11 +367,11 @@ export class ReportingFilingRepository {
       );
       assertClaimConnection();
       if (!current.rows[0]) return false;
-      const job = this.parseRecord<StoredReportJobRecord>(
+      const job = this.parseReportJobRecord(
         current.rows[0].record,
         "admin.phase1_report_jobs",
+        jobId,
       );
-      if (job.jobId !== jobId) throw new Error("Report claim ID mismatch");
       let previousStatus = job.status;
       await run(job, async (next) => {
         assertClaimConnection();
@@ -413,10 +439,7 @@ export class ReportingFilingRepository {
 
     return {
       reportJobs: reportJobsResult.rows.map((row) =>
-        this.parseRecord<StoredReportJobRecord>(
-          row.record,
-          "admin.phase1_report_jobs",
-        ),
+        this.parseReportJobRecord(row.record, "admin.phase1_report_jobs"),
       ),
       filingPackages: filingPackagesResult.rows.map((row) =>
         this.parseRecord<StoredFilingPackageRecord>(
@@ -511,10 +534,51 @@ export class ReportingFilingRepository {
   }
 
   private parseRecord<T>(record: unknown, source: string): T {
-    if (!record || typeof record !== "object") {
+    if (!isPlainObject(record)) {
       throw new Error(`Invalid persisted record loaded from ${source}`);
     }
 
     return record as T;
+  }
+
+  private parseReportJobRecord(
+    record: unknown,
+    source: string,
+    expectedJobId?: string,
+  ): StoredReportJobRecord {
+    const parsed = this.parseRecord<Record<string, unknown>>(record, source);
+    if (
+      !isNonEmptyString(parsed.jobId) ||
+      !isNonEmptyString(parsed.jobType) ||
+      !isNonEmptyString(parsed.format) ||
+      typeof parsed.status !== "string" ||
+      !VALID_REPORT_JOB_STATUSES.has(parsed.status) ||
+      !isPlainObject(parsed.filters) ||
+      !Array.isArray(parsed.rows) ||
+      (parsed.partnerRevenueRows !== undefined &&
+        !Array.isArray(parsed.partnerRevenueRows)) ||
+      (parsed.settlementMatrix !== undefined &&
+        !Array.isArray(parsed.settlementMatrix))
+    ) {
+      throw new Error(`Invalid persisted report job loaded from ${source}`);
+    }
+    if (parsed.artifact !== null) {
+      if (
+        !isPlainObject(parsed.artifact) ||
+        !isNonEmptyString(parsed.artifact.artifactId) ||
+        (parsed.artifact.manifestHash !== undefined &&
+          !isNonEmptyString(parsed.artifact.manifestHash)) ||
+        (parsed.artifact.downloadMetadata !== undefined &&
+          !isPlainObject(parsed.artifact.downloadMetadata))
+      ) {
+        throw new Error(
+          `Invalid persisted report job artifact loaded from ${source}`,
+        );
+      }
+    }
+    if (expectedJobId !== undefined && parsed.jobId !== expectedJobId) {
+      throw new Error("Report readback ID mismatch");
+    }
+    return parsed as unknown as StoredReportJobRecord;
   }
 }

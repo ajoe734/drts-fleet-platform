@@ -1,3 +1,4 @@
+import { safeRequest } from "./safe-request";
 import { expect, type Page, type TestInfo } from "@playwright/test";
 import { recordOrderEvidence } from "./evidence";
 import {
@@ -184,7 +185,7 @@ export async function arrivedCancellationJourney(
       let trackingFreshness: string | undefined;
       await expect
         .poll(async () => {
-          const response = await ops.request.get(
+          const response = await safeRequest(ops).get(
             `${OPS}/control-plane-proxy/driver/tracking-status?driverId=${encodeURIComponent(assigned.driverId)}`,
           );
           expect(response.status()).toBe(200);

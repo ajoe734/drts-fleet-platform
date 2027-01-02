@@ -137,6 +137,87 @@ function geminiToolResponses(wire: FixtureWire, startIndex = 0) {
     .filter((frame) => "toolResponse" in frame);
 }
 
+it("B02 gives both native sessions the same safe correction for all six rejected selections", async () => {
+  const gemini = await createGemini();
+  const openai = await createOpenAi();
+  try {
+    const name = "resolve_location";
+    const responseId = "b02";
+    openai.emitServer(openai.wire, {
+      type: "response.created",
+      response: { id: responseId, status: "in_progress" },
+    });
+    const send = (id: string, args: object) => {
+      gemini.wire.message({
+        toolCall: { functionCalls: [{ id, name, args }] },
+      });
+      openai.emitServer(openai.wire, {
+        type: "response.function_call_arguments.done",
+        response_id: responseId,
+        item_id: `item_${id}`,
+        output_index: 0,
+        call_id: id,
+        name,
+        arguments: JSON.stringify(args),
+      });
+    };
+    // Run 53110664504 records field presence, not values. Only 249 also
+    // lacked the version. Use different synthetic refs to detect any echo.
+    const sequences = [249, 315, 316, 323, 330, 331];
+    const selection = {
+      mode: "select",
+      field: "pickup",
+      location_task_ref: "private-location",
+      candidate_ref: "private-candidate",
+    };
+    const version = { expected_resolution_version: 1 };
+    for (const seq of sequences) {
+      send(String(seq), {
+        ...selection,
+        task_ref: `private-task-${seq}`,
+        ...(seq === 249 ? {} : version),
+      });
+    }
+    for (const { events, wire } of [gemini, openai]) {
+      expect(events.filter((e) => e.kind === "tool_proposal")).toEqual([]);
+      expect(JSON.stringify([events, wire.sent])).not.toContain("private-");
+    }
+    const replies = geminiToolResponses(gemini.wire).map((frame) => {
+      const { functionResponses } = frame.toolResponse as {
+        functionResponses: [{ id: string; response: unknown }];
+      };
+      return functionResponses[0].response;
+    });
+    expect(replies).toHaveLength(sequences.length);
+    expect(replies[0]).toMatchObject({
+      tool: name,
+      outcome: "invalid_input",
+      error_code: "INVALID_TOOL_ARGUMENTS",
+      retryable: true,
+      data: {},
+      error_message: expect.stringMatching(/omit task_ref/i),
+    });
+    expect(replies).toEqual(sequences.map(() => replies[0]));
+    expect(
+      openAiOutputs(openai.wire).map((frame) =>
+        JSON.parse((frame.item as { output: string }).output),
+      ),
+    ).toEqual(replies);
+
+    const corrected = { ...selection, ...version };
+    send("corrected", corrected);
+    send("corrected", corrected);
+    for (const { events } of [gemini, openai]) {
+      expect(events.filter((e) => e.kind === "tool_proposal")).toMatchObject([
+        { proposal: { name, args: corrected } },
+      ]);
+    }
+  } finally {
+    gemini.session.terminate();
+    openai.session.terminate();
+  }
+});
+
 describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: contract parser", () => {
   it("distinguishes UNKNOWN_TOOL from INVALID_TOOL_ARGUMENTS and keeps inputs off wire", () => {
     const unknown = parseVoiceProviderToolCall("create_booking_receipt", {

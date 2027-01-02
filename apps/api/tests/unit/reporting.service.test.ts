@@ -133,6 +133,7 @@ function createSource(overrides: Record<string, unknown> = {}) {
 
 function createService(sourceOverrides: Record<string, unknown> = {}) {
   const source = createSource(sourceOverrides);
+  const loadDailyDispatchRecordSource = vi.fn(async () => source);
   const reportingRepository = {
     isEnabled: vi.fn(() => true),
     listDailyDispatchRecords: vi.fn(async () => []),
@@ -141,7 +142,12 @@ function createService(sourceOverrides: Record<string, unknown> = {}) {
     upsertDailyDispatchRecords: vi.fn(async () => undefined),
     upsertDispatchableSupplySnapshots: vi.fn(async () => undefined),
     upsertMonthlyOperationsSummaries: vi.fn(async () => undefined),
-    loadDailyDispatchRecordSource: vi.fn(async () => source),
+    loadDailyDispatchRecordSource,
+    // The daily report reads its source page by page; here all orders fit one.
+    loadDailyDispatchRecordSourcePage: vi.fn(async () => ({
+      source: await loadDailyDispatchRecordSource(),
+      nextAfterOrderId: null,
+    })),
     reportPersistenceFailure: vi.fn(),
   };
   const ownedMobilityService = {
@@ -266,6 +272,255 @@ describe("ReportingService", () => {
     },
   );
 
+  describe("assignment ETA when an order has more than one dispatch job", () => {
+    const FIRST_JOB = "job-first";
+    const SECOND_JOB = "job-second";
+    const FIRST_DISPATCH_AT = "2026-06-20T01:01:00.000Z";
+    const FIRST_JOB_ASSIGNED_AT = "2026-06-20T01:02:00.000Z";
+    const SECOND_DISPATCH_AT = "2026-06-20T01:06:00.000Z";
+    const SECOND_JOB_ASSIGNED_AT = "2026-06-20T01:07:00.000Z";
+    const ARRIVED_AT = "2026-06-20T01:17:00.000Z";
+
+    const buildSource = (scenario: {
+      firstJobEta: number | null;
+      secondJobEta?: number | null;
+      assignedJobs: string[];
+    }) => {
+      const source = createSource({
+        order: { dispatchSemantics: "realtime", reservationWindowStart: null },
+      });
+      const [job] = source.dispatchJobs;
+      const [assignment] = source.dispatchAssignments;
+      const [task] = source.driverTasks;
+      const completed = scenario.assignedJobs.length > 0;
+      const redispatched = scenario.assignedJobs.length > 1;
+
+      source.orders[0]!.status = completed ? "completed" : "cancelled";
+      // Newest first, as both the repository and the in-memory snapshot return.
+      source.dispatchJobs = [
+        ...(scenario.secondJobEta === undefined
+          ? []
+          : [
+              {
+                ...job!,
+                dispatchJobId: SECOND_JOB,
+                latestEtaMinutes: scenario.secondJobEta,
+                createdAt: SECOND_DISPATCH_AT,
+                updatedAt: SECOND_JOB_ASSIGNED_AT,
+              },
+            ]),
+        {
+          ...job!,
+          dispatchJobId: FIRST_JOB,
+          status: scenario.firstJobEta === null ? "failed" : "closed",
+          latestEtaMinutes: scenario.firstJobEta,
+          createdAt: FIRST_DISPATCH_AT,
+          updatedAt: FIRST_DISPATCH_AT,
+        },
+      ];
+      source.dispatchAssignments = scenario.assignedJobs
+        .map((dispatchJobId, index) => {
+          const isFinal = index === scenario.assignedJobs.length - 1;
+          const onFirstJob = dispatchJobId === FIRST_JOB;
+          return {
+            ...assignment!,
+            assignmentId: `assignment-${dispatchJobId}`,
+            dispatchJobId,
+            taskId: `task-${dispatchJobId}`,
+            driverId: onFirstJob ? "driver-first" : "driver-second",
+            vehicleId: onFirstJob ? "vehicle-first" : "vehicle-second",
+            status: isFinal ? "completed" : "cancelled",
+            createdAt: onFirstJob
+              ? FIRST_JOB_ASSIGNED_AT
+              : SECOND_JOB_ASSIGNED_AT,
+            updatedAt: isFinal
+              ? "2026-06-20T01:40:00.000Z"
+              : SECOND_DISPATCH_AT,
+          };
+        })
+        .reverse();
+      source.driverTasks = source.dispatchAssignments
+        .slice(0, 1)
+        .map((final) => ({
+          ...task!,
+          taskId: final.taskId,
+          dispatchJobId: final.dispatchJobId,
+          assignmentId: final.assignmentId,
+          driverId: final.driverId,
+          vehicleId: final.vehicleId,
+          arrivedPickupAt: ARRIVED_AT,
+        }));
+      const finalTaskId = source.driverTasks[0]?.taskId;
+      source.dispatchTraceLogs = [
+        ...(redispatched
+          ? [
+              {
+                traceId: "trace-redispatch",
+                orderId: "order-report-001",
+                eventType: "dispatch.redispatch_required",
+                message: "redispatch",
+                createdAt: SECOND_DISPATCH_AT,
+                details: {},
+              },
+            ]
+          : []),
+        ...(finalTaskId
+          ? [
+              {
+                traceId: "trace-arrived",
+                orderId: "order-report-001",
+                eventType: "driver.arrived_pickup",
+                message: "arrived",
+                createdAt: ARRIVED_AT,
+                details: { taskId: finalTaskId },
+              },
+            ]
+          : []),
+      ];
+      return source;
+    };
+
+    // `punctuality` is what the operations summary derives from the same ETA:
+    // the reference time is the first assignment plus its ETA, late after five
+    // minutes. Each value differs from what the other job's ETA would give.
+    it.each([
+      {
+        caseName: "no supply, then reopened and assigned",
+        scenario: {
+          firstJobEta: null,
+          secondJobEta: 7,
+          assignedJobs: [SECOND_JOB],
+        },
+        expectedSeconds: 420,
+        firstAssignedAt: SECOND_JOB_ASSIGNED_AT,
+        finalDriverId: "driver-second",
+        finalVehicleId: "vehicle-second",
+        punctuality: "onTime",
+      },
+      {
+        caseName: "first job has an ETA, no assignment",
+        scenario: {
+          firstJobEta: 1,
+          secondJobEta: 7,
+          assignedJobs: [SECOND_JOB],
+        },
+        expectedSeconds: 420,
+        firstAssignedAt: SECOND_JOB_ASSIGNED_AT,
+        finalDriverId: "driver-second",
+        finalVehicleId: "vehicle-second",
+        punctuality: "onTime",
+      },
+      {
+        caseName: "first assignment, then reassigned",
+        scenario: {
+          firstJobEta: 12,
+          secondJobEta: 3,
+          assignedJobs: [FIRST_JOB, SECOND_JOB],
+        },
+        expectedSeconds: 720,
+        firstAssignedAt: FIRST_JOB_ASSIGNED_AT,
+        finalDriverId: "driver-second",
+        finalVehicleId: "vehicle-second",
+        redispatchCount: 1,
+        punctuality: "onTime",
+      },
+      {
+        caseName: "dispatched with an ETA, never assigned",
+        scenario: { firstJobEta: 12, secondJobEta: 7, assignedJobs: [] },
+        expectedSeconds: null,
+        firstAssignedAt: null,
+        finalDriverId: null,
+        finalVehicleId: null,
+        punctuality: null,
+      },
+      {
+        caseName: "assigned job measured zero minutes",
+        scenario: {
+          firstJobEta: null,
+          secondJobEta: 0,
+          assignedJobs: [SECOND_JOB],
+        },
+        expectedSeconds: 0,
+        firstAssignedAt: SECOND_JOB_ASSIGNED_AT,
+        finalDriverId: "driver-second",
+        finalVehicleId: "vehicle-second",
+        punctuality: "late",
+      },
+      {
+        caseName: "assigned job without an ETA",
+        scenario: {
+          firstJobEta: 1,
+          secondJobEta: null,
+          assignedJobs: [SECOND_JOB],
+        },
+        expectedSeconds: null,
+        firstAssignedAt: SECOND_JOB_ASSIGNED_AT,
+        finalDriverId: "driver-second",
+        finalVehicleId: "vehicle-second",
+        punctuality: "unknown",
+      },
+      {
+        caseName: "assigned job missing from the source",
+        scenario: { firstJobEta: 1, assignedJobs: [SECOND_JOB] },
+        expectedSeconds: null,
+        firstAssignedAt: SECOND_JOB_ASSIGNED_AT,
+        finalDriverId: "driver-second",
+        finalVehicleId: "vehicle-second",
+        punctuality: "unknown",
+      },
+    ])(
+      "$caseName",
+      async ({
+        scenario,
+        expectedSeconds,
+        firstAssignedAt,
+        finalDriverId,
+        finalVehicleId,
+        redispatchCount = 0,
+        punctuality,
+      }) => {
+        const { service, reportingRepository } = createService();
+        reportingRepository.loadDailyDispatchRecordSource.mockImplementation(
+          async () => buildSource(scenario) as never,
+        );
+
+        const { records } = await service.rebuildDailyDispatchRecords({
+          serviceDate: "2026-06-20",
+        });
+        expect(records).toHaveLength(1);
+        expect(records[0]).toMatchObject({
+          firstDispatchAt: FIRST_DISPATCH_AT,
+          firstAssignedAt,
+          etaSecondsAtAssignment: expectedSeconds,
+          finalDriverId,
+          finalVehicleId,
+          redispatchCount,
+        });
+
+        // The operations summary builds the record through its own caller.
+        (
+          reportingRepository as Record<string, unknown>
+        ).replaceMonthlyOperationsSummaries = vi.fn(async () => undefined);
+        const [summary] = await service.previewSixMonthOperationsSummary({
+          periodMonthFrom: "2026-05",
+          periodMonthTo: "2026-10",
+        });
+        expect({
+          onTime: summary!.onTimeTripCount,
+          late: summary!.lateTripCount,
+          noShow: summary!.noShowTripCount,
+          unknown: summary!.punctualityUnknownTripCount,
+        }).toEqual({
+          onTime: 0,
+          late: 0,
+          noShow: 0,
+          unknown: 0,
+          ...(punctuality ? { [punctuality]: 1 } : {}),
+        });
+      },
+    );
+  });
+
   it("starts the production snapshot scheduler unless it is explicitly disabled", () => {
     const original = process.env.REPORTING_SNAPSHOT_SCHEDULER_ENABLED;
     delete process.env.REPORTING_SNAPSHOT_SCHEDULER_ENABLED;
@@ -367,8 +622,8 @@ describe("ReportingService", () => {
       tripCompletedAt: "2026-06-20T01:40:00.000Z",
     });
     expect(
-      reportingRepository.loadDailyDispatchRecordSource,
-    ).toHaveBeenCalledTimes(1);
+      reportingRepository.loadDailyDispatchRecordSourcePage,
+    ).toHaveBeenCalledExactlyOnceWith({ serviceDate: "2026-06-20" }, null);
     expect(reportingRepository.upsertDailyDispatchRecords).toHaveBeenCalledWith(
       [expect.objectContaining({ orderId: "order-report-001" })],
     );

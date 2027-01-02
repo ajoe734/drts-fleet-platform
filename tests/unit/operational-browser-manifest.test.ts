@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { chromium, expect as browserExpect } from "@playwright/test";
 import * as ts from "typescript";
 import {
   PASSENGER_FEE_DISCLOSURE_VERSION,
@@ -20,6 +23,10 @@ import {
   assertSafeOperationalDriverContactFixture,
   isOperationalDriverCreateSetup,
   materializeValue,
+  materializeString,
+  fetchOperationalSurface,
+  operationalBrowserResponseTimeout,
+  valueAtPath,
   operationalRequestHeaders,
   prepareOperationalReferralHandoff,
   observeOperationalReferralZeroOrders,
@@ -352,6 +359,17 @@ describe("operational browser journeys manifest guard", () => {
           kind: "request",
           name: "create",
           resultIdQueryParam: "orderId",
+          resultPage: {
+            screen: "trip",
+            ready: "[data-drt-operation='referral-cancel']",
+          },
+        }),
+        expect.objectContaining({
+          kind: "request",
+          name: "cancel",
+          requestUrlIncludes: "/api/referral/cancel/{resultId}",
+          resultIdQueryParam: "orderId",
+          resultPage: { screen: "cancelled", ready: 'text="取消時間"' },
         }),
         expect.objectContaining({
           kind: "absence",
@@ -2202,4 +2220,375 @@ describe("operational driver onboarding contact fixture contract", () => {
     expect(specSource).toContain("assertSafeOperationalDriverContactFixture");
     expect(specSource).toContain("isOperationalDriverCreateSetup");
   });
+});
+
+// Exercise the registered journey's functions without bootstrapping a deployed
+// session or preparing any fleet data. Only the network and Next shell are local.
+describe("referral result screens", () => {
+  const journey = JSON.parse(
+    readFileSync(
+      "tests/e2e/fixtures/operational-browser-journeys.json",
+      "utf8",
+    ),
+  ).journeys[0];
+  const [, create, cancel, rating, receipt] = journey.operations;
+  const host = "partner.example.test";
+  const variables = { referralEntryHost: host };
+  const orderId = "owned-trip";
+  const route =
+    "/embed/yuhe-residence?entryHost=" + host + "&state=handoff&screen=";
+  const matches = actualBrowserFunction("matchesResultPage", {});
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ["create", create, "trip"],
+    ["cancel", cancel, "cancelled"],
+  ] as const)(
+    "%s requires the canonical screen and exactly one matching order",
+    (_label, operation, screen) => {
+      const origin = "https://example.test";
+      const target = origin + route + screen + "&orderId=" + orderId;
+      const check = (value: string) =>
+        matches(new URL(value), origin, journey, operation, orderId, variables);
+      expect(check(target)).toBe(true);
+      for (const value of [
+        target.replace(
+          "screen=" + screen,
+          "screen=" + (screen === "trip" ? "book" : "trip"),
+        ),
+        target.replace(origin, "https://wrong.example.test"),
+        target.replace("yuhe-residence", "another-entry"),
+        target.replace(host, "other.example.test"),
+        target.replace("handoff", "consent"),
+        target.replace(orderId, ""),
+        ...(screen === "cancelled" ? [target.replace(orderId, "other")] : []),
+        target + "&orderId=other",
+        target + "&screen=book",
+      ])
+        expect(check(value)).toBe(false);
+    },
+  );
+
+  // DRTS_ISOLATED_BROWSER=1 pnpm exec vitest run tests/unit/operational-browser-manifest.test.ts
+  it
+    .runIf(process.env.DRTS_ISOLATED_BROWSER === "1")
+    .each([
+      "immediate",
+      "delayed",
+      "wrong quote",
+      "wrong order",
+      "missing trip",
+      "refused",
+      "stale history",
+    ])(
+    "uses PassengerEmbed through one booking and at most one cancellation (%s)",
+    async (mode) => {
+      const load = createRequire(import.meta.url);
+      const { buildSync } = createRequire(load.resolve("tsx"))("esbuild");
+      const bundle = buildSync({
+        stdin: {
+          resolveDir: path.resolve("apps/referral-embed-web"),
+          loader: "tsx",
+          contents: `
+          import {createRoot} from "react-dom/client";
+          import {PassengerEmbed} from "./components/passenger-embed";
+          const query=new URLSearchParams(location.search);
+          const screen=query.get("screen"), entryHost=query.get("entryHost");
+          const session={identityActive:true,handoffId:"local",recoveryScope:"local-owner",
+            partnerEntrySlug:"yuhe-residence",entryHost};
+          const context={screen,requestedScreen:screen,state:"handoff",session,
+            decision:{requestedEntryHost:entryHost},handoff:{},accent:"#123456",
+            entry:{entrySlug:session.partnerEntrySlug,entryHost,displayName:"Local",brandingMetadata:{}},
+            strings:{appName:"Local",displayName:"Local"},issues:[],demoTrip:false};
+          const at=new Date().toISOString();
+          const trip={orderId:"owned-trip",orderNo:"T-1",status:"created",createdAt:at,updatedAt:at,
+            pickupAddress:"Origin",dropoffAddress:"Destination",vehicleType:"standard",
+            cancellationWindow:{asOf:at,canCancel:true,cancelableUntil:null}};
+          const liveData={selectedOrderId:query.get("orderId"),
+            activeTrip:screen==="trip"?{active:true,trip}:null,
+            history:{items:screen==="cancelled"?[{...trip,status:"cancelled",cancelledAt:at}]:[]}};
+          createRoot(document.getElementById("app")).render(<PassengerEmbed context={context} liveData={liveData}/>);
+        `,
+        },
+        bundle: true,
+        write: false,
+        jsx: "automatic",
+        define: { "process.env.NODE_ENV": '"production"', "process.env": "{}" },
+      }).outputFiles[0].contents;
+      const sha = "a".repeat(40);
+      const records: Record<string, unknown>[] = [];
+      const visit = {
+        handoffId: "local",
+        recoveryScope: "local-owner",
+        entryHost: host,
+        visitKey: "local-visit",
+      };
+      const now = new Date().toISOString();
+      const fee = {
+        disclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
+        contentHash: PASSENGER_FEE_CONTENT_HASH,
+        acknowledgedAt: null as string | null,
+      };
+      const quote = {
+        quoteId: "quote",
+        feeDisclosureVersion: fee.disclosureVersion,
+        feeContentHash: fee.contentHash,
+        fixedPrice: false,
+        isGuaranteed: false,
+        estimatedMin: 85,
+        estimatedMax: 105,
+        expiresAt: new Date(Date.now() + 60000).toISOString(),
+      };
+      const writes: string[] = [];
+      const reads: string[] = [];
+      let status = "created";
+      let readsBeforeRelease: string[] | undefined;
+      const server = createServer(async (request, response) => {
+        const url = new URL(request.url!, "http://localhost");
+        const endpoint = url.pathname;
+        const post = request.method === "POST";
+        if (post) writes.push(endpoint);
+        response.setHeader("x-drts-candidate-sha", sha);
+        if (endpoint === "/embed/yuhe-residence") {
+          if (url.searchParams.get("screen") === "cancelled") {
+            if (
+              mode === "wrong order" &&
+              url.searchParams.get("orderId") === orderId
+            ) {
+              url.searchParams.set("orderId", "other");
+              response.writeHead(302, { location: url.pathname + url.search });
+              response.end();
+              return;
+            }
+            if (mode === "delayed") {
+              // Longer than the original absence check's 5s deadline.
+              await new Promise((resolve) => setTimeout(resolve, 5200));
+              readsBeforeRelease = reads.slice();
+            }
+            if (mode === "missing trip") {
+              response.writeHead(200, {
+                "content-type": "text/html; charset=utf-8",
+              });
+              response.end("<main>行程已取消</main>");
+              return;
+            }
+          }
+          response.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+          });
+          response.end('<main id="app"></main><script src="/ui.js"></script>');
+          return;
+        }
+        if (endpoint === "/ui.js") {
+          response.writeHead(200, { "content-type": "text/javascript" });
+          response.end(bundle);
+          return;
+        }
+        response.setHeader("content-type", "application/json");
+        const send = (data: unknown) => {
+          response.end(JSON.stringify({ ok: true, data }));
+        };
+        if (endpoint === "/api/referral/fees") {
+          if (post) fee.acknowledgedAt = now;
+          return send(fee);
+        }
+        if (endpoint === "/api/referral/quote") return send(quote);
+        if (endpoint === "/api/referral/booking" && post)
+          return send({
+            orderId,
+            quote,
+            confirmedAt: now,
+            feeConfirmation: {
+              orderId,
+              quoteId: quote.quoteId,
+              disclosureVersion: fee.disclosureVersion,
+              contentHash: fee.contentHash,
+              feeConfirmedAt: now,
+            },
+          });
+        if (endpoint === "/api/referral/cancel/" + orderId && post) {
+          if (mode === "refused") {
+            response.writeHead(409);
+            response.end(
+              JSON.stringify({
+                ok: false,
+                error: { code: "ORDER_NOT_CANCELABLE" },
+              }),
+            );
+            return;
+          }
+          status = "cancelled";
+          return send({ orderId, status, cancelledAt: now });
+        }
+        if (endpoint === "/api/referral/history/" + orderId) {
+          reads.push(status);
+          return send({
+            orderId,
+            status: mode === "stale history" ? "created" : status,
+            quote:
+              mode === "wrong quote"
+                ? { ...quote, quoteId: "another-quote" }
+                : quote,
+          });
+        }
+        if (endpoint === "/api/referral/history") return send({ items: [] });
+        if (endpoint === "/api/referral/session") {
+          response.end(
+            JSON.stringify({
+              ok: true,
+              session: {
+                ...visit,
+                partnerEntrySlug: "yuhe-residence",
+                identityActive: true,
+                consent: { grantedAt: now },
+              },
+              data: {
+                active: true,
+                session: { recoveryScope: visit.recoveryScope },
+                identity: {
+                  identity_active: true,
+                  entry_host: host,
+                  partner_entry_slug: "yuhe-residence",
+                  handoff_id: visit.handoffId,
+                  recovery_scope: visit.recoveryScope,
+                },
+              },
+            }),
+          );
+          return;
+        }
+        response.writeHead(404);
+        response.end();
+      });
+      const browser = await chromium.launch({
+        args: [
+          "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+          "--no-proxy-server",
+        ],
+      });
+      try {
+        await new Promise<void>((resolve) =>
+          server.listen(0, "127.0.0.1", resolve),
+        );
+        const origin =
+          "http://127.0.0.1:" +
+          (server.address() as import("node:net").AddressInfo).port;
+        const local = { ...journey, baseUrlEnv: "LOCAL_REFERRAL_TEST_ORIGIN" };
+        vi.stubEnv(local.baseUrlEnv, origin);
+        const page = await browser.newPage();
+        page.setDefaultTimeout(5000);
+        const deps: Record<string, unknown> = {
+          expect: browserExpect,
+          candidateSha: sha,
+          interactionTimeoutMs: mode === "delayed" ? 10000 : 2500,
+          hydrationTimeoutMs: 2000,
+          PASSENGER_FEE_DISCLOSURE_VERSION,
+          PASSENGER_FEE_CONTENT_HASH,
+          materializeString,
+          operationalRequestHeaders,
+          fetchOperationalSurface,
+          operationalBrowserResponseTimeout,
+          matchesResultPage: matches,
+          valueAtPath,
+          record: (entry: Record<string, unknown>) => records.push(entry),
+        };
+        for (const name of [
+          "expectCandidateRevision",
+          "interpolatePath",
+          "navigate",
+          "referralSession",
+          "referralFee",
+          "waitForHydration",
+          "assertReadback",
+        ])
+          deps[name] = actualBrowserFunction(name, deps);
+        const mutate = actualBrowserFunction("runMutation", deps);
+        const absent = actualBrowserFunction("assertControlAbsent", deps);
+        await page.goto(origin + route + "book&orderId=stale");
+        await actualBrowserFunction("runSteps", deps)(
+          page,
+          origin,
+          create.before,
+          null,
+          variables,
+          visit,
+        );
+        const booking = mutate(
+          page,
+          origin,
+          local,
+          create,
+          page.locator(create.control),
+          null,
+          variables,
+        );
+        if (mode === "wrong quote") {
+          await expect(booking).rejects.toThrow(/Received: false/);
+          expect(writes.filter((p) => p.endsWith("/booking"))).toHaveLength(1);
+          expect(records.some((r) => r.kind === "mutation-readback")).toBe(
+            false,
+          );
+          return;
+        }
+        const id = await booking;
+        expect(id).toBe(orderId);
+        expect(new URL(page.url()).searchParams.get("orderId")).toBe(id);
+        const pending = mutate(
+          page,
+          origin,
+          local,
+          cancel,
+          page.locator(cancel.control),
+          id,
+          variables,
+        );
+        const failure = new Map([
+          ["refused", /toBeTruthy/],
+          ["wrong order", /waitForURL/],
+          ["missing trip", /取消時間/],
+          ["stale history", /Expected: "cancelled"/],
+        ]).get(mode);
+        if (failure) {
+          await expect(pending).rejects.toThrow(failure);
+          expect(writes.filter((p) => p.includes("/cancel/"))).toEqual([
+            "/api/referral/cancel/" + id,
+          ]);
+          expect(
+            records
+              .filter((r) => r.kind === "mutation-readback")
+              .map((r) => r.operation),
+          ).toEqual(["create"]);
+          expect(reads).toHaveLength(mode === "stale history" ? 2 : 1);
+          return;
+        }
+        expect(await pending).toBe(id);
+        if (mode === "delayed") expect(readsBeforeRelease).toEqual(["created"]);
+        await absent(page, local, rating);
+        await absent(page, local, receipt);
+        await actualBrowserFunction("observeReferralReturn", deps)(
+          page,
+          origin,
+          visit,
+        );
+        expect(writes).toEqual([
+          "/api/referral/fees",
+          "/api/referral/quote",
+          "/api/referral/booking",
+          "/api/referral/cancel/" + id,
+        ]);
+        expect(reads).toEqual(["created", "cancelled"]);
+        expect(records.slice(-4).map((r) => [r.kind, r.operation])).toEqual([
+          ["mutation-readback", "cancel"],
+          ["control-absence", "cancelled-trip-rating"],
+          ["control-absence", "receipt"],
+          ["referral-same-owner-return", undefined],
+        ]);
+      } finally {
+        await browser.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+    30000,
+  );
 });

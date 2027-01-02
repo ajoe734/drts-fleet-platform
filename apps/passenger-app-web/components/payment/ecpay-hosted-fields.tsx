@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { usePassengerLocale } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 import type { BindPaymentMethodCommand } from "@drts/contracts";
 import {
   decodePassengerPaymentBindingSession,
@@ -130,11 +132,15 @@ export async function fetchEcpayBindingSession(
     url: string,
     init?: RequestInit,
   ) => Promise<Response> = passengerFetch,
+  method: "GET" | "POST" = "GET",
 ): Promise<EcpayBindingSession> {
   const response = await fetchFn(
-    "/api/passenger-app/payment-methods?binding_session=1",
+    method === "POST"
+      ? "/api/passenger-app/payment-methods/binding-session"
+      : "/api/passenger-app/payment-methods?binding_session=1",
     {
-      method: "GET",
+      method,
+      referrerPolicy: "origin",
       headers: { Accept: "application/json" },
     },
   );
@@ -296,6 +302,10 @@ export function EcpayHostedFields({
   onSessionLoaded,
   onError,
 }: EcpayHostedFieldsProps) {
+  const { locale } = usePassengerLocale();
+  // Preserve entered provider card data on a display-language change. The SDK
+  // documents language selection at addBindingCard, not an in-place setter.
+  const initialLocale = useRef(locale);
   const [status, setStatus] = useState<"loading" | "ready" | "error">(
     "loading",
   );
@@ -358,7 +368,10 @@ export function EcpayHostedFields({
         });
         if (!active) return;
 
-        const sdkLanguage = sdk.Language?.zhTW ?? "zh-TW";
+        const sdkLanguage =
+          initialLocale.current === "en-US"
+            ? (sdk.Language?.enUS ?? "en-US")
+            : (sdk.Language?.zhTW ?? "zh-TW");
         await new Promise<void>((resolve, reject) => {
           sdk!.addBindingCard(token, sdkLanguage, (errMsg) => {
             if (errMsg) {
@@ -427,7 +440,7 @@ export function EcpayHostedFields({
           color: status === "error" ? P5.danger : P5.mut,
         }}
       >
-        {statusMessage}
+        {localizePassengerText(statusMessage, locale)}
       </p>
     </div>
   );

@@ -183,6 +183,7 @@ vi.mock("expo-secure-store", () => ({
 }));
 
 import Earnings from "../../app/earnings";
+import WorkspaceIndex from "../../app/index";
 import Jobs from "../../app/jobs";
 import Sos from "../../app/sos";
 import Trip from "../../app/trip";
@@ -266,6 +267,216 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("limits Jobs detail reads after one task-views 503 with 820 past tasks and restores summaries on the next poll", async () => {
+    vi.useFakeTimers();
+    const tasks = [
+      ...Array.from({ length: 820 }, (_, index) => ({
+        taskId: `past-${index}`,
+        status: "completed",
+      })),
+      { taskId: "offer", status: "pending_acceptance" },
+      { taskId: "trip", status: "on_trip" },
+    ].map((task) => ({
+      ...task,
+      driverId: "drv-proxy-001",
+      orderId: `order-${task.taskId}`,
+      sourcePlatform: null,
+      routeProvided: true,
+    }));
+    const summary = (taskId: string, amountMinor: number) => ({
+      orderId: `order-${taskId}`,
+      serviceBucket: "standard_taxi",
+      serviceProductCode: "taxi_reservation",
+      dispatchSemantics: "reservation",
+      businessDispatchSubtype: null,
+      fixedPrice: false,
+      quotedFare: { currency: "TWD", amountMinor },
+    });
+    let batches = 0;
+    let legacyReads = 0;
+    const details: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.includes("/api/admin/flags/")) {
+        return Response.json({ data: { enabled: true } });
+      }
+      if (path === "/api/driver/task-views") {
+        if (++batches === 1) return new Response(null, { status: 503 });
+        const items = tasks.map((task) => ({
+          ...task,
+          sourcePlatform: "drts",
+          orderDomain: "owned",
+          localStatus: task.status,
+          driverActionState:
+            task.taskId === "trip"
+              ? "in_progress"
+              : task.taskId === "offer"
+                ? "action_required"
+                : "completed",
+          allowedActions: [],
+          updatedAt: "2027-01-02T00:00:00.000Z",
+          orderSummary: summary(task.taskId, 98765),
+        }));
+        return Response.json({ data: { items } });
+      }
+      if (path === "/api/driver/tasks") {
+        legacyReads++;
+        return Response.json({ data: { items: tasks } });
+      }
+      const id = path.match(/^\/api\/driver\/tasks\/([^/]+)\/order$/)?.[1];
+      if (id) {
+        details.push(id);
+        return Response.json({
+          data: summary(id, id === "trip" ? 12345 : 23456),
+        });
+      }
+      return Response.json({ data: {} });
+    });
+
+    let renderer!: ScreenTestRenderer;
+    try {
+      await initializeDriverIdentity();
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      await flush();
+      expect(legacyReads).toBe(1);
+      expect(details).toHaveLength(2);
+      expect(details).toEqual(["trip", "offer"]);
+      const degraded = visibleScreenText(renderer);
+      expect(degraded).toContain("123.45");
+      expect(degraded).toContain("234.56");
+      expect(degraded).toContain("產品待同步");
+      expect(degraded).not.toContain("987.65");
+      expect(
+        getDriverJobsSnapshot()?.orderMap["order-past-819"],
+      ).toBeUndefined();
+
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      await flush();
+      expect(batches).toBe(2);
+      expect(legacyReads).toBe(1);
+      expect(details).toHaveLength(2);
+      expect(Object.keys(getDriverJobsSnapshot()!.orderMap)).toHaveLength(822);
+      const recovered = visibleScreenText(renderer);
+      expect(recovered).toContain("987.65");
+      expect(recovered).not.toContain("產品待同步");
+      expect(recovered).not.toContain("123.45");
+    } finally {
+      act(() => renderer?.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads a missing completed fare on Home only from successful task views, never on fallback", async () => {
+    vi.useFakeTimers();
+    const past = {
+      taskId: "past",
+      orderId: "order-past",
+      driverId: "drv-proxy-001",
+      status: "completed",
+      sourcePlatform: null,
+      completedAt: new Date().toISOString(),
+    };
+    const view = {
+      ...past,
+      sourcePlatform: "drts",
+      orderDomain: "owned",
+      localStatus: past.status,
+      driverActionState: "completed",
+      allowedActions: [],
+      updatedAt: past.completedAt,
+    };
+    const summary = {
+      orderId: past.orderId,
+      quotedFare: { currency: "TWD", amountMinor: 8500 },
+    };
+    const paths: string[] = [];
+    let batches = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.startsWith("/api/driver/task")) paths.push(path);
+      if (path === "/api/driver/task-views") {
+        batches++;
+        if (batches === 1) return new Response(null, { status: 503 });
+        if (batches === 2) return new Response(null, { status: 429 });
+        const item = batches === 3 ? view : { ...view, orderSummary: summary };
+        return Response.json({ data: { items: [item] } });
+      }
+      if (path === "/api/driver/tasks")
+        return Response.json({ data: { items: [past] } });
+      if (path === "/api/driver/tasks/past/order")
+        return Response.json({ data: summary });
+      if (path === "/api/platform-presence")
+        return Response.json({ data: { presences: [], adapterStatuses: [] } });
+      return Response.json({ data: { items: [], enabled: false } });
+    });
+
+    let renderer!: ScreenTestRenderer;
+    const poll = async () => {
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      await flush();
+    };
+    try {
+      await initializeDriverIdentity();
+      await act(async () => {
+        renderer = createScreen(<WorkspaceIndex />);
+      });
+      await flush();
+      expect(paths.splice(0)).toEqual([
+        "/api/driver/task-views",
+        "/api/driver/tasks",
+      ]);
+      expect(visibleScreenText(renderer)).not.toContain("今日預估車資");
+      await poll();
+      expect(paths.splice(0)).toEqual(["/api/driver/task-views"]);
+      await poll();
+      expect(paths.splice(0)).toEqual([
+        "/api/driver/task-views",
+        "/api/driver/tasks/past/order",
+      ]);
+      expect(visibleScreenText(renderer)).toContain("已完成 1 趟");
+      await poll();
+      expect(paths).toEqual(["/api/driver/task-views"]);
+      expect(visibleScreenText(renderer)).toContain("已完成 1 趟");
+    } finally {
+      act(() => renderer?.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops on task-views 429 without trying the legacy list before the next poll", async () => {
+    vi.useFakeTimers();
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.startsWith("/api/driver/task")) {
+        paths.push(path);
+        if (paths.length === 1) return new Response(null, { status: 429 });
+        return Response.json({ data: { items: [] } });
+      }
+      return Response.json({ data: { enabled: true } });
+    });
+    let renderer!: ScreenTestRenderer;
+    try {
+      await initializeDriverIdentity();
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      await flush();
+      await act(async () => vi.advanceTimersByTimeAsync(14_999));
+      expect(paths).toEqual(["/api/driver/task-views"]);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(paths).toEqual([
+        "/api/driver/task-views",
+        "/api/driver/task-views",
+      ]);
+    } finally {
+      act(() => renderer?.unmount());
+      vi.useRealTimers();
+    }
   });
 
   it("supports `in` on real getDriverClient Proxy, preserves task-views metadata on Jobs screen, and writes metadata to offline snapshot (Finding 4)", async () => {

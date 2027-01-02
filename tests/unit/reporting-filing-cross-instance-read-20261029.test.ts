@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ExcelJS from "exceljs";
 import type { BootstrapRequestIdentity } from "../../apps/api/src/common/auth";
 import type { DatabaseService } from "../../apps/api/src/common/db";
+import type { AuditLogRepository } from "../../apps/api/src/modules/audit-notification/audit-log.repository";
 import type { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
-import type { DispatchDailyRecord } from "@drts/contracts";
+import type { AuditLogRecord, DispatchDailyRecord } from "@drts/contracts";
+import { recordsToCsv } from "../../apps/api/src/common/csv";
+import { parsePdf } from "./billing-pdf-chinese-printable-content-20261016/pdf-parser";
 import { ReportingFilingController } from "../../apps/api/src/modules/reporting-filing/reporting-filing.controller";
 import {
   ReportingFilingRepository,
@@ -480,5 +485,438 @@ describe("committed generic report reads across API instances", () => {
     expect(w.b.getReportJob(jobId, undefined, OPS).status).toBe("completed");
     expect(w.rows.get(jobId)?.status).toBe("completed");
     expect(bProvider).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("R14-DEV-9 C1 three-format readback, governance recovery, and corrupt record rejection", () => {
+  const C1_ROW: DispatchDailyRecord = {
+    serviceDate: "2027-01-02",
+    orderId: "synthetic-c1-cancelled-order",
+    orderNo: "SYN-C1-001",
+    orderSource: "tenant_portal",
+    tenantId: TENANT,
+    partnerId: "synthetic-partner",
+    serviceProductCode: "enterprise_dispatch",
+    requestedAt: "2027-01-01T18:10:00.000Z",
+    reservationTime: null,
+    pickupAddressSnapshot: "合成上車點",
+    dropoffAddressSnapshot: "合成下車點",
+    firstDispatchAt: null,
+    firstAssignedAt: null,
+    finalDriverId: null,
+    finalVehicleId: null,
+    finalPlateNo: null,
+    etaSecondsAtAssignment: null,
+    arrivedPickupAt: null,
+    tripStartedAt: null,
+    tripCompletedAt: null,
+    finalStatus: "cancelled",
+    redispatchCount: 0,
+    cancellationReason: null,
+    complaintCount: 0,
+    generatedAt: "2027-01-01T18:12:00.000Z",
+  };
+
+  const sha256 = (buffer: Buffer) =>
+    createHash("sha256").update(buffer).digest("hex");
+
+  async function realAuditWorld(options: {
+    failFirstLoadB?: boolean;
+    alwaysFailLoadB?: boolean;
+  }) {
+    const { AuditNotificationService: RealAuditNotificationService } =
+      await vi.importActual<
+        typeof import("../../apps/api/src/modules/audit-notification/audit-notification.service")
+      >(
+        "../../apps/api/src/modules/audit-notification/audit-notification.service",
+      );
+    const reportRows = new Map<string, StoredReportJobRecord>();
+    const auditRows: AuditLogRecord[] = [];
+    let failFirstLoadB = options.failFirstLoadB ?? false;
+    const makeAuditRepo = (isB: boolean) => ({
+      isEnabled: () => true,
+      loadRecent: vi.fn(async () => auditRows.map(copy)),
+      findById: vi.fn(async (id: string) => {
+        const hit = auditRows.find((r) => r.auditId === id);
+        return hit ? copy(hit) : null;
+      }),
+      loadEvidenceGovernanceTrail: vi.fn(async () => {
+        if (isB && options.alwaysFailLoadB) {
+          throw new Error("persistent governance DB outage");
+        }
+        if (isB && failFirstLoadB) {
+          failFirstLoadB = false;
+          throw new Error("timeout exceeded when trying to connect");
+        }
+        return auditRows
+          .filter(
+            (r) =>
+              r.resourceType === "evidence_legal_hold" ||
+              r.resourceType === "evidence_deletion_exception",
+          )
+          .map(copy);
+      }),
+      append: vi.fn(async (record: AuditLogRecord) => {
+        if (!auditRows.some((r) => r.auditId === record.auditId)) {
+          auditRows.push(copy(record));
+        }
+      }),
+      reportPersistenceFailure: vi.fn(),
+    });
+    const auditRepoA = makeAuditRepo(false);
+    const auditRepoB = makeAuditRepo(true);
+    const auditA = new RealAuditNotificationService(
+      auditRepoA as unknown as AuditLogRepository,
+    );
+    const auditB = new RealAuditNotificationService(
+      auditRepoB as unknown as AuditLogRepository,
+    );
+    await auditA.onModuleInit();
+    await auditB.onModuleInit();
+
+    const store = {
+      isEnabled: () => true,
+      loadState: vi.fn(async () => ({
+        reportJobs: [...reportRows.values()].map(copy),
+        filingPackages: [],
+      })),
+      enqueueReportJobs: vi.fn(
+        async (jobs: readonly StoredReportJobRecord[]) => {
+          for (const job of jobs) reportRows.set(job.jobId, copy(job));
+        },
+      ),
+      listReportJobs: vi.fn(async () => [...reportRows.values()].map(copy)),
+      loadReportJob: vi.fn(async (jobId: string) => {
+        const row = reportRows.get(jobId);
+        return row ? copy(row) : null;
+      }),
+      loadReportJobs: vi.fn(async (jobIds: string[]) =>
+        jobIds.flatMap((id) => {
+          const row = reportRows.get(id);
+          return row ? [copy(row)] : [];
+        }),
+      ),
+      listRunnableReportJobIds: vi.fn(async () =>
+        [...reportRows.values()]
+          .filter((job) =>
+            ["pending", "queued", "running"].includes(job.status),
+          )
+          .map((job) => job.jobId),
+      ),
+      withReportJobClaim: vi.fn(
+        async (
+          jobId: string,
+          run: (
+            job: StoredReportJobRecord,
+            write: ReportJobWriter,
+          ) => Promise<void>,
+        ) => {
+          const row = reportRows.get(jobId);
+          if (!row || !["pending", "queued", "running"].includes(row.status)) {
+            return false;
+          }
+          await run(copy(row), async (next) => {
+            reportRows.set(jobId, copy(next));
+          });
+          return true;
+        },
+      ),
+      persistChanges: vi.fn(async () => undefined),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const repository = store as unknown as ReportingFilingRepository;
+    const a = new ReportingFilingService(auditA, repository);
+    const b = new ReportingFilingService(auditB, repository);
+    a.registerDailyDispatchRecordProvider(async () => [copy(C1_ROW)]);
+    await a.onModuleInit();
+    await b.onModuleInit();
+    return {
+      a,
+      b,
+      auditA,
+      auditB,
+      auditRepoB,
+      store,
+      reportRows,
+      aController: new ReportingFilingController(a),
+      bController: new ReportingFilingController(b),
+    };
+  }
+
+  it("reads C1 cancelled jobs across csv/xlsx/pdf on both instances under overlapping reads and recovers transient governance init failure", async () => {
+    const w = await realAuditWorld({ failFirstLoadB: true });
+    const formats = ["csv", "xlsx", "pdf"] as const;
+    const jobIds: Record<(typeof formats)[number], string> = {
+      csv: "",
+      xlsx: "",
+      pdf: "",
+    };
+    for (const format of formats) {
+      const accepted = await w.a.createReportJobDurably(
+        {
+          jobType: "daily_dispatch_record",
+          format,
+          filters: {
+            serviceDate: C1_ROW.serviceDate,
+            finalStatus: "cancelled",
+          },
+        },
+        `syn-c1-${format}`,
+        TENANT,
+      );
+      jobIds[format] = accepted.jobId;
+    }
+    while (await worker(w.a).processNextDurableReport()) {
+      // drain
+    }
+    expect(w.reportRows.size).toBe(3);
+
+    // Place a real legal hold on CSV artifact via instance A.
+    const csvDetailA = await w.aController.getReportJob(jobIds.csv, OPS);
+    await w.auditA.placeEvidenceLegalHold(
+      {
+        family: "report_artifact",
+        subjectId: csvDetailA.data.artifact!.artifactId,
+        caseNumber: "CASE-SYN-C1",
+        reasonCode: "settlement_dispute",
+        tenantId: TENANT,
+        manifestHash: csvDetailA.data.artifact!.manifestHash,
+      },
+      OPS,
+    );
+
+    const hashesA: Record<string, string> = {};
+    const pdfTextA: string[] = [];
+    for (const format of formats) {
+      const detail = await w.aController.getTenantReportJob(
+        jobIds[format],
+        OPS,
+        TENANT,
+      );
+      const buf = await bytes(
+        await w.aController.downloadTenantReportArtifact(
+          jobIds[format],
+          OPS,
+          TENANT,
+        ),
+      );
+      hashesA[format] = sha256(buf);
+      expect(detail.data.status).toBe("completed");
+      expect(detail.data.rows).toEqual([C1_ROW]);
+      if (format === "csv") {
+        expect(buf.toString("utf8")).toBe(recordsToCsv([{ ...C1_ROW }]));
+      } else if (format === "xlsx") {
+        const wb = new ExcelJS.Workbook();
+        await wb.xlsx.load(buf as unknown as ExcelJS.Buffer);
+        expect(wb.worksheets[0]?.name).toBe("daily_dispatch_record");
+        expect(wb.worksheets[0]?.rowCount).toBe(2);
+      } else {
+        expect(buf.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+        pdfTextA.push((await parsePdf(buf)).text);
+      }
+    }
+
+    // Instance B booted with transient governance failure. List succeeds,
+    // overlapping reads recover governance authoritatively and preserve content.
+    const listB = await w.bController.listTenantReportJobs(OPS, TENANT);
+    expect(listB.data.items).toHaveLength(3);
+    expect(listB.data.items.every((j) => j.status === "completed")).toBe(true);
+
+    const recoverSpy = vi.spyOn(w.auditB, "recoverEvidenceGovernance");
+    const results = await Promise.all(
+      formats.map(async (format) => {
+        const detail = await w.bController.getTenantReportJob(
+          jobIds[format],
+          OPS,
+          TENANT,
+        );
+        const buf = await bytes(
+          await w.bController.downloadTenantReportArtifact(
+            jobIds[format],
+            OPS,
+            TENANT,
+          ),
+        );
+        let contentMatch = false;
+        if (format === "csv") {
+          contentMatch =
+            sha256(buf) === hashesA[format] &&
+            buf.toString("utf8") === recordsToCsv([{ ...C1_ROW }]);
+        } else if (format === "xlsx") {
+          // XLSX embeds workbook creation timestamp; verify exact sheet schema and row values.
+          const wb = new ExcelJS.Workbook();
+          await wb.xlsx.load(buf as unknown as ExcelJS.Buffer);
+          const sheet = wb.worksheets[0];
+          const headers = Object.keys(C1_ROW);
+          contentMatch =
+            Boolean(sheet) &&
+            sheet!.name === "daily_dispatch_record" &&
+            sheet!.rowCount === 2 &&
+            headers.every(
+              (key, idx) =>
+                String(sheet!.getRow(1).getCell(idx + 1).value ?? "") === key &&
+                String(sheet!.getRow(2).getCell(idx + 1).value ?? "") ===
+                  String(
+                    (C1_ROW as unknown as Record<string, unknown>)[key] ?? "",
+                  ),
+            );
+        } else {
+          // PDF embeds CreationDate metadata; verify exact parsed text matches instance A.
+          const parsedB = await parsePdf(buf);
+          contentMatch =
+            buf.subarray(0, 5).toString("ascii") === "%PDF-" &&
+            parsedB.text === pdfTextA[0];
+        }
+        return {
+          format,
+          status: detail.data.status,
+          deletionSuppressed:
+            detail.data.evidenceGovernance?.deletionSuppressed,
+          contentMatch,
+        };
+      }),
+    );
+    expect(recoverSpy).toHaveBeenCalled();
+    expect(results).toEqual([
+      {
+        format: "csv",
+        status: "completed",
+        deletionSuppressed: true,
+        contentMatch: true,
+      },
+      {
+        format: "xlsx",
+        status: "completed",
+        deletionSuppressed: false,
+        contentMatch: true,
+      },
+      {
+        format: "pdf",
+        status: "completed",
+        deletionSuppressed: false,
+        contentMatch: true,
+      },
+    ]);
+  }, 15_000);
+
+  it("keeps 503 EVIDENCE_GOVERNANCE_UNAVAILABLE when outage persists and denies cross-tenant/wrong-actor before governance recovery or list query", async () => {
+    const w = await realAuditWorld({ alwaysFailLoadB: true });
+    const accepted = await w.a.createReportJobDurably(
+      {
+        jobType: "daily_dispatch_record",
+        format: "csv",
+        filters: { serviceDate: C1_ROW.serviceDate, finalStatus: "cancelled" },
+      },
+      "syn-c1-down",
+      TENANT,
+    );
+    expect(await worker(w.a).processNextDurableReport()).toBe(true);
+    expect(w.reportRows.get(accepted.jobId)?.status).toBe("completed");
+
+    const recoverSpy = vi.spyOn(w.auditB, "recoverEvidenceGovernance");
+    const driver = {
+      actorId: "synthetic-driver",
+      actorType: "driver_user",
+      realm: "driver",
+      scopes: ["driver:read"],
+    } as BootstrapRequestIdentity;
+
+    // Unauthorized list does not query repository.
+    await expect(w.bController.listReportJobs(driver)).rejects.toMatchObject({
+      code: "EVIDENCE_ACCESS_FORBIDDEN",
+    });
+    expect(w.store.listReportJobs).not.toHaveBeenCalled();
+
+    // Cross-tenant detail does not trigger governance recovery.
+    await expect(
+      w.bController.getTenantReportJob(accepted.jobId, OPS, OTHER_TENANT),
+    ).rejects.toMatchObject({ code: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN" });
+    expect(recoverSpy).not.toHaveBeenCalled();
+
+    // Authorized caller still fails closed when governance DB stays down,
+    // firing only a single authoritative reload attempt (the subsequent
+    // synchronous check hits backoff and does not re-query storage).
+    const trailCallsBefore =
+      w.auditRepoB.loadEvidenceGovernanceTrail.mock.calls.length;
+    await expect(
+      w.bController.getReportJob(accepted.jobId, OPS),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+    });
+    expect(recoverSpy).toHaveBeenCalled();
+    expect(w.auditRepoB.loadEvidenceGovernanceTrail).toHaveBeenCalledTimes(
+      trailCallsBefore + 1,
+    );
+  });
+
+  it("rejects corrupt persisted report job records and row job_id mismatches as 503 REPORT_READ_FAILED without falling back to cache", async () => {
+    const w = await bootedCompletedWorld();
+    const valid = copy(w.rows.get(w.jobId)!);
+    const badRecords: unknown[] = [
+      [],
+      { ...valid, rows: "not-an-array" },
+      { ...valid, filters: null },
+      { ...valid, status: "unknown_status" },
+      { ...valid, artifact: { artifactId: "ART-1", downloadMetadata: null } },
+      { ...valid, jobId: "JOB-different-id" },
+    ];
+    for (const bad of badRecords) {
+      const repo = new ReportingFilingRepository({
+        isEnabled: () => true,
+        query: vi.fn(async () => ({
+          rows: [{ job_id: w.jobId, record: bad }],
+        })),
+      } as unknown as DatabaseService);
+      await expect(repo.loadReportJob(w.jobId)).rejects.toThrow();
+      await expect(repo.listReportJobs()).rejects.toThrow();
+
+      const svc = new ReportingFilingService(
+        {
+          recordAuditLog: vi.fn(),
+          getEvidenceSubjectGovernance: vi.fn(() => null),
+        } as unknown as AuditNotificationService,
+        repo,
+      );
+      await expect(
+        svc.getReportJobForRead(w.jobId, undefined, OPS),
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "REPORT_READ_FAILED",
+      });
+      await expect(
+        svc.listReportJobsForRead(undefined, OPS),
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "REPORT_READ_FAILED",
+      });
+    }
+
+    // Generic artifact missing manifestHash/downloadMetadata is rejected as 503
+    // REPORT_READ_FAILED even though multi-taxi minimal records remain readable.
+    const incompleteGenericRepo = new ReportingFilingRepository({
+      isEnabled: () => true,
+      query: vi.fn(async () => ({
+        rows: [
+          {
+            job_id: w.jobId,
+            record: { ...valid, artifact: { artifactId: "ART-incomplete" } },
+          },
+        ],
+      })),
+    } as unknown as DatabaseService);
+    const svcIncomplete = new ReportingFilingService(
+      {
+        recordAuditLog: vi.fn(),
+        getEvidenceSubjectGovernance: vi.fn(() => null),
+      } as unknown as AuditNotificationService,
+      incompleteGenericRepo,
+    );
+    await expect(
+      svcIncomplete.getReportJobForRead(w.jobId, undefined, OPS),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "REPORT_READ_FAILED",
+    });
   });
 });

@@ -126,6 +126,38 @@ const SCOPE_POLICIES: Record<string, KnownScopePolicy> = {
   },
 };
 
+/** A contract may cover several service categories, stored comma-separated. */
+function splitServiceScope(serviceScope: string): string[] {
+  return serviceScope
+    .split(",")
+    .map((scope) => scope.trim())
+    .filter((scope) => scope.length > 0);
+}
+
+/** True when the contract covers every category the caller asks for. */
+function coversServiceScope(contractScope: string, requested: string): boolean {
+  const covered = splitServiceScope(contractScope);
+  const wanted = splitServiceScope(requested);
+  return wanted.length > 0 && wanted.every((scope) => covered.includes(scope));
+}
+
+/**
+ * A contract has one value per term. One that covers business dispatch next to
+ * standard taxi takes all of them from business dispatch: the modification
+ * window and the proof requirements exist only there, and waiting, no-show and
+ * SLA stay with the same category so the terms are never a mix of two. Any
+ * other combination has no agreed terms and stays missing.
+ */
+function resolveScopePolicy(serviceScope: string): KnownScopePolicy | null {
+  const scopes = splitServiceScope(serviceScope);
+  const [governing, ...others] = scopes.includes("business_dispatch")
+    ? scopes.filter((scope) => scope !== "standard_taxi")
+    : scopes;
+  return governing && others.length === 0
+    ? (SCOPE_POLICIES[governing] ?? null)
+    : null;
+}
+
 @Injectable()
 export class ContractOperationalViewService {
   constructor(
@@ -219,7 +251,7 @@ export class ContractOperationalViewService {
 
       if (
         serviceScope &&
-        serviceScope.trim() !== contract.serviceScope.trim()
+        !coversServiceScope(contract.serviceScope, serviceScope)
       ) {
         throw new ApiRequestError(
           HttpStatus.FORBIDDEN,
@@ -374,8 +406,8 @@ export class ContractOperationalViewService {
     const scopeKey =
       contract.partnerType === "fleet_partner"
         ? contract.serviceScope
-        : partnerEntry?.businessDispatchSubtype ?? contract.serviceScope;
-    const policy = SCOPE_POLICIES[scopeKey] ?? null;
+        : (partnerEntry?.businessDispatchSubtype ?? contract.serviceScope);
+    const policy = resolveScopePolicy(scopeKey);
 
     // 1. Modifiable Window
     let modifiableWindow: ContractOperationalViewRecord["modifiableWindow"] =

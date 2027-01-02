@@ -90,6 +90,7 @@ const REQUIRED_PATH_OR_VALUE_ENV_KEYS = Object.freeze([
   "SR_LIVE_DOC_LIVE_PLACARD_PATH",
   "SR_LIVE_DOC_LIVE_REPORT_PATH",
   "SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH",
+  "SR_LIVE_DOC_ID_TOKEN_API",
 ]);
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
@@ -885,6 +886,119 @@ function applyCanonicalMigrationsAndSeed({ containerName, databaseName }) {
     `INSERT INTO iam.identity_role_bindings(role_binding_id, source_ref, membership_id, role_code, granted_by_principal_id, approval_id, valid_from, valid_to, created_at, updated_at, record) ` +
       `VALUES ('rb_local_pa_admin_001_platform_admin', 'local_acceptance:rb:pa-admin-001:platform_admin', 'membership_local_pa_admin_001', 'platform_admin', 'pa-admin-001', NULL, '2026-01-01T00:00:00.000Z', NULL, '${nowIso}', '${nowIso}', '${sqlLiteral(JSON.stringify(roleBindingRecord))}'::jsonb) ` +
       `ON CONFLICT (role_binding_id) DO NOTHING;\n`,
+  );
+
+  // Synthetic ephemeral ops_admin principal so POST /api/auth/token can issue a
+  // real local ops session for seeding underscore-category complaints.
+  const opsPrincipalRecord = {
+    principalId: "ops-local-001",
+    sourceRef: "jwt_principal:ops:ops-local-001",
+    issuer: "https://auth.local.drts.internal",
+    subject: "ops-local-001",
+    principalType: "human",
+    email: "ops@platform.drts",
+    emailVerified: true,
+    displayName: "Local Acceptance Ops Admin",
+    status: "active",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  const opsMembershipRecord = {
+    membershipId: "membership_local_ops_001",
+    sourceRef: "local_acceptance:membership:ops-local-001",
+    principalId: "ops-local-001",
+    realm: "ops",
+    scopeRef: "ops:global",
+    tenantId: null,
+    partnerId: null,
+    status: "active",
+    invitedByPrincipalId: null,
+    invitationId: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  const opsRoleBindingRecord = {
+    roleBindingId: "rb_local_ops_001_ops_user",
+    sourceRef: "local_acceptance:rb:ops-local-001:ops_user",
+    membershipId: "membership_local_ops_001",
+    roleCode: "ops_user",
+    grantedByPrincipalId: "ops-local-001",
+    approvalId: null,
+    validFrom: "2026-01-01T00:00:00.000Z",
+    validTo: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  chunks.push(
+    `INSERT INTO iam.identity_principals(principal_id, source_ref, issuer, subject, principal_type, email_normalized, email_verified, display_name, account_status, created_at, updated_at, record) ` +
+      `VALUES ('ops-local-001', 'jwt_principal:ops:ops-local-001', 'https://auth.local.drts.internal', 'ops-local-001', 'human', 'ops@platform.drts', true, 'Local Acceptance Ops Admin', 'active', '${nowIso}', '${nowIso}', '${sqlLiteral(JSON.stringify(opsPrincipalRecord))}'::jsonb) ` +
+      `ON CONFLICT (principal_id) DO NOTHING;\n`,
+    `INSERT INTO iam.identity_memberships(membership_id, source_ref, principal_id, realm, scope_ref, tenant_id, partner_id, membership_status, invited_by_principal_id, invitation_id, created_at, updated_at, record) ` +
+      `VALUES ('membership_local_ops_001', 'local_acceptance:membership:ops-local-001', 'ops-local-001', 'ops', 'ops:global', NULL, NULL, 'active', NULL, NULL, '${nowIso}', '${nowIso}', '${sqlLiteral(JSON.stringify(opsMembershipRecord))}'::jsonb) ` +
+      `ON CONFLICT (membership_id) DO NOTHING;\n`,
+    `INSERT INTO iam.identity_role_bindings(role_binding_id, source_ref, membership_id, role_code, granted_by_principal_id, approval_id, valid_from, valid_to, created_at, updated_at, record) ` +
+      `VALUES ('rb_local_ops_001_ops_user', 'local_acceptance:rb:ops-local-001:ops_user', 'membership_local_ops_001', 'ops_user', 'ops-local-001', NULL, '2026-01-01T00:00:00.000Z', NULL, '${nowIso}', '${nowIso}', '${sqlLiteral(JSON.stringify(opsRoleBindingRecord))}'::jsonb) ` +
+      `ON CONFLICT (role_binding_id) DO NOTHING;\n`,
+  );
+
+  // Synthetic completed zero-amount business_dispatch trip in 2026-02 so the
+  // invoice case exercises TWD 0.00 amount/tenant PDF verification without
+  // touching the 2026-03 bank statement period.
+  const zeroOrderRecord = {
+    orderId: "order-local-zero-202602-001",
+    orderNo: "ORD-LOCAL-ZERO-202602-001",
+    status: "completed",
+    orderSource: "portal",
+    serviceBucket: "business_dispatch",
+    businessDispatchSubtype: "enterprise_dispatch",
+    dispatchSemantics: "direct_dispatch",
+    tenantId: "tenant-demo-001",
+    costCenter: "CC-ZERO-LOCAL",
+    reservationWindowStart: null,
+    pickup: {
+      address: "Taipei Main Station",
+      latitude: 25.0478,
+      longitude: 121.517,
+    },
+    dropoff: {
+      address: "Taoyuan Airport T1",
+      latitude: 25.0777,
+      longitude: 121.2328,
+    },
+    cancelReason: null,
+    quotedFare: { currency: "TWD", amountMinor: 0 },
+    partnerId: null,
+    partnerProgramId: null,
+    partnerEntrySlug: null,
+    eligibilityVerificationId: null,
+    issuerAuthorizationRef: null,
+    benefitReference: null,
+    passenger: { passengerId: "rider-local-zero-001" },
+    createdAt: "2026-02-15T09:30:00.000Z",
+    updatedAt: "2026-02-15T10:00:00.000Z",
+  };
+  const zeroTaskRecord = {
+    taskId: "task-local-zero-202602-001",
+    orderId: "order-local-zero-202602-001",
+    dispatchJobId: "job-local-zero-202602-001",
+    assignmentId: "asgn-local-zero-202602-001",
+    driverId: "drv-demo-001",
+    status: "completed",
+    acceptedAt: "2026-02-15T09:32:00.000Z",
+    arrivedPickupAt: "2026-02-15T09:38:00.000Z",
+    startedAt: "2026-02-15T09:40:00.000Z",
+    completedAt: "2026-02-15T10:00:00.000Z",
+    fare: { currency: "TWD", amountMinor: 0 },
+    createdAt: "2026-02-15T09:30:00.000Z",
+    updatedAt: "2026-02-15T10:00:00.000Z",
+  };
+  chunks.push(
+    `INSERT INTO ops.phase1_owned_orders(order_id, order_no, status, order_source, service_bucket, dispatch_semantics, created_at, updated_at, record) ` +
+      `VALUES ('order-local-zero-202602-001', 'ORD-LOCAL-ZERO-202602-001', 'completed', 'portal', 'business_dispatch', 'direct_dispatch', '2026-02-15T09:30:00.000Z', '2026-02-15T10:00:00.000Z', '${sqlLiteral(JSON.stringify(zeroOrderRecord))}'::jsonb) ` +
+      `ON CONFLICT (order_id) DO NOTHING;\n`,
+    `INSERT INTO ops.phase1_driver_tasks(task_id, order_id, dispatch_job_id, assignment_id, status, created_at, updated_at, record) ` +
+      `VALUES ('task-local-zero-202602-001', 'order-local-zero-202602-001', 'job-local-zero-202602-001', 'asgn-local-zero-202602-001', 'completed', '2026-02-15T09:30:00.000Z', '2026-02-15T10:00:00.000Z', '${sqlLiteral(JSON.stringify(zeroTaskRecord))}'::jsonb) ` +
+      `ON CONFLICT (task_id) DO NOTHING;\n`,
   );
 
   const combinedSql = chunks.join("\n");
@@ -1757,9 +1871,9 @@ async function runLocalStackAcceptance() {
       crossPassword,
     );
 
-    // 8. Seed synthetic tenant invoice via API using authenticated primary tenant session
+    // 8. Seed synthetic zero-amount tenant invoice via API using authenticated primary tenant session
     log(
-      "[seed] Generating synthetic tenant invoice for tenant-demo-001 (2026-03)...",
+      "[seed] Generating synthetic TWD 0.00 tenant invoice for tenant-demo-001 (2026-02)...",
     );
     const invoiceRes = await fetchJsonOrThrow(
       `${apiOrigin}/api/tenant/invoices/generate`,
@@ -1772,20 +1886,29 @@ async function runLocalStackAcceptance() {
         },
         body: JSON.stringify({
           tenantId: primaryTenantId,
-          periodStart: "2026-03-01T00:00:00Z",
-          periodEnd: "2026-03-31T23:59:59Z",
+          periodStart: "2026-02-01T00:00:00Z",
+          periodEnd: "2026-02-28T23:59:59Z",
         }),
       },
       "generate tenant invoice",
     );
     const invoiceData = unwrapData(invoiceRes.json);
     const invoiceId = invoiceData?.invoice_id ?? invoiceData?.invoiceId;
+    const invoiceAmount = invoiceData?.amount ?? {};
+    const invoiceAmountMinor =
+      invoiceAmount?.amount_minor ?? invoiceAmount?.amountMinor;
+    const invoiceCurrency = invoiceAmount?.currency;
     const invoiceManifestHash =
       invoiceData?.artifact_download_metadata?.manifest_hash ??
       invoiceData?.artifactDownloadMetadata?.manifestHash;
     if (!invoiceId || !invoiceManifestHash) {
       throw new Error(
         `Generated invoice missing invoiceId or manifestHash: ${JSON.stringify(invoiceData).slice(0, 400)}`,
+      );
+    }
+    if (invoiceAmountMinor !== 0 || invoiceCurrency !== "TWD") {
+      throw new Error(
+        `Expected synthetic zero-amount TWD invoice (TWD 0.00), got ${invoiceCurrency} minor=${invoiceAmountMinor}`,
       );
     }
 
@@ -1861,32 +1984,69 @@ async function runLocalStackAcceptance() {
       signingSecret: controlledDownloadSecret,
     });
 
-    // 10. Seed a synthetic incident and generate a non-empty incident_register CSV report job
-    log("[seed] Creating synthetic incident for non-empty incident_register report...");
-    const incidentRes = await fetchJsonOrThrow(
-      `${platformOrigin}/control-plane-proxy/incidents`,
+    // 10. Seed underscore-category complaints and generate a non-empty
+    // six_month_operations_summary PDF report job (mirrors live run 52902652342).
+    log("[auth] Issuing local ops_user session via POST /api/auth/token...");
+    const opsTokenRes = await fetchJsonOrThrow(
+      `${apiOrigin}/api/auth/token`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          title: `SR Live Doc Synthetic Incident ${runId}`,
-          description:
-            "Synthetic incident seeded for non-empty report acceptance",
-          category: "other",
-          severity: "low",
-          reportedBy: "pa-admin-001",
-        }),
+        headers: {
+          "content-type": "application/json",
+          "x-actor-type": "ops_user",
+          "x-actor-id": "ops-local-001",
+          "x-realm": "ops",
+          "x-roles": "ops_user",
+          "x-session-id": `local-ops-session-${runId}`,
+          "x-scopes": "complaints:read,complaints:write",
+        },
+        body: JSON.stringify({}),
       },
-      "create synthetic incident",
+      "issue ops_user session token",
     );
-    const createdIncident = unwrapData(incidentRes.json);
-    const incidentId =
-      createdIncident?.incident_id ?? createdIncident?.incidentId;
-    if (!incidentId) {
-      throw new Error("Created synthetic incident missing incidentId");
+    const opsBearer = unwrapData(opsTokenRes.json)?.token;
+    if (!opsBearer) {
+      throw new Error("POST /api/auth/token (ops_user) did not return token");
+    }
+    secrets.push(opsBearer);
+
+    log(
+      "[seed] Creating synthetic underscore-category complaints for six_month_operations_summary PDF...",
+    );
+    const complaintCategories = ["fare_dispute", "driver_service"];
+    const complaintCaseNos = [];
+    for (const category of complaintCategories) {
+      const complaintRes = await fetchJsonOrThrow(
+        `${apiOrigin}/api/complaints`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${opsBearer}`,
+            "idempotency-key": `sr-live-doc-complaint-${category}-${runId}`,
+          },
+          body: JSON.stringify({
+            caseSource: "ops",
+            category,
+            severity: "normal",
+            description: `SR Live Doc synthetic ${category} complaint (${runId})`,
+          }),
+        },
+        `create synthetic complaint (${category})`,
+      );
+      const createdComplaint = unwrapData(complaintRes.json);
+      const caseNo = createdComplaint?.case_no ?? createdComplaint?.caseNo;
+      if (!caseNo) {
+        throw new Error(
+          `Created synthetic ${category} complaint missing caseNo`,
+        );
+      }
+      complaintCaseNos.push(caseNo);
     }
 
-    log("[seed] Creating synthetic incident_register CSV report job...");
+    log(
+      "[seed] Creating synthetic six_month_operations_summary PDF report job...",
+    );
     const reportCreateRes = await fetchJsonOrThrow(
       `${platformOrigin}/control-plane-proxy/reports/jobs`,
       {
@@ -1896,8 +2056,8 @@ async function runLocalStackAcceptance() {
           "idempotency-key": `sr-live-doc-report-${runId}`,
         },
         body: JSON.stringify({
-          jobType: "incident_register",
-          format: "csv",
+          jobType: "six_month_operations_summary",
+          format: "pdf",
         }),
       },
       "create report job",
@@ -1922,7 +2082,27 @@ async function runLocalStackAcceptance() {
         break;
       }
       if (jobDetail?.status === "failed") {
-        throw new Error(`Report job ${reportJobId} failed`);
+        let auditDetail = "";
+        try {
+          const auditRes = await fetch(`${apiOrigin}/api/audit`, {
+            headers: { authorization: `Bearer ${platformBearer}` },
+          });
+          if (auditRes.ok) {
+            const auditJson = await auditRes.json();
+            const items = unwrapData(auditJson)?.items ?? [];
+            const failEntry = items.find(
+              (item) =>
+                (item?.action_name ?? item?.actionName) === "fail_report_job" &&
+                (item?.resource_id ?? item?.resourceId) === reportJobId,
+            );
+            if (failEntry) {
+              auditDetail = `: ${JSON.stringify(failEntry.new_values_summary ?? failEntry.newValuesSummary ?? failEntry)}`;
+            }
+          }
+        } catch {
+          // best-effort diagnostics only
+        }
+        throw new Error(`Report job ${reportJobId} failed${auditDetail}`);
       }
       await sleep(500);
     }
@@ -1937,19 +2117,36 @@ async function runLocalStackAcceptance() {
         `Report job ${reportJobId} completed with 0 rows; refusing empty report.`,
       );
     }
+    for (const category of complaintCategories) {
+      const hasCategory = reportRows.some((row) => {
+        const map =
+          row?.complaints_by_category ?? row?.complaintsByCategory ?? {};
+        return typeof map?.[category] === "number" && map[category] >= 1;
+      });
+      if (!hasCategory) {
+        throw new Error(
+          `six_month_operations_summary job ${reportJobId} missing underscore complaint category "${category}" in rows.`,
+        );
+      }
+    }
     const reportPath = `/control-plane-proxy/reports/${reportJobId}/artifact`;
     const probeArtifactRes = await fetch(`${platformOrigin}${reportPath}`);
     const probeArtifactBytes = Buffer.from(
       await probeArtifactRes.arrayBuffer(),
     );
-    if (!probeArtifactRes.ok || probeArtifactBytes.length === 0) {
+    const probeContentType = probeArtifactRes.headers.get("content-type") ?? "";
+    if (
+      !probeArtifactRes.ok ||
+      probeArtifactBytes.length === 0 ||
+      !probeContentType.toLowerCase().includes("application/pdf")
+    ) {
       throw new Error(
-        `Report artifact probe failed (status=${probeArtifactRes.status}, bytes=${probeArtifactBytes.length})`,
+        `Report artifact probe failed (status=${probeArtifactRes.status}, contentType=${probeContentType}, bytes=${probeArtifactBytes.length})`,
       );
     }
     const reportColumnCount = Object.keys(reportRows[0] ?? {}).length;
     log(
-      `[seed] incident_register ready: job_id=${reportJobId} rows=${reportRows.length} columns=${reportColumnCount} bytes=${probeArtifactBytes.length}`,
+      `[seed] six_month_operations_summary ready: job_id=${reportJobId} rows=${reportRows.length} columns=${reportColumnCount} bytes=${probeArtifactBytes.length} categories=${complaintCategories.join(",")}`,
     );
 
     // 11. Verify bank statement period exists for acme (tenant-demo-001)
@@ -1964,14 +2161,17 @@ async function runLocalStackAcceptance() {
       bank_signing_key_id: bankKeyId,
       bank_public_key_sha256: publicKeySha256,
       invoice_id: invoiceId,
+      invoice_period: "2026-02",
+      invoice_amount_minor: invoiceAmountMinor,
+      invoice_currency: invoiceCurrency,
       invoice_manifest_hash: invoiceManifestHash,
       placard_version_id: placardVersionId,
       placard_version_code: placardVersionCode,
       placard_manifest_hash: placardManifestHash,
-      incident_id: incidentId,
+      complaint_case_nos: complaintCaseNos,
       report_job_id: reportJobId,
-      report_job_type: "incident_register",
-      report_format: "csv",
+      report_job_type: "six_month_operations_summary",
+      report_format: "pdf",
       report_row_count: reportRows.length,
       report_column_count: reportColumnCount,
       report_artifact_bytes: probeArtifactBytes.length,
@@ -1979,6 +2179,8 @@ async function runLocalStackAcceptance() {
     });
 
     // 12. Validate all SR_LIVE_DOC_LIVE_* inputs before invoking Vitest
+    const syntheticApiIdToken = `local-google-id-token.${randomBytes(16).toString("hex")}.${randomBytes(16).toString("hex")}`;
+    secrets.push(syntheticApiIdToken);
     const liveEnv = {
       CANDIDATE_SHA: candidateSha,
       WORKFLOW_SHA: workflowSha,
@@ -1997,6 +2199,7 @@ async function runLocalStackAcceptance() {
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: bankOpsViewerCookie,
       SR_LIVE_DOC_TENANT_SESSION_TOKEN: tenantCookie,
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: crossTenantCookie,
+      SR_LIVE_DOC_ID_TOKEN_API: syntheticApiIdToken,
       SR_LIVE_DOC_ALLOW_LOCAL_LOOPBACK_NO_WIF: "true",
     };
     validateLocalAcceptanceInputs(liveEnv);
@@ -2018,7 +2221,6 @@ async function runLocalStackAcceptance() {
           "run",
           LIVE_TEST_FILE,
           "--maxWorkers=1",
-          "--testTimeout=30000",
           "--reporter=default",
           "--reporter=json",
           `--outputFile.json=${vitestReportPath}`,
@@ -2037,10 +2239,10 @@ async function runLocalStackAcceptance() {
       });
       const timer = setTimeout(() => {
         if (!settled) {
-          notes.push("Vitest execution timed out after 180000ms.");
+          notes.push("Vitest execution timed out after 480000ms.");
           killProcessGroup(vitestProc, "SIGTERM");
         }
-      }, 180000);
+      }, 480000);
       vitestProc.stdout.on("data", (chunk) => {
         const text = chunk.toString("utf8");
         stdout += text;

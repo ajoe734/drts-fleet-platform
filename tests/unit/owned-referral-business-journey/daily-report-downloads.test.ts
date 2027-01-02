@@ -30,6 +30,7 @@ import {
 import {
   assertDailyReportHttpStatus,
   buildDailyReportFilters,
+  classifyDailyReportHttpFailure,
   adjacentEmptyDayFromSource,
   countCanonicalDailySource,
   validateEmptyDailyReportArtifactDownload,
@@ -59,6 +60,7 @@ import {
   Evidence,
   hash,
   JourneyFailure,
+  OPS_EVENT_STREAM_PATH,
   requireFact,
   type ObjectData,
 } from "../../e2e/owned-referral-business-journey/protocol";
@@ -580,6 +582,7 @@ ${inner}
         requireFact,
         URL,
         opsOrigin: OPS_ORIGIN,
+        OPS_EVENT_STREAM_PATH,
         opsHeaders: () => ({}),
         runtimeSha: RUNTIME_SHA,
         evidence,
@@ -703,6 +706,7 @@ ${inner}
         status: 503,
         code: "REPORT_READ_FAILED",
         objectKey: traceId,
+        nativeFailureClass: "service-read-failure",
         result: "failed",
       },
     ]);
@@ -745,6 +749,7 @@ ${inner}
       {
         stage: "daily-report-http-preview-get-daily-dispatch-records",
         status: 502,
+        nativeFailureClass: "proxy-or-upstream-failure",
         result: "failed",
       },
     ]);
@@ -835,7 +840,12 @@ ${inner}
         ),
       ).toThrow(DailyReportHttpFailure);
       expect(evidence.events).toMatchObject([
-        { status: 403, code: "IAP_SUBJECT_FORBIDDEN", result: "failed" },
+        {
+          status: 403,
+          code: "IAP_SUBJECT_FORBIDDEN",
+          nativeFailureClass: "proxy-or-upstream-failure",
+          result: "failed",
+        },
       ]);
       expect(JSON.stringify(evidence.events)).not.toContain("private-value");
       const passed = new Evidence();
@@ -2119,6 +2129,24 @@ ${inner}
       previewFailure: "detail",
     },
     {
+      caseName:
+        "actual Ops job detail returns 503 EVIDENCE_GOVERNANCE_UNAVAILABLE once without retry or artifact download",
+      previewSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      jobSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      expectedPreviewControlled: true,
+      expectedRetained: true,
+      previewFailure: "detail-503-governance",
+    },
+    {
+      caseName:
+        "actual Ops job detail returns 503 SERVICE_DEGRADED once without retry or artifact download",
+      previewSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      jobSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      expectedPreviewControlled: true,
+      expectedRetained: true,
+      previewFailure: "detail-503-degraded",
+    },
+    {
       caseName: "actual Ops preview returns non-200 with private error payload",
       previewSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
       jobSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
@@ -2312,6 +2340,15 @@ ${inner}
       expectedPreviewControlled: true,
       expectedRetained: true,
     })),
+    {
+      caseName:
+        "concurrent OPS_EVENT_STREAM_PATH SSE fulfilled 204 without fetch or timeouts",
+      concurrentSse: true,
+      previewSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      jobSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      expectedPreviewControlled: true,
+      expectedRetained: true,
+    },
   ])(
     "drives preview rebuild, 3-format job creation, /reports reload, and 3 artifact downloads in a socket-free harness ($caseName)",
     async ({
@@ -2338,6 +2375,11 @@ ${inner}
         "nonReportApi" in scenario ? scenario.nonReportApi : undefined;
       const r1208Fault =
         "r1208Fault" in scenario ? scenario.r1208Fault : undefined;
+      const concurrentSse =
+        "concurrentSse" in scenario ? scenario.concurrentSse === true : false;
+      const sseStatuses: number[] = [];
+      let sseFetches = 0;
+      let sseAborts = 0;
       let api: ReturnType<typeof installNonReportRoleApi> | undefined;
       const routeNativeFailure: unknown =
         routeFault === "matching-hostile"
@@ -2628,6 +2670,30 @@ ${inner}
             // A failed document never mounts the real Ops page and therefore
             // cannot issue the dependent client-side jobs list request.
             if (failedPage) return null;
+            if (concurrentSse) {
+              if (!routeHandler) throw new Error("routeHandler not registered");
+              await routeHandler({
+                request: () => ({
+                  method: () => "GET",
+                  url: () => `${OPS_ORIGIN}${OPS_EVENT_STREAM_PATH}`,
+                  postData: () => null,
+                  headers: () => ({ accept: "text/event-stream" }),
+                }),
+                fetch: async () => {
+                  sseFetches += 1;
+                  const timeout = new Error("SSE hang");
+                  timeout.name = "TimeoutError";
+                  throw timeout;
+                },
+                fulfill: async (options?: { status?: number }) => {
+                  if (typeof options?.status === "number")
+                    sseStatuses.push(options.status);
+                },
+                abort: async () => {
+                  sseAborts += 1;
+                },
+              } as unknown as Route);
+            }
             initialJobsRequests += 1;
             await dispatchRoute(
               "GET",
@@ -3232,18 +3298,33 @@ ${inner}
                         point: "download",
                         click: async () => {
                           if (!foundJob) throw new Error("missing job");
+                          const detailStatus =
+                            previewFailure === "detail"
+                              ? 404
+                              : previewFailure === "detail-503-governance" ||
+                                  previewFailure === "detail-503-degraded"
+                                ? 503
+                                : 200;
+                          const detailErrorCode =
+                            previewFailure === "detail"
+                              ? "REPORT_JOB_NOT_FOUND"
+                              : previewFailure === "detail-503-governance"
+                                ? "EVIDENCE_GOVERNANCE_UNAVAILABLE"
+                                : previewFailure === "detail-503-degraded"
+                                  ? "SERVICE_DEGRADED"
+                                  : null;
                           await dispatchRoute(
                             "GET",
                             `${OPS_ORIGIN}${opsReportJobDetailPathname(foundJob.jobId)}`,
                             null,
-                            previewFailure === "detail" ? 404 : 200,
+                            detailStatus,
                             { "content-type": "application/json" },
                             Buffer.from(
                               JSON.stringify(
-                                previewFailure === "detail"
+                                detailErrorCode !== null
                                   ? {
                                       error: {
-                                        code: "REPORT_JOB_NOT_FOUND",
+                                        code: detailErrorCode,
                                         trace_id:
                                           "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
                                         message: "private-detail-error",
@@ -3267,9 +3348,9 @@ ${inner}
                               ),
                             ),
                           );
-                          // ApiClient.getReportJob throws for 404; the Ops
+                          // ApiClient.getReportJob throws on non-200; the Ops
                           // click handler never calls openDownload in this case.
-                          if (previewFailure === "detail") return;
+                          if (detailErrorCode !== null) return;
                           artifactRequests += 1;
                           const fileName = `daily_dispatch_record-${foundJob.jobId}.${foundJob.format}`;
                           await dispatchRoute(
@@ -3554,10 +3635,26 @@ ${inner}
         if (
           previewFailure === "page" ||
           previewFailure === "reload-page" ||
-          previewFailure === "detail"
+          previewFailure === "detail" ||
+          previewFailure === "detail-503-governance" ||
+          previewFailure === "detail-503-degraded"
         ) {
           const initialPage = previewFailure === "page";
           const reloadPage = previewFailure === "reload-page";
+          const expectedStatus =
+            initialPage || reloadPage
+              ? 500
+              : previewFailure === "detail"
+                ? 404
+                : 503;
+          const expectedCode =
+            initialPage || reloadPage
+              ? undefined
+              : previewFailure === "detail"
+                ? "REPORT_JOB_NOT_FOUND"
+                : previewFailure === "detail-503-governance"
+                  ? "EVIDENCE_GOVERNANCE_UNAVAILABLE"
+                  : "SERVICE_DEGRADED";
           await expect(run).rejects.toBeInstanceOf(DailyReportHttpFailure);
           await expect(run).rejects.toMatchObject({
             stage: initialPage
@@ -3565,9 +3662,8 @@ ${inner}
               : reloadPage
                 ? "daily-report-reload-reports-page-status-200"
                 : "daily-report-job-detail-csv-http-status-200-required",
-            status: initialPage || reloadPage ? 500 : 404,
-            code:
-              initialPage || reloadPage ? undefined : "REPORT_JOB_NOT_FOUND",
+            status: expectedStatus,
+            code: expectedCode,
             context: {
               phase: initialPage
                 ? "initial-reports-page"
@@ -3581,6 +3677,10 @@ ${inner}
                 ? {}
                 : {
                     requestId: "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
+                    failureCategory:
+                      previewFailure === "detail"
+                        ? "report-contract-failure"
+                        : "service-read-failure",
                   }),
             },
           });
@@ -3589,16 +3689,26 @@ ${inner}
               ? {
                   stage: `daily-report-http-${initialPage ? "initial" : "reload"}-reports-page-get-reports-page`,
                   status: 500,
+                  nativeFailureClass: "service-read-failure",
                   result: "failed",
                 }
               : {
                   stage: "daily-report-http-job-detail-csv-get-job-detail",
-                  status: 404,
-                  code: "REPORT_JOB_NOT_FOUND",
+                  status: expectedStatus,
+                  code: expectedCode,
                   objectKey: "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
+                  nativeFailureClass:
+                    previewFailure === "detail"
+                      ? "report-contract-failure"
+                      : "service-read-failure",
                   result: "failed",
                 },
           );
+          expect(
+            evidence.events.filter((event) =>
+              event.stage.startsWith("daily-report-http-"),
+            ),
+          ).toHaveLength(1);
           expect(initialJobsRequests).toBe(
             initialPage ? 0 : reloadPage ? 1 : 2,
           );
@@ -3689,6 +3799,7 @@ ${inner}
             status: 503,
             code: "REPORT_READ_FAILED",
             objectKey: "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
+            nativeFailureClass: "service-read-failure",
             result: "failed",
           });
           expect(JSON.stringify(evidence.events)).not.toContain(
@@ -4036,6 +4147,15 @@ ${inner}
             },
           });
           const r1208Stages = evidence.events.map((event) => event.stage);
+          if (concurrentSse) {
+            expect(sseStatuses.length).toBe(pageVisits);
+            expect(sseStatuses.every((status) => status === 204)).toBe(true);
+            expect(sseFetches).toBe(0);
+            expect(sseAborts).toBe(0);
+            expect(r1208Stages).not.toContain(
+              "daily-report-ops-get-other-fetch-native",
+            );
+          }
           const restoredAt = r1208Stages.indexOf(
             "daily-report-positive-after-empty-restored",
           );
@@ -4815,6 +4935,518 @@ describe("BUREAU-R12-EXISTING-NONREPORT-ROLE-DOWNLOAD-DENIAL-COVERAGE-20261028 o
         expectNoLeak(failure, evidence);
       } finally {
         api.restore();
+      }
+    },
+  );
+});
+
+describe("OPS_EVENT_STREAM_PATH SSE interception and delayed response isolation (52476144230/1)", () => {
+  async function loadActualRouteHandler(evidence: Evidence) {
+    const source = await readFile(
+      new URL(
+        "../../e2e/owned-referral-business-journey/daily-report-downloads.ts",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const routes = source.slice(
+      source.indexOf("const REPORT_HTTP_ROUTES ="),
+      source.indexOf("const SAFE_REPORT_ERROR_CODES"),
+    );
+    const inner = source.slice(
+      source.indexOf("  type PendingWaiter ="),
+      source.indexOf("  await context.route("),
+    );
+    const code = ts.transpileModule(
+      `${routes}
+${inner}
+({ waitForOpsExchange, routeHandler, pending: () => waiters.length });`,
+      {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.None,
+        },
+      },
+    ).outputText;
+    let opsHeadersCalls = 0;
+    const actual = runInNewContext(code, {
+      JourneyFailure,
+      requireFact,
+      URL,
+      opsOrigin: OPS_ORIGIN,
+      OPS_EVENT_STREAM_PATH,
+      opsHeaders: () => {
+        opsHeadersCalls += 1;
+        return {};
+      },
+      runtimeSha: RUNTIME_SHA,
+      evidence,
+      performance,
+      setTimeout,
+      clearTimeout,
+    }) as {
+      waitForOpsExchange: (
+        predicate: (request: {
+          method: string;
+          pathname: string;
+          searchParams: URLSearchParams;
+        }) => boolean,
+        stage: string,
+        timeout?: number,
+      ) => Promise<{ status: number; pathname: string }>;
+      routeHandler: (route: Route) => Promise<void>;
+      pending: () => number;
+    };
+    return { actual, getOpsHeadersCalls: () => opsHeadersCalls };
+  }
+
+  it("fulfills GET OPS_EVENT_STREAM_PATH with 204 before route.fetch without affecting pending report waiters", async () => {
+    const evidence = new Evidence();
+    const { actual, getOpsHeadersCalls } =
+      await loadActualRouteHandler(evidence);
+    const waiter = actual.waitForOpsExchange(
+      (req) =>
+        req.method === "GET" &&
+        req.pathname === "/control-plane-proxy/reports/daily-dispatch-records",
+      "sse-isolation-waiter",
+    );
+    let waiterState = "pending";
+    void waiter.then(
+      () => {
+        waiterState = "resolved";
+      },
+      () => {
+        waiterState = "rejected";
+      },
+    );
+
+    let sseFetchCalls = 0;
+    let sseAbortCalls = 0;
+    const fulfilledStatuses: number[] = [];
+    await actual.routeHandler({
+      request: () => ({
+        method: () => "GET",
+        url: () => `${OPS_ORIGIN}${OPS_EVENT_STREAM_PATH}`,
+        postData: () => null,
+        headers: () => ({ accept: "text/event-stream" }),
+      }),
+      fetch: async () => {
+        sseFetchCalls += 1;
+        const timeout = new Error("persistent SSE stream would hang 15s");
+        timeout.name = "TimeoutError";
+        throw timeout;
+      },
+      fulfill: async (options?: { status?: number }) => {
+        if (typeof options?.status === "number")
+          fulfilledStatuses.push(options.status);
+      },
+      abort: async () => {
+        sseAbortCalls += 1;
+      },
+    } as unknown as Route);
+
+    expect(fulfilledStatuses).toEqual([204]);
+    expect(sseFetchCalls).toBe(0);
+    expect(getOpsHeadersCalls()).toBe(0);
+    expect(sseAbortCalls).toBe(0);
+    expect(evidence.events).toEqual([]);
+    expect(waiterState).toBe("pending");
+    expect(actual.pending()).toBe(1);
+
+    let reportDisposed = 0;
+    await actual.routeHandler({
+      request: () => ({
+        method: () => "GET",
+        url: () =>
+          `${OPS_ORIGIN}/control-plane-proxy/reports/daily-dispatch-records`,
+        postData: () => null,
+        headers: () => ({}),
+      }),
+      fetch: async () => ({
+        body: async () => Buffer.from("ok"),
+        status: () => 200,
+        url: () =>
+          `${OPS_ORIGIN}/control-plane-proxy/reports/daily-dispatch-records`,
+        headers: () => ({ "x-drts-candidate-sha": RUNTIME_SHA }),
+        dispose: async () => {
+          reportDisposed += 1;
+        },
+      }),
+      fulfill: async () => undefined,
+      abort: async () => undefined,
+    } as unknown as Route);
+
+    await expect(waiter).resolves.toMatchObject({ status: 200 });
+    expect(reportDisposed).toBe(1);
+    expect(actual.pending()).toBe(0);
+  });
+
+  it("does not short-circuit non-GET or wrong-origin requests to OPS_EVENT_STREAM_PATH", async () => {
+    const evidence = new Evidence();
+    const { actual } = await loadActualRouteHandler(evidence);
+
+    let postFetchCalls = 0;
+    const postFulfilled: number[] = [];
+    await actual.routeHandler({
+      request: () => ({
+        method: () => "POST",
+        url: () => `${OPS_ORIGIN}${OPS_EVENT_STREAM_PATH}`,
+        postData: () => null,
+        headers: () => ({}),
+      }),
+      fetch: async () => {
+        postFetchCalls += 1;
+        return {
+          body: async () => Buffer.from("ok"),
+          status: () => 200,
+          url: () => `${OPS_ORIGIN}${OPS_EVENT_STREAM_PATH}`,
+          headers: () => ({ "x-drts-candidate-sha": RUNTIME_SHA }),
+        };
+      },
+      fulfill: async (options?: { status?: number }) => {
+        if (typeof options?.status === "number")
+          postFulfilled.push(options.status);
+      },
+      abort: async () => undefined,
+    } as unknown as Route);
+    expect(postFetchCalls).toBe(1);
+    expect(postFulfilled).toEqual([]);
+
+    let foreignFetchCalls = 0;
+    let foreignAborts = 0;
+    const foreignFulfilled: number[] = [];
+    await actual.routeHandler({
+      request: () => ({
+        method: () => "GET",
+        url: () => `https://evil.example.test${OPS_EVENT_STREAM_PATH}`,
+        postData: () => null,
+        headers: () => ({}),
+      }),
+      fetch: async () => {
+        foreignFetchCalls += 1;
+        throw new Error("should not fetch foreign origin");
+      },
+      fulfill: async (options?: { status?: number }) => {
+        if (typeof options?.status === "number")
+          foreignFulfilled.push(options.status);
+      },
+      abort: async () => {
+        foreignAborts += 1;
+      },
+    } as unknown as Route);
+    expect(foreignFetchCalls).toBe(0);
+    expect(foreignFulfilled).toEqual([]);
+    expect(foreignAborts).toBe(1);
+    expect(evidence.events).toContainEqual(
+      expect.objectContaining({
+        stage: "daily-report-ops-get-other-fetch-typed",
+        result: "failed",
+      }),
+    );
+
+    let credentialedFetchCalls = 0;
+    let credentialedAborts = 0;
+    const credentialedFulfilled: number[] = [];
+    await actual.routeHandler({
+      request: () => ({
+        method: () => "GET",
+        url: () => `https://user:pass@ops.example.test${OPS_EVENT_STREAM_PATH}`,
+        postData: () => null,
+        headers: () => ({}),
+      }),
+      fetch: async () => {
+        credentialedFetchCalls += 1;
+        throw new Error("should not fetch credentialed origin");
+      },
+      fulfill: async (options?: { status?: number }) => {
+        if (typeof options?.status === "number")
+          credentialedFulfilled.push(options.status);
+      },
+      abort: async () => {
+        credentialedAborts += 1;
+      },
+    } as unknown as Route);
+    expect(credentialedFetchCalls).toBe(0);
+    expect(credentialedFulfilled).toEqual([]);
+    expect(credentialedAborts).toBe(1);
+  });
+
+  it("handles normal fast, delayed within 15s, and >15s TimeoutError responses without raising the 15s limit", async () => {
+    const evidence = new Evidence();
+    vi.useFakeTimers();
+    try {
+      const { actual } = await loadActualRouteHandler(evidence);
+      // 1. Delayed response within 15s (5,000ms) resolves cleanly and disposes response.
+      const delayedWaiter = actual.waitForOpsExchange(
+        (req) =>
+          req.method === "GET" &&
+          req.pathname ===
+            "/control-plane-proxy/reports/daily-dispatch-records",
+        "delayed-5s",
+      );
+      let disposed = 0;
+      const delayedRoute = actual.routeHandler({
+        request: () => ({
+          method: () => "GET",
+          url: () =>
+            `${OPS_ORIGIN}/control-plane-proxy/reports/daily-dispatch-records`,
+          postData: () => null,
+          headers: () => ({}),
+        }),
+        fetch: async (options?: { timeout?: number }) => {
+          expect(options?.timeout).toBe(15_000);
+          await new Promise((resolve) => setTimeout(resolve, 5_000));
+          return {
+            body: async () => Buffer.from("ok"),
+            status: () => 200,
+            url: () =>
+              `${OPS_ORIGIN}/control-plane-proxy/reports/daily-dispatch-records`,
+            headers: () => ({ "x-drts-candidate-sha": RUNTIME_SHA }),
+            dispose: async () => {
+              disposed += 1;
+            },
+          };
+        },
+        fulfill: async () => undefined,
+        abort: async () => undefined,
+      } as unknown as Route);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await delayedRoute;
+      await expect(delayedWaiter).resolves.toMatchObject({ status: 200 });
+      expect(disposed).toBe(1);
+      expect(actual.pending()).toBe(0);
+
+      // 2. >15s TimeoutError on matching request rejects ONLY that waiter,
+      // classifies the exact route/phase/nativeFailureClass, aborts, and leaves
+      // unrelated pending waiters intact until they settle.
+      let aborts = 0;
+      const timeoutRoute = actual.routeHandler({
+        request: () => ({
+          method: () => "GET",
+          url: () =>
+            `${OPS_ORIGIN}/control-plane-proxy/reports/daily-dispatch-records`,
+          postData: () => null,
+          headers: () => ({}),
+        }),
+        fetch: async (options?: { timeout?: number }) => {
+          expect(options?.timeout).toBe(15_000);
+          await new Promise((resolve) => setTimeout(resolve, 15_000));
+          const err = new Error("fetch timed out");
+          err.name = "TimeoutError";
+          throw err;
+        },
+        fulfill: async () => undefined,
+        abort: async () => {
+          aborts += 1;
+        },
+      } as unknown as Route);
+      const timedOutWaiter = actual.waitForOpsExchange(
+        (req) =>
+          req.method === "GET" &&
+          req.pathname ===
+            "/control-plane-proxy/reports/daily-dispatch-records",
+        "delayed-over-15s",
+      );
+      const unrelatedWaiter = actual.waitForOpsExchange(
+        (req) =>
+          req.method === "GET" &&
+          req.pathname === "/control-plane-proxy/reports/jobs",
+        "unrelated-jobs",
+        20_000,
+      );
+      let unrelatedState = "pending";
+      void unrelatedWaiter.then(
+        () => {
+          unrelatedState = "resolved";
+        },
+        () => {
+          unrelatedState = "rejected";
+        },
+      );
+      const timeoutRejection = expect(timedOutWaiter).rejects.toMatchObject({
+        stage: "daily-report-ops-get-daily-dispatch-records-fetch-native",
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      await timeoutRoute;
+      await timeoutRejection;
+      expect(aborts).toBe(1);
+      expect(unrelatedState).toBe("pending");
+      expect(actual.pending()).toBe(1);
+      const unrelatedRejection = expect(unrelatedWaiter).rejects.toMatchObject({
+        stage: "unrelated-jobs:timeout",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await unrelatedRejection;
+      expect(actual.pending()).toBe(0);
+      expect(evidence.events).toContainEqual(
+        expect.objectContaining({
+          stage: "daily-report-ops-get-daily-dispatch-records-fetch-native",
+          requestMethod: "GET",
+          nativeFailureClass: "TimeoutError",
+          nativeCauseCode: "UNKNOWN",
+          result: "failed",
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("R14-DEV-9 safe HTTP failure classification for report job detail reads", () => {
+  const TRACE_ID = "9c7914e8-bb9d-4516-b81a-bcba6243a01c";
+  const SECRET = "synthetic-sensitive-response-body-and-identity";
+
+  it.each([
+    [
+      503,
+      "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+      TRACE_ID,
+      "service-read-failure",
+      "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+    ],
+    [
+      503,
+      "SERVICE_DEGRADED",
+      TRACE_ID,
+      "service-read-failure",
+      "SERVICE_DEGRADED",
+    ],
+    [
+      503,
+      "REPORT_READ_FAILED",
+      TRACE_ID,
+      "service-read-failure",
+      "REPORT_READ_FAILED",
+    ],
+    [
+      403,
+      "EVIDENCE_ACCESS_FORBIDDEN",
+      TRACE_ID,
+      "access-denied",
+      "EVIDENCE_ACCESS_FORBIDDEN",
+    ],
+    [
+      403,
+      "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+      TRACE_ID,
+      "access-denied",
+      "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+    ],
+    [403, "AUTH_REALM_DENIED", TRACE_ID, "access-denied", "AUTH_REALM_DENIED"],
+    [403, "AUTH_SCOPE_DENIED", TRACE_ID, "access-denied", "AUTH_SCOPE_DENIED"],
+    [
+      400,
+      "REPORT_TENANT_FILTER_INVALID",
+      undefined,
+      "proxy-or-upstream-failure",
+      "REPORT_TENANT_FILTER_INVALID",
+    ],
+    [
+      403,
+      "IAP_SUBJECT_FORBIDDEN",
+      undefined,
+      "proxy-or-upstream-failure",
+      "IAP_SUBJECT_FORBIDDEN",
+    ],
+    [503, undefined, undefined, "proxy-or-upstream-failure", undefined],
+    [
+      503,
+      "UNLISTED_FUTURE_503_CODE",
+      TRACE_ID,
+      "service-read-failure",
+      undefined,
+    ],
+    [
+      503,
+      "UNLISTED_FUTURE_503_CODE",
+      undefined,
+      "proxy-or-upstream-failure",
+      undefined,
+    ],
+    [502, undefined, undefined, "proxy-or-upstream-failure", undefined],
+    [504, undefined, undefined, "proxy-or-upstream-failure", undefined],
+    [503, undefined, TRACE_ID, "service-read-failure", undefined],
+  ] as const)(
+    "classifies HTTP %s code=%s trace=%s as %s without leaking raw response content",
+    (status, code, traceId, expectedCategory, expectedRecordedCode) => {
+      expect(
+        classifyDailyReportHttpFailure({
+          status,
+          ...(code === undefined ? {} : { code }),
+          ...(traceId === undefined ? {} : { requestId: traceId }),
+        }),
+      ).toBe(expectedCategory);
+
+      const evidence = new Evidence();
+      const body =
+        code === undefined && traceId === undefined
+          ? Buffer.from(`<html>${SECRET}</html>`)
+          : Buffer.from(
+              JSON.stringify({
+                error: {
+                  ...(code === undefined ? {} : { code }),
+                  ...(traceId === undefined ? {} : { trace_id: traceId }),
+                  message: SECRET,
+                  details: {
+                    email: SECRET,
+                    reason: "DATABASE_POOL_ACQUIRE_TIMEOUT",
+                  },
+                },
+              }),
+            );
+      let caught: unknown;
+      try {
+        assertDailyReportHttpStatus(
+          {
+            method: "GET",
+            pathname: "/control-plane-proxy/reports/JOB-r14-dev9-csv",
+            status,
+            runtimeSha: RUNTIME_SHA,
+            bytes: body,
+          },
+          "job-detail-csv",
+          [200],
+          RUNTIME_SHA,
+          evidence,
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(DailyReportHttpFailure);
+      const failure = caught as DailyReportHttpFailure;
+      expect(failure.context.failureCategory).toBe(expectedCategory);
+      expect(failure.context.code).toBe(expectedRecordedCode);
+      expect(failure.context.requestId).toBe(traceId);
+      // Single event recorded, no duplicate event, serialized event contains
+      // bounded classification and never leaks raw body/identity/unlisted codes.
+      expect(evidence.events).toHaveLength(1);
+      expect(evidence.events[0]).toEqual({
+        stage: "daily-report-http-job-detail-csv-get-job-detail",
+        status,
+        ...(expectedRecordedCode === undefined
+          ? {}
+          : { code: expectedRecordedCode }),
+        ...(traceId === undefined ? {} : { objectKey: traceId }),
+        nativeFailureClass: expectedCategory,
+        result: "failed",
+      });
+      const serialized = JSON.stringify(evidence.events);
+      const parsed = JSON.parse(serialized) as Array<Record<string, unknown>>;
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0]).toEqual({
+        stage: "daily-report-http-job-detail-csv-get-job-detail",
+        status,
+        ...(expectedRecordedCode === undefined
+          ? {}
+          : { code: expectedRecordedCode }),
+        ...(traceId === undefined ? {} : { objectKey: traceId }),
+        nativeFailureClass: expectedCategory,
+        result: "failed",
+      });
+      expect(serialized).not.toContain(SECRET);
+      if (expectedRecordedCode === undefined && code !== undefined) {
+        expect(serialized).not.toContain(code);
       }
     },
   );

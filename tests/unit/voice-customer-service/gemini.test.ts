@@ -90,6 +90,87 @@ function toolCallMessage(id: string, name: string, args: object) {
   return { toolCall: { functionCalls: [{ id, name, args }] } };
 }
 
+const NON_EMPTY_MODEL_PCM = Buffer.from(
+  Int16Array.from([4_000, -4_000, 4_000, -4_000, 4_000, -4_000]).buffer,
+).toString("base64");
+const CALLER_SPEECH_ULAW = pcm16ToMuLaw(
+  Int16Array.from({ length: 160 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000)),
+);
+
+function emitModelAudio(socket: FixtureGeminiSocket) {
+  socket.message({
+    serverContent: {
+      modelTurn: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: "audio/pcm;rate=24000",
+              data: NON_EMPTY_MODEL_PCM,
+            },
+          },
+        ],
+      },
+    },
+  });
+}
+
+function unlockImmediateBooking(
+  session: ReturnType<typeof createGeminiSession>["session"],
+  socket: FixtureGeminiSocket,
+  events: NativeVoiceDuplexEvent[],
+  args: object,
+  prefix: string,
+) {
+  const beforeProposals = events.filter(
+    (event) => event.kind === "tool_proposal",
+  ).length;
+  socket.message(toolCallMessage(`${prefix}-ask`, "prepare_booking", args));
+  expect(events.filter((event) => event.kind === "tool_proposal")).toHaveLength(
+    beforeProposals,
+  );
+  expect(socket.sent.at(-1)).toMatchObject({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: `${prefix}-ask`,
+          name: "prepare_booking",
+          response: {
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          },
+        },
+      ],
+    },
+  });
+
+  emitModelAudio(socket);
+  socket.message(
+    toolCallMessage(`${prefix}-no-caller`, "prepare_booking", args),
+  );
+  expect(events.filter((event) => event.kind === "tool_proposal")).toHaveLength(
+    beforeProposals,
+  );
+  expect(socket.sent.at(-1)).toMatchObject({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: `${prefix}-no-caller`,
+          name: "prepare_booking",
+          response: {
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          },
+        },
+      ],
+    },
+  });
+
+  emitModelAudio(socket);
+  session.sendAudioFrame(CALLER_SPEECH_ULAW);
+}
+
 describe("VCS-GEMINI-001: Gemini Live reuses the single VCS-CONTRACT-001 tool registry", () => {
   it("sends exactly the shared provider tool catalog as its function declarations, never a private list", async () => {
     const { session, sockets } = createGeminiSession();
@@ -105,7 +186,7 @@ describe("VCS-GEMINI-001: Gemini Live reuses the single VCS-CONTRACT-001 tool re
         parametersJsonSchema: unknown;
       }>;
       const catalog = buildProviderToolCatalog();
-      expect(catalog).toHaveLength(19);
+      expect(catalog).toHaveLength(20);
       expect(declared).toHaveLength(catalog.length);
       expect(declared.map((entry) => entry.name)).toEqual(
         catalog.map((entry) => entry.name),
@@ -141,19 +222,24 @@ describe("VCS-GEMINI-001: Gemini Live reuses the single VCS-CONTRACT-001 tool re
 describe("VCS-GEMINI-001: generation-fenced call IDs and tool-result replay", () => {
   it("prefixes every tool call id with the current connection generation and rejects a reply sent under a stale generation after reconnect", async () => {
     const { session, sockets, events } = createGeminiSession();
+    const onDemandArgs = {
+      pickup_location_ref: "loc-1",
+      dropoff_location_ref: "loc-2",
+      timing: { mode: "on_demand" },
+      passenger_count: 1,
+    };
     try {
       const socket = await connectAndReady(session, sockets);
+      unlockImmediateBooking(session, socket, events, onDemandArgs, "call-1");
       socket.message(
-        toolCallMessage("call-1", "prepare_booking", {
-          pickup_location_ref: "loc-1",
-          dropoff_location_ref: "loc-2",
-          timing: { mode: "on_demand" },
-          passenger_count: 1,
-        }),
+        toolCallMessage("call-1", "prepare_booking", onDemandArgs),
       );
       const firstProposal = events.find(
         (event) => event.kind === "tool_proposal",
       )!;
+      expect(
+        events.filter((event) => event.kind === "tool_proposal"),
+      ).toHaveLength(1);
       expect(firstProposal).toMatchObject({ callId: "1:call-1" });
 
       const reconnected = session.reconnect();
@@ -169,24 +255,20 @@ describe("VCS-GEMINI-001: generation-fenced call IDs and tool-result replay", ()
       ).toThrow("no longer active");
 
       socket.message(
-        toolCallMessage("call-1", "prepare_booking", {
-          pickup_location_ref: "loc-1",
-          dropoff_location_ref: "loc-2",
-          timing: { mode: "on_demand" },
-          passenger_count: 1,
-        }),
+        toolCallMessage("call-1", "prepare_booking", onDemandArgs),
       );
-      fresh.message(
-        toolCallMessage("call-2", "prepare_booking", {
-          pickup_location_ref: "loc-1",
-          dropoff_location_ref: "loc-2",
-          timing: { mode: "on_demand" },
-          passenger_count: 1,
-        }),
+      expect(
+        events.filter((event) => event.kind === "tool_proposal"),
+      ).toHaveLength(1);
+
+      // Reconnect clears the ask record (N3), so on_demand must ask again.
+      unlockImmediateBooking(session, fresh, events, onDemandArgs, "call-2");
+      fresh.message(toolCallMessage("call-2", "prepare_booking", onDemandArgs));
+      const allProposals = events.filter(
+        (event) => event.kind === "tool_proposal",
       );
-      const secondProposal = events
-        .filter((event) => event.kind === "tool_proposal")
-        .at(-1)!;
+      expect(allProposals).toHaveLength(2);
+      const secondProposal = allProposals.at(-1)!;
       expect(secondProposal).toMatchObject({ callId: "2:call-2" });
 
       session.sendToolResponse("2:call-2", { eligible: false });

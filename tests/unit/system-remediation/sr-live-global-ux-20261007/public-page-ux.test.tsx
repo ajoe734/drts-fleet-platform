@@ -1,10 +1,13 @@
+// @vitest-environment jsdom
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { JSDOM } from "jsdom";
+import type { ReactElement } from "react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import ts from "typescript";
-import { describe, expect, it, vi } from "vitest";
-import { REALM_COLORS } from "@drts/ui-tokens";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { REALM_COLORS, STATUS_TONES } from "@drts/ui-tokens";
 
 const repoRoot = process.cwd();
 const packagesRoot = resolve(repoRoot, "packages");
@@ -449,6 +452,9 @@ function loadTenantLoginHarness(locale: Locale) {
     react,
     renderToStaticMarkup,
     TenantLoginPage: pageMod.default,
+    ForgotPasswordPage: load<{ default: () => Promise<ReactElement> }>(
+      resolve(tenantRoot, "app/forgot-password/page.tsx"),
+    ).default,
     translateTenant: translationsMod.t,
   };
 }
@@ -725,4 +731,177 @@ describe("SR-LIVE-GLOBAL-UX-20261007-DEV-5: public page narrow-screen wrap, cont
       });
     }
   });
+});
+
+describe("SR-LIVE-GLOBAL-UX-20261007-DEV-11 portal text contrast", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  for (const locale of ["zh", "en"] as const) {
+    it(`uses readable tenant copy and a visible return link (${locale})`, async () => {
+      const h = loadTenantLoginHarness(locale);
+      const login = mountHtml(
+        h.renderToStaticMarkup(await h.TenantLoginPage({})),
+      );
+      const note = findElementByExactText(
+        login,
+        "p",
+        h.translateTenant("login.securityNote", locale),
+      );
+      const forgot = mountHtml(
+        h.renderToStaticMarkup(await h.ForgotPasswordPage()),
+      );
+      const back = findElementByExactText(
+        forgot,
+        'a[href="/login"]',
+        h.translateTenant("passwordSetup.backToLogin", locale),
+      );
+      for (const el of [note, back])
+        expect(resolveEffectiveColors(el).ratio).toBeGreaterThanOrEqual(4.5);
+    });
+
+    for (const [portal, root, route, href, key] of [
+      [
+        "fleet",
+        fleetRoot,
+        "forgot-password",
+        "/login",
+        "passwordSetup.backToLogin",
+      ],
+      [
+        "fleet",
+        fleetRoot,
+        "account/security/totp",
+        "/account/security",
+        "accountSecurity.title",
+      ],
+      [
+        "tenant",
+        tenantRoot,
+        "account/security/totp",
+        "/account/security",
+        "accountSecurity.title",
+      ],
+    ] as const) {
+      it(`keeps the ${portal} ${route} return link readable (${locale})`, async () => {
+        // Only provide the signed-in page boundary. Never start an enrollment.
+        const { load, renderToStaticMarkup } = createAppModuleLoader(root, {
+          "@/lib/server-locale": { getServerLocale: async () => locale },
+          "@/lib/api-client": { getTenantSession: async () => ({}) },
+          "next/headers": {
+            cookies: async () => ({
+              get: (name: string) =>
+                name === "drts_session" ? { value: "fixture" } : undefined,
+            }),
+          },
+          "next/navigation": {
+            redirect: () => {
+              throw new Error("unexpected redirect");
+            },
+          },
+        });
+        const { default: Page } = load<{
+          default: () => Promise<ReactElement>;
+        }>(resolve(root, "app", route, "page.tsx"));
+        const { t } = load<{ t: (key: string, loc: Locale) => string }>(
+          resolve(root, "lib/translations.ts"),
+        );
+        const doc = mountHtml(renderToStaticMarkup(await Page()));
+        const back = findElementByExactText(
+          doc,
+          `a[href="${href}"]`,
+          t(key, locale),
+        );
+        expect(resolveEffectiveColors(back).ratio).toBeGreaterThanOrEqual(4.5);
+      });
+    }
+
+    it(`renders a readable healthy label after the health response (${locale})`, async () => {
+      const h = loadEnterpriseHarness(locale);
+      const { load, react } = createAppModuleLoader(enterpriseRoot, {
+        "next/link": createLinkMock(h.react),
+        "next/navigation": { usePathname: () => "/auth-required" },
+        "@/lib/i18n": {
+          useTranslation: () => ({
+            locale,
+            t: (key: string) => h.translate(key, undefined, locale),
+          }),
+        },
+      });
+      const { EnterpriseShell } = load<{ EnterpriseShell: unknown }>(
+        resolve(enterpriseRoot, "components/enterprise-shell.tsx"),
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => Response.json({ status: "healthy" })),
+      );
+      const page = render(
+        react.createElement(EnterpriseShell, {}) as ReactElement,
+      );
+      const label = await page.findByText(
+        h.translate("shell.health.healthy", undefined, locale),
+      );
+      const chip = label.parentElement!;
+      expect(chip.getAttribute("aria-label")).toBe(label.textContent);
+      // The header is translucent. The chip must provide its own opaque surface.
+      expect(parseShorthandBackground(chip.style)?.a).toBe(1);
+      expect(resolveEffectiveColors(label).ratio).toBeGreaterThanOrEqual(4.5);
+    });
+
+    for (const mode of ["dark", "light"] as const) {
+      it(`keeps both toggle labels and the login failure readable on a ${mode} card (${locale})`, async () => {
+        const dark = mode === "dark";
+        const root = dark ? tenantRoot : enterpriseRoot;
+        const { load } = createAppModuleLoader(root, {
+          "next/navigation": { redirect: vi.fn() },
+          "next/headers": { cookies: async () => ({ get: () => undefined }) },
+          "@/lib/server-locale": { getServerLocale: async () => locale },
+          "@/lib/api-client": { getTenantSession: async () => null },
+          "@/lib/enterprise-session.server": {
+            verifyEnterpriseTenantSession: async () => ({ session: null }),
+          },
+        });
+        const { default: Login } = load<{
+          default: (props: object) => Promise<ReactElement>;
+        }>(resolve(root, "app/login/page.tsx"));
+        const { buildPortalAuthMessages } = load<{
+          buildPortalAuthMessages: (l: Locale) => {
+            verificationToggleShow: string;
+            verificationToggleHide: string;
+            genericError: string;
+          };
+        }>(resolve(root, "lib/portal-auth-messages.ts"));
+        const m = buildPortalAuthMessages(locale);
+        const post = vi.fn(async () => Response.json({}, { status: 401 }));
+        vi.stubGlobal("fetch", post);
+        const page = render(await Login({}));
+        const button = page.getByRole("button", {
+          name: m.verificationToggleShow,
+        });
+        expect(button.style.color).toBe("inherit");
+        expect(resolveEffectiveColors(button).ratio).toBeGreaterThanOrEqual(
+          4.5,
+        );
+        fireEvent.click(button);
+        expect(button.getAttribute("aria-expanded")).toBe("true");
+        expect(button.textContent).toBe(m.verificationToggleHide);
+        expect(resolveEffectiveColors(button).ratio).toBeGreaterThanOrEqual(
+          4.5,
+        );
+        fireEvent.click(button);
+        fireEvent.submit(button.closest("form")!);
+        const alert = await page.findByRole("alert");
+        expect(post).toHaveBeenCalledOnce();
+        expect(alert.textContent).toBe(m.genericError);
+        expect(alert.getAttribute("aria-live")).toBe("polite");
+        expect(button.getAttribute("aria-expanded")).toBe("true");
+        expect(parseColor(alert.style.color)).toEqual(
+          parseColor(STATUS_TONES.danger[mode].fg),
+        );
+        expect(resolveEffectiveColors(alert).ratio).toBeGreaterThanOrEqual(4.5);
+      });
+    }
+  }
 });

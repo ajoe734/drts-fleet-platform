@@ -174,7 +174,7 @@ test("original drafts, lost acknowledgement, payment methods and a second device
         },
       );
     const method = await step(
-      "UC02 bind two real owned methods via simulated external PSP",
+      "UC02 bind two real owned methods via the active review provider",
       async () => {
         const first = await bind(pax, "success");
         const second = await bind(pax, "success");

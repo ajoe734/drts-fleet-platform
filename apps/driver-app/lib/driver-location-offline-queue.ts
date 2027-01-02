@@ -5,13 +5,8 @@ import type {
   DriverLocationHeartbeatEnvelope,
 } from "@drts/contracts";
 
-import {
-  formatDriverError,
-  getDriverClient,
-  getDriverDeviceId,
-  getDriverId,
-  recoverDriverSessionFromApiError,
-} from "@/lib/api-client";
+import * as driverApiClient from "@/lib/api-client";
+import { abortOverdueDriverRequests } from "./driver-fetch";
 
 const DRIVER_LOCATION_QUEUE_DB = "drts-driver-location-queue.db";
 const FLUSH_INTERVAL_MS = 10_000;
@@ -46,8 +41,14 @@ type QueueEventDraft = Omit<
   DriverLocationHeartbeatEnvelope,
   "deviceId" | "driverId" | "eventId" | "sequenceNo" | "vehicleId"
 > & {
+  driverId?: string | null;
   preserveKeyEvent?: boolean;
   vehicleId?: string | null;
+};
+
+type QueueSessionIdentity = {
+  driverId: string | null;
+  sessionEpoch: number | null;
 };
 
 type QueueStore = {
@@ -55,7 +56,11 @@ type QueueStore = {
   countActiveRows(): Promise<number>;
   deleteEventIds(eventIds: string[]): Promise<void>;
   enqueue(event: QueueEventRow): Promise<void>;
-  getReadyBatch(limit: number, nowIso: string): Promise<QueueEventRow[]>;
+  getReadyBatch(
+    driverId: string,
+    limit: number,
+    nowIso: string,
+  ): Promise<QueueEventRow[]>;
   getRetentionCandidates(): Promise<QueueEventRow[]>;
   initialize(): Promise<void>;
   markAcked(eventIds: string[]): Promise<void>;
@@ -74,7 +79,7 @@ type QueueStore = {
   markSending(eventIds: string[]): Promise<void>;
   pruneExpired(cutoffIso: string): Promise<void>;
   reserveSequenceNo(): Promise<number>;
-  resetSendingToPending(): Promise<void>;
+  resetSendingToPending(eventIds?: string[]): Promise<void>;
 };
 
 type QueueStoreFactory = () => QueueStore | Promise<QueueStore>;
@@ -85,7 +90,79 @@ let storePromise: Promise<QueueStore> | null = null;
 let initializePromise: Promise<void> | null = null;
 let flushLoop: Promise<void> = Promise.resolve();
 let flushTimer: ReturnType<typeof setInterval> | null = null;
+let sessionEpochUnsubscribe: (() => void) | null = null;
 let nowProvider = () => new Date();
+
+function readProvisionedDriverId(): string | null {
+  try {
+    if (
+      typeof driverApiClient.isDriverIdentityProvisioned === "function" &&
+      !driverApiClient.isDriverIdentityProvisioned()
+    ) {
+      return null;
+    }
+    if (typeof driverApiClient.getDriverId !== "function") {
+      return null;
+    }
+    const raw = driverApiClient.getDriverId();
+    if (typeof raw !== "string") {
+      return null;
+    }
+    return raw.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function readSessionEpoch(): number | null {
+  try {
+    return typeof driverApiClient.getDriverSessionEpoch === "function"
+      ? driverApiClient.getDriverSessionEpoch()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readCurrentQueueIdentity(): QueueSessionIdentity {
+  const driverId = readProvisionedDriverId();
+  return {
+    driverId,
+    sessionEpoch: driverId === null ? null : readSessionEpoch(),
+  };
+}
+
+function isSameQueueIdentity(
+  left: QueueSessionIdentity,
+  right: QueueSessionIdentity,
+): boolean {
+  return (
+    left.driverId === right.driverId && left.sessionEpoch === right.sessionEpoch
+  );
+}
+
+function resolveEnqueueDriverId(explicitDriverId?: string | null): string {
+  const requested =
+    typeof explicitDriverId === "string" ? explicitDriverId.trim() : "";
+  if (explicitDriverId !== undefined && !requested) {
+    throw new Error(
+      "Driver identity is missing. Cannot enqueue location event without a driverId.",
+    );
+  }
+
+  // Pin ownership before the first await. A task can confirm the signed-in
+  // driver, but cannot select a different owner for a new location.
+  const currentDriverId = readProvisionedDriverId();
+  if (!currentDriverId) {
+    throw new Error(
+      "Driver identity is not provisioned. Cannot enqueue location event without a driverId.",
+    );
+  }
+  if (requested && requested !== currentDriverId) {
+    throw new Error("Location event does not match the signed-in driver identity.");
+  }
+  return currentDriverId;
+}
 
 function toMinuteBucket(isoTimestamp: string): string {
   return isoTimestamp.slice(0, 16);
@@ -106,7 +183,10 @@ function isRetryableApiError(error: unknown): boolean {
 }
 
 function formatQueueError(error: unknown): string {
-  return formatDriverError(error, "Unknown driver location queue error.");
+  return driverApiClient.formatDriverError(
+    error,
+    "Unknown driver location queue error.",
+  );
 }
 
 function buildBackoffMs(retryCount: number): number {
@@ -156,25 +236,30 @@ async function compressQueueIfNeeded(): Promise<void> {
   const rows = await store.getRetentionCandidates();
   const keepIds = new Set<string>();
   const minuteBucketsKept = new Set<string>();
-  let previousState: DriverLocationHeartbeatEnvelope["workState"] | null = null;
+  const previousStateByDriver = new Map<
+    string,
+    DriverLocationHeartbeatEnvelope["workState"]
+  >();
 
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const row = rows[index];
-    if (row.isKeyEvent || row.isIncident) {
+    if (row.isKeyEvent || row.isIncident || row.status === "sending") {
       keepIds.add(row.eventId);
       continue;
     }
 
-    if (!minuteBucketsKept.has(row.minuteBucket)) {
+    const driverBucketKey = `${row.payload.driverId}:${row.minuteBucket}`;
+    if (!minuteBucketsKept.has(driverBucketKey)) {
       keepIds.add(row.eventId);
-      minuteBucketsKept.add(row.minuteBucket);
+      minuteBucketsKept.add(driverBucketKey);
     }
   }
 
   for (const row of rows) {
-    if (previousState !== row.workState) {
+    const rowDriverId = row.payload.driverId;
+    if (previousStateByDriver.get(rowDriverId) !== row.workState) {
       keepIds.add(row.eventId);
-      previousState = row.workState;
+      previousStateByDriver.set(rowDriverId, row.workState);
     }
   }
 
@@ -196,9 +281,21 @@ async function ensureInitialized(): Promise<void> {
         new Date(nowProvider().getTime() - RETENTION_WINDOW_MS).toISOString(),
       );
       await compressQueueIfNeeded();
+      if (
+        !sessionEpochUnsubscribe &&
+        typeof driverApiClient.subscribeDriverSessionEpoch === "function"
+      ) {
+        sessionEpochUnsubscribe = driverApiClient.subscribeDriverSessionEpoch(
+          () => {
+            if (readProvisionedDriverId() !== null) {
+              startFlush();
+            }
+          },
+        );
+      }
       if (!flushTimer) {
         flushTimer = setInterval(() => {
-          void flushDriverLocationQueue();
+          startFlush();
         }, FLUSH_INTERVAL_MS);
       }
     })();
@@ -282,7 +379,13 @@ export async function initializeDriverLocationOfflineQueue(): Promise<void> {
   await ensureInitialized();
 }
 
+/**
+ * Sends one batch after the sends already under way. Timers do not run while
+ * the App is in the background, so each call also ends requests that have had
+ * no answer for too long; their batch then goes back to waiting for a retry.
+ */
 export function flushDriverLocationQueue(): Promise<void> {
+  abortOverdueDriverRequests();
   flushLoop = flushLoop
     .catch(() => undefined)
     .then(async () => {
@@ -293,22 +396,73 @@ export function flushDriverLocationQueue(): Promise<void> {
         new Date(nowProvider().getTime() - RETENTION_WINDOW_MS).toISOString(),
       );
 
-      const nowIso = nowProvider().toISOString();
-      const batch = await store.getReadyBatch(FLUSH_BATCH_SIZE, nowIso);
-      if (batch.length === 0) {
+      const selectedIdentity = readCurrentQueueIdentity();
+      if (!selectedIdentity.driverId) {
         return;
       }
 
-      await store.markSending(batch.map((row) => row.eventId));
+      const nowIso = nowProvider().toISOString();
+      const batch = await store.getReadyBatch(
+        selectedIdentity.driverId,
+        FLUSH_BATCH_SIZE,
+        nowIso,
+      );
+      const ownedBatch = batch.filter(
+        (row) => row.payload.driverId === selectedIdentity.driverId,
+      );
+      if (ownedBatch.length === 0) {
+        return;
+      }
 
+      if (!isSameQueueIdentity(selectedIdentity, readCurrentQueueIdentity())) {
+        return;
+      }
+
+      const batchEventIds = ownedBatch.map((row) => row.eventId);
+      await store.markSending(batchEventIds);
+
+      let requestDispatched = false;
       try {
-        const response = await getDriverClient().recordDriverLocationBatch({
-          items: batch.map((row) => row.payload),
+        if (
+          !isSameQueueIdentity(selectedIdentity, readCurrentQueueIdentity())
+        ) {
+          await store.resetSendingToPending(batchEventIds);
+          return;
+        }
+        const driverClient = driverApiClient.getDriverClient();
+        if (
+          !isSameQueueIdentity(selectedIdentity, readCurrentQueueIdentity())
+        ) {
+          await store.resetSendingToPending(batchEventIds);
+          return;
+        }
+        requestDispatched = true;
+        const response = await driverClient.recordDriverLocationBatch({
+          items: ownedBatch.map((row) => row.payload),
         });
-        await applyFlushResponse(batch, response);
+        await applyFlushResponse(ownedBatch, response);
       } catch (error) {
-        await recoverDriverSessionFromApiError(error).catch(() => false);
-        await failBatch(batch, error);
+        const stillSameIdentity = isSameQueueIdentity(
+          selectedIdentity,
+          readCurrentQueueIdentity(),
+        );
+        if (!requestDispatched) {
+          await store.resetSendingToPending(batchEventIds).catch(() => undefined);
+          if (stillSameIdentity) {
+            throw error;
+          }
+          return;
+        }
+        if (stillSameIdentity) {
+          await driverApiClient
+            .recoverDriverSessionFromApiError(error)
+            .catch(() => false);
+          await failBatch(ownedBatch, error);
+        } else if (isRetryableApiError(error)) {
+          await store.resetSendingToPending(batchEventIds);
+        } else {
+          await failBatch(ownedBatch, error);
+        }
       }
 
       await compressQueueIfNeeded();
@@ -317,14 +471,25 @@ export function flushDriverLocationQueue(): Promise<void> {
   return flushLoop;
 }
 
+function startFlush(): void {
+  flushDriverLocationQueue().catch((error: unknown) => {
+    console.error(
+      "Driver location queue flush failed",
+      formatQueueError(error),
+    );
+  });
+}
+
+/** Resolves once the event is stored on the phone; sending goes on without it. */
 export async function enqueueDriverLocationEvent(
   draft: QueueEventDraft,
 ): Promise<DriverLocationHeartbeatEnvelope> {
+  const driverId = resolveEnqueueDriverId(draft.driverId);
+
   await ensureInitialized();
 
   const store = await getStore();
-  const deviceId = await getDriverDeviceId();
-  const driverId = getDriverId();
+  const deviceId = await driverApiClient.getDriverDeviceId();
   const sequenceNo = await store.reserveSequenceNo();
   const eventId = `${deviceId}:${sequenceNo}`;
 
@@ -339,7 +504,9 @@ export async function enqueueDriverLocationEvent(
 
   await store.enqueue(toQueueRow(payload, draft.preserveKeyEvent === true));
   await compressQueueIfNeeded();
-  void flushDriverLocationQueue();
+  if (readProvisionedDriverId() === driverId) {
+    startFlush();
+  }
 
   return payload;
 }
@@ -348,6 +515,10 @@ export async function __resetDriverLocationOfflineQueueForTests(): Promise<void>
   if (flushTimer) {
     clearInterval(flushTimer);
     flushTimer = null;
+  }
+  if (sessionEpochUnsubscribe) {
+    sessionEpochUnsubscribe();
+    sessionEpochUnsubscribe = null;
   }
 
   initializePromise = null;
@@ -429,7 +600,16 @@ class SQLiteDriverLocationQueueStore implements QueueStore {
     );
   }
 
-  async getReadyBatch(limit: number, nowIso: string): Promise<QueueEventRow[]> {
+  async getReadyBatch(
+    driverId: string,
+    limit: number,
+    nowIso: string,
+  ): Promise<QueueEventRow[]> {
+    const normalizedDriverId = driverId.trim();
+    if (!normalizedDriverId || limit <= 0) {
+      return [];
+    }
+
     const database = await this.getDatabase();
     const rows = await database.getAllAsync<{
       event_id: string;
@@ -457,9 +637,14 @@ class SQLiteDriverLocationQueueStore implements QueueStore {
       FROM pending_location_events
       WHERE status IN ('pending', 'failed_retryable')
         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+        AND CASE
+              WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.driverId')
+              ELSE NULL
+            END = ?
       ORDER BY sequence_no ASC
       LIMIT ?`,
-      [nowIso, limit],
+      [nowIso, normalizedDriverId, limit],
     );
 
     return rows.map((row) => ({
@@ -662,13 +847,28 @@ class SQLiteDriverLocationQueueStore implements QueueStore {
     }
   }
 
-  async resetSendingToPending(): Promise<void> {
+  async resetSendingToPending(eventIds?: string[]): Promise<void> {
+    if (eventIds !== undefined && eventIds.length === 0) {
+      return;
+    }
+
     const database = await this.getDatabase();
+    if (eventIds === undefined) {
+      await database.runAsync(
+        `UPDATE pending_location_events
+        SET status = 'pending', updated_at = ?
+        WHERE status = 'sending'`,
+        [nowProvider().toISOString()],
+      );
+      return;
+    }
+
+    const placeholders = eventIds.map(() => "?").join(", ");
     await database.runAsync(
       `UPDATE pending_location_events
       SET status = 'pending', updated_at = ?
-      WHERE status = 'sending'`,
-      [nowProvider().toISOString()],
+      WHERE status = 'sending' AND event_id IN (${placeholders})`,
+      [nowProvider().toISOString(), ...eventIds],
     );
   }
 

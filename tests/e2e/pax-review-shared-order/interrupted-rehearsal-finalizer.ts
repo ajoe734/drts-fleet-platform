@@ -1,12 +1,18 @@
+import {
+  maskPassengerCookies,
+  watchPassengerCookies,
+} from "./passenger-cookie-mask";
+import { safeRequest } from "./safe-request";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import type { Page, Response, TestInfo } from "@playwright/test";
+import type { Page, Request, Response, TestInfo } from "@playwright/test";
 import { loginPassenger } from "../pax-bureau-acceptance/otp-consent-journey";
 import {
   authority,
   camel,
   completeStartedTrip,
   OPS,
+  PAX,
   registerDriver,
   type JourneyStep,
 } from "./additional-journey";
@@ -62,10 +68,13 @@ const OTP_COOLDOWN_MS = 60_000;
 
 async function opsGet(ops: Page, path: string) {
   // Same as the main journey's opsRequest: never leave a pooled socket behind.
-  const response = await ops.request.get(`${OPS}/control-plane-proxy/${path}`, {
-    headers: { connection: "close" },
-    maxRetries: 0,
-  });
+  const response = await safeRequest(ops).get(
+    `${OPS}/control-plane-proxy/${path}`,
+    {
+      headers: { connection: "close" },
+      maxRetries: 0,
+    },
+  );
   if (response.status() !== 200)
     throw new UnresolvedTripError(`Ops readback HTTP${response.status()}`);
   return camel(await response.json()).data;
@@ -160,6 +169,24 @@ export function trackInterruptedRehearsal(
     cancel(orderId: string): Promise<void>;
   },
 ) {
+  // Some bureau journeys log in through the ordinary OTP helper before
+  // their first read. Guard that read and the finalizer's own requests too.
+  if (!operationsOverride) {
+    safeRequest(page);
+    watchPassengerCookies(page, origin);
+  }
+  const cancellations = new Set<string>();
+  const observeCancel = (request: Request) => {
+    const url = new URL(request.url());
+    if (url.origin !== new URL(origin).origin || request.method() !== "POST")
+      return;
+    const match =
+      /^\/api\/passenger-app\/rides\/([a-f0-9-]{36})\/cancel$/i.exec(
+        url.pathname,
+      );
+    if (match) cancellations.add(match[1]!.toLowerCase());
+  };
+  page.on("request", observeCancel);
   const created = new Set<string>();
   const pending = new Set<Promise<void>>();
   let unknownAcknowledgements = 0;
@@ -189,16 +216,35 @@ export function trackInterruptedRehearsal(
   page.on("response", capture);
   /** Without `started` pages a started trip can only be reported. */
   return async (started?: StartedTripPages) => {
-    await page.context().setOffline(false);
-    await Promise.allSettled([...pending]);
+    // The runner can close all pages on the total deadline. Still report
+    // each acknowledged order. Never use a different passenger to finish it.
+    let connected = true;
+    try {
+      await page.context().setOffline(false);
+    } catch {
+      connected = false;
+    }
     page.off("response", capture);
+    await Promise.allSettled([...pending]);
     const operations =
       operationsOverride ??
       passengerPageOperations(() => page, origin, info.outputDir);
     const results: FinalizedOrder[] = await finalizeCreatedOrders(
       [...created],
-      operations,
+      {
+        read: (id: string) => operations.read(id),
+        cancel: async (id: string) => {
+          if (
+            !connected ||
+            page.isClosed?.() ||
+            cancellations.has(id.toLowerCase())
+          )
+            throw new Error("Cannot start another cancellation");
+          await operations.cancel(id);
+        },
+      },
     );
+    page.off("request", observeCancel);
     for (const result of results) {
       // proof_pending keeps `original_completion_required`: the trip has ended
       // and is waiting for documents that this rehearsal must not invent.
@@ -328,9 +374,12 @@ export async function finishNamedInterruptedTrip(
       throw new UnresolvedTripError("The named order is not on_trip");
 
     const pax = await newPage("pax");
+    safeRequest(pax);
+    watchPassengerCookies(pax, PAX);
     await step("Interrupted trip passenger ordinary login", () =>
       loginPassenger(pax, target.phone, false),
     );
+    await maskPassengerCookies(pax, PAX);
     const loggedInAt = Date.now();
     const before: RideSummary = await step(
       "Interrupted trip read by its own passenger",

@@ -2,10 +2,12 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
-import { ApiRequestError } from "../../src/common/api-envelope";
 import { projectAgencyDailyDispatchRecord } from "../../src/modules/agency-access/agency-projections";
+import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { ReportingRepository } from "../../src/modules/reporting/reporting.repository";
 import { ReportingService } from "../../src/modules/reporting/reporting.service";
+import { ReportingFilingRepository } from "../../src/modules/reporting-filing/reporting-filing.repository";
+import { ReportingFilingService } from "../../src/modules/reporting-filing/reporting-filing.service";
 
 function createOrder(overrides: Record<string, unknown> = {}) {
   return {
@@ -153,6 +155,7 @@ function createDurableAckHarness(options: { dbEnabled?: boolean } = {}) {
     },
   });
 
+  const loadDailyDispatchRecordSource = vi.fn(async () => canonicalSource);
   const reportingRepository = {
     isEnabled: vi.fn(() => dbEnabled),
     listDailyDispatchRecords: vi.fn(async () => []),
@@ -162,7 +165,12 @@ function createDurableAckHarness(options: { dbEnabled?: boolean } = {}) {
     upsertDailyDispatchRecords: vi.fn(async () => undefined),
     upsertDispatchableSupplySnapshots: vi.fn(async () => undefined),
     upsertMonthlyOperationsSummaries: vi.fn(async () => undefined),
-    loadDailyDispatchRecordSource: vi.fn(async () => canonicalSource),
+    loadDailyDispatchRecordSource,
+    // The daily report reads its source page by page; here all orders fit one.
+    loadDailyDispatchRecordSourcePage: vi.fn(async () => ({
+      source: await loadDailyDispatchRecordSource(),
+      nextAfterOrderId: null,
+    })),
     loadComplaintStatisticsSource: vi.fn(async () => ({
       closures: [],
       lowRatingCaseNos: [],
@@ -269,7 +277,10 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
 
     await expect(
       service.rebuildDailyDispatchRecords({ serviceDate: "2026-06-20" }),
-    ).rejects.toBeInstanceOf(ApiRequestError);
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "REPORT_SOURCE_UNAVAILABLE",
+    });
 
     await expect(
       service.previewSixMonthOperationsSummary({
@@ -331,6 +342,9 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
       "list monthly operations summaries",
     );
     expect(
+      reportingRepository.loadDailyDispatchRecordSourcePage,
+    ).not.toHaveBeenCalled();
+    expect(
       reportingRepository.loadDailyDispatchRecordSource,
     ).not.toHaveBeenCalled();
     expect(
@@ -347,8 +361,8 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
     });
     expect(emptyDateRecords).toEqual([]);
     expect(
-      dbHarness.reportingRepository.loadDailyDispatchRecordSource,
-    ).toHaveBeenCalledTimes(1);
+      dbHarness.reportingRepository.loadDailyDispatchRecordSourcePage,
+    ).toHaveBeenCalledExactlyOnceWith({ serviceDate: "2026-06-21" }, null);
     expect(
       dbHarness.reportingRepository.upsertDailyDispatchRecords,
     ).toHaveBeenCalledWith([]);
@@ -770,9 +784,7 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
           (existing) =>
             existing.order_id === orderIdParam &&
             existing.service_date ===
-              toTaipeiDay(
-                existing.reservation_time ?? existing.requested_at,
-              ) &&
+              toTaipeiDay(existing.reservation_time ?? existing.requested_at) &&
             existing.generated_at > generatedAtParam,
         );
         if (!hasNewerValidRow) {
@@ -1104,9 +1116,7 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
           (existing) =>
             existing.order_id === orderIdParam &&
             existing.service_date ===
-              toTaipeiDay(
-                existing.reservation_time ?? existing.requested_at,
-              ) &&
+              toTaipeiDay(existing.reservation_time ?? existing.requested_at) &&
             existing.generated_at > generatedAtParam,
         );
         if (!hasNewerValidRow) {
@@ -1227,6 +1237,212 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
       orderId: rescheduledOrderId,
       reservationTime: "2026-11-26T02:00:00.000Z",
       generatedAt: "2026-10-25T10:02:00.000Z",
+    });
+  });
+});
+
+describe("R14-DEV-9 ReportingFilingService governance recovery and persisted read integrity", () => {
+  const OPS_IDENTITY = {
+    actorId: "ops-r14-dev9",
+    actorType: "ops_user" as const,
+    realm: "ops" as const,
+    scopes: ["reports:read", "audit:read"],
+    tenantId: null,
+  };
+
+  function createCompletedJobRecord(overrides: Record<string, unknown> = {}) {
+    return {
+      jobId: "JOB-r14-dev9-001",
+      jobType: "daily_dispatch_record",
+      format: "csv",
+      status: "completed",
+      filters: { tenantId: "tenant-r14-dev9", serviceDate: "2027-01-02" },
+      artifact: {
+        artifactId: "ART-r14-dev9-001",
+        artifactType: "report",
+        downloadUrl: "/reports/JOB-r14-dev9-001/artifact",
+        expiresAt: "2027-01-03T00:00:00.000Z",
+        manifestHash: "a".repeat(64),
+        immutable: true,
+        downloadMetadata: {
+          downloadUrl: "https://downloads.drts.local/report/ART-r14-dev9-001",
+          expiresAt: "2027-01-03T00:00:00.000Z",
+          ttlMinutes: 15,
+          signatureVersion: "v1",
+          keyId: "k1",
+          signature: "sig",
+        },
+      },
+      rows: [
+        {
+          serviceDate: "2027-01-02",
+          orderId: "ord-r14-dev9-c1",
+          orderNo: "O-R14-DEV9-C1",
+          orderSource: "tenant_portal",
+          tenantId: "tenant-r14-dev9",
+          partnerId: "partner-r14-dev9",
+          serviceProductCode: "enterprise_dispatch",
+          requestedAt: "2027-01-01T18:10:00.000Z",
+          reservationTime: null,
+          pickupAddressSnapshot: "台北車站",
+          dropoffAddressSnapshot: "松山機場",
+          firstDispatchAt: null,
+          firstAssignedAt: null,
+          finalDriverId: null,
+          finalVehicleId: null,
+          finalPlateNo: null,
+          etaSecondsAtAssignment: null,
+          arrivedPickupAt: null,
+          tripStartedAt: null,
+          tripCompletedAt: null,
+          finalStatus: "cancelled",
+          redispatchCount: 0,
+          cancellationReason: null,
+          complaintCount: 0,
+          generatedAt: "2027-01-01T18:12:00.000Z",
+        },
+      ],
+      partnerRevenueRows: [],
+      settlementMatrix: [],
+      createdAt: "2027-01-01T18:12:00.000Z",
+      updatedAt: "2027-01-01T18:12:01.000Z",
+      ...overrides,
+    };
+  }
+
+  it("recovers transient governance init failure on getReportJobForRead and preserves active legal hold", async () => {
+    const job = createCompletedJobRecord();
+    const auditLogs: Array<Record<string, unknown>> = [];
+    let failFirstTrailLoad = true;
+    const auditRepo = {
+      isEnabled: () => true,
+      loadRecent: vi.fn(async () => [...auditLogs]),
+      findById: vi.fn(
+        async (id: string) =>
+          auditLogs.find((entry) => entry.auditId === id) ?? null,
+      ),
+      loadEvidenceGovernanceTrail: vi.fn(async () => {
+        if (failFirstTrailLoad) {
+          failFirstTrailLoad = false;
+          throw new Error("timeout exceeded when trying to connect");
+        }
+        return auditLogs.filter(
+          (entry) =>
+            entry.resourceType === "evidence_legal_hold" ||
+            entry.resourceType === "evidence_deletion_exception",
+        );
+      }),
+      append: vi.fn(async (record: Record<string, unknown>) => {
+        auditLogs.push(record);
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const writerAudit = new AuditNotificationService(auditRepo as never);
+    // Prime auditLogs with a real legal hold using a healthy writer instance.
+    const origFail = failFirstTrailLoad;
+    failFirstTrailLoad = false;
+    await writerAudit.onModuleInit();
+    await writerAudit.placeEvidenceLegalHold(
+      {
+        family: "report_artifact",
+        subjectId: "ART-r14-dev9-001",
+        caseNumber: "CASE-R14-DEV9",
+        reasonCode: "settlement_dispute",
+        tenantId: "tenant-r14-dev9",
+        manifestHash: "a".repeat(64),
+      },
+      OPS_IDENTITY,
+    );
+    failFirstTrailLoad = origFail;
+
+    const readerAudit = new AuditNotificationService(auditRepo as never);
+    await readerAudit.onModuleInit();
+    const filingRepo = new ReportingFilingRepository({
+      isEnabled: () => true,
+      query: vi.fn(async () => ({
+        rows: [{ job_id: job.jobId, record: job }],
+      })),
+    } as never);
+    const service = new ReportingFilingService(readerAudit, filingRepo);
+
+    // Cross-tenant denial precedes governance recovery.
+    const recoverSpy = vi.spyOn(readerAudit, "recoverEvidenceGovernance");
+    await expect(
+      service.getReportJobForRead(
+        job.jobId,
+        "req-cross-tenant",
+        OPS_IDENTITY,
+        "other-tenant",
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+    });
+    expect(recoverSpy).not.toHaveBeenCalled();
+
+    // Authorized read recovers governance from authoritative trail and surfaces hold.
+    const view = await service.getReportJobForRead(
+      job.jobId,
+      "req-detail-read",
+      OPS_IDENTITY,
+      "tenant-r14-dev9",
+    );
+    expect(recoverSpy).toHaveBeenCalledTimes(1);
+    expect(view.status).toBe("completed");
+    expect(view.evidenceGovernance?.deletionSuppressed).toBe(true);
+  });
+
+  it("rejects getReportJobForRead with 503 EVIDENCE_GOVERNANCE_UNAVAILABLE when governance remains down or unconfirmed", async () => {
+    const job = createCompletedJobRecord();
+    const auditRepo = {
+      isEnabled: () => true,
+      loadRecent: vi.fn(async () => []),
+      findById: vi.fn(async () => null),
+      loadEvidenceGovernanceTrail: vi.fn(async () => {
+        throw new Error("persistent governance DB outage");
+      }),
+      append: vi.fn(async () => undefined),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const auditService = new AuditNotificationService(auditRepo as never);
+    await auditService.onModuleInit();
+    const filingRepo = new ReportingFilingRepository({
+      isEnabled: () => true,
+      query: vi.fn(async () => ({
+        rows: [{ job_id: job.jobId, record: job }],
+      })),
+    } as never);
+    const service = new ReportingFilingService(auditService, filingRepo);
+
+    await expect(
+      service.getReportJobForRead(job.jobId, "req-down", OPS_IDENTITY),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+    });
+  });
+
+  it("maps malformed persisted JSONB report job records to 503 REPORT_READ_FAILED", async () => {
+    const malformed = createCompletedJobRecord({ rows: "corrupt-rows" });
+    const filingRepo = new ReportingFilingRepository({
+      isEnabled: () => true,
+      query: vi.fn(async () => ({
+        rows: [{ job_id: malformed.jobId, record: malformed }],
+      })),
+    } as never);
+    const service = new ReportingFilingService(
+      {
+        recordAuditLog: vi.fn(),
+        getEvidenceSubjectGovernance: vi.fn(() => null),
+      } as never,
+      filingRepo,
+    );
+
+    await expect(
+      service.getReportJobForRead(malformed.jobId, "req-corrupt", OPS_IDENTITY),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "REPORT_READ_FAILED",
     });
   });
 });

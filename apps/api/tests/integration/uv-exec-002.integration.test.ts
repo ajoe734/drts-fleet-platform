@@ -336,10 +336,13 @@ describe("UV-EXEC-002 voice-booking runtime schema", () => {
       [
         secondOrderId,
         `ON-MULTI-${randomUUID()}`,
-        JSON.stringify({
-          callId: fixture.callId,
-          voiceIntentId: randomUUID(),
-        }),
+        JSON.stringify(
+          buildOrderFixture({
+            orderId: secondOrderId,
+            callId: fixture.callId,
+            voiceIntentId: randomUUID(),
+          }),
+        ),
       ],
     );
     await database.query(
