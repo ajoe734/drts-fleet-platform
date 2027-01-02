@@ -136,6 +136,13 @@ type EtaDestination = {
   lng: number;
 };
 
+type VehicleOperatorContext = {
+  requestingOperatorId?: string | null;
+  operatingAuthorizationId?: string | null;
+  auditRefusal?: boolean;
+  requestId?: string;
+};
+
 type DriverHeartbeatContext = DriverHeartbeatEventSnapshot;
 
 type ProvisionFromSubmissionCommand = {
@@ -4942,12 +4949,24 @@ export class RegulatoryRegistryService
 
   evaluateVehicleOperatorExclusivity(
     vehicleId: string,
-    context?: {
-      requestingOperatorId?: string | null;
-      operatingAuthorizationId?: string | null;
-      auditRefusal?: boolean;
-      requestId?: string;
-    },
+    context?: VehicleOperatorContext,
+  ) {
+    const evaluatedAt = new Date().toISOString();
+    this.reconcileSupplyLifecycleForAll({
+      emitEvent: false,
+      persistContext: null,
+    });
+    return this.evaluateReconciledVehicleExclusivity(
+      this.requireVehicle(vehicleId),
+      context,
+      evaluatedAt,
+    );
+  }
+
+  private evaluateReconciledVehicleExclusivity(
+    vehicle: VehicleRegistryRecord,
+    context?: VehicleOperatorContext,
+    evaluatedAt = new Date().toISOString(),
   ): {
     allowed: boolean;
     reasonCode: SupplyDispatchBlockReason | null;
@@ -4957,12 +4976,7 @@ export class RegulatoryRegistryService
     boundOperatorId: string | null;
     evaluatedAt: string;
   } {
-    const evaluatedAt = new Date().toISOString();
-    this.reconcileSupplyLifecycleForAll({
-      emitEvent: false,
-      persistContext: null,
-    });
-    const vehicle = this.requireVehicle(vehicleId);
+    const { vehicleId } = vehicle;
     const exclusivity = this.selectPrimaryExclusivity(vehicleId, evaluatedAt);
     const boundOperatorId = this.normalizeNullableText(
       exclusivity?.exclusiveOperatorId ??
@@ -5093,13 +5107,9 @@ export class RegulatoryRegistryService
   getEligibleCandidates(
     serviceBucket: Phase1ServiceBucket,
     destination?: EtaDestination | null,
-    operatorContext?: {
-      requestingOperatorId?: string | null;
-      operatingAuthorizationId?: string | null;
+    operatorContext?: VehicleOperatorContext & {
       platformCode?: string | null;
       failClosedOnUnknownScope?: boolean;
-      auditRefusal?: boolean;
-      requestId?: string;
     },
   ) {
     const batch = this.dispatchListSupply;
@@ -5152,8 +5162,9 @@ export class RegulatoryRegistryService
           return null;
         }
         if (hasOperatorContext) {
-          const exclusivityDecision = this.evaluateVehicleOperatorExclusivity(
-            vehicle.vehicleId,
+          // The fleet was reconciled before this synchronous scan.
+          const exclusivityDecision = this.evaluateReconciledVehicleExclusivity(
+            vehicle,
             operatorContext,
           );
           if (!exclusivityDecision.allowed) {
@@ -5188,12 +5199,7 @@ export class RegulatoryRegistryService
   getVehicleDispatchability(
     vehicleId: string,
     serviceBucket?: Phase1ServiceBucket,
-    operatorContext?: {
-      requestingOperatorId?: string | null;
-      operatingAuthorizationId?: string | null;
-      auditRefusal?: boolean;
-      requestId?: string;
-    },
+    operatorContext?: VehicleOperatorContext,
   ) {
     this.reconcileSupplyLifecycleForAll({
       emitEvent: false,
