@@ -1,6 +1,9 @@
 // Probe-only timing at the driver boundary. Forward the real pg-pool
 // callback (Pool.query) or promise (Pool.connect), including its error.
-const { Pool } = require("../../../apps/api/node_modules/pg");
+import { createRequire } from "node:module";
+const { Pool } = createRequire(
+  new URL("../../../apps/api/package.json", import.meta.url),
+)("pg");
 const connect = Pool.prototype.connect;
 Pool.prototype.connect = function (callback) {
   const start = Date.now();

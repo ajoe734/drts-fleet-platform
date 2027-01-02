@@ -23,7 +23,9 @@ const unavailable = {
 // Replace only pg. The slow checkout and HTTP probe uses a real pool.
 function fixture() {
   const client = {
-    query: vi.fn(async (_sql: string) => ({ rows: [] })),
+    query: vi
+      .fn<(sql: string) => Promise<{ rows: unknown[] }>>()
+      .mockResolvedValue({ rows: [] }),
     release: vi.fn(),
   };
   const pool = {

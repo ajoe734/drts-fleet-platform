@@ -7,7 +7,6 @@ import { once } from "node:events";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 
 const { Client } = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
@@ -136,29 +135,31 @@ try {
          admin.phase1_partner_ingress_credentials IN ACCESS EXCLUSIVE MODE`,
     );
   }
-  const observer = fileURLToPath(
-    new URL("./observe-checkouts.cjs", import.meta.url),
-  );
-  api = spawn(process.execPath, ["-r", observer, "apps/api/dist/main.js"], {
-    env: {
-      NODE_ENV: "production",
-      DRTS_ENV: "development",
-      AUTH_MODE: "explicit",
-      API_HOST: "127.0.0.1",
-      API_PORT: port,
-      DATABASE_POOL_MAX: "6",
-      DATABASE_URL: dbUrl.href,
-      DRTS_CANDIDATE_SHA: sha,
-      JWT_SECRET: randomBytes(32).toString("hex"),
-      JWT_ISSUER: "drts-local",
-      JWT_AUDIENCE: "drts-api",
-      CONTROLLED_DOWNLOAD_SIGNING_SECRET: randomBytes(32).toString("hex"),
-      MAP_PROVIDER_MODE: "mock",
-      MAP_PROVIDER_NAME: "mock",
-      MAP_PROVIDER_BACKEND: "mock",
+  const observer = new URL("./observe-checkouts.mjs", import.meta.url);
+  api = spawn(
+    process.execPath,
+    ["--import", observer.href, "apps/api/dist/main.js"],
+    {
+      env: {
+        NODE_ENV: "production",
+        DRTS_ENV: "development",
+        AUTH_MODE: "explicit",
+        API_HOST: "127.0.0.1",
+        API_PORT: port,
+        DATABASE_POOL_MAX: "6",
+        DATABASE_URL: dbUrl.href,
+        DRTS_CANDIDATE_SHA: sha,
+        JWT_SECRET: randomBytes(32).toString("hex"),
+        JWT_ISSUER: "drts-local",
+        JWT_AUDIENCE: "drts-api",
+        CONTROLLED_DOWNLOAD_SIGNING_SECRET: randomBytes(32).toString("hex"),
+        MAP_PROVIDER_MODE: "mock",
+        MAP_PROVIDER_NAME: "mock",
+        MAP_PROVIDER_BACKEND: "mock",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
     },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  );
   exited = once(api, "exit");
   for (const stream of [api.stdout, api.stderr])
     stream.on("data", (data) => {

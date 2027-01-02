@@ -5418,7 +5418,9 @@ export class TenantPartnerService
       membershipId: accepted.membership.membershipId,
       roleCode:
         accepted.roleBindings.find((binding) => Boolean(binding.validTo))
-          ?.roleCode ?? accepted.roleBindings[0]?.roleCode ?? "",
+          ?.roleCode ??
+        accepted.roleBindings[0]?.roleCode ??
+        "",
     };
   }
 
@@ -7030,7 +7032,11 @@ export class TenantPartnerService
         : "";
     const jti = typeof decoded.jti === "string" ? decoded.jti.trim() : "";
 
-    if (!claimedPartnerUserRef || !jti || claimedEntrySlug !== entry.entrySlug) {
+    if (
+      !claimedPartnerUserRef ||
+      !jti ||
+      claimedEntrySlug !== entry.entrySlug
+    ) {
       this.recordPartnerIngressAttempt(entry, requestId, "rejected", {
         reason: "issuer_session_invalid",
       });
