@@ -1,12 +1,12 @@
 # 乘客站與車隊站同時停頓
 
-SHARED-DEV-WEB-RESPONSE-STALL-20270102 影響 F01 取消與行程讀回、F02 登入後的聯絡電話驗證，也讓共用測試站的部署驗收逾時。2027-01-02 在開發 VM 重現。**五秒門檻仍未達標。** 本輪只讀取測試站歷史紀錄，所有測試操作都在隔離環境，沒有部署。
+SHARED-DEV-WEB-RESPONSE-STALL-20270102 影響 F01 取消與行程讀回、F02 登入後的聯絡電話驗證，也讓共用測試站的部署驗收逾時。2027-01-02 在開發 VM 重現。**兩種 API 資源配置下，三項乘客操作都通過五秒門檻。** 本機高峰讀回由 14.202 秒降至 1.990 秒，使用 #5065 配置時由 9.469 秒降至 1.160 秒。測試站只讀取歷史紀錄，未部署、未更動站上資料，沒有寄信或送續約 A、B。
 
 ## 目前能確定的事
 
 1. 兩站都在等共用 API。只保留 11 項讀取、拿掉訂單、司機任務與報表三份大回應後，兩站仍有六筆請求在 48.309 毫秒內一起完成。此時 API 事件迴圈最長延遲 5,864 毫秒，車隊站 85、乘客站 64。
-2. 營運監控只按派遣狀態計數，讀一次卻重算 5,060 次派遣候選，單次同步計算約 4.23 秒。另測兩波派遣清單也算了 6,232 次。即使拿掉這兩項計算，兩波訂單與報表仍可讓行程讀回等 6.298 秒。要在既有 1 vCPU、512 MiB 下解決，需一起處理重算和資料量。
-3. 已移除車隊首頁的全量司機任務讀取，保留原排序、指標及異常提示。改後在三項乘客操作同時發出的測試中，最慢 OTP 15.047 秒、取消 16.081 秒、行程讀回 16.830 秒。其餘 API 修正需補原卡的寫入範圍。
+2. 營運監控只按派遣狀態計數，讀一次卻重算 5,060 次派遣候選，單次同步計算約 4.23 秒。另測兩波派遣清單也算了 6,232 次。即使拿掉這兩項計算，兩波訂單與報表仍可讓行程讀回等 6.298 秒。兩者都會在共用 API 造成等待。
+3. 只移除首頁全量司機任務時，取驗證碼、取消、行程讀回最慢仍需 15.047、16.081、16.830 秒。監控改為只讀狀態，首頁只讀未結訂單、參與計算或顯示的派遣和報表狀態後，兩組都在兩秒內完成三項操作。沒有調整逾時、重試、測試並行度或資格判定。
 4. 雲端只看得到各服務的區間。**本機重現兩站同時放行，也量到進入 API 處理器前的等待。仍未重現一筆 API 在雲端紀錄結束後，又經過 15 秒才收到回應的完整時序。** 不據此推斷所有雲端慢請求成因相同。
 
 ## 核對兩次原始執行與六個時窗
@@ -104,23 +104,32 @@ SHARED-DEV-WEB-RESPONSE-STALL-20270102 影響 F01 取消與行程讀回、F02 �
 - `profile.sh` 另計實際方法呼叫，未替換結果。`obsProfile` 其中一個連線重設，退出 2。成功的一次 `OperationalObservabilityService.getSnapshot` 用 `listDispatchJobs` 4,230 ms，其中 `buildDispatchJobSnapshot` 5,060 次共 4,223 ms，`getEligibleCandidates` 共 2,975 ms。`dispatchProfile` 兩波 `listDispatchJobsForRead` 走了 6,232 次 snapshot，合計 4,174 ms，取消最慢 5,739 ms，退出 1。兩輪各有 5,063、6,235 次 `reconcileSupplyLifecycleForAll`。為巢狀計時，帶探針的輪次另列。
 - `controls.sh` 同 `peak` 的乘客操作，直接讀每波其餘九項，移除監控、派遣、訂單、任務和報表。`small` 讀回最慢 192 ms。各自加回報表 `addReports` 或訂單 `addOrders` 為 2,343 或 3,402 ms，三輪退出 0。一起加回 `addBoth` 為 6,298 ms，退出 1。僅將 semi-space 改 16 的 `addSemi` 為 3,411 ms，退出 0。即使只看這兩份清單也有可量測的壓力。
 
-## 正式入口與尚需的範圍
+## 修正與資料邊界
 
-`apps/ops-console-web/app/dashboard/page.tsx` 的 `loadQueue` 保留 `lib/working-lists.ts` 的 30 天與所有未結訂單。先用完整集合做原有排序，`buildDispatchInsights` 仍取全部相關訂單和派遣計算數量及平均 ETA。只對畫面五列以 `/api/driver/tasks?orderId=…` 取各自全部任務，沿用 `pickCurrentTask`。`OwnedMobilityController.listDriverTasks` 原有權限與 `OwnedMobilityRepository.listDriverTasksForRead` 的 `WHERE order_id = $1` 維持原狀。沒有未結訂單就不取任務，單列失敗只影響該列。`list` 依 `toApiListData` 的分頁契約拒絕非第一頁、總頁數或總筆數不符的資料。無分頁欄位的原清單仍接受。沒有改版面、時限、重試、驗收排程或派遣看板。
+- `apps/api/src/modules/operational-observability/operational-observability.service.ts` 的 `getSnapshot` 沿用原記憶體來源，呼叫 `OwnedMobilityService.listDispatchJobs("status")`，只給 `buildDispatchMetrics` 每筆的狀態。原本的 `listDispatchJobs()`、正式派遣、候選及指派仍各自判斷即時資格。沒有儲存候選或以歷史 ETA 取代即時查詢。
+- `apps/ops-console-web/lib/working-lists.ts` 只為首頁加 `view=dashboard`。派遣看板仍取 `recentDays=30`，完整歷史與按單明細仍使用原入口。訂單和派遣沿用 `OwnedMobilityController` 的路由、限流及 `parseRecentDaysWindow`。非法天數回 400，未帶時間窗保留完整入口，`orderId` 優先於派遣時間窗。
+- `owned-mobility.repository.ts` 的 `orderListQuery` 讓首頁只串流所有未完成且未取消的訂單，包括 30 天前建立的訂單。`listDispatchJobsForRead` 依訂單的建立時間選取。未結訂單保留全部派遣，包含非待派狀態及同單多筆，依原本的建立時間降序、派遣 ID 排序。近 30 天的結案訂單仍保留 matching、reserved、queued、redispatch_required，避免少算廣播中筆數、佇列與平均 ETA。欄位來自 V0011 的 `ops.phase1_owned_orders` 及 `ops.phase1_dispatch_jobs`，由 `persistChangesWithExecutor` 同步寫入狀態與 JSON。記憶體路徑套用相同條件。保留的每筆仍經 `buildDispatchJobSnapshot`，PG 路徑從已提交訂單判斷，未更動 `listEligibleDispatchCandidates` 或原錯誤處理。
+- `app/dashboard/page.tsx` 的 `loadQueue` 在完整未結集合排序。先保留同單最後一筆派遣的狀態，按原優先序及時間取前五列，再分別用 `/api/driver/tasks?orderId=…` 取該單所有任務，沿用 `pickCurrentTask`。未結集合與全部相關派遣交給原 `buildDispatchInsights`。`list` 依 `toApiListData` 的分頁契約拒絕非第一頁、總頁數或總筆數不符的回覆。未提供分頁欄位的原清單仍接受。單列失敗只影響該列，訂單或派遣讀不到就不顯示推算的前五列。讀取共用原六秒期限，未更動版面或色彩。
+- `reporting-filing.controller.ts` 仍限定 platform、ops 身分。`listReportJobsForRead` 及 `listReportJobsFrom` 完成已提交資料讀取、存取權、排除專用匯出及稽核後，首頁回覆逐筆狀態與分頁資訊。原 `buildOperationsOverview` 對報表只依 status 計數。未改租戶入口或一般清單。資料庫仍需讀完整報表工作，失敗時保留錯誤，首頁標示不可用。
 
-目前授權只涵蓋網站及診斷。以下是同卡仍需申請的 API 與回歸測試，未修改。不得拿省略讀取、固定數或失敗回空陣列代替。
+## 同負載重驗
 
-| 檔案                                                                                                                                      | 所需修改及不可改變的行為                                                                                                                                            |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/api/src/modules/owned-mobility/owned-mobility.service.ts`                                                                           | `listDispatchJobs`、`listDispatchJobsForRead`、`buildDispatchJobSnapshot` 分開計數與需要即時 ETA 的讀取。保留所有 pending 工作、未結訂單的即時 ETA 及一般清單行為。 |
-| `apps/api/src/modules/operational-observability/operational-observability.service.ts`                                                     | `getSnapshot` 給 `buildDispatchMetrics` 的派遣資料只使用 status，避免每筆重新判斷車輛資格。                                                                         |
-| `apps/api/src/modules/owned-mobility/owned-mobility.controller.ts`、`apps/api/src/modules/owned-mobility/owned-mobility.repository.ts`    | 在既有訂單與派遣入口提供首頁專用讀取，讓查詢排除不參與指標及隊列的歷史資料，完整保留舊未結、同單多筆派遣、原順序及其他呼叫端。                                      |
-| `apps/api/src/modules/reporting-filing/reporting-filing.controller.ts`                                                                    | 首頁 `buildOperationsOverview` 只按 status 統計失敗報表。在 `listReportJobsForRead` 原存取權、篩選及稽核後，僅傳所需狀態，保留報表不可用提示與一般清單。            |
-| `apps/api/tests/unit/operational-observability.service.test.ts`、`tests/unit/ops-terminal-lifecycle-20261105/terminal-work-items.test.ts` | 驗證真實計數不會再算每筆 ETA，並讓既有 GET 契約測試區分首頁、一般清單和單筆入口，拒絕其他未預期讀取。                                                               |
+第二輪證據在主目錄 `.local/shared-dev-web-response-stall-20270102/verify/`。下表以同一份 `controls.mjs`、同一個 `stall_ready` 範本對照。兩波同發，間距 0，保留高峰同步讀回及取消後兩種讀回。每組有兩筆 OTP、兩筆取消、六筆讀回與兩個首頁。時間從客戶端發出至讀完本文，各欄列最慢毫秒值。服務啟動與帳戶準備不計入請求耗時。只有乘客三項適用五秒門檻，另檢查首頁來源是否全部成功。
+
+| 標記  | API vCPU / MiB / semi-space MiB |       OTP |      取消 |      讀回 |     首頁 | 首頁上游失敗 / 總數 | API 最長迴圈延遲 / GC ms | 退出碼 |
+| ----- | ------------------------------- | --------: | --------: | --------: | -------: | ------------------: | -----------------------: | -----: |
+| pre1  | 1 / 512 / 預設                  | 13234.709 | 13380.078 | 14202.013 | 6177.866 |             15 / 28 |              3525 / 3469 |      1 |
+| post1 | 1 / 512 / 預設                  |  1929.423 |  1945.922 |  1990.158 | 2648.676 |              0 / 32 |                932 / 441 |      0 |
+| pre2  | 2 / 1024 / 16                   |  8688.937 |  8821.346 |  9469.010 | 6902.724 |              9 / 28 |               2357 / 695 |      1 |
+| post2 | 2 / 1024 / 16                   |  1118.497 |  1153.349 |  1160.212 | 1976.677 |              0 / 32 |                682 / 147 |      0 |
+
+- `pre1/2` 三端建置自 `85443c4797306a1d646aff642cbfd84719ddf2db`，已含按單讀司機任務。`post1/2` 的 API 與車隊站建置自 `7118d5d3944fd557a35176b9138d8159f12350cd`，乘客站沿用同一份未變建置。見 `before.sha256`、`after.sha256`、`checks` 與 `compare-latency.log`。兩組資源只改 API，#5065 參數依 `deploy-dev.yml` 的 Node 啟動參數、CPU、記憶體與連線池。
+- 修正前四次首頁皆為 HTTP 200 但有來源逾時，沒有啟動後續任務查詢。修正後兩波各多查兩筆司機任務，四次首頁都有表格，沒有來源失敗、缺少本文或記憶體終止。這是兩組各一次的受控重現，不能推估雲端百分位數。其餘入口仍可能產生大型回應，第三、四個雲端時窗也缺少首頁負載吻合的證據。
+- `edge.sql` 只在獨立合成副本改動 8 筆歷史訂單、8 筆派遣與 3 份報表。`compare.sh` 經正式 HTTP 取得原 30 天加未結的 2,863 筆訂單、3,122 筆派遣，及首頁的 8 筆訂單、12 筆派遣。逐筆比對相關內容與順序一致，6 筆待派 ETA 同為 227、229、12、244、8、6，平均 121 分鐘。舊未結同單兩筆都保留，舊結案仍待派的反例只在完整歷史或明細出現。兩路各 60 份報表、3 份失敗。三種本文由 13,362,445、641,752、10,410,922 B 降至 37,446、2,592、1,562 B。再讀一般清單、完整 4,600 筆訂單與 5,060 筆派遣均逐筆不變。`assign.sh` 前後全量 4,523 筆任務，五單共八筆與單筆查詢相符。見 `compare.log`、`assign.log`，退出 0。
 
 ## 重跑及逐項驗證
 
-從核准的工作樹執行。腳本、`windows-input.json`、`cloud.py`、`cloud.log`、`exits`、`checks`、`summary.py`、`results.txt` 和小型紀錄均在上述 VM 目錄。每輪的 `標記.log` 內有版本、參數與 CLIENT，`標記-wstall-{api,3003,3009}.jsonl` 為分段時間，`.err` 為錯誤或來源耗時。先確定 `wstall-api`、`wstall-3003`、`wstall-3009` 未使用，逐輪執行，以下示範在獨立 Bash 子程序重跑同發的高峰檢查。新紀錄寫入獨立目錄。
+從核准的工作樹執行。腳本、`windows-input.json`、`cloud.py`、`cloud.log`、`exits`、`checks`、`summary.py`、`results.txt` 和小型紀錄均在上述 VM 目錄。每輪的 `標記.log` 內有版本、參數與 CLIENT，`標記-wstall-{api,3003,3009}.jsonl` 為分段時間，`.err` 為錯誤或來源耗時。先確定 `wstall-api`、`wstall-3003`、`wstall-3009` 未使用，逐輪執行，以下示範在獨立 Bash 子程序重跑同發的高峰檢查及清單對照。新紀錄寫入獨立目錄。
 
 ```bash
 set -euo pipefail
@@ -128,6 +137,7 @@ src=/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-web-response-sta
 E=$(mktemp -d "$src/recheck-XXXXXXXX")
 export E
 cp "$src"/{db.sh,round.sh,load.mjs,trace.cjs,controls.sh,controls.mjs,extra.sh,extra.mjs,profile.sh,profile.cjs,assign.sh,assign.mjs} "$E/"
+cp "$src"/verify/{verify.py,edge.sh,edge.sql,compare.sh,compare.mjs} "$E/"
 export DRTS_CANDIDATE_SHA=$(git rev-parse HEAD)
 timeout 120 pnpm --filter @drts/control-plane-auth build
 timeout 300 pnpm --filter @drts/api build
@@ -136,18 +146,23 @@ timeout 360 pnpm --filter @drts/ops-console-web build
 trap 'if test -s "$E/pg.id"; then docker rm -fv "$(cat "$E/pg.id")"; fi' EXIT
 timeout -k 15 360 bash "$E/db.sh" > "$E/db.log" 2>&1
 DB_TEMPLATE=stall MODE=prepare timeout -k 15 180 bash "$E/round.sh" prep 1 512 0 > "$E/prep.log" 2>&1
-MODE=web GAP=0 timeout -k 15 180 bash "$E/controls.sh" peak 1 512 0 > "$E/peak.log" 2>&1
+MODE=web GAP=0 timeout -k 15 180 bash "$E/controls.sh" post1 1 512 0 > "$E/post1.log" 2>&1
+MODE=web GAP=0 timeout -k 15 180 bash "$E/controls.sh" post2 2 1024 16 > "$E/post2.log" 2>&1
+timeout 45 python3 "$E/verify.py" post1 post2
+timeout 60 bash "$E/edge.sh"
+DB_TEMPLATE=stall_compare MODE=web timeout -k 15 180 bash "$E/compare.sh" compare 2 1024 16 > "$E/compare.log" 2>&1
+MODE=web timeout -k 15 180 bash "$E/assign.sh" assign 1 512 0 > "$E/assign.log" 2>&1
 ```
 
-其他輪次替換最後一行。`round.sh` 參數依序為標記、CPU、MiB、semi-space（0 表示預設），`MODE=idle|api|web`，`GAP=0|8230`。`extra.sh` 用 `MODE=web|obs|dispatch|nobulk`，`profile.sh` 用 `obs|dispatch`，`controls.sh` 用 `web|skip|skipReports|skipOrders|skipOrdersReports`。用 `assign.sh` 單獨比對司機任務。PostGIS 映像沒有 python3，`db-common.sh` 取密碼發出警告，容器內 psql 使用完整隔離資料庫 URL，`db.log` 有遷移完成、150 筆版本和實際資料筆數。測試結束已移除本輪容器與其匿名卷，關閉 Next 及 Chromium。
+其他定位輪次替換高峰檢查命令。`round.sh` 參數依序為標記、CPU、MiB、semi-space（0 表示預設），`MODE=idle|api|web`，`GAP=0|8230`。`extra.sh` 用 `MODE=web|obs|dispatch|nobulk`，`profile.sh` 用 `obs|dispatch`，`controls.sh` 用 `web|skip|skipReports|skipOrders|skipOrdersReports`。用 `assign.sh` 單獨比對司機任務。PostGIS 映像沒有 python3，`db-common.sh` 取密碼發出警告，容器內 psql 使用完整隔離資料庫 URL，`db.log` 有遷移完成、150 筆版本和實際資料筆數。測試結束已移除本輪容器與其匿名卷，關閉 Next 及 Chromium。
 
-| 驗收項                   | 依據及舊版 → 本輪                                                                                                                          | 檢查與證據                                                                                                                                                                                                                                                                                        | 未驗或限制                                |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| 四種原因                 | `read-dev-request-latency.py` 與兩站分段時間。基線新增案例有 3 個錯誤，`ed58939b0c` 後 7 項通過                                            | `python3 -m unittest tools/ci/test_read_dev_request_latency.py`，退出 1 → 0，`reader-{red,green}.log`。`de38b21f56` 合跑 `test_delivery_workflow_contract.py`、`test_read_dev_fleet_document_failure_log.py` 共 143 項退出 0，`workflow-check.log`                                                | 雲端缺跨服務逐筆追蹤                      |
-| 整批放行                 | `forward`、`DashboardPage` 及 API，`orig`、`both`、`nobulk` 如上                                                                           | 實際重現兩站請求不同時開始、集中完成，退出碼 1、2、1 保留                                                                                                                                                                                                                                         | 僅 VM，未逐筆複製雲端                     |
-| 三項各不超過五秒         | `orig` 到 `scoped` 仍超標，`peak` 三項皆失敗                                                                                               | 上表、`results.txt` 與各輪原始檔                                                                                                                                                                                                                                                                  | 待 API 修正後重跑相同負載                 |
-| 首頁數字、完整性及反例   | `app/dashboard/tests/unit/page.test.ts` 呼叫正式首頁，替換 SDK、健康回覆與語系。7 筆指標與平均 ETA、排序後 5 筆司機、403、全關閉、分頁截斷 | `pnpm exec vitest run --dir apps/ops-console-web/app/dashboard`，舊首頁 4 敗 → 4 過，退出 1 → 0，`dashboard-before.log`、`dashboard-suite.log`。`assign.sh` 退出 0，五單八筆在正式 API 的任務、司機、狀態、時間及次序一致，本文共 14,554 B，前後全清單均 4,523 筆、單次 7,826,973 B，未知訂單回空 | 高負載首頁仍有來源逾時                    |
-| 同候選獨審、CI、合併 dev | 目前僅為進度提交                                                                                                                           | 未交接，未執行候選 CI                                                                                                                                                                                                                                                                             | 待同版 Claude2 獨審、必要 CI 及原整合流程 |
+| 驗收項                   | 依據及舊版 → 本輪                                                                               | 檢查與證據                                                                                                                                                                                                                                         | 未驗或限制                          |
+| ------------------------ | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| 四種原因                 | `read-dev-request-latency.py` 與兩站分段時間。基線新增案例有 3 個錯誤，`ed58939b0c` 後 7 項通過 | `python3 -m unittest tools/ci/test_read_dev_request_latency.py`，退出 1 → 0，`reader-{red,green}.log`。`de38b21f56` 合跑 `test_delivery_workflow_contract.py`、`test_read_dev_fleet_document_failure_log.py` 共 143 項退出 0，`workflow-check.log` | 雲端缺跨服務逐筆追蹤                |
+| 整批放行                 | `forward`、`DashboardPage` 及 API，`orig`、`both`、`nobulk` 如上                                | 實際重現兩站請求不同時開始、集中完成，退出碼 1、2、1 保留                                                                                                                                                                                          | 僅 VM，未逐筆複製雲端               |
+| 三項各不超過五秒         | 兩個舊版資源組合均失敗，修正後兩組皆通過                                                        | `verify/compare-latency.log`、`verify/{pre1,pre2,post1,post2}*` 及上表，`verify.py` 退出 0                                                                                                                                                         | 僅隔離 VM，未部署                   |
+| 首頁數字、完整性及反例   | 同時比較完整清單、看板與首頁，並檢查拒絕、逾時和分頁截斷                                        | `verify/compare.log`、`verify/assign.log`、`verify/postgres.log` 與下列回歸，均退出 0                                                                                                                                                              | HTTP 資料為合成案例                 |
+| 同候選獨審、CI、合併 dev | 由原卡鎖定候選及 PR                                                                             | 本機結果不能代替獨審、必要 CI 或合併紀錄                                                                                                                                                                                                           | 待 Claude2 同 SHA 獨審及 GitHub bus |
 
 以下本機檢查以 `de38b21f56` 的應用來源為準，先列通過項，另保留瀏覽器環境設定失敗的紀錄。
 
