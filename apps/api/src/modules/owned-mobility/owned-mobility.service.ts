@@ -578,6 +578,10 @@ const NON_BYPASSABLE_HARD_REASON_CODES: ReadonlySet<string> = new Set([
   "INCIDENT_MATCHING_SUPPRESSION",
 ]);
 
+export const PENDING_DISPATCH_JOB_STATUSES: ReadonlySet<
+  DispatchJobRecord["status"]
+> = new Set(["matching", "reserved", "queued", "redispatch_required"]);
+
 /** In-memory twin of the repository's open-or-recent SQL predicate. */
 function isOrderOpenOrRecent(
   order: Pick<OwnedOrderRecord, "status" | "createdAt">,
@@ -7876,7 +7880,13 @@ export class OwnedMobilityService
     return this.cloneOrder(order);
   }
 
-  listDispatchJobs() {
+  listDispatchJobs(view: "status"): Pick<DispatchJobRecord, "status">[];
+  listDispatchJobs(): DispatchJobRecord[];
+  listDispatchJobs(view?: "status") {
+    // A status count needs neither an order lookup nor a live ETA. Never
+    // return stored ETAs on this path as if they were current.
+    if (view === "status")
+      return this.dispatchJobs.map(({ status }) => ({ status }));
     return this.dispatchJobs.map((job) => this.buildDispatchJobSnapshot(job));
   }
 
