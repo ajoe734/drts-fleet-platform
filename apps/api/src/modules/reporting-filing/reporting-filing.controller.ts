@@ -154,11 +154,20 @@ export class ReportingFilingController {
   async listReportJobs(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Headers("x-request-id") requestId?: string,
+    @Query("view") view?: string,
   ) {
     const items = await this.reportingFilingService.listReportJobsForRead(
       requestId,
       identity,
     );
+    // Access policy, export exclusions and the list audit all apply before
+    // projection. Do not send report rows or artifacts to the dashboard.
+    if (view === "dashboard") {
+      return toApiSuccessEnvelope(
+        toApiListData(items.map(({ status }) => ({ status }))),
+        requestId,
+      );
+    }
     return toApiSuccessEnvelope(toApiListData(items), requestId);
   }
 

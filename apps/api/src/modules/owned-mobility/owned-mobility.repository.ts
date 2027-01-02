@@ -712,7 +712,7 @@ export class OwnedMobilityRepository {
 
   async listOrdersForRead(
     orderIds?: readonly string[],
-    window?: OpenOrRecentWindow,
+    window?: OpenOrRecentWindow | "open",
   ): Promise<OwnedOrderRecord[]> {
     if (!this.isEnabled() || orderIds?.length === 0) return [];
     const { text, values } = this.orderListQuery(orderIds, window);
@@ -735,7 +735,7 @@ export class OwnedMobilityRepository {
    * of garbage per reply when 200 were fetched at a time.
    */
   async *streamOrdersForRead(
-    window?: OpenOrRecentWindow,
+    window?: OpenOrRecentWindow | "open",
   ): AsyncGenerator<OwnedOrderRecord, void, undefined> {
     if (!this.isEnabled()) return;
     const { text, values } = this.orderListQuery(undefined, window);
@@ -765,7 +765,7 @@ export class OwnedMobilityRepository {
 
   private orderListQuery(
     orderIds?: readonly string[],
-    window?: OpenOrRecentWindow,
+    window?: OpenOrRecentWindow | "open",
   ) {
     const predicates: string[] = [];
     const values: unknown[] = [];
@@ -773,7 +773,9 @@ export class OwnedMobilityRepository {
       values.push(orderIds);
       predicates.push(`order_id = ANY($${values.length}::varchar[])`);
     }
-    if (window) {
+    if (window === "open") {
+      predicates.push(`status NOT IN (${CLOSED_ORDER_STATUSES_SQL})`);
+    } else if (window) {
       values.push(window.createdSince.toISOString());
       predicates.push(openOrRecentOrderPredicate(`$${values.length}`));
     }
@@ -889,8 +891,27 @@ export class OwnedMobilityRepository {
   async listDispatchJobsForRead(
     window?: OpenOrRecentWindow,
     orderId?: string,
+    pendingForClosed?: readonly DispatchJobRecord["status"][],
   ): Promise<DispatchJobRecord[]> {
     if (!this.isEnabled()) return [];
+    // Keep every job (in the same order) for an open order. A recent
+    // terminal order can still have a job counted in queue depth and ETA.
+    if (orderId === undefined && window && pendingForClosed) {
+      const result = await this.databaseService!.query<JsonRecordRow>(
+        `SELECT j.record FROM ops.phase1_dispatch_jobs j
+         JOIN ops.phase1_owned_orders o ON o.order_id = j.order_id
+         WHERE o.status NOT IN (${CLOSED_ORDER_STATUSES_SQL})
+            OR (o.created_at >= $1::timestamptz AND j.status = ANY($2::varchar[]))
+         ORDER BY j.created_at DESC, j.dispatch_job_id`,
+        [window.createdSince.toISOString(), pendingForClosed],
+      );
+      return result.rows.map((row) =>
+        this.parseRecord<DispatchJobRecord>(
+          row.record,
+          "ops.phase1_dispatch_jobs",
+        ),
+      );
+    }
     // A job is in the window when its order is, so the dispatch board never
     // shows an order without its jobs or a job without its order.
     const where =
