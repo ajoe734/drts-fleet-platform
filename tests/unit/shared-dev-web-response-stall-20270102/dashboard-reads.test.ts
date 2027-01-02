@@ -1,9 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { text } from "node:stream/consumers";
 import { expect, it, vi } from "vitest";
 import type { DispatchJobRecord, OwnedOrderRecord } from "@drts/contracts";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
+import { DatabaseService } from "../../../apps/api/src/common/db";
 import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
+import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { PENDING_DISPATCH_JOB_STATUSES } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { ReportingFilingController } from "../../../apps/api/src/modules/reporting-filing/reporting-filing.controller";
 import { ReportingFilingService } from "../../../apps/api/src/modules/reporting-filing/reporting-filing.service";
 import { buildDispatchInsights } from "../../../apps/ops-console-web/lib/ops-analytics";
@@ -63,6 +67,8 @@ function history() {
     (await controller.listDispatchJobs(undefined, days, orderId, view)).data
       .items;
   return {
+    orders,
+    dispatchJobs,
     readOrders,
     readJobs,
     service,
@@ -119,6 +125,58 @@ it("retains old open orders, all their jobs and every pending job in the origina
     code: "RECENT_DAYS_INVALID",
   });
 });
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "selects the same rows in PostgreSQL, preserving ties and the order-based window",
+  async () => {
+    const db = new DatabaseService();
+    const repo = new OwnedMobilityRepository(db);
+    const prefix = randomUUID();
+    const { orders, dispatchJobs } = history();
+    const window = { createdSince: new Date(Date.now() - 30 * 86400000) };
+    const rollback = new Error("rollback dashboard fixtures");
+    try {
+      await expect(
+        db.withTransaction(async () => {
+          await repo.persistChanges({
+            orders: orders.map((o) => ({
+              ...o,
+              orderId: prefix + o.orderId,
+              orderNo: prefix + o.orderId,
+            })),
+            dispatchJobs: dispatchJobs.map((j) => ({
+              ...j,
+              orderId: prefix + j.orderId,
+              dispatchJobId: prefix + j.dispatchJobId,
+            })),
+          });
+          const ids = orders.map((o) => prefix + o.orderId);
+          const open = await repo.listOrdersForRead(ids, "open");
+          expect(open.map((o) => o.orderId)).toEqual([prefix + "old-open"]);
+          const own = (jobs: DispatchJobRecord[]) =>
+            jobs.filter((j) => j.dispatchJobId.startsWith(prefix));
+          const board = own(await repo.listDispatchJobsForRead(window));
+          const selected = own(
+            await repo.listDispatchJobsForRead(window, undefined, [
+              ...PENDING_DISPATCH_JOB_STATUSES,
+            ]),
+          );
+          expect(board).toHaveLength(7);
+          expect(
+            selected.map((j) => j.dispatchJobId.slice(prefix.length)),
+          ).toEqual(["a", "c", "e", "f", "g"]);
+          expect(buildDispatchInsights(open, selected)).toEqual(
+            buildDispatchInsights(open, board),
+          );
+          expect(own(await repo.listDispatchJobsForRead())).toHaveLength(8);
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+    } finally {
+      await db.onModuleDestroy();
+    }
+  },
+);
 
 it("projects report statuses after evidence access, export exclusion and audit, retaining list completeness", async () => {
   const ops = {
