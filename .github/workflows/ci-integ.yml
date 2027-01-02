@@ -54,6 +54,11 @@ on:
         required: false
         default: false
         type: boolean
+      readonly_dev_request_latency:
+        description: "Read Cloud Run request times only. JSON array of up to six {services:[api,passenger,ops,admin],start,end} UTC windows of at most 180s each"
+        required: false
+        default: ""
+        type: string
       owned_referral_business:
         description: "Opt in to one owned synthetic business ride on the existing shared Referral Demo; never deploys"
         required: false
@@ -1066,6 +1071,49 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  readonly-dev-request-latency:
+    if: github.event_name == 'workflow_dispatch' && inputs.readonly_dev_request_latency != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_DEFINITION_SHA: ${{ inputs.ref }}
+      DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+      DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify immutable checkout, live dev target and bounded windows before authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_DEFINITION_SHA"
+          jq -er '.inputs.readonly_dev_request_latency' "$GITHUB_EVENT_PATH" |
+            python3 operations/verification/read-dev-request-latency.py --check
+      - name: Authenticate existing deploy identity for read-only Cloud Logging
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Read request times and instance starts without invoking the product
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -er '.inputs.readonly_dev_request_latency' "$GITHUB_EVENT_PATH" |
+            python3 operations/verification/read-dev-request-latency.py --output .artifacts/dev-request-latency/windows.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-request-latency-${{ github.run_id }}
+          path: .artifacts/dev-request-latency/windows.json
+          if-no-files-found: error
+          retention-days: 14
+
   readonly-scheduler-restart-export:
     if: github.event_name == 'workflow_dispatch' && inputs.readonly_scheduler_restart_export == true
     runs-on: ubuntu-latest
@@ -1919,6 +1967,8 @@ jobs:
           python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -v
       - name: Verify fixed Fleet read-only diagnostic contracts
         run: python3 -m unittest tools/ci/test_read_dev_fleet_document_failure_log.py
+      - name: Verify shared dev request latency redaction and scope
+        run: python3 -m unittest tools/ci/test_read_dev_request_latency.py
       - name: Verify live mail Python unit tests
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-mail-001 -p 'test_*.py' -v
       - name: Verify live invoice mail Python unit tests
@@ -2498,6 +2548,47 @@ jobs:
           retention-days: 14
       - name: Apply migrations
         run: pnpm db:migrate
+      - name: Verify bounded API checkout and recovery with all six pool slots occupied
+        working-directory: apps/api
+        env:
+          DATABASE_POOL_MAX: "6"
+        run: |
+          timeout 30s node --require tsx/cjs <<'JS'
+          const assert = require("node:assert/strict");
+          const { DatabaseService } = require("./src/common/db/database.service.ts");
+          const { PassengerOtpRepository } = require("./src/modules/passenger-app/otp/passenger-otp.repository.ts");
+          const db = new DatabaseService();
+          const otp = new PassengerOtpRepository(db);
+          async function verify() {
+            const held = await Promise.all(Array.from({length: 6}, () => db.connect()));
+            let entered = 0;
+            const work = [
+              () => db.query("SELECT 1"),
+              () => db.withTransaction(async () => { entered++; }),
+              () => otp.transaction(async () => { entered++; }),
+            ];
+            try {
+              const start = performance.now();
+              await Promise.all(Array.from({length: 14}, (_, i) =>
+                assert.rejects(work[i % work.length](), error =>
+                  error.getStatus() === 503 && error.code === "SERVICE_DEGRADED" &&
+                  error.getResponse().error.details.reason === "DATABASE_POOL_ACQUIRE_TIMEOUT")));
+              assert(performance.now() - start < 7000);
+              assert.equal(db.pool.waitingCount, 0);
+            } finally {
+              held.forEach(client => client.release());
+            }
+            await Promise.all(Array.from({length: 6}, () =>
+              db.withTransaction(() => otp.transaction(tx => tx.now()))));
+            assert.equal(entered, 0);
+            assert.equal(db.pool.idleCount, db.pool.totalCount);
+            await assert.rejects(db.query("SELECT 1 / 0"), {code: "22012"});
+          }
+          verify().finally(() => db.onModuleDestroy()).catch(error => {
+            console.error(error.code ?? error.name);
+            process.exitCode = 1;
+          });
+          JS
       - name: Run integration tests
         run: pnpm run test:integration
       - name: Run PostgreSQL UAT gates serially

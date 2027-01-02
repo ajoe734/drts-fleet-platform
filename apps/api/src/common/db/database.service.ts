@@ -9,6 +9,36 @@ import {
   type QueryResultRow,
 } from "pg";
 
+import { ApiRequestError } from "../api-envelope";
+
+// pg-pool removes an expired waiter and disposes of a stalled handshake.
+// A Promise.race around query/connect could instead run SQL or leak a late
+// checkout after the caller had already received an error.
+const POOL_ACQUIRE_TIMEOUT_MS = 5_000;
+
+function rethrowPoolError(error: unknown): never {
+  // pg-pool 3.13 has no error code for either acquisition timeout. Never
+  // translate a PostgreSQL error (including a statement or lock timeout).
+  if (
+    error instanceof Error &&
+    !("code" in error) &&
+    (error.message === "timeout exceeded when trying to connect" ||
+      error.message === "Connection terminated due to connection timeout")
+  ) {
+    const unavailable = new ApiRequestError(
+      503,
+      "SERVICE_DEGRADED",
+      "Timed out acquiring a database connection.",
+      { reason: "DATABASE_POOL_ACQUIRE_TIMEOUT" },
+      true,
+    );
+    // Preserve the recoverable storage classification for delivery intents.
+    unavailable.cause = { code: "ETIMEDOUT" };
+    throw unavailable;
+  }
+  throw error;
+}
+
 export function resolveDatabasePoolMax(rawValue: string | undefined) {
   if (rawValue === undefined || rawValue.trim() === "") {
     return undefined;
@@ -54,6 +84,12 @@ export class DatabaseService implements OnModuleDestroy {
 
   constructor(@Optional() poolOverride?: Pool) {
     if (poolOverride) {
+      if (
+        poolOverride.options &&
+        !poolOverride.options.connectionTimeoutMillis
+      ) {
+        poolOverride.options.connectionTimeoutMillis = POOL_ACQUIRE_TIMEOUT_MS;
+      }
       this.pool = poolOverride;
       return;
     }
@@ -68,6 +104,7 @@ export class DatabaseService implements OnModuleDestroy {
     this.pool = new Pool({
       connectionString,
       max: resolveDatabasePoolMax(process.env.DATABASE_POOL_MAX),
+      connectionTimeoutMillis: POOL_ACQUIRE_TIMEOUT_MS,
     });
   }
 
@@ -174,7 +211,7 @@ export class DatabaseService implements OnModuleDestroy {
       }
     }
 
-    const rawClient = await this.pool.connect();
+    const rawClient = await this.connect();
     let queryChain: Promise<void> = Promise.resolve();
     const enqueueRawQuery = <R extends QueryResultRow = QueryResultRow>(
       textOrConfig: string | QueryConfig,
@@ -248,7 +285,9 @@ export class DatabaseService implements OnModuleDestroy {
       throw new Error("DATABASE_URL is not configured");
     }
 
-    return this.pool.query<T>(text, values as unknown[]);
+    return this.pool
+      .query<T>(text, values as unknown[])
+      .catch(rethrowPoolError);
   }
 
   async connect(): Promise<PoolClient> {
@@ -261,7 +300,7 @@ export class DatabaseService implements OnModuleDestroy {
       throw new Error("DATABASE_URL is not configured");
     }
 
-    return this.pool.connect();
+    return this.pool.connect().catch(rethrowPoolError);
   }
 
   async onModuleDestroy() {

@@ -1683,16 +1683,23 @@ jobs:
               --project "${{ needs.prepare.outputs.project_id }}"
           fi
 
+          # Concurrent dashboard reads allocate several large JSON lists.
+          # Keep the image's old-space limit and six database connections.
+          # The young generation and extra CPU reduce pauses during collection.
           operations/deployment/deploy-cloud-run-service.sh "${{ needs.prepare.outputs.api_service }}" \
             --region "${{ needs.prepare.outputs.region }}" \
             --image "$IMAGE" \
             --port 3001 \
+            --command node \
+            --args=--max-old-space-size=256,--max-semi-space-size=16,dist/main.js \
             --ingress all \
             --set-cloudsql-instances "${{ needs.prepare.outputs.cloudsql }}" \
             --service-account "${{ needs.prepare.outputs.runtime_service_account }}" \
             --set-secrets "$api_secrets" \
             --set-env-vars "$API_ENV_VARS" \
             ${{ needs.prepare.outputs.api_exposure_flag }} \
+            --cpu 2 \
+            --memory 1Gi \
             --min-instances 1 \
             --no-cpu-throttling \
             --max-instances 1 \
