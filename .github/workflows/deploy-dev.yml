@@ -2463,6 +2463,28 @@ jobs:
           echo "partner_booking=${partner_booking_url}" >> "$GITHUB_OUTPUT"
           echo "voice_media_worker=${voice_media_worker_url}" >> "$GITHUB_OUTPUT"
 
+      - name: Verify API tenant state
+        env:
+          API_URL: ${{ steps.urls.outputs.api }}
+          CANDIDATE_SHA: ${{ needs.deploy.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          body="$(mktemp)"
+          trap 'rm -f "$body"' EXIT
+          status="$(curl --silent --show-error --fail \
+            --retry 10 --retry-all-errors --retry-delay 3 --max-time 30 \
+            --output "$body" --write-out '%{http_code}' "${API_URL}/api/health")"
+          [[ "$status" == 200 ]]
+          jq --exit-status --slurp --arg sha "$CANDIDATE_SHA" '
+            length == 1 and (.[0] |
+              .service == "api" and .candidateSha == $sha and
+              .status == "ok" and .tenantStateReady == true)
+          ' "$body" >/dev/null || {
+            echo "::error::The candidate API did not confirm tenant state readiness." >&2
+            exit 1
+          }
+
       # gcloud auth print-identity-token, and IAM credentials API generateIdToken
       # called with an *already-impersonated* SA access token (self-impersonation),
       # both fail silently under Workload Identity Federation: the WIF principal's
