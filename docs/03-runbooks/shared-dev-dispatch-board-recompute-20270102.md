@@ -61,6 +61,14 @@ Claude2 退回 `606c0277182883c285bab15dc35124691b0dff0b`。在這個版本，�
 
 `rebuild-old.cjs` 和 `rebuild-base.cjs` 以專案 TypeScript 設定編譯 Git 中有差異的模組，先核對當前輸出與 API 建置逐位元相同，再將對照版唯讀掛載到測試容器。對照版依 `MEASURED` 和 `reproduce-*.log` 核對，`checks` 記錄執行腳本的工作樹 SHA 及退出碼。原部署版重測 3,084 筆歷史派遣停頓 4,706 ms，見 `base-scaled.log`。待後續處理的兩項仍是跨業者拒絕稽核寫入量（一次清單加 20 組候選寫入 3,560 筆）與全量司機任務的停頓。
 
+### 先用乘客 App 建單再開看板
+
+冷啟動時，合成訂單有授權 ID，但記憶體尚未登記對應業者，清單會保留原 ETA。透過 `POST /api/passenger-app/rides` 建一筆預約後，`buildAndPersistMultiTaxiRide` 呼叫 `registerOperatingAuthorizationOperator`，原有 20 筆就能顯示即時 ETA。兩版行為相同。首次 Chromium 核對誤用冷啟動的 13 分鐘，畫面為 243 分鐘，見 `authorized/first-browser/`。以下兩版都先建單，再重設計時。新預約沒有新增派遣。
+
+- 退回版 `606c0277` 的 `old-primed-t20.log` 對照 `73d0f85502e2a35d8ad978d4ba2d354d4c274d5f` 的 `73d0f855/candidate-primed-t20.log`。兩次 3,081 筆清單的最長停頓 2,198 → 389 ms，供車整理 3,602 → 2 次。有序清單與每筆即時 ETA（242–244 分鐘）相同。
+- 退回版讀一次清單再並行讀候選和訂單，首次 20 筆候選有 4 筆回 503，客戶端收到取得資料庫連線逾時。見 `old-primed-page.log` 及 `old-primed-page-dbrec-*.jsonl`。同條件重跑 22 筆 GET 均 200，才取得完整候選用於比對。重跑與修正版最長停頓 1,949 → 196 ms，候選內容與順序相同，見 `old-primed-repeat-page.log`、`73d0f855/candidate-primed-verify.log`。
+- Chromium 依退回版建單後的清單逐列核對 20 筆單號與 ETA。開頁時另發五項 GET，整組 42 筆 GET 均 200，無連線池逾時，見 `73d0f855/candidate-overlap-t20.log`。此節檔案均相對於 `authorized/`，最終候選另查該目錄下的 `candidate-*`。
+
 ## 檢查及重跑
 
 | 觸發情境                                                      | 版本、命令、結果與限制                                                                                                                                                                                                                                                                                                                       |
@@ -104,6 +112,7 @@ DB_TEMPLATE=mixed timeout -k 15 225 bash "$E/during.sh" during 2 1024 16
 ```bash
 timeout 25 python3 "$E/verify-auth.py" candidate old-stale-page
 timeout 25 python3 "$E/verify-auth.py" candidate-fresh candidate-old-fresh-page candidate
+timeout 25 python3 "$E/verify-auth.py" candidate-primed old-primed-repeat-page candidate-primed old-primed-t20
 timeout 25 python3 "$E/verify.py" candidate
 timeout 25 python3 "$E/verify-during.py" candidate-during-t20
 timeout 25 python3 "$E/verify-during.py" candidate-during
