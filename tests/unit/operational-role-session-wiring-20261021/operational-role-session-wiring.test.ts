@@ -6554,7 +6554,7 @@ print(json.dumps(doc["jobs"]["operational-candidate-acceptance"]["steps"]))`,
     const stepOutcomes: Record<string, string> = {};
     const executed: string[] = [];
     const skipped: string[] = [];
-    let jobFailed = false;
+    const jobFailed = false;
 
     await withLoopbackApi(
       (method, urlPath, headers) => {
