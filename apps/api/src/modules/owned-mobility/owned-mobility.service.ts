@@ -578,12 +578,17 @@ const NON_BYPASSABLE_HARD_REASON_CODES: ReadonlySet<string> = new Set([
   "INCIDENT_MATCHING_SUPPRESSION",
 ]);
 
+export const PENDING_DISPATCH_JOB_STATUSES: ReadonlySet<
+  DispatchJobRecord["status"]
+> = new Set(["matching", "reserved", "queued", "redispatch_required"]);
+
 /** In-memory twin of the repository's open-or-recent SQL predicate. */
 function isOrderOpenOrRecent(
   order: Pick<OwnedOrderRecord, "status" | "createdAt">,
-  window: OpenOrRecentWindow,
+  window: OpenOrRecentWindow | "open",
 ) {
   if (order.status !== "completed" && order.status !== "cancelled") return true;
+  if (window === "open") return false;
   const createdAt = Date.parse(order.createdAt);
   return !Number.isNaN(createdAt) && createdAt >= window.createdSince.getTime();
 }
@@ -3160,10 +3165,11 @@ export class OwnedMobilityService
   // Public HTTP reads use committed rows. Synchronous internal callers retain
   // their original contract; a database miss/error must never revive a cache.
   /** `window` narrows the read to open orders plus closed ones created on or
-   * after `createdSince` (the Ops working lists). Omitted: every order. */
+   * after `createdSince` (Ops working lists), or just the open orders for
+   * the dashboard. Omitted: every order. */
   async listOrdersForRead(
     orderIds?: readonly string[],
-    window?: OpenOrRecentWindow,
+    window?: OpenOrRecentWindow | "open",
   ) {
     const orders = this.ownedMobilityRepository?.isEnabled()
       ? await this.ownedMobilityRepository.listOrdersForRead(orderIds, window)
@@ -3178,7 +3184,7 @@ export class OwnedMobilityService
   /** What `listOrdersForRead(undefined, window)` returns, one order at a time,
    * for the reply that carries the complete list. */
   async *streamOrdersForRead(
-    window?: OpenOrRecentWindow,
+    window?: OpenOrRecentWindow | "open",
   ): AsyncGenerator<OwnedOrderRecord, void, undefined> {
     if (!this.ownedMobilityRepository?.isEnabled()) {
       yield* await this.listOrdersForRead(undefined, window);
@@ -7876,29 +7882,48 @@ export class OwnedMobilityService
     return this.cloneOrder(order);
   }
 
-  listDispatchJobs() {
+  listDispatchJobs(view: "status"): Pick<DispatchJobRecord, "status">[];
+  listDispatchJobs(): DispatchJobRecord[];
+  listDispatchJobs(view?: "status") {
+    // A status count needs neither an order lookup nor a live ETA. Never
+    // return stored ETAs on this path as if they were current.
+    if (view === "status")
+      return this.dispatchJobs.map(({ status }) => ({ status }));
     return this.dispatchJobs.map((job) => this.buildDispatchJobSnapshot(job));
   }
 
-  async listDispatchJobsForRead(window?: OpenOrRecentWindow, orderId?: string) {
+  async listDispatchJobsForRead(
+    window?: OpenOrRecentWindow,
+    orderId?: string,
+    view?: "dashboard",
+  ) {
     if (!this.ownedMobilityRepository?.isEnabled()) {
       if (orderId !== undefined)
         return this.dispatchJobs
           .filter((job) => job.orderId === orderId)
           .map((job) => this.buildDispatchJobSnapshot(job));
       if (!window) return this.listDispatchJobs();
-      const inWindow = new Set(
+      const inWindow = new Map(
         this.orders
           .filter((order) => isOrderOpenOrRecent(order, window))
-          .map((order) => order.orderId),
+          .map((order) => [order.orderId, order]),
       );
       return this.dispatchJobs
-        .filter((job) => inWindow.has(job.orderId))
+        .filter((job) => {
+          const order = inWindow.get(job.orderId);
+          return (
+            order &&
+            (view !== "dashboard" ||
+              isOrderOpenOrRecent(order, "open") ||
+              PENDING_DISPATCH_JOB_STATUSES.has(job.status))
+          );
+        })
         .map((job) => this.buildDispatchJobSnapshot(job));
     }
     const jobs = await this.ownedMobilityRepository.listDispatchJobsForRead(
       window,
       orderId,
+      view === "dashboard" ? [...PENDING_DISPATCH_JOB_STATUSES] : undefined,
     );
     const orders = new Map(
       (

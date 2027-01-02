@@ -238,7 +238,11 @@ export class OwnedMobilityController {
   > = {
     driver_accept_task: ["accept_task", "driver_accept_task"],
     driver_reject_task: ["reject_task", "driver_reject_task"],
-    driver_depart_task: ["depart_task", "depart_waypoint", "driver_depart_task"],
+    driver_depart_task: [
+      "depart_task",
+      "depart_waypoint",
+      "driver_depart_task",
+    ],
     driver_arrived_pickup: [
       "arrive_pickup",
       "arrive_waypoint",
@@ -260,10 +264,8 @@ export class OwnedMobilityController {
     if (!this.auditNotificationService) {
       return undefined;
     }
-    const matchingActionNames =
-      OwnedMobilityController.OWNED_TASK_AUDIT_ACTION_NAMES[actionName] ?? [
-        actionName,
-      ];
+    const matchingActionNames = OwnedMobilityController
+      .OWNED_TASK_AUDIT_ACTION_NAMES[actionName] ?? [actionName];
     const existing = this.auditNotificationService
       .getAuditLogsSnapshot?.()
       ?.find(
@@ -516,10 +518,12 @@ export class OwnedMobilityController {
   async listOrders(
     @Headers("x-request-id") requestId?: string,
     @Query("recentDays") recentDays?: string,
+    @Query("view") view?: string,
   ): Promise<StreamableFile> {
+    const window = parseRecentDaysWindow(recentDays);
     const chunks = [Buffer.from('{"data":{"items":[')];
     for await (const order of this.ownedMobilityService.streamOrdersForRead(
-      parseRecentDaysWindow(recentDays),
+      view === "dashboard" && window ? "open" : window,
     )) {
       const separator = chunks.length > 1 ? "," : "";
       chunks.push(
@@ -1367,12 +1371,14 @@ export class OwnedMobilityController {
     @Headers("x-request-id") requestId?: string,
     @Query("recentDays") recentDays?: string,
     @Query("orderId") orderId?: string,
+    @Query("view") view?: string,
   ) {
     return toApiSuccessEnvelope(
       {
         items: await this.ownedMobilityService.listDispatchJobsForRead(
           parseRecentDaysWindow(recentDays),
           orderId,
+          view === "dashboard" ? view : undefined,
         ),
       },
       requestId,
@@ -1519,12 +1525,11 @@ export class OwnedMobilityController {
         items,
         identity,
       );
-      const decoratedItems =
-        await this.decorateDriverTasksWithAvailableActions(
-          items,
-          context.matchingSuppressions,
-          identity,
-        );
+      const decoratedItems = await this.decorateDriverTasksWithAvailableActions(
+        items,
+        context.matchingSuppressions,
+        identity,
+      );
       return toApiSuccessEnvelope(
         {
           items: decoratedItems,

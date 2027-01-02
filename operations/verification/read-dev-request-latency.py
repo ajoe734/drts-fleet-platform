@@ -3,10 +3,12 @@
 
 import argparse
 from datetime import datetime, timedelta
+from ipaddress import ip_address, IPv6Address
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -97,7 +99,29 @@ def validate(environ, raw):
     return windows
 
 
-def project(row, start, end, groups):
+def source_group(value, sources):
+    # Never publish a stable digest of a small, enumerable address space.
+    # The in-memory mapping is discarded after this one artifact.
+    if not isinstance(value, str) or "%" in value:
+        return None
+    try:
+        address = ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(address, IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    if address not in sources:
+        sources[address] = secrets.token_hex(12)
+    return sources[address]
+
+
+def response_bytes(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def project(row, start, end, groups, sources):
     resource = row["resource"]
     labels = resource["labels"]
     service = labels["service_name"]
@@ -123,12 +147,14 @@ def project(row, start, end, groups):
         "timestamp": timestamp,
         "method": method if method in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD") else "OTHER",
         "path": route(request.get("requestUrl")),
+        "responseBytes": response_bytes(request.get("responseSize")),
+        "sourceGroup": source_group(request.get("remoteIp"), sources),
         "status": status if type(status) is int and 100 <= status <= 599 else None,
         "latency": latency if isinstance(latency, str) and re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,9})?s", latency) else None,
     })
 
 
-def read_window(services, start, end):
+def read_window(services, start, end, sources):
     groups = {SERVICES[name]: [] for name in services}
     selector = " OR ".join(f'resource.labels.service_name="{name}"' for name in groups)
     query = (
@@ -148,7 +174,7 @@ def read_window(services, start, end):
     if not isinstance(rows, list) or len(rows) > MAX_ROWS:
         raise ValueError
     for row in rows:
-        project(row, start, end, groups)
+        project(row, start, end, groups, sources)
     return {"start": start, "end": end, "services": groups}
 
 
@@ -161,7 +187,8 @@ def main():
     try:
         windows = validate(os.environ, sys.stdin.read(8193))
         if not args.check:
-            snapshots = [read_window(**window) for window in windows]
+            sources = {}
+            snapshots = [read_window(**window, sources=sources) for window in windows]
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(snapshots, indent=2) + "\n")
     except (ValueError, TypeError, KeyError, RecursionError, OSError, subprocess.SubprocessError):

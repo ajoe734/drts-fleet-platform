@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import type {
+  ApiPageInfo,
   ComplaintCaseRecord,
   ComplaintCaseStatus,
   CrossAppResourceLink,
@@ -59,8 +60,9 @@ import {
   resolveOpsStaleLocationKpi,
 } from "./observability-read-state";
 import {
-  OPS_DISPATCH_TASKS_WORKING_LIST,
-  OPS_ORDERS_WORKING_LIST,
+  OPS_DASHBOARD_DISPATCH_TASKS,
+  OPS_DASHBOARD_ORDERS,
+  OPS_DASHBOARD_REPORTS,
 } from "@/lib/working-lists";
 
 type IdentitySummary = { realm?: string; actorType?: string } | null;
@@ -801,9 +803,21 @@ export default async function DashboardPage() {
       const response = await read(path.split("?")[0]!, () =>
         client.getListEnvelope<T>(path),
       );
-      if (!Array.isArray(response.data?.items)) throw new Error("Invalid list");
+      const data: { items: T[]; pageInfo?: ApiPageInfo } = response.data;
+      if (!Array.isArray(data?.items)) throw new Error("Invalid list");
+      // Most working lists are unpaged. Reject explicit evidence of a
+      // partial response before it contributes to counts or queue ranking.
+      const page = data.pageInfo;
+      if (
+        page !== undefined &&
+        (page.page !== 1 ||
+          page.totalItems !== data.items.length ||
+          page.totalPages !== (data.items.length ? 1 : 0))
+      ) {
+        throw new Error("Incomplete dashboard list");
+      }
       return {
-        items: response.data.items,
+        items: data.items,
         timestamp: response.meta.timestamp,
         label,
         failure: null,
@@ -816,12 +830,75 @@ export default async function DashboardPage() {
       return { items: [] as T[], timestamp: null, label, failure };
     }
   };
+  // Start the dependent reads as soon as these two sources settle. The
+  // other cards run concurrently and all reads share the render deadline.
+  async function loadQueue() {
+    const [ordersResponse, dispatchJobsResponse] = await Promise.all([
+      list<OwnedOrderRecord>(OPS_DASHBOARD_ORDERS, "dashboard.activeOrders"),
+      list<DispatchJobRecord>(
+        OPS_DASHBOARD_DISPATCH_TASKS,
+        "dashboard.queueDepth",
+      ),
+    ]);
+    const orders = ordersResponse.items.filter(
+      (order) => order.status !== "completed" && order.status !== "cancelled",
+    );
+    const dispatchJobs = dispatchJobsResponse.items;
+    const jobByOrderId = new Map(dispatchJobs.map((job) => [job.orderId, job]));
+    const queueFailure = ordersResponse.failure ?? dispatchJobsResponse.failure;
+    const visible = queueFailure
+      ? []
+      : [...orders]
+          .sort((left, right) => {
+            const leftState = getVisibleStateCode(
+              left,
+              jobByOrderId.get(left.orderId),
+            );
+            const rightState = getVisibleStateCode(
+              right,
+              jobByOrderId.get(right.orderId),
+            );
+            const leftPriority = OWNED_STATE_PRIORITY[leftState] ?? 99;
+            const rightPriority = OWNED_STATE_PRIORITY[rightState] ?? 99;
+            if (leftPriority !== rightPriority) {
+              return leftPriority - rightPriority;
+            }
+
+            const leftTimestamp = left.updatedAt ?? left.createdAt ?? "";
+            const rightTimestamp = right.updatedAt ?? right.createdAt ?? "";
+            return rightTimestamp.localeCompare(leftTimestamp);
+          })
+          .slice(0, 5);
+    const assignments = await Promise.all(
+      visible.map(async (order) => ({
+        order,
+        job: jobByOrderId.get(order.orderId),
+        tasks: await list<DriverTaskRecord>(
+          `/api/driver/tasks?orderId=${encodeURIComponent(order.orderId)}`,
+          "dispatch.detail.assignment.current",
+        ),
+      })),
+    );
+    return {
+      ordersResponse,
+      dispatchJobsResponse,
+      orders,
+      dispatchJobs,
+      queueFailure,
+      assignments,
+    };
+  }
   const [
     identity,
     healthResponse,
-    ordersResponse,
-    dispatchJobsResponse,
-    driverTasksResponse,
+    {
+      ordersResponse,
+      dispatchJobsResponse,
+      orders,
+      dispatchJobs,
+      queueFailure,
+      assignments,
+    },
     vehiclesResponse,
     driversResponse,
     shiftsResponse,
@@ -837,15 +914,7 @@ export default async function DashboardPage() {
       () => client.getIdentityContext() as Promise<IdentitySummary>,
     ).catch(() => null),
     read("health", () => loadHealthPayload(signal)).catch(() => null),
-    list<OwnedOrderRecord>(OPS_ORDERS_WORKING_LIST, "dashboard.activeOrders"),
-    list<DispatchJobRecord>(
-      OPS_DISPATCH_TASKS_WORKING_LIST,
-      "dashboard.queueDepth",
-    ),
-    list<DriverTaskRecord>(
-      "/api/driver/tasks",
-      "dispatch.detail.assignment.current",
-    ),
+    loadQueue(),
     list<VehicleRegistryRecord>(
       "/api/regulatory-registry/vehicles",
       "nav.vehicles",
@@ -860,7 +929,7 @@ export default async function DashboardPage() {
     ),
     list<IncidentRecord>("/api/incidents", "nav.incidents"),
     list<MaintenanceRecord>("/api/maintenance", "nav.maintenance"),
-    list<ReportJobRecord>("/api/reports/jobs", "nav.reports"),
+    list<Pick<ReportJobRecord, "status">>(OPS_DASHBOARD_REPORTS, "nav.reports"),
     loadOpsObservabilityReadState(() =>
       read("operational-observability", () =>
         client.getEnvelope<OperationalObservabilitySnapshot>(
@@ -888,7 +957,7 @@ export default async function DashboardPage() {
   const lists = [
     ordersResponse,
     dispatchJobsResponse,
-    driverTasksResponse,
+    ...assignments.map(({ tasks }) => tasks),
     vehiclesResponse,
     driversResponse,
     shiftsResponse,
@@ -898,11 +967,6 @@ export default async function DashboardPage() {
     complaintsResponse,
     forwardedOrdersResponse,
   ];
-  const orders = ordersResponse.items.filter(
-    (order) => order.status !== "completed" && order.status !== "cancelled",
-  );
-  const dispatchJobs = dispatchJobsResponse.items;
-  const driverTasks = driverTasksResponse.items;
   const vehicles = vehiclesResponse.items;
   const drivers = driversResponse.items;
   const shifts = shiftsResponse.items;
@@ -920,7 +984,8 @@ export default async function DashboardPage() {
     shifts,
     incidents,
     maintenance,
-    reportJobs,
+    // The shared overview only inspects status when counting failed reports.
+    reportJobs: reportJobs as ReportJobRecord[],
   });
   const criticalIncidentCount = incidents.filter(
     (incident: IncidentRecord) =>
@@ -973,7 +1038,10 @@ export default async function DashboardPage() {
   );
   const failedSources: UiHealthEnvelope["degradedServices"] = [];
   for (const { failure, label } of lists) {
-    if (failure) {
+    if (
+      failure &&
+      !failedSources.some((source) => source.service === t(label, locale))
+    ) {
       failedSources.push({
         service: t(label, locale),
         impact:
@@ -1155,76 +1223,41 @@ export default async function DashboardPage() {
     locale,
   });
 
-  const jobByOrderId = new Map<string, DispatchJobRecord>(
-    dispatchJobs.map((job: DispatchJobRecord) => [job.orderId, job]),
-  );
-  const tasksByOrderId = new Map<string, DriverTaskRecord[]>();
-  for (const task of driverTasks) {
-    const existing = tasksByOrderId.get(task.orderId);
-    if (existing) {
-      existing.push(task);
-    } else {
-      tasksByOrderId.set(task.orderId, [task]);
-    }
-  }
+  const queueRows: QueueRow[] = assignments.map(({ order, job, tasks }) => {
+    const task = pickCurrentTask(
+      tasks.items.filter((item) => item.orderId === order.orderId),
+    );
+    const state = getVisibleStateCode(order, job);
 
-  const queueRows: QueueRow[] = [...orders]
-    .sort((left, right) => {
-      const leftState = getVisibleStateCode(
-        left,
-        jobByOrderId.get(left.orderId),
-      );
-      const rightState = getVisibleStateCode(
-        right,
-        jobByOrderId.get(right.orderId),
-      );
-      const leftPriority = OWNED_STATE_PRIORITY[leftState] ?? 99;
-      const rightPriority = OWNED_STATE_PRIORITY[rightState] ?? 99;
-      if (leftPriority !== rightPriority) {
-        return leftPriority - rightPriority;
-      }
-
-      const leftTimestamp = left.updatedAt ?? left.createdAt ?? "";
-      const rightTimestamp = right.updatedAt ?? right.createdAt ?? "";
-      return rightTimestamp.localeCompare(leftTimestamp);
-    })
-    .slice(0, 5)
-    .map((order) => {
-      const job = jobByOrderId.get(order.orderId);
-      const task = pickCurrentTask(tasksByOrderId.get(order.orderId) ?? []);
-      const state = getVisibleStateCode(order, job);
-
-      return {
-        orderId: order.orderId,
-        orderNo: order.orderNo,
-        orderCell: (
-          <div style={queueStackStyle}>
-            <Link
-              href={`/dispatch/${encodeURIComponent(order.orderId)}`}
-              style={queueLinkStyle}
-            >
-              {order.orderNo}
-            </Link>
-            <span style={queueSubLabelStyle}>{order.orderId}</span>
-          </div>
-        ),
-        tenant: getTenantLabel(order),
-        pickup: getAddressLabel(order.pickup),
-        window: formatWindow(order, locale),
-        state,
-        stateCell: (
-          <Pill theme={theme} tone={getStateTone(state)} dot>
-            {formatOpsCodeLabel(locale, state)}
-          </Pill>
-        ),
-        driver: driverTasksResponse.failure
-          ? unavailable
-          : (task?.driverId ?? "—"),
-        eta: formatEtaLabel(
-          job?.latestEtaMinutes ?? order.etaSnapshot?.etaMinutes,
-        ),
-      };
-    });
+    return {
+      orderId: order.orderId,
+      orderNo: order.orderNo,
+      orderCell: (
+        <div style={queueStackStyle}>
+          <Link
+            href={`/dispatch/${encodeURIComponent(order.orderId)}`}
+            style={queueLinkStyle}
+          >
+            {order.orderNo}
+          </Link>
+          <span style={queueSubLabelStyle}>{order.orderId}</span>
+        </div>
+      ),
+      tenant: getTenantLabel(order),
+      pickup: getAddressLabel(order.pickup),
+      window: formatWindow(order, locale),
+      state,
+      stateCell: (
+        <Pill theme={theme} tone={getStateTone(state)} dot>
+          {formatOpsCodeLabel(locale, state)}
+        </Pill>
+      ),
+      driver: tasks.failure ? unavailable : (task?.driverId ?? "—"),
+      eta: formatEtaLabel(
+        job?.latestEtaMinutes ?? order.etaSnapshot?.etaMinutes,
+      ),
+    };
+  });
   const queueColumns: CanvasTableColumn<QueueRow>[] = [
     {
       h: getQueueColumnLabel("orderNo", locale),
@@ -1266,10 +1299,6 @@ export default async function DashboardPage() {
       mono: true,
     },
   ];
-  const queueFailure =
-    ordersResponse.failure ??
-    dispatchJobsResponse.failure ??
-    (queueRows.length === 0 ? driverTasksResponse.failure : null);
   const queueEmptyState: EmptyStateEnvelope | null = queueFailure
     ? { reason: queueFailure, messageCode: "dashboard.queue.fetch_failed" }
     : queueRows.length > 0
