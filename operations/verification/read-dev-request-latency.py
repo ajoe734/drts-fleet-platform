@@ -44,7 +44,7 @@ PATHS = frozenset("""
 /api/passenger-app/auth/otp/request /api/passenger-app/auth/otp/verify
 /api/passenger-app/payment-methods /api/passenger-app/payment-methods/binding-session
 /api/passenger-app/me /api/passenger-app/rides /api/passenger-app/rides/active
-/api/passenger-app/booking-settings /api/passenger-app/fare-quote
+/api/passenger-app/booking-settings /api/passenger-app/quotes /api/passenger-app/fares
 """.split())
 TEMPLATES = (
     "/api/passenger-app/rides/:id", "/api/passenger-app/rides/:id/cancel",
@@ -79,7 +79,7 @@ def instant(value, *, log=False):
 
 def validate(environ, raw):
     sha = environ.get("GITHUB_SHA", "")
-    if not (re.fullmatch("[0-9a-f]{40}", sha) and sha == environ.get("EXPECTED_DEFINITION_SHA")
+    if not (len(raw) <= 8192 and re.fullmatch("[0-9a-f]{40}", sha) and sha == environ.get("EXPECTED_DEFINITION_SHA")
             and environ.get("DEV_GCP_PROJECT_ID") == PROJECT and environ.get("DEV_GCP_REGION") == REGION):
         raise ValueError
     windows = json.loads(raw)
