@@ -1787,12 +1787,11 @@ export class ReportingFilingService
 
   private getReportJobFrom(
     job: StoredReportJob,
-    requestId?: string,
-    identity?: EvidenceAccessIdentity | null,
-    access?: ReturnType<ReportingFilingService["resolveReportJobReadPolicy"]>,
+    requestId: string | undefined,
+    identity: EvidenceAccessIdentity | null | undefined,
+    access: ReturnType<ReportingFilingService["resolveReportJobReadPolicy"]>,
   ): ReportJobView {
-    const { normalizedTenantScopeId, policy } =
-      access ?? this.resolveReportJobReadPolicy(job, identity, null);
+    const { normalizedTenantScopeId, policy } = access;
     const reportJob = this.cloneReportJob(job);
     if (reportJob.artifact) {
       reportJob.evidenceGovernance =

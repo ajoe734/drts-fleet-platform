@@ -1978,8 +1978,10 @@ export function assertDailyReportHttpStatus(
     stage: `daily-report-http-${phase}-${route.method.toLowerCase()}-${route.label}`,
     status: context.status,
     ...(code === undefined ? {} : { code }),
-    // SafeEvent is an existing fixed allowlist: objectKey carries validated trace UUID only.
+    // SafeEvent is an existing fixed allowlist: objectKey carries validated trace UUID only,
+    // and nativeFailureClass carries the bounded failureCategory classification.
     ...(requestId === undefined ? {} : { objectKey: requestId }),
+    nativeFailureClass: failureCategory,
     result: "failed",
   });
   const failureStage = {

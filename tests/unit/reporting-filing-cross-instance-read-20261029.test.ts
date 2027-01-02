@@ -704,7 +704,7 @@ describe("R14-DEV-9 C1 three-format readback, governance recovery, and corrupt r
       expect(detail.data.status).toBe("completed");
       expect(detail.data.rows).toEqual([C1_ROW]);
       if (format === "csv") {
-        expect(buf.toString("utf8")).toBe(recordsToCsv([C1_ROW]));
+        expect(buf.toString("utf8")).toBe(recordsToCsv([{ ...C1_ROW }]));
       } else if (format === "xlsx") {
         const wb = new ExcelJS.Workbook();
         await wb.xlsx.load(buf as unknown as ExcelJS.Buffer);
@@ -741,7 +741,7 @@ describe("R14-DEV-9 C1 three-format readback, governance recovery, and corrupt r
         if (format === "csv") {
           contentMatch =
             sha256(buf) === hashesA[format] &&
-            buf.toString("utf8") === recordsToCsv([C1_ROW]);
+            buf.toString("utf8") === recordsToCsv([{ ...C1_ROW }]);
         } else if (format === "xlsx") {
           // XLSX embeds workbook creation timestamp; verify exact sheet schema and row values.
           const wb = new ExcelJS.Workbook();

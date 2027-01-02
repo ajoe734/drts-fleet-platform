@@ -706,6 +706,7 @@ ${inner}
         status: 503,
         code: "REPORT_READ_FAILED",
         objectKey: traceId,
+        nativeFailureClass: "service-read-failure",
         result: "failed",
       },
     ]);
@@ -748,6 +749,7 @@ ${inner}
       {
         stage: "daily-report-http-preview-get-daily-dispatch-records",
         status: 502,
+        nativeFailureClass: "proxy-or-upstream-failure",
         result: "failed",
       },
     ]);
@@ -838,7 +840,12 @@ ${inner}
         ),
       ).toThrow(DailyReportHttpFailure);
       expect(evidence.events).toMatchObject([
-        { status: 403, code: "IAP_SUBJECT_FORBIDDEN", result: "failed" },
+        {
+          status: 403,
+          code: "IAP_SUBJECT_FORBIDDEN",
+          nativeFailureClass: "proxy-or-upstream-failure",
+          result: "failed",
+        },
       ]);
       expect(JSON.stringify(evidence.events)).not.toContain("private-value");
       const passed = new Evidence();
@@ -3682,6 +3689,7 @@ ${inner}
               ? {
                   stage: `daily-report-http-${initialPage ? "initial" : "reload"}-reports-page-get-reports-page`,
                   status: 500,
+                  nativeFailureClass: "service-read-failure",
                   result: "failed",
                 }
               : {
@@ -3689,6 +3697,10 @@ ${inner}
                   status: expectedStatus,
                   code: expectedCode,
                   objectKey: "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
+                  nativeFailureClass:
+                    previewFailure === "detail"
+                      ? "report-contract-failure"
+                      : "service-read-failure",
                   result: "failed",
                 },
           );
@@ -3787,6 +3799,7 @@ ${inner}
             status: 503,
             code: "REPORT_READ_FAILED",
             objectKey: "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
+            nativeFailureClass: "service-read-failure",
             result: "failed",
           });
           expect(JSON.stringify(evidence.events)).not.toContain(
@@ -5337,6 +5350,20 @@ describe("R14-DEV-9 safe HTTP failure classification for report job detail reads
       "IAP_SUBJECT_FORBIDDEN",
     ],
     [503, undefined, undefined, "proxy-or-upstream-failure", undefined],
+    [
+      503,
+      "UNLISTED_FUTURE_503_CODE",
+      TRACE_ID,
+      "service-read-failure",
+      undefined,
+    ],
+    [
+      503,
+      "UNLISTED_FUTURE_503_CODE",
+      undefined,
+      "proxy-or-upstream-failure",
+      undefined,
+    ],
     [502, undefined, undefined, "proxy-or-upstream-failure", undefined],
     [504, undefined, undefined, "proxy-or-upstream-failure", undefined],
     [503, undefined, TRACE_ID, "service-read-failure", undefined],
@@ -5391,7 +5418,8 @@ describe("R14-DEV-9 safe HTTP failure classification for report job detail reads
       expect(failure.context.failureCategory).toBe(expectedCategory);
       expect(failure.context.code).toBe(expectedRecordedCode);
       expect(failure.context.requestId).toBe(traceId);
-      // Single event recorded, no duplicate event, no raw body/identity leak.
+      // Single event recorded, no duplicate event, serialized event contains
+      // bounded classification and never leaks raw body/identity/unlisted codes.
       expect(evidence.events).toHaveLength(1);
       expect(evidence.events[0]).toEqual({
         stage: "daily-report-http-job-detail-csv-get-job-detail",
@@ -5400,9 +5428,26 @@ describe("R14-DEV-9 safe HTTP failure classification for report job detail reads
           ? {}
           : { code: expectedRecordedCode }),
         ...(traceId === undefined ? {} : { objectKey: traceId }),
+        nativeFailureClass: expectedCategory,
         result: "failed",
       });
-      expect(JSON.stringify(evidence.events)).not.toContain(SECRET);
+      const serialized = JSON.stringify(evidence.events);
+      const parsed = JSON.parse(serialized) as Array<Record<string, unknown>>;
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0]).toEqual({
+        stage: "daily-report-http-job-detail-csv-get-job-detail",
+        status,
+        ...(expectedRecordedCode === undefined
+          ? {}
+          : { code: expectedRecordedCode }),
+        ...(traceId === undefined ? {} : { objectKey: traceId }),
+        nativeFailureClass: expectedCategory,
+        result: "failed",
+      });
+      expect(serialized).not.toContain(SECRET);
+      if (expectedRecordedCode === undefined && code !== undefined) {
+        expect(serialized).not.toContain(code);
+      }
     },
   );
 });
