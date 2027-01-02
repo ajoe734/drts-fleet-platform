@@ -60,6 +60,24 @@ WHERE tenant_id = '10000000-0000-0000-0000-000000000201'
 | 回歸與品質                    | 建置、ESLint、Prettier 皆過。部署及身分組首跑 247/248，既有 healthcheck-identity.test.ts:429 動態匯入派遣支援時超過 5 秒。原時限以 --no-cache 重跑同組 248/248 | `built.log`、`lint.log`、`format.log` 均退出 0。`deploy.log` 退出 1，`deploy-no-cache.log` 退出 0。完整命令見 `commands.txt` | 早期編譯型別及測試 lint 錯誤已修正。未放寬測試逾時 |
 | 同候選獨審、必要 CI、合併 dev | 由 Claude2 核對 handoff SHA，GitHub bus 收錄同版結果及 merge SHA                                                                                               | 交接時待執行                                                                                                                 | 草稿快檢不計入必要 CI                              |
 
+### PR #5069 退修複驗
+
+Claude2 在 `f85a97f17044eddf37e0f01c96a5da07ceca9b3d` 發現 `syncIdentityTenantUserRoles` 一次送出所有人的交易，後續模組無法取得連線。即使單筆失敗已被捕捉，`DatabaseService.connect` 仍會寫入 `startup.failure`。審查資料在專案主目錄 `.local/review-shared-dev-tenant-state-startup-20270102-claude2-f85a97f17/` 的 `README.md`、`z1.log`、`h2.log`、`g2.log`。
+
+本輪沿用上列 VM 環境，池上限 6。修正版與探針為 `4230f9dbf67add4eb1b313b2d7cb2665eec53116`，API 原始碼與建置版 `4f23fbb6a9bcfea44d86ee94e8ed11341792e0ea` 相同。以下檔案在專案主目錄 `.local/shared-dev-tenant-state-startup-20270102/rework-f85a97f17/`。命令及退出碼見 `commands.txt`、`results.txt`。兩個舊版使用同一支新版探針，逐例退出碼見 `replay.log`。
+
+`many-users` 在正式遷移的 4 人之外加入指定人數的 `tenant_viewer`，以本機 TCP 代理延遲 API 與 Postgres 的往返。三組修正版探針皆退出 0，管理員登入 201、session 200、跨租戶 401、同版名單就緒，並從 [V0068](../../infra/migrations/V0068__canonical_identity_authority.sql) 的 `iam.identity_role_bindings` 讀到新增使用者的綁定。探針確認背景寫入已開始，不等整批結束。站上人數與資料庫延遲未知。
+
+| 額外使用者與往返延遲 | 退修版 API 結果，探針均退出 1                                         | 修正版取連線逾時 | 退修版與修正版紀錄                                            |
+| -------------------- | --------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------- |
+| 60 人，100 ms        | 本輪登入 201，但逾時 116 次。Claude2 同條件兩次退出 1，結果隨負載變動 | 0 次             | `replay-f85a97f170-many-users60.log`、`many-users-60.log`     |
+| 100 人，100 ms       | 逾時 264 次，開埠前退出 1                                             | 0 次             | `replay-f85a97f170-many-users100.log`、`many-users-100.log`   |
+| 2,000 人，3 ms       | 逾時 3,448 次，開埠前退出 1                                           | 0 次             | `replay-f85a97f170-many-users2000.log`、`many-users-2000.log` |
+
+- [單元測試](../../apps/api/tests/unit/shared-dev-tenant-state-startup-20270102.test.ts) 使用 Nest 的監聽事件與真正的兩個 repository。退修版在監聽前就呼叫 8 次同步。修正版在監聽前為 0 次，之後在 pg 邊界讓每筆取得連線都逾時，最高並行數 1。8 筆皆有錯誤紀錄，名單仍可讀。`rejected-unit.log` 退出 1。首版測試的巢狀錯誤比對過嚴，修正後逐筆驗證錯誤碼、原因與重試欄位，見 `fixed-unit.log`、`fixed-unit-match.log`。
+- `transient` 兩版各逾時 12 次，`79d86eba4a` 健康 200、登入 401，修正版登入 201、session 200，探針退出 1 → 0。見 `replay-79d86eba4a-transient.log`、`transient.log`。停用帳號仍回 401。租戶與帳務持續鎖定、缺角色表或 Cloud Run 缺 DB 設定均無法開埠。其餘五個原情境各退出 0，見同名紀錄。
+- `401.txt` 核對上列兩個工作與部署設定。建置、ESLint、Prettier、一般請求 5 秒與 503 檢查均退出 0。API 650 項、PG 權限 24 項、部署與身分 255 項均通過，見 `fixed-build.log`、`lint.log`、`format.log`、`bounded.log`、`api.log`、`pg.log`、`deploy.log`。交接候選的獨立審查、必要 CI 與合併 dev 仍待確認。
+
 ### 重跑方式
 
 在已備妥工作區套件的 repo 根目錄執行。比較舊版時，在該版建置目錄的 repo 根目錄執行同一支新版探針的絕對路徑。`79d86eba4a` 跑 `transient`，退修版 `f85a97f170` 跑 `many-users`。兩者各自的缺陷會令探針退出 1。PostGIS 映像缺 Python 時，db-common 的密碼解析會警告。psql 使用完整本機 URL，務必核對遷移筆數。
