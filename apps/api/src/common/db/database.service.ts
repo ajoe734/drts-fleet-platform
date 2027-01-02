@@ -17,6 +17,8 @@ import { ApiRequestError } from "../api-envelope";
 const POOL_ACQUIRE_TIMEOUT_MS = 5_000;
 const STARTUP_CHECKOUT_ATTEMPTS = 3;
 
+type StartupState = { failure?: unknown; lastWarnedAttempt: number };
+
 function isPoolAcquireTimeout(error: unknown) {
   // pg-pool 3.13 has no error code for either acquisition timeout. Never
   // translate a PostgreSQL error (including a statement or lock timeout).
@@ -84,7 +86,7 @@ function createSyntheticQueryResult<T extends QueryResultRow>(
 export class DatabaseService implements OnModuleDestroy {
   private readonly logger = new Logger(DatabaseService.name);
   private readonly pool: Pool | null;
-  private startup: { failure?: unknown } | undefined;
+  private startup: StartupState | undefined;
   private readonly ambientTransactionStorage =
     new AsyncLocalStorage<AmbientTransactionContext>();
 
@@ -122,7 +124,7 @@ export class DatabaseService implements OnModuleDestroy {
   // Some modules log and swallow persistence failures or use allSettled.
   // A failed checkout must still prevent the instance from serving traffic.
   async runStartup(initialize: () => Promise<unknown>): Promise<void> {
-    const startup: { failure?: unknown } = {};
+    const startup: StartupState = { lastWarnedAttempt: 0 };
     this.startup = startup;
     try {
       await initialize();
@@ -308,11 +310,16 @@ export class DatabaseService implements OnModuleDestroy {
     if (this.startup) {
       // Acquire separately so a retry can never replay submitted SQL.
       const client = await this.connect();
+      let result: QueryResult<T>;
       try {
-        return await client.query<T>(text, values as unknown[]);
-      } finally {
-        client.release();
+        result = await client.query<T>(text, values as unknown[]);
+      } catch (error) {
+        // Match Pool.query's disposal of clients after a failed statement.
+        client.release(error instanceof Error ? error : true);
+        throw error;
       }
+      client.release();
+      return result;
     }
 
     return this.pool
@@ -343,9 +350,12 @@ export class DatabaseService implements OnModuleDestroy {
           isPoolAcquireTimeout(error) &&
           attempt < STARTUP_CHECKOUT_ATTEMPTS
         ) {
-          this.logger.warn(
-            `Database startup checkout timed out, retrying (${attempt + 1}/${STARTUP_CHECKOUT_ATTEMPTS}).`,
-          );
+          if (startup.lastWarnedAttempt < attempt) {
+            startup.lastWarnedAttempt = attempt;
+            this.logger.warn(
+              `Database startup checkout timed out, retrying (${attempt + 1}/${STARTUP_CHECKOUT_ATTEMPTS}).`,
+            );
+          }
           continue;
         }
         startup.failure = error;

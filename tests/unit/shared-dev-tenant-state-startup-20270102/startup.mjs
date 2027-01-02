@@ -20,12 +20,19 @@ assert.equal(template.search, "");
 assert.equal(template.pathname, "/tenant_startup");
 const scenario = process.argv[2] ?? "transient";
 assert(
-  ["transient", "exhausted", "suspended", "missing", "billing"].includes(
-    scenario,
-  ),
+  [
+    "transient",
+    "exhausted",
+    "suspended",
+    "missing",
+    "billing",
+    "unconfigured",
+  ].includes(scenario),
 );
 const slow = ["transient", "exhausted", "billing"].includes(scenario);
-const permanent = ["exhausted", "missing", "billing"].includes(scenario);
+const permanent = ["exhausted", "missing", "billing", "unconfigured"].includes(
+  scenario,
+);
 const tenantId = "10000000-0000-0000-0000-000000000201";
 const actorId = "10000000-0000-0000-0000-000000000901";
 const name = "startup_probe_" + randomBytes(8).toString("hex");
@@ -143,11 +150,12 @@ try {
       env: {
         NODE_ENV: "production",
         DRTS_ENV: "development",
+        K_SERVICE: "drts-dev-api",
         AUTH_MODE: "explicit",
         API_HOST: "127.0.0.1",
         API_PORT: port,
         DATABASE_POOL_MAX: "6",
-        DATABASE_URL: dbUrl.href,
+        DATABASE_URL: scenario === "unconfigured" ? undefined : dbUrl.href,
         DRTS_CANDIDATE_SHA: sha,
         JWT_SECRET: randomBytes(32).toString("hex"),
         JWT_ISSUER: "drts-local",
@@ -207,8 +215,10 @@ try {
       await login("10000000-0000-0000-0000-000000000202");
       const health = await (await get("/api/health")).json();
       assert.equal(health.candidateSha, sha);
+      assert.equal(health.service, "api");
       assert.equal(health.status, "ok");
       assert.equal(health.tenantStateReady, true);
+      console.log("candidate /api/health confirmed tenantStateReady");
       break;
     }
     await delay(100);
@@ -218,9 +228,11 @@ try {
     assert.equal(api.exitCode, 1);
     assert.match(
       log,
-      scenario === "missing"
-        ? /phase1_tenant_user_roles/
-        : /Timed out acquiring a database connection/,
+      scenario === "unconfigured"
+        ? /Tenant state unavailable at startup/
+        : scenario === "missing"
+          ? /phase1_tenant_user_roles/
+          : /Timed out acquiring a database connection/,
     );
     await checkClosed();
     console.log("startup rejected and both routes unreachable");

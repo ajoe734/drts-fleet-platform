@@ -89,7 +89,7 @@ describe("pre-listen database checkout", () => {
     ).rejects.toBe(queueTimeout);
     expect(client.query).toHaveBeenCalledTimes(1);
     expect(pool.connect).toHaveBeenCalledTimes(1);
-    expect(client.release).toHaveBeenCalledTimes(1);
+    expect(client.release).toHaveBeenCalledExactlyOnceWith(queueTimeout);
   });
 
   it("blocks startup even if a module ignores exhausted checkouts", async () => {
