@@ -347,6 +347,7 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
       const degraded = visibleScreenText(renderer);
       expect(degraded).toContain("123.45");
       expect(degraded).toContain("234.56");
+      expect(degraded).toContain("產品待同步");
       expect(degraded).not.toContain("987.65");
       expect(
         getDriverJobsSnapshot()?.orderMap["order-past-819"],
@@ -360,7 +361,40 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
       expect(Object.keys(getDriverJobsSnapshot()!.orderMap)).toHaveLength(822);
       const recovered = visibleScreenText(renderer);
       expect(recovered).toContain("987.65");
+      expect(recovered).not.toContain("產品待同步");
       expect(recovered).not.toContain("123.45");
+    } finally {
+      act(() => renderer?.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops on task-views 429 without trying the legacy list before the next poll", async () => {
+    vi.useFakeTimers();
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.startsWith("/api/driver/task")) {
+        paths.push(path);
+        if (paths.length === 1) return new Response(null, { status: 429 });
+        return Response.json({ data: { items: [] } });
+      }
+      return Response.json({ data: { enabled: true } });
+    });
+    let renderer!: ScreenTestRenderer;
+    try {
+      await initializeDriverIdentity();
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      await flush();
+      await act(async () => vi.advanceTimersByTimeAsync(14_999));
+      expect(paths).toEqual(["/api/driver/task-views"]);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(paths).toEqual([
+        "/api/driver/task-views",
+        "/api/driver/task-views",
+      ]);
     } finally {
       act(() => renderer?.unmount());
       vi.useRealTimers();
