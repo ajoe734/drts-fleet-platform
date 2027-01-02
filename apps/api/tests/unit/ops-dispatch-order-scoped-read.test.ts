@@ -342,8 +342,20 @@ describe("ordinary dispatch exact-order reads", () => {
       consumer.listDriverTasksForRead(order.orderId),
     ).rejects.toThrow("task storage unavailable");
   });
-  it("preserves historical jobs whose service product is inactive while propagating other errors", async () => {
-    const { service } = buildOwnedMobilityServiceForTest({ candidates: [] });
+  it("preserves matching jobs whose service product is now inactive while propagating other errors", async () => {
+    // Both jobs must still require live eligibility. Without initial supply
+    // dispatch ends in no_supply and neither error path would be exercised.
+    const { service } = buildOwnedMobilityServiceForTest({
+      candidates: [
+        {
+          driverId: "initial-driver",
+          vehicleId: "initial-vehicle",
+          etaMinutes: 9,
+          operatingArea: "taipei",
+          serviceBuckets: ["standard_taxi"],
+        },
+      ],
+    });
     const activeOrder = await createTestPassengerOrder(service);
     const inactiveOrder = await createTestPassengerOrder(service);
     const activeDispatch = await service.dispatchOrder(activeOrder.orderId, {
@@ -407,6 +419,8 @@ describe("ordinary dispatch exact-order reads", () => {
 
     const jobs = await consumer.listDispatchJobsForRead();
     expect(jobs).toHaveLength(2);
+    expect(jobs.map((job) => job.status)).toEqual(["matching", "matching"]);
+    expect(listEligibleSupply).toHaveBeenCalledTimes(2);
     expect(
       jobs.find((job) => job.dispatchJobId === inactiveDispatch.dispatchJobId),
     ).toMatchObject({

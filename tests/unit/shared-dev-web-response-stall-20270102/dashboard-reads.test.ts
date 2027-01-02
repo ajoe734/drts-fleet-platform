@@ -101,10 +101,12 @@ it("retains old open orders, all their jobs and every pending job in the origina
       ["a", "c", "e", "f", "g"].includes(j.dispatchJobId),
     ),
   );
-  expect(lookup).toHaveBeenCalledTimes(5);
+  // The two pending jobs on terminal orders still count, at their stored ETA.
+  expect(lookup).toHaveBeenCalledTimes(3);
+  expect(selected.map((j) => j.latestEtaMinutes)).toEqual([4, 99, 99, 4, 4]);
   const insights = buildDispatchInsights(open, selected);
   expect(insights).toEqual(buildDispatchInsights(open, windowJobs));
-  expect(insights).toMatchObject({ queueDepth: 4, averageEtaMinutes: 4 });
+  expect(insights).toMatchObject({ queueDepth: 4, averageEtaMinutes: 52 });
   // The last job per order determines queue state even if it is not pending.
   expect(
     new Map(selected.map((j) => [j.orderId, j.status])).get("old-open"),
@@ -115,7 +117,7 @@ it("retains old open orders, all their jobs and every pending job in the origina
   candidate.etaMinutes = 13;
   expect(
     (await readJobs("30", "dashboard")).map((j) => j.latestEtaMinutes),
-  ).toEqual([13, 13, 13, 13, 13]);
+  ).toEqual([13, 99, 99, 13, 13]);
   lookup.mockImplementationOnce(() => {
     throw new Error("supply unavailable");
   });
@@ -136,7 +138,7 @@ it.skipIf(!process.env.DATABASE_URL)(
     const db = new DatabaseService();
     const repo = new OwnedMobilityRepository(db);
     const prefix = randomUUID();
-    const { orders, dispatchJobs } = history();
+    const { orders, dispatchJobs, service, lookup } = history();
     const window = { createdSince: new Date(Date.now() - 30 * 86400000) };
     const rollback = new Error("rollback dashboard fixtures");
     try {
@@ -173,6 +175,25 @@ it.skipIf(!process.env.DATABASE_URL)(
             buildDispatchInsights(open, board),
           );
           expect(own(await repo.listDispatchJobsForRead())).toHaveLength(8);
+          // A second instance still sees the recent order as open in memory.
+          // Its HTTP read must use the committed closed state and stored ETA.
+          Object.assign(service, {
+            ownedMobilityRepository: repo,
+            orders: [{ ...orders[0]!, orderId: prefix + "recent" }],
+          });
+          lookup.mockClear();
+          const closed = await service.listDispatchJobsForRead(
+            window,
+            prefix + "recent",
+          );
+          expect(closed.map((job) => job.latestEtaMinutes)).toEqual([99, 99]);
+          expect(lookup).not.toHaveBeenCalled();
+          const live = await service.listDispatchJobsForRead(
+            window,
+            prefix + "old-open",
+          );
+          expect(live.map((job) => job.latestEtaMinutes)).toEqual([4, 4, 4]);
+          expect(lookup).toHaveBeenCalledTimes(3);
           throw rollback;
         }),
       ).rejects.toBe(rollback);

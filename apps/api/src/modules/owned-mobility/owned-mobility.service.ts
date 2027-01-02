@@ -582,6 +582,14 @@ export const PENDING_DISPATCH_JOB_STATUSES: ReadonlySet<
   DispatchJobRecord["status"]
 > = new Set(["matching", "reserved", "queued", "redispatch_required"]);
 
+// The assigned board still displays live ETAs for trips in progress. Keep
+// those jobs out of the pending queue count.
+function hasLiveDispatchEta(job: DispatchJobRecord) {
+  return (
+    job.status === "assigned" || PENDING_DISPATCH_JOB_STATUSES.has(job.status)
+  );
+}
+
 /** In-memory twin of the repository's open-or-recent SQL predicate. */
 function isOrderOpenOrRecent(
   order: Pick<OwnedOrderRecord, "status" | "createdAt">,
@@ -7889,7 +7897,7 @@ export class OwnedMobilityService
     // return stored ETAs on this path as if they were current.
     if (view === "status")
       return this.dispatchJobs.map(({ status }) => ({ status }));
-    return this.dispatchJobs.map((job) => this.buildDispatchJobSnapshot(job));
+    return this.buildDispatchJobSnapshots(this.dispatchJobs);
   }
 
   async listDispatchJobsForRead(
@@ -7899,17 +7907,17 @@ export class OwnedMobilityService
   ) {
     if (!this.ownedMobilityRepository?.isEnabled()) {
       if (orderId !== undefined)
-        return this.dispatchJobs
-          .filter((job) => job.orderId === orderId)
-          .map((job) => this.buildDispatchJobSnapshot(job));
+        return this.buildDispatchJobSnapshots(
+          this.dispatchJobs.filter((job) => job.orderId === orderId),
+        );
       if (!window) return this.listDispatchJobs();
       const inWindow = new Map(
         this.orders
           .filter((order) => isOrderOpenOrRecent(order, window))
           .map((order) => [order.orderId, order]),
       );
-      return this.dispatchJobs
-        .filter((job) => {
+      return this.buildDispatchJobSnapshots(
+        this.dispatchJobs.filter((job) => {
           const order = inWindow.get(job.orderId);
           return (
             order &&
@@ -7917,23 +7925,24 @@ export class OwnedMobilityService
               isOrderOpenOrRecent(order, "open") ||
               PENDING_DISPATCH_JOB_STATUSES.has(job.status))
           );
-        })
-        .map((job) => this.buildDispatchJobSnapshot(job));
+        }),
+        inWindow,
+      );
     }
     const jobs = await this.ownedMobilityRepository.listDispatchJobsForRead(
       window,
       orderId,
       view === "dashboard" ? [...PENDING_DISPATCH_JOB_STATUSES] : undefined,
     );
-    const orders = new Map(
-      (
-        await this.listOrdersForRead([
-          ...new Set(jobs.map((job) => job.orderId)),
-        ])
-      ).map((order) => [order.orderId, order]),
-    );
-    return jobs.map((job) =>
-      this.buildDispatchJobSnapshot(job, orders.get(job.orderId) ?? null),
+    // Fetch only open orders from the committed source. A missing or closed
+    // row must never fall back to an older in-memory copy.
+    const orderIds = [
+      ...new Set(jobs.filter(hasLiveDispatchEta).map((job) => job.orderId)),
+    ];
+    const orders = await this.listOrdersForRead(orderIds, "open");
+    return this.buildDispatchJobSnapshots(
+      jobs,
+      new Map(orders.map((order) => [order.orderId, order])),
     );
   }
 
@@ -7959,17 +7968,28 @@ export class OwnedMobilityService
     return candidates.map((candidate) => ({ ...candidate }));
   }
 
+  private buildDispatchJobSnapshots(
+    jobs: DispatchJobRecord[],
+    orders = new Map(this.orders.map((order) => [order.orderId, order])),
+  ) {
+    const read = () =>
+      jobs.map((job) =>
+        this.buildDispatchJobSnapshot(job, orders.get(job.orderId)),
+      );
+    return (
+      this.regulatoryRegistryService.withDispatchListSupply?.(read) ?? read()
+    );
+  }
+
   private buildDispatchJobSnapshot(
     dispatchJob: DispatchJobRecord,
-    authoritativeOrder?: OwnedOrderRecord | null,
+    order: OwnedOrderRecord | undefined,
   ) {
-    const order =
-      authoritativeOrder === undefined
-        ? this.orders.find(
-            (candidateOrder) => candidateOrder.orderId === dispatchJob.orderId,
-          )
-        : authoritativeOrder;
-    if (!order) {
+    if (
+      !order ||
+      !hasLiveDispatchEta(dispatchJob) ||
+      !isOrderOpenOrRecent(order, "open")
+    ) {
       return { ...dispatchJob };
     }
 
