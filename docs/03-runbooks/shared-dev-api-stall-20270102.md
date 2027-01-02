@@ -6,7 +6,9 @@
 
 兩波首頁各送出 14 項讀取，第一波逾時後 API 仍在處理。第二波連不查資料庫的健康檢查也要等 7.745 秒。**本機可重現的共同瓶頸是單一 API 執行個體同時處理多份大清單時，Node 忙於同步計算、轉換資料與回收記憶體，連線也在排隊。** 同樣 6 條連線、每輪 30 個 HTTP 請求，兩波相隔約 8.23 秒的最慢請求由 18.188 秒降至 5.922 秒。同時送出兩波的三輪修正版最慢 12.939 秒，全數成功。
 
-乘客站 OTP、取消與取消後讀回則有另一段延遲。同時段同路徑 API 各只用 0.053 至 0.062 秒，無法把乘客站的 15 至 17 秒歸到這三次 API 查詢。雲端是否發生連線池排隊、鎖等待、慢 SQL 或長交易仍未知。發布後須看同版兩套驗收與各站耗時，才能判定使用者遇到的停頓有沒有解除。
+**三波同發已會出現 503。** Claude2 在開發 VM 以相同修正參數測試 `817879ad38`，其中一輪 45 筆請求有 2 筆 HTTP 503，共 5 次取得連線逾時，見主目錄 `.local/review-shared-dev-api-stall-20270102/rounds.log` 的 `cand3w`。
+
+乘客站 OTP、取消與取消後讀回則有另一段延遲。同時段同路徑 API 各只用 0.053 至 0.062 秒，無法把乘客站的 15 至 17 秒歸到這三次 API 查詢。這段延遲仍未解決，由 `SHARED-DEV-WEB-RESPONSE-STALL-20270102` 追查。雲端是否發生連線池排隊、鎖等待、慢 SQL 或長交易仍未知。發布後須看同版兩套驗收與各站耗時，才能判定使用者遇到的停頓有沒有解除。
 
 - `.github/workflows/deploy-dev.yml` 的 **Deploy — api** 明定 2 vCPU、1 GiB，沿用 `apps/api/Dockerfile` 的 Node 入口與老生代上限 256 MiB，另設 `--max-semi-space-size=16`。增加新生代空間與回收時可用 CPU。單一常駐執行個體、資料庫上限 6、付款環境、授權、驗收並行和逾時均維持原值。兩個通知服務 `OpsDispatchEventsService` 和 `OwnedMobilityTaskEventsService` 若都已連上，各自長持一條 `LISTEN`，剩四條供查詢使用。
 - **成本與回復**　常駐且不節流，啟用後要多用區域 CPU 配額，可能提高費用。未查得可用額度或實際帳單。若需回復，由發布主控經既有流程回到核准的前版。Cloud Run 會保留先前設定，回復時要核對 CPU、記憶體與命令覆寫均已還原。
@@ -70,7 +72,7 @@ gh run download "$run_id" -n "dev-request-latency-$run_id" -D ".local/dev-reques
 
 ### 版本與證據
 
-本機證據位於任務工作樹的 `.local/shared-dev-api-stall-20270102/`，下表以此為相對路徑。舊版 `0a4c649ff0` 的 API 與 `0228dd9cdd493e4c67dcf91addd7d6d9ef1cffce` 一致。修正連線版為 `b68b4390ba9d232e66bf99030c3fdf72ca63e0b4`，啟動參數版為 `d57fe1ffbe1dd1629333b438fdd5b7bf30ee664c`，含 CI 檢查的驗證版為 `02376ab967390f750f4352867a7a67574d6430f9`。後兩版沒有再改 API 來源。
+下表保留首輪任務工作樹 `.local/shared-dev-api-stall-20270102/` 的檔名，該工作樹的原始紀錄已無法取用。雲端附件與下方隔離重跑程序仍可供核對，獨審與退修證據均在專案主目錄的 `.local/`。舊版 `0a4c649ff0` 的 API 與 `0228dd9cdd493e4c67dcf91addd7d6d9ef1cffce` 一致。修正連線版為 `b68b4390ba9d232e66bf99030c3fdf72ca63e0b4`，啟動參數版為 `d57fe1ffbe1dd1629333b438fdd5b7bf30ee664c`，含 CI 檢查的驗證版為 `02376ab967390f750f4352867a7a67574d6430f9`。後兩版沒有再改 API 來源。
 
 | 驗收項或觸發情境     | 修改位置與判據                                                                                                                         | 舊版與結果                                                                                                                                                                      | 命令、退出碼與證據                                                                                                                                                                                    | 尚待驗證                                                                                        |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -80,6 +82,20 @@ gh run download "$run_id" -n "dev-request-latency-$run_id" -D ".local/dev-reques
 | 診斷資料外洩與越界   | `tools/ci/test_read_dev_request_latency.py` 只替換 gcloud 程序，驗證實際 CLI、標準輸出、錯誤與附件                                     | 合法、畸形 URL、私人識別字、查詢字串、憑證、錯誤、超界與截斷反例均過                                                                                                            | 驗證版 `python3 -m unittest tools/ci/test_read_dev_request_latency.py tools/ci/test_read_dev_fleet_document_failure_log.py`，119 項，退出 0，`redaction.log`                                          | 沒有讀取應用程式原始日誌                                                                        |
 | 部署與資料庫回歸     | 在環境變數加入 `NODE_OPTIONS` 會破壞付款設定測試，改由 `--command`、`--args` 明定                                                      | 連線修正版部署組 6 項失敗。另在壓測資料庫併跑時報表 3 項與結束 hook 逾時。改用依遷移建立的獨立空庫，測試時限未改                                                                | 驗證版 `pnpm exec vitest run` 10 檔 165 項、`pnpm --filter @drts/api exec vitest run` 3 檔 22 項，退出 0。見 `deploy-tests.log`、`deploy-regression.txt`、`clean-regression.txt`、`pg-regression.log` | 完整 CI 待同候選核准                                                                            |
 | 獨審、合併與站上驗收 | 原候選交付流程                                                                                                                         | 尚未合併或部署                                                                                                                                                                  | 驗證版工作流程測試 45 項、Python 測試收錄、API typecheck、ESLint、Prettier 均退出 0，見 `workflows.log`、`coverage.log`、`typecheck.log`、`lint.log`、`prettier.log`                                  | Claude2 核准後跑同 SHA 必要 CI，合併 dev。由發布主控部署，同版重跑兩套部署後驗收與供車續約 A、B |
+
+### F17 報表匯出與證據治理復原（驗收 3）
+
+Claude2 退回 [PR #5065](https://github.com/ajoe734/drts-fleet-platform/pull/5065) 的 `817879ad386ac9e6e260c7f53e14a210e97644e3`。當 `AuditLogRepository.append` 在送出 INSERT 前等不到連線，治理服務會把這次寫入列入待確認清單。復原時永遠讀不到該列，法律保全、刪除例外與報表存取就持續回 `EVIDENCE_GOVERNANCE_UNAVAILABLE`。
+
+修正版 `cc3e574a72eb4cb234561852b7d6b9b2e6188aca` 在 `audit-notification.service.ts` 的 `isDefinitePreCommitWriteRejection` 只新增一種確定未寫入的情況。必須是 `ApiRequestError`、HTTP 503、`code=SERVICE_DEGRADED` 且 `error.details.reason=DATABASE_POOL_ACQUIRE_TIMEOUT`。原寫入仍失敗，不自動重送。其他 503 或 COMMIT 回覆不明時，仍須讀到權威稽核列才解除限制。
+
+在開發 VM 使用 Node 22.23.2、PostGIS 16-3.4 與 150 筆正式遷移。主目錄 `.local/shared-dev-api-stall-20270102/governance-recheck/` 內的 `README.md` 記錄建置步驟與完整命令。從待測工作樹建置 API 後，將 `probe_dir` 指向該目錄的絕對路徑，執行 `timeout -k 10 260 bash "$probe_dir/probe.sh"`。前後兩版使用相同探針，結果見 `817879ad38-20270102T051414Z.log`（退出 1）和 `cc3e574a72-20270102T052346Z.log`（退出 0）。
+
+| 觸發情境                                         | 實際入口                                                                                           | 退修版 → 修正版                                                                                                | 驗證與限制                                                                                                                          |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 6 條連線全持有 6 秒                              | `placeEvidenceLegalHold` 經 `commitEvidenceGovernanceLog`、`recordAuditLogAsync`、`recordAuditLog` | 池恢復後每入口強制復原 0/3 → 3/3。修正後各在 5,002–5,004 ms 遇到指定 503，無遲到寫入，重送後清單與資料庫各一筆 | 同步入口觀察背景 append 的拒絕。報表用的 `getEvidenceSubjectGovernance` 可讀，保全後 `deletionSuppressed` 轉為 true。探針未下載檔案 |
+| 另種 reason、另種 code 的 503 或 COMMIT 回覆中斷 | 同三入口，共九例                                                                                   | 兩版皆在交易提交前拒絕清單與報表查詢，提交後復原且保留保全                                                     | 只模擬 repository 回覆，INSERT、延遲提交與復原查詢走真實 PostgreSQL                                                                 |
+| 法律保全與刪除例外寫入                           | `audit-notification.service.test.ts`，以測試替身模擬連線池                                         | 僅加測試的 `9c11e5225b` 有 12 項復原失敗、18 項反例通過 → 30 項全過                                            | `*-focused.log`（退出 1 → 0）。修正版 API 與根目錄相關回歸 358 + 16 項全過，見 `cc3e574a72-*-regression.log`（退出 0）              |
 
 ### 在隔離環境重跑
 
