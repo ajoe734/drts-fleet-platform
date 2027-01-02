@@ -7,11 +7,52 @@ import type {
   UiRefreshMetadata,
 } from "@drts/contracts";
 import type { CanvasTone } from "@drts/ui-web";
+import { cache } from "react";
+import { getServerOpsClient } from "@/lib/api-client.server";
 import { formatOpsCodeLabel } from "../../lib/localized-labels";
 import { formatCompactNumber } from "../../lib/ops-analytics";
 import { t, type Locale } from "../../lib/translations";
 
 export const OPS_DASHBOARD_REFRESH_WINDOW_MS = 15_000;
+const OPS_READ_TIMEOUT_MS = 6_000;
+
+// React scopes this cache to one server render. Client setup, the shell and
+// all dashboard reads share one deadline, including time spent reading bodies.
+export const getOpsReadContext = cache(async () => {
+  const signal = AbortSignal.timeout(OPS_READ_TIMEOUT_MS);
+
+  async function read<T>(source: string, load: () => Promise<T>): Promise<T> {
+    const startedAt = performance.now();
+    let result = "ok";
+    let onAbort: (() => void) | undefined;
+    try {
+      signal.throwIfAborted();
+      // Also stop awaiting providers that cannot accept a signal (e.g. IAP).
+      const deadline = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      return await Promise.race([load(), deadline]);
+    } catch (error) {
+      result = signal.aborted ? "timeout" : "failed";
+      throw error;
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      const durationMs = Math.round(performance.now() - startedAt);
+      if (durationMs >= 1_000 || result !== "ok") {
+        // Only static source names, never URLs, headers or provider errors.
+        console.warn("ops.read", { source, durationMs, result });
+      }
+    }
+  }
+
+  const client = await read("ops-client", () => getServerOpsClient(signal))
+    .catch((error: unknown) => {
+      if (!signal.aborted) throw error; // Preserve authentication failures.
+      return null;
+    });
+  return { client, signal, read };
+});
 
 export type OpsObservabilityReadStatus =
   | "initial"
