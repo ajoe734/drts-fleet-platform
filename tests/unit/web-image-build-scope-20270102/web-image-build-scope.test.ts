@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { expect, it } from "vitest";
@@ -16,13 +16,49 @@ const webApps = readdirSync(resolve(root, "apps")).filter(
 function buildInputs(directory: string) {
   const dockerfile = readFileSync(resolve(directory, "Dockerfile"), "utf8");
   const build = dockerfile.split(/^FROM \S+ AS runtime$/im)[0]!;
-  return [...build.matchAll(/^COPY (?!--from=)(.+)$/gim)].flatMap(([, args]) =>
-    args!
-      .trim()
-      .split(/\s+/)
-      .slice(0, -1)
-      .map((source) => resolve(root, source)),
+  return [...build.matchAll(/^COPY[ \t]+(?!--from=)(.+)$/gim)].flatMap(
+    ([, args]) =>
+      args!
+        .trim()
+        .split(/\s+/)
+        .slice(0, -1)
+        .map((source) => resolve(root, source)),
   );
+}
+
+// Parse syntax only. TypeScript's preProcessFile misses namespace re-exports.
+function references(file: string, text: string) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
+  const paths = source.referencedFiles.map(({ fileName, pos }) => ({
+    fileName: resolve(dirname(file), fileName),
+    pos,
+  }));
+  function visit(node: ts.Node) {
+    let ref: ts.Node | undefined;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      ref = node.moduleSpecifier;
+    } else if (ts.isExternalModuleReference(node)) {
+      ref = node.expression;
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument)
+    ) {
+      ref = node.argument.literal;
+    } else if (
+      ts.isCallExpression(node) &&
+      ["import", "require", "require.resolve"].includes(
+        node.expression.getText(source),
+      )
+    ) {
+      ref = node.arguments[0];
+    }
+    if (ref && ts.isStringLiteralLike(ref)) {
+      paths.push({ fileName: ref.text, pos: ref.getStart(source) });
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return paths;
 }
 
 it.each(webApps)(
@@ -51,12 +87,7 @@ it.each(webApps)(
     const missing: string[] = [];
     for (const file of config.fileNames) {
       const text = readFileSync(file, "utf8");
-      const { importedFiles, referencedFiles } = ts.preProcessFile(
-        text,
-        true,
-        true,
-      );
-      for (const { fileName, pos } of [...importedFiles, ...referencedFiles]) {
+      for (const { fileName, pos } of references(file, text)) {
         const resolved = ts.resolveModuleName(
           fileName,
           file,
@@ -66,7 +97,7 @@ it.each(webApps)(
         ).resolvedModule;
         const target =
           resolved?.resolvedFileName ??
-          (fileName.startsWith(".")
+          (fileName.startsWith(".") || isAbsolute(fileName)
             ? resolve(dirname(file), fileName)
             : undefined);
         if (!target || target.includes(`${sep}node_modules${sep}`)) continue;
