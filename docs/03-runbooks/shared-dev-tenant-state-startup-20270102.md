@@ -82,12 +82,16 @@ Claude2 在 `f85a97f17044eddf37e0f01c96a5da07ceca9b3d` 發現 `syncIdentityTenan
 
 Claude2 核准 `8f6fe2901a00abb551cef51ebd2867093acf64b2` 後，[API 分片 2/2](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53273369370/job/164979488704) 在 [tenant-user-role-stale-write.pg.test.ts 第 607 行](../../apps/api/tests/unit/tenant-user-role-stale-write.pg.test.ts#L607) 讀取 `membership.principalId` 時取得空的 membership。該分片 2,112 項通過、11 項跳過、1 項失敗。工作 164980691251 與 164980785449 因前置檢查失敗而未通過。以下證據在專案主目錄 `.local/shared-dev-tenant-state-startup-20270102/ci-8f6fe2901/`，含 `ci.json`、`ci-time.txt`、`summary-jobs.json`、`commands.txt`、`results.txt`。
 
-`TenantPartnerRepository.loadState` 依 `updated_at DESC, invited_at DESC` 載入租戶使用者。測試的管理員時間設在一分鐘前。CI 完成 V0085 到該檔執行完只隔 56 秒，遷移的四人排在管理員前面。沒有 HTTP 介面時，原候選啟動逐筆同步就返回。測試的 `settle` 只等已送出的寫入，尚未輪到管理員時就可能結束。`findMembershipIdForLegacyTenantUser` 因而查不到已提交的紀錄。V0068 要求邀請人的 `issuer_principal_id` 指向 IAM 的 principal。
+`TenantPartnerRepository.loadState` 依 `updated_at DESC, invited_at DESC` 載入租戶使用者。測試的管理員時間設在一分鐘前。CI 完成 V0085 到該檔執行完只隔 56 秒，依此推算遷移的四人會排在管理員前面。沒有 HTTP 介面時，原候選啟動逐筆同步就返回。測試的 `settle` 只等已送出的寫入，尚未輪到管理員時就可能結束。`findMembershipIdForLegacyTenantUser` 因而查不到已提交的紀錄。V0068 要求邀請人的 `issuer_principal_id` 指向 IAM 的 principal。
 
 修正 `bb96df5e6c4acf2504588a085f8ab677e38f4838` 讓首次建立與重新載入都等候 `syncIdentityTenantUserRoles` 回傳的工作。HTTP 啟動只登記監聽事件就返回，獨立程序才等整批。保留單筆錯誤處理、`bindTenantUserSubject` 的同步回傳契約和原有邀請驗證。未修改既有 PG 測試。
 
-- VM 同上，150 筆正式遷移。執行 `timeout -k 5 90 bash "$EV/repro.sh"`，`EV` 指向本輪證據目錄。每次複製本機測試資料庫，用編譯後的服務初始化預設資料，在副本重跑原始 V0085 後立刻跑上述 PG 測試。舊候選同一行失敗，8/9、退出 1。修正版 9/9、退出 0，涵蓋建立邀請、接受與變更角色。加參數 `aged` 保留已超過一分鐘的四筆資料，兩版都 9/9、退出 0。見 `before-warm-pg.log`、`fixed-warm-pg.log`、`before-aged-pg.log`、`fixed-aged-pg.log`。舊候選在未先初始化預設資料的空白環境也曾 9/9，見 `baseline-pg.log`。
+- VM 同上，150 筆正式遷移。依下方步驟建好測試資料庫後，將 `EV` 設為本輪證據目錄的絕對路徑，執行 `export pg EV` 及 `timeout -k 5 90 bash "$EV/repro.sh"`。每次複製本機測試資料庫，用編譯後的服務初始化預設資料，在副本重跑原始 V0085 後立刻跑上述 PG 測試。舊候選同一行失敗，8/9、退出 1。修正版 9/9、退出 0，涵蓋建立邀請、接受與變更角色。加參數 `aged` 保留已超過一分鐘的四筆資料，兩版都 9/9、退出 0。見 `before-warm-pg.log`、`fixed-warm-pg.log`、`before-aged-pg.log`、`fixed-aged-pg.log`。舊候選在未先初始化預設資料的空白環境也曾 9/9，見 `baseline-pg.log`。
 - 新增兩例直接在初始化後讀最後一人的 membership 與 principal。使用記憶體 IAM，重新載入案例在 pg 邊界提供名單。只加測試的 `26020e9038fb3aeeb470d37f23579ec11ef822ed` 兩例皆讀到空值，退出 1。修正版連同資料庫共 21 項通過，退出 0。見 `before-unit.log`、`fixed-unit.log` 與下方命令。
+- 修正版及只差文件的 `b463063b7576f0cf7582baee02abf9bdb6ae7c4b` 共跑九組啟動探針，均退出 0。鎖 6.1 秒時量到 12 次逾時，解鎖後登入 201、session 200，停用與跨租戶 401。租戶或帳務持續鎖定、缺角色表或未配置 DB 都拒絕開埠。三組多人延遲測試皆零逾時並讀回 IAM 角色。見各情境同名紀錄與 `many-users-*.log`。另以 `timeout -k 5 60 bash "$EV/partial.sh"` 在隔離副本用觸發器拒絕第一筆 IAM 成員寫入，獨立程序記錄失敗、最後一人已提交、跨租戶查不到，`partial.log` 退出 0。
+- VM 依 `ci.yml` 執行兩個 API 分片，263 檔無重複或遺漏。分片 1 通過 1,724 項，分片 2 通過 2,113 項，兩者都退出 0。後者跳過的 11 項訂單取消測試只在 integration 工作啟用，於 VM 另設定該工作環境旗標後全部通過。見 `shard.sh`、`shard-summary.txt`、`api-shard-*.log`、`vm-cancellation.log`。根目錄身分測試 104 項、部署檢查 8 項、一般請求 5 秒與 503、建置、ESLint、Prettier 均退出 0，見 `root-identity.log`、`deploy.log`、`bounded.log`、`fixed-build.log`、`lint.log`、`format.log`。
+
+以上結果限開發 VM。測試站兩次 401 的原因仍未知。新候選須由 Claude2 重新獨審，必要 CI 和合併 dev 由 GitHub bus 依新 SHA 確認。
 
 ### 重跑方式
 
