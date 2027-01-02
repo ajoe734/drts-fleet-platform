@@ -23,6 +23,7 @@ import type {
   UiRefreshMetadata,
   VehicleRegistryRecord,
 } from "@drts/contracts";
+import { getServerOpsClient } from "@/lib/api-client.server";
 import { formatOpsCodeLabel } from "@/lib/localized-labels";
 import {
   buildDispatchInsights,
@@ -52,6 +53,7 @@ import {
   classifyOpsReadError,
   getOpsReadContext,
   loadOpsObservabilityReadState,
+  opsUnavailableLabel,
   parseValidOpsTimestamp,
   resolveOpsAdapterEmptyState,
   resolveOpsStaleLocationKpi,
@@ -365,7 +367,7 @@ function getAdapterSeverityRank(
 
 function formatDegradedServiceImpact(impact: string, locale: Locale) {
   if (impact === "dashboard.section.banner.serviceImpact.unavailable") {
-    return t("driverEarnings.unavailable", locale);
+    return opsUnavailableLabel(locale);
   }
   if (impact === "dashboard.section.banner.serviceImpact.stale") {
     return t(impact, locale);
@@ -770,10 +772,16 @@ async function loadHealthPayload(signal: AbortSignal): Promise<HealthPayload> {
 
 export default async function DashboardPage() {
   const [{ client, read, signal }, locale] = await Promise.all([
-    getOpsReadContext(),
+    getOpsReadContext(getServerOpsClient),
     getServerLocale(),
   ]);
-  const unavailable = t("driverEarnings.unavailable", locale);
+  const unavailable = opsUnavailableLabel(locale);
+  const refreshAction: DashboardActionLink = {
+    descriptor: buildAction("refresh_dashboard", "low"),
+    label: t("dashboard.action.refresh", locale),
+    en: t("dashboard.action.refresh.short", "en"),
+    href: "/dashboard?refresh=1",
+  };
   if (!client) {
     return (
       <Banner
@@ -781,6 +789,7 @@ export default async function DashboardPage() {
         tone="warn"
         title={t("dashboard.title", locale)}
         body={t("dashboard.section.banner.serviceImpact.unavailable", locale)}
+        actions={<ActionLinkButton action={refreshAction} locale={locale} />}
       />
     );
   }
@@ -800,10 +809,10 @@ export default async function DashboardPage() {
         failure: null,
       };
     } catch (error) {
-      const failure =
+      const failure: EmptyReason =
         classifyOpsReadError(error).status === "permission_denied"
-          ? ("permission_denied" as const)
-          : ("fetch_failed" as const);
+          ? "permission_denied"
+          : "fetch_failed";
       return { items: [] as T[], timestamp: null, label, failure };
     }
   };
@@ -997,12 +1006,6 @@ export default async function DashboardPage() {
     failedSources.length > 0 || !healthResponse || !observability;
   const freshness = incomplete ? "degraded" : refreshMetadata.dataFreshness;
   const adapterEmptyState = resolveOpsAdapterEmptyState(observabilityState);
-  const refreshAction: DashboardActionLink = {
-    descriptor: buildAction("refresh_dashboard", "low"),
-    label: t("dashboard.action.refresh", locale),
-    en: t("dashboard.action.refresh.short", "en"),
-    href: "/dashboard?refresh=1",
-  };
   const handbookAction: DashboardActionLink = {
     descriptor: buildAction("open_duty_handbook", "low"),
     label: t("dashboard.action.handbook", locale),
@@ -1548,7 +1551,9 @@ export default async function DashboardPage() {
                 : formatCompactNumber(dispatchEligibleDrivers)
             }
             sub={
-              dispatchEligibleDrivers === null || shiftsResponse.failure
+              dispatchEligibleDrivers === null ||
+              shiftsResponse.failure ||
+              driversResponse.failure
                 ? unavailable
                 : t("dashboard.onlineDriversSub", locale)
             }

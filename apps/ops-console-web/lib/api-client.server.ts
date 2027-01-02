@@ -31,24 +31,19 @@ async function mintMetadataIdentityToken(
       headers: {
         "Metadata-Flavor": "Google",
       },
-    });
-
-    if (!response.ok) {
-      return null;
-    }
-
-    return await response.text();
-  } catch {
+    }).catch(() => null);
     // Do not try another audience or send a request after a render timeout.
-    if (signal?.aborted) {
+    signal?.throwIfAborted();
+    return response?.ok ? await response.text() : null;
+  } finally {
+    const durationMs = Math.round(performance.now() - startedAt);
+    if (signal && (signal.aborted || durationMs >= 1_000)) {
       console.warn("ops.read", {
         source: "metadata-identity",
-        durationMs: Math.round(performance.now() - startedAt),
-        result: "timeout",
+        durationMs,
+        result: signal.aborted ? "timeout" : "slow",
       });
-      throw signal.reason;
     }
-    return null;
   }
 }
 

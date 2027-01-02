@@ -3,7 +3,11 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import type { IdentityContext } from "@drts/contracts";
 import { RuntimeConfigScript } from "@/lib/runtime-config";
-import { getOpsReadContext } from "./dashboard/observability-read-state";
+import { getServerOpsClient } from "@/lib/api-client.server";
+import {
+  getOpsReadContext,
+  opsUnavailableLabel,
+} from "./dashboard/observability-read-state";
 import { LanguageProvider } from "@/lib/i18n";
 import { getServerLocale } from "@/lib/server-locale";
 import { t } from "@/lib/translations";
@@ -38,7 +42,7 @@ export default async function RootLayout({
   children: ReactNode;
 }) {
   const [{ client, read }, locale] = await Promise.all([
-    getOpsReadContext(),
+    getOpsReadContext(getServerOpsClient),
     getServerLocale(),
   ]);
   const session = client
@@ -97,7 +101,7 @@ export default async function RootLayout({
                   })}
                   tone="warn"
                   title={t("opsAssistant.session.title", locale)}
-                  body={t("driverEarnings.unavailable", locale)}
+                  body={opsUnavailableLabel(locale)}
                 />
               )}
               <PlatformNoticeBanner />
