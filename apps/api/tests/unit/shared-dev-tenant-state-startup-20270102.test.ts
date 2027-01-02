@@ -1,8 +1,13 @@
+import { setImmediate } from "node:timers/promises";
+import type { TenantUserRoleRecord } from "@drts/contracts";
+import { HttpAdapterHost } from "@nestjs/core";
+import { ExpressAdapter } from "@nestjs/platform-express";
 import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 
 import { DatabaseService } from "../../src/common/db";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { IdentityRepository } from "../../src/modules/identity/identity.repository";
 import { TenantPartnerRepository } from "../../src/modules/tenant-partner/tenant-partner.repository";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
 
@@ -117,6 +122,76 @@ describe("pre-listen database checkout", () => {
 });
 
 describe("tenant startup authority", () => {
+  it("defers identity backfill until listen and continues serially after failed checkouts", async () => {
+    const { db, client, pool } = fixture();
+    const users: TenantUserRoleRecord[] = Array.from({ length: 8 }, (_, i) => ({
+      userId: `viewer-${i}`,
+      tenantId: "startup",
+      email: `viewer-${i}@example.test`,
+      displayName: `Viewer ${i}`,
+      roleCode: "tenant_viewer",
+      status: "active",
+      approvalNotificationOptOut: false,
+      invitedAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    }));
+    client.query.mockImplementation(async (sql) => ({
+      rows: sql.includes("admin.phase1_tenant_user_roles")
+        ? users.map((record) => ({ record }))
+        : [],
+    }));
+    const host = new HttpAdapterHost();
+    host.httpAdapter = new ExpressAdapter();
+    const identity = new IdentityRepository(db);
+    const sync = vi.spyOn(identity, "syncLegacyTenantUserRole");
+    const failures = vi.spyOn(identity, "reportPersistenceFailure");
+    const tenants = new TenantPartnerService(
+      new AuditNotificationService(),
+      new TenantPartnerRepository(db),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      identity,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      host,
+    );
+    try {
+      await db.runStartup(() => tenants.onModuleInit());
+      expect(tenants.isTenantStateReady()).toBe(true);
+      expect(sync).not.toHaveBeenCalled();
+
+      let active = 0;
+      let peak = 0;
+      pool.connect.mockClear().mockImplementation(async () => {
+        peak = Math.max(peak, ++active);
+        await setImmediate();
+        active--;
+        throw queueTimeout;
+      });
+      host.listening = true;
+      await vi.waitFor(() =>
+        expect(failures).toHaveBeenCalledTimes(users.length),
+      );
+      expect(peak).toBe(1);
+      expect(pool.connect).toHaveBeenCalledTimes(users.length);
+      expect(sync.mock.calls.map(([user]) => user)).toEqual(users);
+      expect(failures).toHaveBeenCalledWith(
+        expect.objectContaining(unavailable),
+        "module init rehydrate",
+      );
+      expect(tenants.isTenantStateReady()).toBe(true);
+      expect(tenants.findTenantUser("startup", "viewer-7")).toEqual(users[7]);
+    } finally {
+      tenants.onModuleDestroy();
+    }
+  });
+
   it.each(["42P01", "42501"])(
     "fails closed for role read SQLSTATE %s",
     async (code) => {

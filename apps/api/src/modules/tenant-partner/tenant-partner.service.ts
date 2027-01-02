@@ -18,6 +18,7 @@ import {
   OnModuleInit,
   Optional,
 } from "@nestjs/common";
+import { HttpAdapterHost } from "@nestjs/core";
 
 import type { PoolClient } from "pg";
 import type {
@@ -1421,6 +1422,7 @@ export class TenantPartnerService
 {
   private readonly logger = new Logger(TenantPartnerService.name);
   private tenantStateLoaded = false;
+  private stopping = false;
 
   private notificationPreferences = new Map<
     string,
@@ -1584,6 +1586,9 @@ export class TenantPartnerService
     @Optional()
     @Inject(IdempotencyRepository)
     private readonly idempotencyRepository: IdempotencyRepository = new IdempotencyRepository(),
+    @Optional()
+    @Inject(HttpAdapterHost)
+    private readonly httpAdapterHost?: HttpAdapterHost,
   ) {
     this.securityEventsService =
       securityEventsService instanceof SecurityEventsService
@@ -2141,6 +2146,7 @@ export class TenantPartnerService
   }
 
   onModuleDestroy() {
+    this.stopping = true;
     for (const timer of this.retryTimers.values()) {
       clearTimeout(timer);
     }
@@ -18204,10 +18210,28 @@ export class TenantPartnerService
   }
 
   private syncIdentityTenantUserRoles(context: string) {
-    for (const userRole of this.userRoles) {
-      void this.syncIdentityTenantUserRole(userRole, context).catch(() => {
-        // Startup backfill is best-effort; request mutations await this path.
-      });
+    if (!this.identityRepository) return;
+
+    const backfill = async () => {
+      // Each sync holds one connection for a transaction. Never queue the
+      // entire directory ahead of other modules or requests.
+      for (const userRole of [...this.userRoles]) {
+        if (this.stopping) return;
+        try {
+          await this.syncIdentityTenantUserRole(userRole, context);
+        } catch {
+          // Already reported. Only the background pass may skip a failed user.
+        }
+      }
+    };
+
+    // Nest emits listen$ once, after runStartup has checked required loads.
+    // Even a single failed backfill checkout inside that boundary is fatal.
+    // Standalone application contexts have no HTTP adapter to wait for.
+    if (this.httpAdapterHost?.httpAdapter && !this.httpAdapterHost.listening) {
+      this.httpAdapterHost.listen$.subscribe(() => void backfill());
+    } else {
+      void backfill();
     }
   }
 
