@@ -1,5 +1,5 @@
 import { PlatformNoticeBanner } from "../components/platform-notice-banner";
-import { getDriverJobsCacheScope } from "@/lib/driver-jobs-cache";
+import { getDriverJobsCacheScope } from "../lib/driver-jobs-cache";
 import {
   isTaskReadRateLimited,
   loadDriverOrderSummaries,
