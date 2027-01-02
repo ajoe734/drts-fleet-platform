@@ -1420,6 +1420,7 @@ export class TenantPartnerService
   implements OnModuleInit, OnModuleDestroy, TenantRoleAuthority
 {
   private readonly logger = new Logger(TenantPartnerService.name);
+  private tenantStateLoaded = false;
 
   private notificationPreferences = new Map<
     string,
@@ -1606,6 +1607,7 @@ export class TenantPartnerService
   }
 
   async onModuleInit() {
+    this.tenantStateLoaded = false;
     if (!this.tenantPartnerRepository) {
       return;
     }
@@ -1698,6 +1700,7 @@ export class TenantPartnerService
           "module init bootstrap",
         );
         this.syncIdentityTenantUserRoles("module init bootstrap");
+        this.tenantStateLoaded = true;
         return;
       }
 
@@ -1897,12 +1900,18 @@ export class TenantPartnerService
           `Module-init approval timeout notification poll failed: ${message}`,
         );
       });
+      this.tenantStateLoaded = true;
     } catch (error) {
       this.tenantPartnerRepository.reportPersistenceFailure(
         error,
         "module init",
       );
+      throw error;
     }
+  }
+
+  isTenantStateReady() {
+    return this.tenantStateLoaded && this.isPersistenceEnabled();
   }
 
   registerOrderFeedProvider(provider: OrderFeedProvider) {

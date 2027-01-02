@@ -15,16 +15,21 @@ import { ApiRequestError } from "../api-envelope";
 // A Promise.race around query/connect could instead run SQL or leak a late
 // checkout after the caller had already received an error.
 const POOL_ACQUIRE_TIMEOUT_MS = 5_000;
+const STARTUP_CHECKOUT_ATTEMPTS = 3;
 
-function rethrowPoolError(error: unknown): never {
+function isPoolAcquireTimeout(error: unknown) {
   // pg-pool 3.13 has no error code for either acquisition timeout. Never
   // translate a PostgreSQL error (including a statement or lock timeout).
-  if (
+  return (
     error instanceof Error &&
     !("code" in error) &&
     (error.message === "timeout exceeded when trying to connect" ||
       error.message === "Connection terminated due to connection timeout")
-  ) {
+  );
+}
+
+function rethrowPoolError(error: unknown): never {
+  if (isPoolAcquireTimeout(error)) {
     const unavailable = new ApiRequestError(
       503,
       "SERVICE_DEGRADED",
@@ -79,6 +84,7 @@ function createSyntheticQueryResult<T extends QueryResultRow>(
 export class DatabaseService implements OnModuleDestroy {
   private readonly logger = new Logger(DatabaseService.name);
   private readonly pool: Pool | null;
+  private startup?: { failure?: unknown };
   private readonly ambientTransactionStorage =
     new AsyncLocalStorage<AmbientTransactionContext>();
 
@@ -110,6 +116,20 @@ export class DatabaseService implements OnModuleDestroy {
 
   isEnabled() {
     return this.pool !== null;
+  }
+
+  // Only the pre-listen Nest initialization runs inside this boundary.
+  // Some modules log and swallow persistence failures or use allSettled.
+  // A failed checkout must still prevent the instance from serving traffic.
+  async runStartup(initialize: () => Promise<unknown>): Promise<void> {
+    const startup: { failure?: unknown } = {};
+    this.startup = startup;
+    try {
+      await initialize();
+      if ("failure" in startup) rethrowPoolError(startup.failure);
+    } finally {
+      this.startup = undefined;
+    }
   }
 
   private getActiveTransactionContext(): AmbientTransactionContext | undefined {
@@ -285,6 +305,16 @@ export class DatabaseService implements OnModuleDestroy {
       throw new Error("DATABASE_URL is not configured");
     }
 
+    if (this.startup) {
+      // Acquire separately so a retry can never replay submitted SQL.
+      const client = await this.connect();
+      try {
+        return await client.query<T>(text, values as unknown[]);
+      } finally {
+        client.release();
+      }
+    }
+
     return this.pool
       .query<T>(text, values as unknown[])
       .catch(rethrowPoolError);
@@ -300,7 +330,28 @@ export class DatabaseService implements OnModuleDestroy {
       throw new Error("DATABASE_URL is not configured");
     }
 
-    return this.pool.connect().catch(rethrowPoolError);
+    const startup = this.startup;
+    if (!startup) return this.pool.connect().catch(rethrowPoolError);
+
+    for (let attempt = 1; ; attempt++) {
+      if ("failure" in startup) rethrowPoolError(startup.failure);
+      try {
+        return await this.pool.connect();
+      } catch (error) {
+        if (
+          this.startup === startup &&
+          isPoolAcquireTimeout(error) &&
+          attempt < STARTUP_CHECKOUT_ATTEMPTS
+        ) {
+          this.logger.warn(
+            `Database startup checkout timed out, retrying (${attempt + 1}/${STARTUP_CHECKOUT_ATTEMPTS}).`,
+          );
+          continue;
+        }
+        startup.failure = error;
+        rethrowPoolError(error);
+      }
+    }
   }
 
   async onModuleDestroy() {
