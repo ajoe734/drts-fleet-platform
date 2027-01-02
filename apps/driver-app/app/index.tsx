@@ -843,6 +843,7 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
       client,
       tasksResult.value.tasks,
       requestScope,
+      { includeCompletedFares: !next.taskFallbackMode },
     );
   } else {
     next.taskLoadError = describeTaskLoadError(tasksResult.reason);

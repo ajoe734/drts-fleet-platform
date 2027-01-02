@@ -82,6 +82,7 @@ export async function loadDriverOrderSummaries(
   client: Pick<ApiClient, "getDriverTaskOrder" | "getOrder">,
   tasks: UnifiedDriverTaskView[],
   scope = getDriverJobsCacheScope(),
+  options?: { includeCompletedFares: boolean },
 ): Promise<Record<string, DriverTaskOrderSummary>> {
   // The client proxy follows the current login. Stop before another request
   // and discard any response that arrives after sign-out or account change.
@@ -115,6 +116,19 @@ export async function loadDriverOrderSummaries(
   // Reserve a slot for an offer even if multiple trips precede it.
   const queue = trip.slice(0, MAX_DETAIL_READS - (offer.length ? 1 : 0));
   queue.push(...offer.slice(0, MAX_DETAIL_READS - queue.length));
+  // Older successful task views omitted fares used by Home's estimate.
+  // Fill those gaps only if they all fit after live work. A /tasks fallback
+  // uses cached history exclusively, even for a single completed trip.
+  if (options?.includeCompletedFares && queue.length < MAX_DETAIL_READS) {
+    const missing = history.filter(
+      (task) =>
+        task.sourcePlatform === "drts" &&
+        task.driverActionState === "completed" &&
+        !result[task.orderId],
+    );
+    if (queue.length + missing.length <= MAX_DETAIL_READS)
+      queue.push(...missing);
+  }
   for (const task of queue) {
     if (
       backoff?.sessionEpoch === scope.sessionEpoch &&
