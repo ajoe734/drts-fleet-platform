@@ -65,7 +65,7 @@ async function createHarness() {
     })),
     getDriverPublicRegistrationCredential: vi.fn(() => ({
       driverId: "drv-demo-001",
-      effectiveUntil: "2027-01-01",
+      effectiveUntil: "2036-12-31",
       status: "verified_active",
       maskedDisplay: "RE***01",
       version: 3,
@@ -141,7 +141,7 @@ function createRide(service: OwnedMobilityService) {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-2026-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     } as never,
   );
 }

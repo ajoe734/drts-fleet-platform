@@ -44,6 +44,9 @@ import {
 // and offline-receipt.mjs. Nothing here decides whether a case passed.
 
 const self = fileURLToPath(import.meta.url);
+// `run()` takes one file at a time unless told otherwise. The whole list then
+// needs longer than the default run limit. Each file keeps its own process.
+const NODE_FILES_AT_ONCE = 4;
 const components = { workerSha: "worker", apiSha: "api", schemaSha: "schema" };
 const required = [
   "candidate",
@@ -254,7 +257,8 @@ async function executeNode(files, out) {
   // The Asterisk suite's documented command has this flag. Without it, its
   // garbage-collection cases skip themselves.
   const execArgv = ["--expose-gc"];
-  for await (const event of run({ files, execArgv })) {
+  const options = { files, execArgv, concurrency: NODE_FILES_AT_ONCE };
+  for await (const event of run(options)) {
     const row = plainEvent(event);
     append(row);
     if (row.type === "test:fail")

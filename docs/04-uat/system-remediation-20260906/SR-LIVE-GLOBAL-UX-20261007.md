@@ -70,7 +70,7 @@ PR 只執行 offline tests／typecheck／lint。Hosted workflow 使用 `ubuntu-l
 
 3. Plan 必須有 runtime SHA、具體 approvalRef、有效期限、`sandboxOnly:true`；recipe key 為 `screen.id|role|state`。填真實 route／最終 path、document status、ready selector、精確中英文 state text／來源 path、鍵盤 steps、date/money probes、screenshot masks。動態 ID 使用隔離 sandbox data。僅 Tab／Enter／Space／Escape、向已聚焦欄位輸入、焦點／文字斷言；沒有 DOM 注入、假 API response 或假產品 state。validation 必須真鍵盤送出和核對錯誤焦點；dialog 必須真開啟、focus trap、Escape 與返回；loading 必須出現 busy／progressbar。無日期／金額須有 source rationale。
 
-4. Protected secret `GLOBAL_UX_SESSIONS_JSON` 是 `Session[]`：每 app-role 一份核准 reference、sandbox alias、`named-human` 或 `authorized-isolation`、origin-bound storageState，及權威 identity readback path／subjectPath／rolePath／expectedSubject。cookie 必須精確 host-only、secure；variant sessions 支援真到期／拒絕。每個 baseline 先向同 origin endpoint 核對 subject、role、runtime header。**Invoker token 不是 app login，demo-bootstrap 不是 IAP/OIDC 人類登入。** 若尚未備妥全部角色登入（含尚未提供的 `partner-booking-web` 登入），`guards.ts::validateSessions` 仍拒絕零份登入、重複角色、未知角色、demo 身分、跨來源／非 secure／非根路徑 cookie、過期登入與不合法的 Partner／readback 契約，並回傳排序後的缺少角色清單；`prepare` 會將缺少的 app／role 與受影響案例數寫入 `readiness.json`（`missingSessions`、`missingSessionAffectedCases`）。`global-ux.spec.ts` 在取得 invoker token 與開啟瀏覽器前呼叫 `guards.ts::resolveCasePreflight`，缺 recipe（含兩者都缺）記 `blocked`／`recipe-missing`，僅缺登入記 `blocked`／`session-missing`；`finish` 的 `case-summary.json` 以 `blockedByReason` 依原因分列 blocked 數。`gate` 分母與通過條件不放寬：只要有 `blocked`、`failed`、`skipped` 或缺人工證據仍失敗。若某 surface 缺合法 readback endpoint，仍 blocked，由 Supervisor 協調最小 verifier／產品 scope，不能猜造端點或身份。
+4. Protected secret `GLOBAL_UX_SESSIONS_JSON` 是 `Session[]`：每 app-role 一份核准 reference、sandbox alias、`named-human` 或 `authorized-isolation`、origin-bound storageState，及權威 identity readback path／subjectPath／rolePath／expectedSubject。cookie 必須精確 host-only、secure；variant sessions 支援真到期／拒絕。每個 baseline 先向同 origin endpoint 核對 subject、role、runtime header。**Invoker token 不是 app login，demo-bootstrap 不是 IAP/OIDC 人類登入。** **`tenant-console-web|tenant_viewer` 例外：由工作流自己登入，不從這個 secret 取得；放進來會被拒絕。** 因此 secret 可以不設，做法見文末 `SR-LIVE-GLOBAL-UX-20261007-DEV-10`。若尚未備妥全部角色登入（含尚未提供的 `partner-booking-web` 登入），`guards.ts::validateSessions` 仍拒絕零份登入、重複角色、未知角色、demo 身分、跨來源／非 secure／非根路徑 cookie、過期登入與不合法的 Partner／readback 契約，並回傳排序後的缺少角色清單；`prepare` 會將缺少的 app／role 與受影響案例數寫入 `readiness.json`（`missingSessions`、`missingSessionAffectedCases`）。`global-ux.spec.ts` 在取得 invoker token 與開啟瀏覽器前呼叫 `guards.ts::resolveCasePreflight`，缺 recipe（含兩者都缺）記 `blocked`／`recipe-missing`，僅缺登入記 `blocked`／`session-missing`；`finish` 的 `case-summary.json` 以 `blockedByReason` 依原因分列 blocked 數。`gate` 分母與通過條件不放寬：只要有 `blocked`、`failed`、`skipped` 或缺人工證據仍失敗。若某 surface 缺合法 readback endpoint，仍 blocked，由 Supervisor 協調最小 verifier／產品 scope，不能猜造端點或身份。
 
 5. Workflow 讀當次 DEV_GCP project／region 及 DEV WIF credentials。對固定九服務 `gcloud run services/revisions describe`，拒絕混合 SHA／不完整 100% traffic；安全 manifest 只保留 origin、revision、image、SHA。API `/api/health` body/header、每個頁面與同 origin fetch/xhr header，以及結束後 revisions 均須一致。執行前後 manifest 改變即 fail。
 
@@ -237,3 +237,84 @@ b0eda0671c1c9f1bf078bf9977836befd2331ea5（generation `d306b74d94c341eebf058c83d
 | `approvalRef` 空白、期限過期，仍被 `validatePlan` 拒絕                      | `runner.ts::scaffoldPlan`、`guards.ts::validatePlan`                                           | `approvalRef === ""`、`expiresAt === "1970-01-01T00:00:00Z"`、`sandboxOnly === true`；`validatePlan` 仍拋出 `missing/expired`                                                                             | `gates.test.ts`、`after-check.json`（exit 0）                                                                                                               | 核定與效期須由原卡外部審查流程填入                             |
 | 單元測試、scoped typecheck 與 eslint 同候選通過且略過數 0                   | 本目錄 4 個 unit test files、`tsconfig.json`、`eslint`                                         | 最終候選檢查結果見本次 handoff 與 `.local/sr-live-global-ux-20261007-dev-3/`（Node `v22.23.2`、pnpm `10.33.0`、Vitest `4.1.4`、TypeScript `5.9.3`、ESLint `9.39.4`、Prettier `3.8.2`）                    | `vitest.log`、`tsc.log`、`eslint.log`、`prettier.log`（均須 exit 0，skipped 0）                                                                             | 離線靜態與單元檢查；不含 browser、PG 或 hosted CI              |
 | 由 `Claude2` 同 SHA 獨審、CI 通過後合併 `dev`                               | 候選 commit 與 draft PR                                                                        | 待本輪 commit、push、開草稿 PR 並交接 `Claude2`                                                                                                                                                           | 完整 `CANDIDATE_SHA` 與 PR URL 見 handoff                                                                                                                   | 合併前不宣告完成；原卡三項驗收與人工檢查全部保留               |
+
+### SR-LIVE-GLOBAL-UX-20261007-DEV-10：租戶主控台 `tenant_viewer` 改用工作流自己的短期登入
+
+- 原卡：`SR-LIVE-GLOBAL-UX-20261007`（owner `Gemini2`、reviewer `Claude2`）。原卡的交付、候選與四項 acceptance 不變，本卡不登錄其中任何一項。
+- 開工基準：`origin/dev` `2b2be54cec81599278d786dccad15236f6c75c42`。
+- **狀態：程式、工作流接線與離線測試完成，尚未在共享 dev 執行。** 沒有觸發工作流、寄信、部署，也沒有在 VM 啟動產品或瀏覽器。沒有改 IAM、GitHub 設定、寄信白名單、產品程式或 `second-tenant-session.ts`。
+
+#### 流程
+
+計畫裡有 `tenant-console-web` 的 `tenant_viewer` recipe 時，`hosted` job 才會登入；沒有就不寄信、不碰帳號。
+
+1. `prepare` 把全部案例分成三份：
+   - 用短期登入執行的案例。
+   - 用 `GLOBAL_UX_SESSIONS_JSON` 執行的案例。
+   - 缺 recipe、缺登入或 N/A 的案例，當場寫成一筆一筆的結果。
+2. 確認沒有進行中的 `deploy-dev`，再簽發 API 與平台管理後台的 Google ID token。
+3. `second-tenant-session.ts run --` 在專用測試租戶 `tenant-sr-live-doc-second-tenant` 邀請並登入一名 `tenant_viewer`，把登入放進 `session-bootstrap.ts` 這一個程序的環境變數。
+4. `session-bootstrap.ts` 先核對 token 的主體與到期時間，再向租戶主控台讀回身分。部署版本、租戶、角色（只能有一個）、主體與來源都相符，才啟動 Playwright。每個案例開始前會再讀回一次。
+5. 案例成功、失敗、逾時或中斷後，同一程式撤銷登入並停用成員。之後的 `cleanup` 步驟用 `always()` 執行，工作被強制終止也會再查一次。
+6. 其他角色的案例接著執行，最後 `gate` 核對收據與完整分母。
+
+登入值不寫檔、不進步驟輸出，印出的內容會遮蔽。這組案例的截圖另外遮住信箱地址，因為成員用的是專案的真實信箱別名。
+
+#### 為什麼 blocked 案例改由 `prepare` 記錄
+
+Playwright 每遇到一個失敗的測試就重開一個 worker。本機離線量測 60 個失敗測試、2 個 workers 要 45 秒（通過時 3.9 秒），每個約 0.75 秒。目前分母是 27,168，換算約 5.7 小時，還沒算開瀏覽器的時間，已逼近 job 的 6 小時上限，`gate` 可能跑不到。改由 `prepare` 記錄後，每個案例仍各有一筆結果，原因、分母與通過條件都不變。
+
+#### 請 reviewer 判定
+
+| 決定                                                             | 理由                                                                                                                                                                                                    |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 沿用 `second-tenant-session.ts` 與它的專用測試租戶               | 這是既有、已審的單程序登入，角色固定為 `tenant_viewer`，來源固定為租戶主控台。每次執行都重新邀請、重設密碼並登入，不取用別的流程的 cookie。成員紀錄與 `SR-LIVE-DOC-001`、帳單驗收的跨租戶檢查共用同一筆 |
+| 不使用帳單驗收的 `+approve` 帳號、`DRTS_LIVE_*` 授權或管理者登入 | 那些屬於寄信驗收。案例的 `authorizationRef` 直接取自已核准計畫的 `approvalRef`                                                                                                                          |
+| 不涵蓋企業派車的 `tenant_viewer`                                 | 同名角色，但來源不同，不在這個登入的範圍。仍列為缺登入                                                                                                                                                  |
+| `GLOBAL_UX_SESSIONS_JSON` 裡若有這個角色就拒絕                   | 兩種來源並存時，無法證明案例用的登入已撤銷                                                                                                                                                              |
+| 整個 `hosted` job 使用 `shared-dev-password-journey` 群組        | 共用信箱別名與測試租戶。代價是 job 執行期間，四入口密碼走訪、文件驗收正式模式與帳單驗收都要等                                                                                                           |
+
+#### 驗收對應
+
+| 驗收項                                                 | 修改位置                                                                                       | 離線證據                                                                                                                                      | 未驗                          |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| 正式工作流能以受控 `tenant_viewer` 執行有效計畫的案例  | `live-global-ux-acceptance.yml` 的 `hosted`；`session-bootstrap.ts`；`runner.ts::selectCases`  | `session-bootstrap.test.ts` 依工作流的命令執行 `prepare`、`run`、`cleanup`、`gate`；真的 Playwright 以 `--list` 載入 spec，只列出那 6 個案例  | 共享 dev 實跑                 |
+| 核對版本、租戶、角色、主體與來源；錯誤或過期都拒絕     | `openControlledViewer`；`guards.ts::verifyIdentityReadback`、`validateControlledViewerSession` | 18 種不符逐一拒絕，其中 6 種在送出 cookie 前就停止；另以產品的 `JwtAuthService` 與租戶主控台 session 路由驗證正例、已撤銷、其他租戶與其他角色 | 同上                          |
+| 成功、失敗與中斷都撤銷並清理；憑證不外流               | `viewer`、`viewer_cleanup` 步驟；`validateControlledViewerClosed`                              | 五種情境：成功、案例失敗、執行中斷、強制終止後的 `cleanup`、身分不符。前三種與身分不符另檢查全部輸出與證據檔不含 token、密碼、邀請碼與信箱    | GitHub 取消工作時的實際時間   |
+| 缺角色、缺 recipe 逐案 blocked；分母與人工證據要求不變 | `selectCases`、`unrunControlledCases`、`finish`                                                | 三份合起來等於全部案例；登入失敗或提早結束的案例補成 blocked；其他角色漏跑仍由 `gate` 以分母不符擋下；沒有人工證據仍失敗                      | 無                            |
+| 離線測試與既有回歸通過                                 | 同上                                                                                           | 見下表                                                                                                                                        | 獨審與必要 CI 以候選 SHA 為準 |
+
+#### 本機檢查（程式版本 `290349f1dd`，之後只改本文件）
+
+開發 VM，Linux、Node 22、Vitest 4.1.4。全部以替身執行，不連共享 dev、不開瀏覽器。
+
+| 檢查                                                                                                                                                   | 結果                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------ |
+| `session-bootstrap.test.ts`（新檔）                                                                                                                    | 31 通過，53 秒                                   |
+| `partial-sessions.test.ts`                                                                                                                             | 15 通過（新增 6）                                |
+| `identity-readback.test.ts`                                                                                                                            | 24 通過（新增 4）                                |
+| `gates.test.ts`，未修改，分三組並加 `--hookTimeout=60000`                                                                                              | 35＋25＋5＝65 通過                               |
+| 同目錄其餘三個檔案                                                                                                                                     | 53 通過                                          |
+| 登入程式、文件驗收與四入口走訪的既有測試（`tests/unit/shared-dev-second-tenant`、`live-document-gate.test.ts`、`shared-dev-password-journey.test.ts`） | 279 通過                                         |
+| `offline` job 的 `tsc` 與 `eslint`；Prettier；`test_workflow_timeouts.py`（3）；`test_classify_change_scope.py`（22）                                  | 全部 exit 0                                      |
+| 逐一改壞檢查條件（共 35 種）後重跑對應測試                                                                                                             | 每種都有測試或其前置核對失敗；未改壞的對照組通過 |
+
+以上沒有失敗或跳過的測試。過程中有兩次失敗，都不是產品或流程問題：
+
+- `gates.test.ts` 在本卡改動前就因 VM 負載過高，準備步驟超過 10 秒而失敗，所以本機放寬該時限。另有一個案例曾在負載高時超過 30 秒，這次以預設時限通過。CI 使用預設值，結果以候選的 CI 為準。
+- 新增的撤銷測試第一次傳錯參數，已更正。
+
+**沒有執行：** 共享 dev 的登入與案例、GitHub 上的 `hosted` job、真實瀏覽器裡的截圖遮蔽。
+
+#### 接回原卡
+
+合併後交回 `Gemini2`：
+
+1. 準備核准的計畫。**目前 `scaffold` 草稿沒有任何租戶主控台 recipe**，照現況執行不會登入，也不會有新的通過案例。計畫需要含 `tenant-console-web:<頁面>|tenant_viewer|<狀態>`，並有 `approvalRef` 與有效期限。
+2. 確認沒有進行中的 `deploy-dev`，也沒有執行或排隊中的 `shared-dev-password-journey.yml`、`live-document-acceptance.yml`、`live-invoice-mail-acceptance.yml`、`live-mail-acceptance.yml`。
+3. 先建立 GitHub environment `shared-dev-acceptance` 並設好審核規則。2026-12-26 查詢時它還不存在；`hosted` job 指定了這個名稱，直接觸發會由 GitHub 自動建立一個沒有保護規則的 environment。
+4. 以 `mode=verify` 觸發。登入需要 `pwd-tenant` 別名在目前部署的寄信白名單內；不在時會停止，並在日誌寫出別名。
+5. 先看 `global-ux-login-*` 的兩份收據，`cleanup.confirmed` 都要是 `true`，再看 `case-summary.json`。未確認時，依 `second-tenant-session.ts` 的說明另外執行 `cleanup`。
+6. 結果交 `Claude2` 複核。`expired`、`permission` 兩種狀態需要另一份登入，目前沒有，會列為 blocked。
+
+乘客網站未登入時的 401 console 錯誤**沒有在本卡修正，也沒有複測**，仍留在原卡待實測。

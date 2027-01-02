@@ -14,12 +14,13 @@ const KINDS = {
     match: "@th,80,16 & 0x000f == 5",
     requiredPackets: 3,
   },
-  // Less than one 20 ms packet of variation, so that nothing is reordered.
+  // Less than one 20 ms packet of variation, so that nothing is reordered. A
+  // busy machine alone makes single packets some 10 ms late.
   rtp_jitter: {
     family: "ip",
     hook: "output",
     match: "",
-    delay: ["40ms", "8ms"],
+    delay: ["80ms", "8ms"],
     requiredPackets: 10,
   },
   // One packet in sixteen arrives behind the next two or three.

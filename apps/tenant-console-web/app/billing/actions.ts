@@ -57,7 +57,8 @@ export async function saveBillingProfile(
 
 export type InvoiceGenerationResult =
   | { ok: true; message: string; invoiceId: string; href: string }
-  | { ok: false; message: string };
+  // refusalCode: the billing API's own error code; absent when it gave none.
+  | { ok: false; message: string; refusalCode?: string };
 
 function tenantPeriodInput(value: FormDataEntryValue | null): string | null {
   if (typeof value !== "string") return null;
@@ -109,12 +110,13 @@ export async function generateInvoiceFromBilling(
       message: t("billing.generate.created", locale),
     };
   } catch (error) {
-    return {
-      ok: false,
-      message:
-        error instanceof ApiClientError
-          ? `${t("billing.generate.failed", locale)} ${error.apiMessage}`
-          : t("billing.generate.failed", locale),
-    };
+    const message = t("billing.generate.failed", locale);
+    return error instanceof ApiClientError
+      ? {
+          ok: false,
+          message: `${message} ${error.apiMessage}`,
+          refusalCode: error.code,
+        }
+      : { ok: false, message };
   }
 }

@@ -1,5 +1,9 @@
 import "server-only";
 import { isFleetSessionRedirect } from "./fleet-session-redirect";
+import {
+  fleetPortalAuthRequired,
+  redirectToLoginIfSessionRejected,
+} from "./fleet-session-gate.server";
 import { createHash } from "node:crypto";
 import { headers } from "next/headers";
 import { CONTROL_PLANE_IAP_EMAIL_HEADER } from "@drts/control-plane-auth";
@@ -358,6 +362,28 @@ function isConfigError(err: unknown): boolean {
   );
 }
 
+function apiErrorStatusCode(err: unknown): number | null {
+  if (
+    err instanceof Error &&
+    "statusCode" in err &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+  ) {
+    return (err as { statusCode: number }).statusCode;
+  }
+  return null;
+}
+
+function apiErrorCode(err: unknown): string | null {
+  if (
+    err instanceof Error &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string"
+  ) {
+    return (err as { code: string }).code;
+  }
+  return null;
+}
+
 function cloneDetail(detail: SupplySubmissionDetail): SupplySubmissionDetail {
   return {
     submission: { ...detail.submission },
@@ -490,15 +516,62 @@ export async function loadSupplySubmissions(filters?: {
   return { rows, source: bundle.source };
 }
 
-export async function loadSupplySubmissionDetail(submissionId: string) {
-  const bundle = await loadSupplyBundle();
-  const detail = bundle.submissions.find(
-    (item) => item.submission.submissionId === submissionId,
-  );
-  if (!detail) {
+const UUID_SUBMISSION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function loadSupplySubmissionDetail(
+  submissionId: string,
+): Promise<{ detail: SupplySubmissionDetail; source: SupplyDataSource } | null> {
+  let client: Awaited<ReturnType<typeof getServerFleetPartnerClient>>["client"];
+  let fleetPartnerId: string;
+  try {
+    ({ client, fleetPartnerId } = await getServerFleetPartnerClient());
+  } catch (err) {
+    if (isFleetSessionRedirect(err)) throw err;
+    if (isConfigError(err)) throw err;
+    if (apiErrorStatusCode(err) === 403 || fleetPortalAuthRequired()) {
+      throw err;
+    }
+    const fallback = FALLBACK_SUBMISSIONS.find(
+      (item) => item.submission.submissionId === submissionId,
+    );
+    if (!fallback) {
+      return null;
+    }
+    return { detail: cloneDetail(fallback), source: "fallback" };
+  }
+
+  if (!UUID_SUBMISSION_ID_PATTERN.test(submissionId)) {
     return null;
   }
-  return { detail, source: bundle.source };
+
+  try {
+    const detail = await client.getFleetPortalSupplySubmission(submissionId);
+    if (
+      !detail?.submission ||
+      detail.submission.submissionId !== submissionId ||
+      detail.submission.fleetPartnerId !== fleetPartnerId
+    ) {
+      return null;
+    }
+    return { detail, source: "live" };
+  } catch (err) {
+    if (isFleetSessionRedirect(err)) throw err;
+    if (isConfigError(err)) throw err;
+    const statusCode = apiErrorStatusCode(err);
+    const code = apiErrorCode(err);
+    if (statusCode === 401) {
+      redirectToLoginIfSessionRejected(err, await headers());
+      throw err;
+    }
+    if (statusCode === 404 || code === "NOT_FOUND") {
+      return null;
+    }
+    if (statusCode === 403 && code === "FLEET_SCOPE_DENIED") {
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function loadSupplyDocuments(): Promise<SupplyDocumentsView> {

@@ -2,6 +2,7 @@
 
 import type { ApiClient } from "@drts/api-client";
 import type {
+  CreateFleetPartnerRevenueShareRuleCommand,
   FleetHumanRoleRecord,
   ManageFleetHumanRoleCommand,
   FleetStaffInvitationView,
@@ -269,26 +270,43 @@ export function normalizeAffiliationRecord(
   };
 }
 
+function ruleFormulaInputs(formula: FleetRuleFormula) {
+  return {
+    // The tiered bonus uses rateBps as its trip count threshold.
+    usesRateBps: formula === "percent_of_gross" || formula === "tiered_bonus",
+    usesFixedAmount: formula !== "percent_of_gross",
+  };
+}
+
 export function normalizeRuleRecord(
   input: unknown,
 ): FleetPartnerRevenueShareRuleRecord {
   const record = asObject(input);
 
+  const appliesTo =
+    (firstString(record, "appliesTo") as FleetRuleAppliesTo) || "all_trips";
+  const scopeValue = (scope: FleetRuleAppliesTo, value: unknown) =>
+    appliesTo === scope ? asString(value) || undefined : undefined;
+  const formula =
+    (firstString(record, "formula") as FleetRuleFormula) || "percent_of_gross";
+  const { usesRateBps, usesFixedAmount } = ruleFormulaInputs(formula);
+
   return {
     ruleId: firstString(record, "ruleId", "id"),
     fleetPartnerId: firstString(record, "fleetPartnerId"),
-    appliesTo:
-      (firstString(record, "appliesTo") as FleetRuleAppliesTo) || "all_trips",
-    serviceProduct: asString(record.serviceProduct) || undefined,
-    tenantServiceProgramId:
-      asString(record.tenantServiceProgramId) || undefined,
-    sourcePlatform: asString(record.sourcePlatform) || undefined,
-    driverGroup: asString(record.driverGroup) || undefined,
-    formula:
-      (firstString(record, "formula") as FleetRuleFormula) ||
-      "percent_of_gross",
-    rateBps: firstNumber(record, "rateBps"),
-    fixedAmountMinor: firstNumber(record, "fixedAmountMinor"),
+    appliesTo,
+    serviceProduct: scopeValue("service_product", record.serviceProduct),
+    tenantServiceProgramId: scopeValue(
+      "tenant_program",
+      record.tenantServiceProgramId,
+    ),
+    sourcePlatform: scopeValue("platform_source", record.sourcePlatform),
+    driverGroup: scopeValue("driver_group", record.driverGroupId),
+    formula,
+    rateBps: usesRateBps ? firstNumber(record, "rateBps") : undefined,
+    fixedAmountMinor: usesFixedAmount
+      ? firstNumber(record, "fixedAmountMinor")
+      : undefined,
     effectiveFrom: firstString(record, "effectiveFrom"),
     effectiveUntil: asString(record.effectiveUntil) || undefined,
     active:
@@ -300,18 +318,24 @@ export function normalizeStatementRecord(
   input: unknown,
 ): FleetPartnerStatementRecord {
   const record = asObject(input);
+  const gross = asObject(record.grossEarningBasis);
+  const share = asObject(record.shareAmount);
 
   return {
     statementId: firstString(record, "statementId", "id"),
     fleetPartnerId: firstString(record, "fleetPartnerId"),
     periodMonth: firstString(record, "periodMonth", "period"),
-    currency: asString(record.currency) || undefined,
-    grossAmountMinor: firstNumber(record, "grossAmountMinor", "grossMinor"),
-    partnerShareMinor: firstNumber(
-      record,
-      "partnerShareMinor",
-      "shareAmountMinor",
-    ),
+    currency:
+      asString(share.currency) ||
+      asString(gross.currency) ||
+      asString(record.currency) ||
+      undefined,
+    grossAmountMinor:
+      firstNumber(gross, "amountMinor") ??
+      firstNumber(record, "grossAmountMinor", "grossMinor"),
+    partnerShareMinor:
+      firstNumber(share, "amountMinor") ??
+      firstNumber(record, "partnerShareMinor", "shareAmountMinor"),
     payoutStatus: firstString(record, "payoutStatus", "status") || undefined,
     generatedAt: asString(record.generatedAt) || undefined,
     paidAt: asString(record.paidAt) || undefined,
@@ -489,28 +513,29 @@ export async function createRevenueShareRule(
   fleetPartnerId: string,
   form: FleetRuleFormState,
 ) {
-  const body: Record<string, unknown> = {
+  const body: CreateFleetPartnerRevenueShareRuleCommand = {
     appliesTo: form.appliesTo,
     formula: form.formula,
     effectiveFrom: form.effectiveFrom,
   };
 
-  if (form.serviceProduct) {
+  if (form.appliesTo === "service_product" && form.serviceProduct) {
     body.serviceProduct = form.serviceProduct;
   }
-  if (form.tenantServiceProgramId) {
+  if (form.appliesTo === "tenant_program" && form.tenantServiceProgramId) {
     body.tenantServiceProgramId = form.tenantServiceProgramId;
   }
-  if (form.sourcePlatform) {
+  if (form.appliesTo === "platform_source" && form.sourcePlatform) {
     body.sourcePlatform = form.sourcePlatform;
   }
-  if (form.driverGroup) {
-    body.driverGroup = form.driverGroup;
+  if (form.appliesTo === "driver_group" && form.driverGroup) {
+    body.driverGroupId = form.driverGroup;
   }
-  if (form.rateBps) {
+  const { usesRateBps, usesFixedAmount } = ruleFormulaInputs(form.formula);
+  if (usesRateBps && form.rateBps) {
     body.rateBps = Number(form.rateBps);
   }
-  if (form.fixedAmountMinor) {
+  if (usesFixedAmount && form.fixedAmountMinor) {
     body.fixedAmountMinor = Number(form.fixedAmountMinor);
   }
   if (form.effectiveUntil) {
@@ -546,7 +571,7 @@ export function formatMoneyMinor(
   return new Intl.NumberFormat(locale === "en" ? "en-US" : "zh-TW", {
     style: "currency",
     currency,
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
+    minimumFractionDigits: amountMinor % 100 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
   }).format(amountMinor / 100);
 }

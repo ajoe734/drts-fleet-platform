@@ -1,10 +1,17 @@
 "use client";
-import { t } from "./translations";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import { useReviewDemo, useTrialMode } from "./review-context";
-import { t as rideText } from "../ride/translations";
 import { passengerPaymentDisplay } from "../../../../packages/passenger-client/src/payment/state";
 
 // Re-read cadence for the same-order payment authority while it can still
@@ -13,37 +20,32 @@ import { passengerPaymentDisplay } from "../../../../packages/passenger-client/s
 // (captured -> refunded) change it without this page, and this control does
 // not subscribe to the ride SSE stream.
 export const REVIEW_PAYMENT_SYNC_INTERVAL_MS = 10_000;
+export const REVIEW_RATING_CONFIRM_SYNC_TIMEOUT_MS = 5_000;
 // Only refunded is terminal: no charge or refund write path leaves it.
 const TERMINAL_PAYMENT_STATUSES = new Set(["refunded"]);
 
 type PaymentRead = { status?: string } | null;
 
-// RideDetailPage mounts the controls beside PassengerRidePage. Its completed
-// screen links to this order's receipt, even when the receipt isn't ready.
-// The rating UI is only a reason to re-read, never a source of payment facts.
-function ratingPhase(ride: Element, orderId: string) {
-  const receipt = `/rides/${encodeURIComponent(orderId)}/receipt`;
-  if (!ride.querySelector(`a[href="${receipt}"]`)) return;
-  for (const button of ride.querySelectorAll("button")) {
-    // Before a star is selected the submit button is disabled even for canRate.
-    if (button.textContent === rideText.SubmitRating) return "available";
-    if (button.textContent === rideText.RatingUnavailable) return "unavailable";
-  }
-  // RatingCard confirms a local POST. P5-09 can also arrive directly by SSE.
-  if (
-    ride.querySelector('[aria-live="polite"]')?.firstElementChild
-      ?.textContent === rideText.RatingSubmitted ||
-    (ride.querySelector('a[href="/"]') &&
-      ride.textContent?.includes(rideText.ThanksForRating))
-  )
-    return "submitted";
-}
+export type ReviewRideSyncHandler = (
+  reason: "available" | "confirmation",
+) => Promise<void> | undefined;
+
+export type ReviewRideSyncBridge = {
+  register: (orderId: string, handler: ReviewRideSyncHandler) => () => void;
+};
+
+export const ReviewRideSyncContext = createContext<ReviewRideSyncBridge | null>(
+  null,
+);
 
 export function ReviewRideControls({ orderId }: { orderId: string }) {
+  const { review: t } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+  const syncBridge = useContext(ReviewRideSyncContext);
+
   // The trial shows its own test-driver controls without the rehearsal UUID.
   const trial = useTrialMode();
   const review = useReviewDemo() && !trial;
-  const controls = useRef<HTMLElement>(null);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState("");
@@ -52,85 +54,188 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
   // write, so a slow earlier read never overwrites a later captured state.
   const requestSeq = useRef(0);
   const appliedSeq = useRef(0);
+  const checkingSeq = useRef(0);
   const orderRef = useRef(orderId);
   orderRef.current = orderId;
+  const paymentStatusRef = useRef<string | undefined>(undefined);
+  const checkingRef = useRef(false);
+  const confirmationSyncRef = useRef<{
+    orderId: string;
+    readPromise: Promise<void>;
+    promise: Promise<void>;
+  } | null>(null);
+  const pendingWaitCleanupsRef = useRef<Set<() => void>>(new Set());
+
+  const updateChecking = useCallback((next: boolean) => {
+    checkingRef.current = next;
+    setChecking(next);
+  }, []);
+
+  const clearPendingWaits = useCallback(() => {
+    confirmationSyncRef.current = null;
+    const cleanups = [...pendingWaitCleanupsRef.current];
+    pendingWaitCleanupsRef.current.clear();
+    for (const cleanup of cleanups) cleanup();
+  }, []);
 
   const applyPayment = useCallback(
     (seq: number, forOrder: string, payment: PaymentRead) => {
-      if (forOrder !== orderRef.current || seq < appliedSeq.current) return;
+      if (forOrder !== orderRef.current || seq < appliedSeq.current)
+        return false;
       appliedSeq.current = seq;
-      if (!payment) return;
+      if (!payment) return false;
+      paymentStatusRef.current = payment.status;
       setPaymentStatus(payment.status);
       setMessage(passengerPaymentDisplay(payment.status).label);
+      return true;
     },
     [],
   );
 
-  const readAuthority = useCallback(async () => {
-    const forOrder = orderRef.current;
-    const seq = ++requestSeq.current;
-    try {
-      const response = await fetch(
-        `/api/passenger-app/review-demo/rides/${encodeURIComponent(forOrder)}/record`,
-        { cache: "no-store" },
-      );
-      if (!response.ok) return;
-      const body = await response.json().catch(() => null);
-      // Same getPassengerRideById authority view the ride page renders.
-      applyPayment(
-        seq,
-        forOrder,
-        (body?.data?.ride?.payment ?? null) as PaymentRead,
-      );
-    } catch {
-      // A failed background read keeps the last authoritative message.
-    } finally {
-      if (forOrder === orderRef.current && seq === requestSeq.current)
-        setChecking(false);
-    }
-  }, [applyPayment]);
+  const readAuthority = useCallback(
+    async (options?: {
+      showChecking?: boolean;
+      invalidateCapturedOnFailure?: boolean;
+    }) => {
+      const forOrder = orderRef.current;
+      const seq = ++requestSeq.current;
+      if (options?.showChecking) {
+        checkingSeq.current = seq;
+        updateChecking(true);
+      }
+      let applied = false;
+      try {
+        const response = await fetch(
+          `/api/passenger-app/review-demo/rides/${encodeURIComponent(forOrder)}/record`,
+          { cache: "no-store" },
+        );
+        if (!response.ok) return;
+        const body = await response.json().catch(() => null);
+        const responseOrderId = body?.data?.ride?.order?.orderId;
+        if (typeof responseOrderId === "string" && responseOrderId !== forOrder)
+          return;
+        // Same getPassengerRideById authority view the ride page renders.
+        applied = applyPayment(
+          seq,
+          forOrder,
+          (body?.data?.ride?.payment ?? null) as PaymentRead,
+        );
+      } catch {
+        // A failed background read keeps the last authoritative message.
+      } finally {
+        if (
+          !applied &&
+          options?.invalidateCapturedOnFailure &&
+          forOrder === orderRef.current &&
+          seq >= appliedSeq.current &&
+          paymentStatusRef.current === "captured"
+        ) {
+          appliedSeq.current = seq;
+          paymentStatusRef.current = undefined;
+          setPaymentStatus(undefined);
+          setMessage(passengerPaymentDisplay(undefined).label);
+        }
+        if (
+          forOrder === orderRef.current &&
+          (seq === checkingSeq.current ||
+            (applied && seq >= checkingSeq.current))
+        ) {
+          updateChecking(false);
+        }
+      }
+    },
+    [applyPayment, updateChecking],
+  );
+
+  const syncPaymentAuthority = useCallback<ReviewRideSyncHandler>(
+    (reason) => {
+      if (!review) return undefined;
+      const forOrder = orderRef.current;
+      const currentStatus = paymentStatusRef.current;
+      if (
+        currentStatus !== undefined &&
+        TERMINAL_PAYMENT_STATUSES.has(currentStatus)
+      ) {
+        return undefined;
+      }
+      if (
+        reason === "available" &&
+        currentStatus === "captured" &&
+        !checkingRef.current
+      ) {
+        return undefined;
+      }
+      if (reason === "available") {
+        void readAuthority({ showChecking: true });
+        return undefined;
+      }
+      if (confirmationSyncRef.current?.orderId === forOrder) {
+        return confirmationSyncRef.current.promise;
+      }
+      const readPromise = readAuthority({
+        showChecking: true,
+        invalidateCapturedOnFailure: true,
+      });
+      let finished = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let resolveWait!: () => void;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        pendingWaitCleanupsRef.current.delete(finish);
+        if (confirmationSyncRef.current?.readPromise === readPromise) {
+          confirmationSyncRef.current = null;
+        }
+        resolveWait();
+      };
+      const bounded = new Promise<void>((resolve) => {
+        resolveWait = resolve;
+      });
+      pendingWaitCleanupsRef.current.add(finish);
+      timer = setTimeout(finish, REVIEW_RATING_CONFIRM_SYNC_TIMEOUT_MS);
+      confirmationSyncRef.current = {
+        orderId: forOrder,
+        readPromise,
+        promise: bounded,
+      };
+      void readPromise.finally(finish);
+      return bounded;
+    },
+    [review, readAuthority],
+  );
+
+  useEffect(() => {
+    if (!syncBridge || !review) return;
+    return syncBridge.register(orderId, syncPaymentAuthority);
+  }, [syncBridge, orderId, review, syncPaymentAuthority]);
 
   useEffect(() => {
     // Never carry order A's payment message onto order B.
     setMessage("");
-    setChecking(false);
+    updateChecking(false);
+    paymentStatusRef.current = undefined;
     setPaymentStatus(undefined);
     appliedSeq.current = requestSeq.current;
+    checkingSeq.current = requestSeq.current;
+    clearPendingWaits();
     if (!review) return;
     void readAuthority();
     const onVisible = () => {
       if (document.visibilityState === "visible") void readAuthority();
     };
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [orderId, review, readAuthority]);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      clearPendingWaits();
+    };
+  }, [orderId, review, readAuthority, updateChecking, clearPendingWaits]);
 
   const terminal =
     paymentStatus !== undefined && TERMINAL_PAYMENT_STATUSES.has(paymentStatus);
-  const watchRating = review && !terminal && paymentStatus !== "captured";
-  useEffect(() => {
-    if (!watchRating) return;
-    const ride = controls.current?.nextElementSibling;
-    if (!ride?.matches("main")) return;
-    // The mount read covers the initial screen. Only react to a transition
-    // committed by this sibling, not star selection or other screen updates.
-    let previous = ratingPhase(ride, orderId);
-    const observer = new MutationObserver(() => {
-      if (orderRef.current !== orderId) return;
-      const phase = ratingPhase(ride, orderId);
-      if (!phase || phase === previous) return;
-      previous = phase;
-      if (phase === "unavailable") return;
-      setChecking(true);
-      void readAuthority();
-    });
-    observer.observe(ride, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    });
-    return () => observer.disconnect();
-  }, [orderId, watchRating, readAuthority]);
 
   useEffect(() => {
     if (!review || terminal) return;
@@ -142,7 +247,7 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
 
   if (!review) return null;
   return (
-    <section ref={controls} aria-label={t.rideLabel} style={{ padding: 12 }}>
+    <section aria-label={t.rideLabel} style={{ padding: 12 }}>
       <p>
         {t.realOrderId}
         <output data-testid="review-order-id">{orderId}</output>
@@ -166,29 +271,44 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
             );
             if (!response.ok) throw new Error("retry_failed");
             const body = await response.json().catch(() => null);
+            const responseOrderId =
+              body?.data?.order?.orderId ?? body?.data?.ride?.order?.orderId;
+            if (
+              typeof responseOrderId === "string" &&
+              responseOrderId !== forOrder
+            ) {
+              return;
+            }
             const payment = (body?.data?.payment ?? null) as PaymentRead;
             // Show the authoritative same-order payment state the retry call
             // just read back, not a stale "queued" message after it resolves.
             if (forOrder !== orderRef.current || seq < appliedSeq.current)
               return;
             appliedSeq.current = seq;
+            paymentStatusRef.current = payment?.status;
             setPaymentStatus(payment?.status);
             setMessage(passengerPaymentDisplay(payment?.status).label);
           } catch {
             if (forOrder === orderRef.current && seq >= appliedSeq.current) {
               appliedSeq.current = seq;
+              paymentStatusRef.current = undefined;
+              setPaymentStatus(undefined);
               setMessage(t.retryFailed);
             }
           } finally {
-            if (forOrder === orderRef.current && seq === requestSeq.current)
-              setChecking(false);
+            if (forOrder === orderRef.current && seq >= checkingSeq.current) {
+              checkingSeq.current = seq;
+              updateChecking(false);
+            }
             setBusy(false);
           }
         }}
       >
         {t.retryPayment}
       </button>
-      <p role="status">{checking ? t.checkingPayment : message}</p>
+      <p role="status">
+        {checking ? t.checkingPayment : localizePassengerText(message, locale)}
+      </p>
       <Link href={`/review/records/${encodeURIComponent(orderId)}`}>
         {t.downloadRecord}
       </Link>

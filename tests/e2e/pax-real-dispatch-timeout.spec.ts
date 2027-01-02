@@ -1,3 +1,4 @@
+import { paymentEvidence } from "./pax-review-shared-order/payment-binding";
 import { expect, test, type BrowserContext } from "@playwright/test";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
@@ -105,7 +106,7 @@ test("the real reservation acceptance deadline expires automatically, then recov
       ).toBeNull();
     });
     const method = await step(
-      "Bind external simulated PSP through actual API",
+      "Bind the active review provider through the actual API",
       () => bind(pax, "success"),
     );
     const actualOrders: string[] = [];
@@ -435,7 +436,8 @@ test("the real reservation acceptance deadline expires automatically, then recov
             actualInternalNetworkMocks: false,
             actualClockAdvanced: false,
             actualBackendTimeoutConfigurationChanged: false,
-            externalSMSsupplyQualificationsAndPSPSimulated: true,
+            externalSMSsupplyQualificationsSimulated: true,
+            ...paymentEvidence(pax),
           }),
         },
       );

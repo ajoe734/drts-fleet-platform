@@ -55,10 +55,10 @@ export class PlatformAdminController {
   ) {}
 
   @Get("public-info")
-  listPublicInfoVersions(@Headers("x-request-id") requestId?: string) {
+  async listPublicInfoVersions(@Headers("x-request-id") requestId?: string) {
     return toApiSuccessEnvelope(
       {
-        items: this.platformAdminService.listPublicInfoVersions(),
+        items: await this.platformAdminService.readPublicInfoVersions(),
       },
       requestId,
     );
@@ -115,9 +115,7 @@ export class PlatformAdminController {
   @Get("placards")
   async listPlacardVersions(@Headers("x-request-id") requestId?: string) {
     return toApiSuccessEnvelope(
-      {
-        items: await this.platformAdminService.listPlacardVersions(),
-      },
+      await this.platformAdminService.readPlacardSnapshot(),
       requestId,
     );
   }

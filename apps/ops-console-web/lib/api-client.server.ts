@@ -15,6 +15,7 @@ function resolveServerApiBaseUrl(): string {
 
 async function mintMetadataIdentityToken(
   audience: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const metadataUrl = new URL(
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity",
@@ -22,25 +23,33 @@ async function mintMetadataIdentityToken(
   metadataUrl.searchParams.set("audience", audience);
   metadataUrl.searchParams.set("format", "full");
 
+  const startedAt = performance.now();
   try {
     const response = await fetch(metadataUrl, {
       cache: "no-store",
+      ...(signal ? { signal } : {}),
       headers: {
         "Metadata-Flavor": "Google",
       },
-    });
-
-    if (!response.ok) {
-      return null;
+    }).catch(() => null);
+    // Do not try another audience or send a request after a render timeout.
+    signal?.throwIfAborted();
+    return response?.ok ? await response.text() : null;
+  } finally {
+    const durationMs = Math.round(performance.now() - startedAt);
+    if (signal && (signal.aborted || durationMs >= 1_000)) {
+      console.warn("ops.read", {
+        source: "metadata-identity",
+        durationMs,
+        result: signal.aborted ? "timeout" : "slow",
+      });
     }
-
-    return response.text();
-  } catch {
-    return null;
   }
 }
 
-export async function getServerOpsClient(): Promise<ApiClient> {
+export async function getServerOpsClient(
+  signal?: AbortSignal,
+): Promise<ApiClient> {
   const apiUrl = resolveServerApiBaseUrl();
   const requestHeaders = await nextHeaders();
   const strictIapMode = isStrictControlPlaneIapEnvironment();
@@ -74,32 +83,38 @@ export async function getServerOpsClient(): Promise<ApiClient> {
       ? { jwtAudience: process.env.JWT_AUDIENCE }
       : {}),
   });
+  signal?.throwIfAborted();
   const defaultHeaders = { ...controlPlaneAuth.headers };
   const protectedAudience = process.env.DRTS_API_AUTH_AUDIENCE?.trim();
 
   if (protectedAudience) {
-    const metadataToken = await mintMetadataIdentityToken(protectedAudience);
+    const metadataToken = await mintMetadataIdentityToken(
+      protectedAudience,
+      signal,
+    );
     if (metadataToken) {
       defaultHeaders.authorization = `Bearer ${metadataToken}`;
     }
   }
 
   if (!defaultHeaders.authorization && apiUrl.includes(".a.run.app")) {
-    const metadataToken = await mintMetadataIdentityToken(apiUrl);
+    const metadataToken = await mintMetadataIdentityToken(apiUrl, signal);
     if (metadataToken) {
       defaultHeaders["x-serverless-authorization"] = `Bearer ${metadataToken}`;
     }
   }
 
-  if (!process.env.JWT_SECRET) {
-    return new ApiClient({
-      baseUrl: apiUrl,
-      defaultHeaders,
-    });
-  }
-
   return new ApiClient({
     baseUrl: apiUrl,
     defaultHeaders,
+    // Bind only this render's client, including SDK methods without options.
+    // Preserve the SDK's own cancellation and other pages' request budgets.
+    ...(signal && {
+      fetch: (url, init) =>
+        fetch(url, {
+          ...init,
+          signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
+        }),
+    }),
   });
 }

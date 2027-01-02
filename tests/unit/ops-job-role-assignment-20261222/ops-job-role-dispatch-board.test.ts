@@ -12,7 +12,7 @@ import * as canvasTokens from "../../../packages/ui-web/src/canvas-tokens";
 import * as tokens from "../../../packages/ui-tokens/src/index";
 import { toApiListData } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
-import { IdentityController } from "../../../apps/api/src/modules/identity/identity.controller";
+import { AuthController } from "../../../apps/api/src/modules/auth/auth.controller";
 import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { t } from "../../../apps/ops-console-web/lib/translations";
 import { apiWireResponse } from "../pax-web-shell-20261009/api-wire-fixtures";
@@ -33,10 +33,10 @@ async function renderGovernanceBoard(identity: BootstrapRequestIdentity) {
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const { pathname } = new URL(String(input));
-      if (pathname === "/api/identity/context")
+      if (pathname === "/api/auth/session")
         return Response.json(
           deepToSnakeCase(
-            IdentityController.prototype.getContext.call(null, identity),
+            AuthController.prototype.getAuthSession.call(null, identity),
           ),
         );
       if (pathname === "/api/health")

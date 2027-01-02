@@ -1,5 +1,12 @@
+import { isDeepStrictEqual } from "node:util";
 import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
 import { executeCase } from "./execution.mjs";
+import { environmentFindings } from "./environment-speech.mjs";
+import {
+  inquiryFindings,
+  scenarioFindings,
+  scenariosOf,
+} from "./scenario-segments.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 
 export const VERIFICATION_STATUSES = Object.freeze(["pass", "fail"]);
@@ -31,6 +38,7 @@ export const VERIFICATION_REASONS = Object.freeze({
   FORBIDDEN_PREBUILT_ORDER: "forbidden_prebuilt_order",
   FORBIDDEN_COMMAND_PAYLOAD: "forbidden_command_payload",
   UNKNOWN_CASE: "unknown_case",
+  CASE_MISMATCH: "case_mismatch",
   MISSING_CALL: "missing_call",
   SESSION_NOT_READY: "session_not_ready",
   NO_RECORDED_EVENTS: "no_recorded_events",
@@ -74,6 +82,9 @@ export const VERIFICATION_REASONS = Object.freeze({
   HANDOFF_NOT_WITHDRAWN: "handoff_not_withdrawn",
   SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE:
     "simulated_agent_cannot_count_as_human_service",
+  MISSING_SCENARIO_CALL: "missing_scenario_call",
+  REPEATED_SCENARIO_CALL: "repeated_scenario_call",
+  REUSED_ACROSS_SCENARIO_CALLS: "reused_across_scenario_calls",
 });
 
 const SYNTHETIC_FORBIDDEN_EVENT_TYPES = new Set([
@@ -620,6 +631,13 @@ function extractToolsForCall(timeline, callIdHash) {
   };
 }
 
+/** Whether a run, or something that it sent, names another case than this. */
+const isOfOtherCase = (run, caseId) =>
+  Boolean(run && caseId) &&
+  [run, ...(run.commands ?? [])].some(
+    ({ case_id: named = caseId }) => named !== caseId,
+  );
+
 /**
  * Pure post-hoc comparison of recorded tool observations against a case's
  * `expected_tools` and `allowed_error_codes`. Never injects or triggers tools.
@@ -639,7 +657,12 @@ export function compareExpectedTools({
     events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
   });
-  const row = fixtureRow ?? (caseId ? fixtureFor(caseId) : null);
+  // The case that was asked for decides, never the row of another one.
+  const isOtherRow =
+    Boolean(caseId && fixtureRow) && fixtureRow.case_id !== caseId;
+  const row = isOtherRow
+    ? fixtureFor(caseId)
+    : (fixtureRow ?? (caseId ? fixtureFor(caseId) : null));
   const timeline = resolveTimeline({ events, executionResult, callIdHash });
   const { call, observedTools, openTools } = extractToolsForCall(
     timeline,
@@ -686,6 +709,9 @@ export function compareExpectedTools({
   const reasons = evidenceReasons(injection, timeline);
   if (!row) {
     reasons.push(VERIFICATION_REASONS.UNKNOWN_CASE);
+  }
+  if (isOtherRow || isOfOtherCase(executionResult, caseId ?? row?.case_id)) {
+    reasons.push(VERIFICATION_REASONS.CASE_MISMATCH);
   }
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
@@ -3926,13 +3952,42 @@ function checkCleanTeardown(state, callIdHash) {
   return !hasOpenTool && !hasOpenHandoff;
 }
 
+/** Null for a case that is one call. Otherwise the run has to name its call. */
+function checkScenario({ row, run, callIdHash, events }) {
+  if (!row || !scenariosOf(row)) return null;
+  const { scenario = null } = run ?? {};
+  // Judged on what was recorded alone. What the run itself took of it ends
+  // with the last clip, before the caller's decision.
+  const { acceptedEvents } = resolveTimeline({ events, callIdHash });
+  const call = {
+    row,
+    callIdHash,
+    run,
+    recorded: (events ?? []).filter(
+      (event) => event?.callIdHash === callIdHash,
+    ),
+    accepted: acceptedEvents,
+  };
+  const found = scenarioFindings(call);
+  return {
+    scenario,
+    ...found,
+    ...environmentFindings({ ...call, found }),
+    ...inquiryFindings({ ...call, found }),
+  };
+}
+
 /**
  * Aggregated offline post-hoc verifier across injection guards, `expected_tools`,
  * confirmation stop-points, proposal correction/invalidation, handoff lifecycle,
- * and teardown completeness.
+ * teardown completeness and, for a case with more than one call, its scenario.
+ * `caseId` names the case, and it is judged by its original row alone. A
+ * `fixtureRow`, a run or a command of anything else fails the check.
+ * `scenarioRun` is the `executeCase` result that chose and played the clips. Give
+ * it when `events` is the whole recording, which goes on after that result.
  */
 export function verifyScenarioRun({
-  caseId,
+  caseId: givenCaseId,
   callIdHash,
   events,
   executionResult,
@@ -3941,11 +3996,24 @@ export function verifyScenarioRun({
   confirmation = null,
   proposal = null,
   handoff = null,
+  scenarioRun = null,
   requireCleanTeardown = false,
 } = {}) {
+  // Whichever of them played the clips, nothing may be slipped in through it.
+  const runs = [...new Set([executionResult, scenarioRun])].filter(Boolean);
+  const caseId = givenCaseId ?? fixtureRow?.case_id;
+  const row = fixtureFor(caseId);
+  const isOneCase =
+    (!fixtureRow || isDeepStrictEqual(fixtureRow, row)) &&
+    runs.every(
+      (run) => !isOfOtherCase(run, caseId) && run.scenario === runs[0].scenario,
+    );
   const injection = detectForbiddenInjections({
-    events: executionInjectionEvidence(events, executionResult),
-    commands: executionResult?.commands ?? [],
+    events: [
+      ...(events ?? []),
+      ...runs.flatMap((run) => executionInjectionEvidence([], run)),
+    ],
+    commands: runs.flatMap(({ commands }) => commands ?? []),
     sideEffects: confirmation?.sideEffects ?? null,
   });
 
@@ -3954,7 +4022,7 @@ export function verifyScenarioRun({
       ? null
       : compareExpectedTools({
           ...tools,
-          fixtureRow,
+          fixtureRow: row,
           caseId,
           callIdHash,
           events,
@@ -3991,6 +4059,13 @@ export function verifyScenarioRun({
       })
     : null;
 
+  const scenarioResult = checkScenario({
+    row,
+    run: scenarioRun ?? executionResult,
+    callIdHash,
+    events,
+  });
+
   const timeline = resolveTimeline({ events, executionResult, callIdHash });
   const cleanTeardown = checkCleanTeardown(timeline.state, callIdHash);
   const evidenceMismatch =
@@ -4001,6 +4076,7 @@ export function verifyScenarioRun({
 
   const reasons = [
     ...injection.violations.map((v) => v.code),
+    ...(isOneCase ? [] : [VERIFICATION_REASONS.CASE_MISMATCH]),
     ...(timeline.insufficientEvidence || evidenceMismatch
       ? [VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE]
       : []),
@@ -4008,6 +4084,7 @@ export function verifyScenarioRun({
     ...(confirmationResult?.reasons ?? []),
     ...(proposalResult?.reasons ?? []),
     ...(handoffResult?.reasons ?? []),
+    ...(scenarioResult?.reasons ?? []),
   ];
 
   if (requireCleanTeardown && !cleanTeardown) {
@@ -4022,12 +4099,98 @@ export function verifyScenarioRun({
     confirmation: confirmationResult,
     proposal: proposalResult,
     handoff: handoffResult,
+    ...(scenarioResult && { scenario: scenarioResult }),
     evidenceScope: {
       level: "D1_offline_contract",
       countsAsHostedPass: false,
       countsAsHumanService: false,
     },
   });
+}
+
+// What a call has to itself. The same value in two calls means that one of them
+// is not a call of its own. IDs that count from the start of each session, like
+// the lease or the number of a tool call, are left out.
+const OWN_TO_ONE_CALL = [
+  "callIdHash",
+  "sessionIdHash",
+  "providerSessionIdHash",
+  "callerChannelIdHash",
+  "bridgeIdHash",
+  "requestIdHash",
+];
+
+/**
+ * Judges all calls of a case that describes more than one. `calls` has the
+ * `verifyScenarioRun` input of each call: `callIdHash`, `events`, `scenarioRun`
+ * or `executionResult`. Every scenario needs one call that passes by itself, and
+ * no two of them may share a call, a session, a provider connection, a caller
+ * channel, a bridge, a request or, where the case is about two orders, an
+ * order. Nothing else is taken from the input, so no check can be left out. The
+ * formal result stays `not_run`, and `missing_evidence` says what is open.
+ */
+export function verifyScenarioCalls({ caseId, calls = [] } = {}) {
+  const row = fixtureFor(caseId);
+  const scenarios = (row && scenariosOf(row)?.ids) ?? [];
+  const results = calls.map((each) => {
+    const { callIdHash, events, executionResult, scenarioRun } = each ?? {};
+    return verifyScenarioRun({
+      caseId,
+      callIdHash,
+      events,
+      executionResult,
+      scenarioRun,
+    });
+  });
+  const madeFor = (id) =>
+    results.filter(({ scenario }) => scenario?.scenario === id).length;
+  const missing = scenarios.filter((id) => madeFor(id) === 0);
+  const repeated = scenarios.filter((id) => madeFor(id) > 1);
+  const isShared = (valuesOf) => {
+    const values = calls.flatMap((each, i) => [
+      ...new Set(valuesOf(each ?? {}, results[i]).filter(Boolean)),
+    ]);
+    return new Set(values).size < values.length;
+  };
+  const reused = [
+    ...OWN_TO_ONE_CALL.filter((key) =>
+      isShared(({ events }) => (events ?? []).map((event) => event?.[key])),
+    ),
+    ...(isShared((_, { scenario }) => [scenario?.bookingIdHash])
+      ? ["bookingIdHash"]
+      : []),
+  ];
+  const { UNKNOWN_CASE, MISSING_SCENARIO_CALL } = VERIFICATION_REASONS;
+  const { REPEATED_SCENARIO_CALL, REUSED_ACROSS_SCENARIO_CALLS } =
+    VERIFICATION_REASONS;
+  return makeOutcome(
+    [
+      ...(scenarios.length ? [] : [UNKNOWN_CASE]),
+      ...(missing.length ? [MISSING_SCENARIO_CALL] : []),
+      ...(repeated.length ? [REPEATED_SCENARIO_CALL] : []),
+      ...(reused.length ? [REUSED_ACROSS_SCENARIO_CALLS] : []),
+      ...results.flatMap(({ reasons }) => reasons),
+    ],
+    {
+      caseId: caseId ?? null,
+      scenarios,
+      missing,
+      repeated,
+      reused,
+      calls: results,
+      formal_status: "not_run",
+      missing_evidence: [
+        ...new Set(
+          results.flatMap(({ scenario }) => scenario?.missing_evidence ?? []),
+        ),
+      ],
+      evidenceScope: {
+        level: "D1_offline_contract",
+        countsAsHostedPass: false,
+        countsAsHumanService: false,
+      },
+    },
+  );
 }
 
 /**
@@ -4047,6 +4210,7 @@ export async function executeAndVerifyCase(
   const rawSource = executionOptions.source;
   const tappedSource = rawSource
     ? {
+        scenario: rawSource.scenario,
         currentPlayback: (id) => rawSource.currentPlayback(id),
         subscribe(callbacks) {
           return rawSource.subscribe({

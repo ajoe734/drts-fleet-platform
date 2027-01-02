@@ -17,6 +17,7 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type ReactNode,
@@ -60,6 +61,14 @@ type ModalId = "create" | "publish" | "placard";
 
 type PublicInfoRow = PublicInfoVersionRecord & Record<string, unknown>;
 type PlacardRow = PlacardVersionRecord & Record<string, unknown>;
+type PlacardSnapshot = {
+  items: PlacardVersionRecord[];
+  publishedPublicInfoVersionId: string | null;
+};
+const EMPTY_PLACARD_SNAPSHOT: PlacardSnapshot = {
+  items: [],
+  publishedPublicInfoVersionId: null,
+};
 
 type PlacardFormState = {
   versionCode: string;
@@ -363,7 +372,10 @@ export default function SwitchboardPage() {
   const { locale, t } = useTranslation();
   const client = usePlatformAdminClient();
   const [publicInfo, setPublicInfo] = useState<PublicInfoVersionRecord[]>([]);
-  const [placards, setPlacards] = useState<PlacardVersionRecord[]>([]);
+  const [placardSnapshot, setPlacardSnapshot] = useState(
+    EMPTY_PLACARD_SNAPSHOT,
+  );
+  const { items: placards, publishedPublicInfoVersionId } = placardSnapshot;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
@@ -403,7 +415,8 @@ export default function SwitchboardPage() {
           versionsSubtitle: "effective from / to · public phones · status",
           placardPreviewTitle: (code: string, src: string) =>
             `Current placard · ${code} (source ${src})`,
-          placardPreviewEmpty: "No placard generated yet.",
+          placardPreviewEmpty:
+            "No published placard matches the current public info.",
           downloadPdf: "Download PDF",
           placardExpired: "Expired",
           placardLinkExpired: "Link expired",
@@ -502,7 +515,7 @@ export default function SwitchboardPage() {
           versionsSubtitle: "生效起迄 · 公開電話 · 狀態",
           placardPreviewTitle: (code: string, src: string) =>
             `目前發行牌貼 · ${code}（來源 ${src}）`,
-          placardPreviewEmpty: "目前尚未產生牌貼。",
+          placardPreviewEmpty: "目前沒有與生效公開資訊相符的已發佈牌貼。",
           downloadPdf: "下載牌貼檔",
           placardExpired: "已過期",
           placardLinkExpired: "連結已過期",
@@ -583,25 +596,44 @@ export default function SwitchboardPage() {
           } as Record<string, string>,
         };
 
+  const loadSequence = useRef(0);
   const loadData = useCallback(async () => {
+    const sequence = ++loadSequence.current;
     setLoading(true);
     setError(null);
     try {
-      const [publicInfoVersions, placardVersions] = await Promise.all([
-        client.listPublicInfo(),
-        client.listPlacards(),
-      ]);
+      // listPlacards() unwraps just the items. Keep the publication ID that
+      // was read with them so we can check it against the second GET.
+      const snapshot = await client.get<
+        PlacardSnapshot | PlacardVersionRecord[]
+      >("/api/platform-admin/placards");
+      const publicInfoVersions = await client.listPublicInfo();
+      if (sequence !== loadSequence.current) return;
       setPublicInfo(publicInfoVersions ?? []);
-      setPlacards(placardVersions ?? []);
+      setPlacardSnapshot(
+        Array.isArray(snapshot)
+          ? { items: snapshot, publishedPublicInfoVersionId: null }
+          : {
+              items: snapshot?.items ?? [],
+              publishedPublicInfoVersionId:
+                snapshot?.publishedPublicInfoVersionId ?? null,
+            },
+      );
     } catch (e: unknown) {
+      if (sequence !== loadSequence.current) return;
+      setPublicInfo([]);
+      setPlacardSnapshot(EMPTY_PLACARD_SNAPSHOT);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (sequence === loadSequence.current) setLoading(false);
     }
   }, [client]);
 
   useEffect(() => {
     void loadData();
+    return () => {
+      loadSequence.current++;
+    };
   }, [loadData]);
 
   const publicInfoById = useMemo(
@@ -623,8 +655,13 @@ export default function SwitchboardPage() {
   );
 
   const livePlacard = useMemo(
-    () => getPreferredLivePlacard(placards, publicInfoById),
-    [placards, publicInfoById],
+    () =>
+      getPreferredLivePlacard(
+        placards,
+        publicInfoById,
+        publishedPublicInfoVersionId,
+      ),
+    [placards, publicInfoById, publishedPublicInfoVersionId],
   );
 
   const livePlacardSource = livePlacard
@@ -636,20 +673,36 @@ export default function SwitchboardPage() {
     [placards],
   );
 
-  // Keep the placard generate form defaulted to a usable source version.
-  useEffect(() => {
-    const preferredVersion = getPreferredPlacardSourceVersion(publicInfo);
-    if (!preferredVersion || placardForm.publicInfoVersionId) {
-      return;
-    }
-    setPlacardForm((current) => ({
-      ...current,
-      publicInfoVersionId: preferredVersion.versionId,
-    }));
-  }, [placardForm.publicInfoVersionId, publicInfo]);
-
   const selectedPlacardSource =
     publicInfoById[placardForm.publicInfoVersionId] ?? null;
+
+  // Keep a deliberate draft choice. Update the default after a sibling
+  // retires or deletes it, without silently changing an open form.
+  useEffect(() => {
+    if (
+      modal === "placard" ||
+      loading ||
+      (selectedPlacardSource &&
+        !isPlacardSourceSelectionBlocked(selectedPlacardSource))
+    ) {
+      return;
+    }
+    const preferred = getPreferredPlacardSourceVersion(publicInfo);
+    const versionId = preferred?.versionId ?? "";
+    if (placardForm.publicInfoVersionId !== versionId) {
+      setPlacardForm((current) => ({
+        ...current,
+        publicInfoVersionId: versionId,
+      }));
+    }
+  }, [
+    loading,
+    modal,
+    placardForm.publicInfoVersionId,
+    publicInfo,
+    selectedPlacardSource,
+  ]);
+
   const versionCodePrecheckMessage = useMemo(
     () =>
       getPlacardVersionCodePrecheckMessage(
@@ -919,14 +972,13 @@ export default function SwitchboardPage() {
     { disabledReasonCode: publishConfirmReasonCode, requiresReason: true },
   );
 
-  const generateConfirmReasonCode =
-    placardForm.publicInfoVersionId.trim() === ""
-      ? "no_source_version"
-      : placardSourceBlocked
-        ? "source_retired"
-        : versionCodePrecheckMessage !== null
-          ? "version_code_conflict"
-          : undefined;
+  const generateConfirmReasonCode = !selectedPlacardSource
+    ? "no_source_version"
+    : placardSourceBlocked
+      ? "source_retired"
+      : versionCodePrecheckMessage !== null
+        ? "version_code_conflict"
+        : undefined;
   const generateConfirmDescriptor = buildDescriptor(
     ACTION_GENERATE_PLACARD,
     generateConfirmReasonCode === undefined,
@@ -969,6 +1021,7 @@ export default function SwitchboardPage() {
       mono: true,
       r: (row) => row.complaintPhone ?? "—",
     },
+    { h: copy.fFare, w: 150, r: (row) => row.fareText ?? "—" },
     {
       h: copy.colStatus,
       w: 110,
@@ -1024,7 +1077,14 @@ export default function SwitchboardPage() {
                 getPlatformLabel(locale, "pendingArtifactId")}
             </span>
             {row.artifactDownloadUrl ? (
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  flexWrap: "wrap",
+                }}
+              >
                 <a
                   href={row.artifactDownloadUrl}
                   target="_blank"
@@ -1181,6 +1241,15 @@ export default function SwitchboardPage() {
         activeTab={tabNodes[activeTabIndex]}
         actions={
           <>
+            <CanvasBtn
+              theme={th}
+              variant="secondary"
+              size="sm"
+              disabled={loading}
+              onClick={() => void loadData()}
+            >
+              {copy.refresh}
+            </CanvasBtn>
             <DescriptorButton
               descriptor={createHeaderDescriptor}
               label={copy.createDraft}
@@ -1242,7 +1311,7 @@ export default function SwitchboardPage() {
           />
         ) : null}
 
-        {loading && publicInfo.length === 0 && placards.length === 0 ? (
+        {loading ? (
           <CanvasCard theme={th}>
             <div style={emptyStateStyle}>{copy.loading}</div>
           </CanvasCard>
@@ -1273,7 +1342,7 @@ export default function SwitchboardPage() {
                       livePlacard.versionCode,
                       livePlacard.publicInfoVersionId,
                     )
-                  : copy.placardPreviewTitle("—", "—")
+                  : copy.tabPlacards
               }
             >
               {livePlacard ? (
@@ -1327,7 +1396,15 @@ export default function SwitchboardPage() {
                       </div>
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 8, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: 8,
+                      marginTop: 12,
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                    }}
+                  >
                     {livePlacard.artifactDownloadUrl ? (
                       <a
                         href={livePlacard.artifactDownloadUrl}
@@ -1352,11 +1429,6 @@ export default function SwitchboardPage() {
                     {isArtifactExpired(livePlacard.artifactDownloadUrl) ? (
                       <CanvasPill theme={th} tone="warn" dot>
                         {copy.placardLinkExpired}
-                      </CanvasPill>
-                    ) : null}
-                    {livePlacardSource?.status === "retired" ? (
-                      <CanvasPill theme={th} tone="danger" dot>
-                        {copy.sourceRetired}
                       </CanvasPill>
                     ) : null}
                     <DescriptorButton

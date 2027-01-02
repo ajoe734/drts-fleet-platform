@@ -8,6 +8,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { STATUS_TONES } from "@drts/ui-tokens";
 
 import type {
   PortalAccountSecurityPanelProps,
@@ -143,13 +144,33 @@ function Field({
   );
 }
 
+// The portals mount these forms on both light and dark cards. The document's
+// color-scheme (light even on the tenant sign-in page) does not identify them.
+function applyErrorTone(notice: HTMLDivElement | null) {
+  if (!notice) return;
+  for (let el = notice.parentElement; el; el = el.parentElement) {
+    const { backgroundColor } = getComputedStyle(el);
+    if (backgroundColor === "rgba(0, 0, 0, 0)") continue;
+    const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(backgroundColor);
+    if (!rgb) return; // Keep the host foreground on unknown surfaces.
+    const brightness =
+      0.2126 * Number(rgb[1]) +
+      0.7152 * Number(rgb[2]) +
+      0.0722 * Number(rgb[3]);
+    notice.style.color =
+      STATUS_TONES.danger[brightness < 128 ? "dark" : "light"].fg;
+    return;
+  }
+}
+
 function ErrorNotice({ message }: { message: string | null }) {
   if (!message) return null;
   return (
     <div
       role="alert"
       aria-live="polite"
-      style={{ color: "#b91c1c", fontSize: 13 }}
+      ref={applyErrorTone}
+      style={{ color: "inherit", fontSize: 13 }}
     >
       {message}
     </div>
@@ -252,6 +273,7 @@ export function PortalPasswordLoginForm(props: PortalPasswordLoginFormProps) {
         style={{
           justifySelf: "start",
           background: "none",
+          color: "inherit",
           border: "none",
           padding: 0,
           textDecoration: "underline",

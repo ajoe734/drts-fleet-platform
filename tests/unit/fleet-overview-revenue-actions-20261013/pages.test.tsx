@@ -12,6 +12,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 import { resolve } from "node:path";
 import type { FleetPartnerStatementRecord } from "@drts/contracts";
+import type {
+  DriversView,
+  VehiclesView,
+} from "../../../apps/fleet-partner-portal-web/lib/fleet-portal-data.server";
 import * as canvas from "../../../packages/ui-web/src/index";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 
@@ -96,6 +100,7 @@ function harness(
   const appRoot = resolve("apps/fleet-partner-portal-web");
   const listFleetPortalStatements = vi.fn().mockResolvedValue(records);
   const listFleetPortalDrivers = vi.fn().mockResolvedValue([]);
+  const listFleetPortalVehicles = vi.fn().mockResolvedValue([]);
   const listFleetPortalTrips = vi.fn().mockResolvedValue([]);
   const listFleetPortalDashboard = vi
     .fn()
@@ -103,6 +108,7 @@ function harness(
   const client = {
     listFleetPortalStatements,
     listFleetPortalDrivers,
+    listFleetPortalVehicles,
     listFleetPortalTrips,
     listFleetPortalDashboard,
   };
@@ -130,9 +136,15 @@ function harness(
     },
     "next/server": { NextRequest, NextResponse },
   });
-  const data = load<{ loadRevenue: (period?: string) => Promise<Revenue> }>(
-    resolve(appRoot, "lib/fleet-portal-data.server.ts"),
-  );
+  const tables = load<{
+    DriversTable: React.ComponentType<Pick<DriversView, "rows">>;
+    VehiclesTable: React.ComponentType<Pick<VehiclesView, "rows">>;
+  }>(resolve(appRoot, "components/portal-tables.tsx"));
+  const data = load<{
+    loadDrivers: () => Promise<DriversView>;
+    loadVehicles: () => Promise<VehiclesView>;
+    loadRevenue: (period?: string) => Promise<Revenue>;
+  }>(resolve(appRoot, "lib/fleet-portal-data.server.ts"));
   const revenue = load<{ default: Page }>(
     resolve(appRoot, "app/revenue/page.tsx"),
   ).default;
@@ -163,6 +175,7 @@ function harness(
     getServerFleetPartnerClient,
     submitStatementDecision,
     data,
+    tables,
     revenue,
     dashboard,
     index,
@@ -208,6 +221,120 @@ describe("active Fleet overview navigation", () => {
       expect(h.client.listFleetPortalDashboard).toHaveBeenCalledExactlyOnceWith(
         "2026-09",
       );
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "shows the scoped fleet and selected month in the %s header",
+    async (locale) => {
+      const h = harness([], locale);
+      for (const period of ["2026-09", "2027-01"]) {
+        const view = h.wrap(
+          await h.dashboard({ searchParams: Promise.resolve({ period }) }),
+        );
+        const header = screen.getByRole("heading", { level: 1 })
+          .nextElementSibling?.textContent;
+        expect(header).toContain("fleet-live");
+        expect(header).toContain(period);
+        expect(header).not.toMatch(
+          /METRO_FLEET|Metro Fleet|大都會車隊|Jun 2026|2026 年 6 月/,
+        );
+        expect(
+          view.container.querySelector("a[download]")?.getAttribute("href"),
+        ).toBe("/trips/export?type=summary&period=" + period);
+        view.unmount();
+      }
+    },
+  );
+
+  it("renders only dispatchable supply and keeps the full roster denominator", async () => {
+    const h = harness();
+    h.client.listFleetPortalDrivers.mockResolvedValue(
+      [true, false].map((dispatchEligible, i) => ({
+        driverId: "d" + i,
+        workState: "available",
+        licensesValid: true,
+        dispatchEligible,
+        supportedServiceBuckets: ["standard_taxi"],
+      })),
+    );
+    h.wrap(await h.index({}));
+    expect(
+      screen.getByText("Dispatchable drivers").nextElementSibling?.textContent,
+    ).toBe("1");
+    const service = screen.getByText("Realtime").parentElement?.parentElement;
+    expect(service?.lastElementChild?.textContent).toBe("1");
+    expect(service?.querySelector('[style*="width: 50%"]')).toBeTruthy();
+  });
+
+  it.each(["en", "zh"] as const)(
+    "distinguishes missing roster data from zero and known inspections in %s",
+    async (locale) => {
+      const h = harness([], locale);
+      const { DriversTable, VehiclesTable } = h.tables;
+      h.client.listFleetPortalDrivers.mockResolvedValue([
+        {
+          driverId: "d1",
+          name: "Driver One",
+          workState: "available",
+          dispatchEligible: true,
+          licensesValid: true,
+          supportedServiceBuckets: ["standard_taxi"],
+        },
+      ]);
+      h.client.listFleetPortalVehicles.mockResolvedValue(
+        ["valid", "expired"].map((insuranceStatus, i) => ({
+          plateNo: "TEST-" + i,
+          activeDriverNames: [],
+          supportedServiceBuckets: ["standard_taxi"],
+          insuranceStatus,
+          dispatchableFlag: i === 0,
+        })),
+      );
+      const driver = (await h.data.loadDrivers()).rows[0]!;
+      const vehicles = (await h.data.loadVehicles()).rows;
+      const missing = locale === "en" ? "No data" : "無資料";
+      const cells = () =>
+        Array.from(document.querySelectorAll("tbody tr"), (row) =>
+          Array.from(row.querySelectorAll("td"), (cell) => cell.textContent),
+        );
+      // Only the first row comes from the API. The other rows exercise known table values.
+      const drivers = h.wrap(
+        <DriversTable
+          rows={[
+            driver,
+            { ...driver, id: "d2", trips30: 0, rating: 0 },
+            { ...driver, id: "d3", trips30: 7, rating: 4.9 },
+          ]}
+        />,
+      );
+      expect.soft(cells().map((row) => row.slice(-2))).toEqual([
+        [missing, missing],
+        ["0", "0"],
+        ["7", "4.9"],
+      ]);
+      expect(h.client.listFleetPortalTrips).not.toHaveBeenCalled();
+      drivers.unmount();
+      h.wrap(
+        <VehiclesTable
+          rows={[
+            ...vehicles,
+            { ...vehicles[0]!, plate: "TEST-2", inspection: "ok" },
+            { ...vehicles[0]!, plate: "TEST-3", inspection: "due_30d" },
+          ]}
+        />,
+      );
+      expect(cells().map((row) => row.at(-2))).toEqual([
+        missing,
+        missing,
+        locale === "en" ? "OK" : "正常",
+        locale === "en" ? "Due in 30d" : "30 天內到期",
+      ]);
+      expect(
+        cells()
+          .slice(0, 2)
+          .map((row) => row.at(-3)),
+      ).toEqual(locale === "en" ? ["Valid", "Expired"] : ["有效", "已過期"]);
     },
   );
 

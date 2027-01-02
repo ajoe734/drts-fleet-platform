@@ -1,6 +1,7 @@
 """Execute real runner against fake external CLIs. No live service is started."""
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -883,6 +884,102 @@ class RestoreDrillTest(unittest.TestCase):
         self.output.unlink()
         with self.assertRaises(OSError):
             live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
+
+    def passing_receipts(self):
+        """Real generator and sweep output (offline CLIs) that the validator accepts."""
+        self.output = self.root / "restore.json"
+        drill.write(self.root / "readiness.json", {"candidate_sha": self.env["CANDIDATE_SHA"],
+                    "service_account": provision.SA, "checked_at": drill.iso(drill.utcnow()),
+                    "audit_sha256": "a" * 64})
+        restore = self.execute(success=True)
+        sweep.sweep(self.target, self.output, self.root / "sweep.json")
+        self.assert_validates()
+        return restore, json.loads((self.root / "sweep.json").read_text())
+
+    def assert_validates(self):
+        self.assertEqual(live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1"),
+                         {"restore_readback": "passed", "capacity": "not_evaluated", "scheduled_restart": "not_evaluated"})
+
+    def assert_refused(self, code):
+        with self.assertRaisesRegex(drill.DrillError, f"^{code}$"):
+            live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
+
+    def test_live_artifact_validator_rejects_query_longer_than_runnable_to_readable_window(self):
+        restore, _ = self.passing_receipts()
+        # One generated receipt; only the query duration changes (window is 0.05s).
+        window = restore["rto_readable_seconds"] - restore["rto_runnable_seconds"]
+        self.assertAlmostEqual(window, 0.05)
+        for query, accepted in ((0.01, True), (0.06, False), (90, False)):
+            with self.subTest(query=query):
+                drill.write(self.output, dict(restore, readback_query_seconds=query))
+                if accepted:
+                    self.assert_validates()
+                else:
+                    self.assert_refused("readback_query_exceeds_window")
+                cli = subprocess.run([sys.executable, str(INFRA / "validate_live_evidence.py"), "--folder", str(self.root),
+                                      "--candidate", self.env["CANDIDATE_SHA"], "--run-id", "123", "--attempt", "1"],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(cli.returncode, 0 if accepted else 1)
+                self.assertEqual("'restore_readback': 'passed'" in cli.stdout, accepted)
+                self.assertEqual("no live acceptance" in cli.stderr, not accepted)
+
+        def timings(runnable, readable, query):
+            drill.write(self.output, dict(restore, rto_runnable_seconds=runnable, rto_readable_seconds=readable,
+                                          readback_query_seconds=query))
+
+        # 600 and 690 are exact, so the edge is exact too: equal and up to two
+        # ulps of 690 pass, the next representable value does not.
+        limit = 90 + 2 * math.ulp(690.0)
+        for query, accepted in ((0.2, True), (90, True), (90.0, True), (limit, True),
+                                (math.nextafter(limit, math.inf), False), (90.000001, False), (3599.0, False)):
+            with self.subTest(runnable=600, readable=690, query=query):
+                timings(600.0, 690.0, query)
+                self.assert_validates() if accepted else self.assert_refused("readback_query_exceeds_window")
+        with self.subTest("no time between runnable and readable"):
+            timings(600.0, 600.0, 0.01)
+            self.assert_refused("readback_query_exceeds_window")
+
+        # A query filling the whole window is legal. These clock readings round so
+        # that it lands just above the recorded difference; it must still pass.
+        for started, runnable_at, readable_at in ((11.094878838, 1628.835159565, 1701.940991684),
+                                                  (20.347089902, 121.212405222, 121.748416011),
+                                                  (516.656940252, 1813.342686856, 1826.40831013)):
+            with self.subTest(started=started):
+                runnable, readable, query = runnable_at - started, readable_at - started, readable_at - runnable_at
+                self.assertGreater(query, readable - runnable)
+                timings(runnable, readable, query)
+                self.assert_validates()
+                timings(runnable, readable, query + 1e-9)
+                self.assert_refused("readback_query_exceeds_window")
+
+    def test_live_artifact_validator_keeps_timing_cleanup_and_audit_refusals(self):
+        restore, receipt = self.passing_receipts()
+        for key in ("rto_runnable_seconds", "rto_readable_seconds", "readback_query_seconds"):
+            for value in (math.nan, math.inf, -math.inf, 0, -0.01, 3600, True, "0.01", None):
+                with self.subTest(key=key, value=value):
+                    drill.write(self.output, dict(restore, **{key: value}))
+                    self.assert_refused("timing_missing")
+            with self.subTest(key=key, value="absent"):
+                drill.write(self.output, {k: v for k, v in restore.items() if k != key})
+                self.assert_refused("timing_missing")
+        for change, code in (({"rto_runnable_seconds": 0.07}, "rto_order_invalid"),
+                             ({"status": "failed"}, "restore_or_cleanup_failed"),
+                             ({"cleanup": {"status": "unconfirmed"}}, "restore_or_cleanup_failed"),
+                             ({"cleanup": dict(restore["cleanup"], confirmed_at="2020-01-01T00:00:00Z")}, "cleanup_order_invalid"),
+                             ({"clone_operation_id": None}, "clone_operation_missing")):
+            with self.subTest(restore=change):
+                drill.write(self.output, dict(restore, **change))
+                self.assert_refused(code)
+        drill.write(self.output, restore)
+        for change, code in (({"status": "sweep_failed"}, "sweep_failed"),
+                             ({"remaining_drill_instances": [self.target]}, "sweep_failed"),
+                             ({"unexpected_destinations": ["other"]}, "sweep_failed"),
+                             ({"create_audit_records": []}, "clone_audit_missing")):
+            with self.subTest(sweep=change):
+                drill.write(self.root / "sweep.json", dict(receipt, **change))
+                self.assert_refused(code)
+        drill.write(self.root / "sweep.json", receipt)
+        self.assert_validates()
 
 
 class SchedulerRestartAssessmentTest(unittest.TestCase):
@@ -1781,6 +1878,51 @@ class SchedulerRestartAssessmentTest(unittest.TestCase):
         self.assertEqual(res_post_empty["jobs"][self.MAIL_JOB]["restart_status"], "restart_not_established")
         self.assertIn("missing_post_restart_success", res_post_empty["jobs"][self.MAIL_JOB]["restart_reasons"])
 
+    def test_restart_type_is_echoed_and_never_changes_the_verdict(self):
+        clean = self._baseline_scheduler()
+        only_failures_before = [
+            self._sched_entry(e["insertId"], e["timestamp"], self.MAIL_JOB, rpc_status="UNAUTHENTICATED", http_status=401)
+            if e["resource"]["labels"]["job_id"] == self.MAIL_JOB and e["timestamp"] < self.RESTARTED_AT
+            else e
+            for e in clean
+        ]
+
+        def assess(records, restart_type):
+            return scheduler_restart.assess(
+                scheduler_records=records,
+                run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+                schedules=self._schedules(),
+                revision_map=self._revision_map(),
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+                restart_receipt=self._restart_receipt(restart_type=restart_type),
+            )
+
+        for records, verdict in (
+            (clean, "restart_continuity_observed"),
+            (only_failures_before, "restart_not_established"),
+        ):
+            outcomes = []
+            for restart_type in (
+                "controlled_restart",
+                "controlled_revision_restart",
+                "controlled_instance_restart",
+                "deployment_rollout",
+            ):
+                with self.subTest(verdict=verdict, restart_type=restart_type):
+                    result = assess(records, restart_type)
+                    self.assertEqual(result["verdict"], verdict)
+                    self.assertEqual(result["restart_receipt"].pop("restart_type"), restart_type)
+                    outcomes.append(result)
+            self.assertEqual(len(outcomes), 4)
+            self.assertTrue(all(outcome == outcomes[0] for outcome in outcomes))
+
+        for unknown in ("deploy", "deployment", "DEPLOYMENT_ROLLOUT", "", None):
+            with self.subTest(unknown=unknown), self.assertRaisesRegex(drill.DrillError, "invalid_restart_type"):
+                assess(clean, unknown)
+
     def test_stale_output_removed_on_cli_failure_and_grace_and_region_guards(self):
         sched = self._baseline_scheduler()
         runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
@@ -2077,6 +2219,9 @@ class SchedulerRestartExportTest(unittest.TestCase):
     DEPLOY_RUN_ID = "50708287957"
     SHA_BEFORE = "1111111111111111111111111111111111111111"
     SHA_DEPLOY = "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d"
+    # Commit the deploy workflow was started from. It differs from the deployed
+    # commit when deploy-dev.yml is given an earlier full SHA as source_ref.
+    SHA_DEFINITION = "3" * 40
     DIGEST_BEFORE = "sha256:" + "a" * 64
     DIGEST_AFTER = "sha256:" + "b" * 64
     REV_BEFORE = "drts-dev-api-00210-aaa"
@@ -2151,7 +2296,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
             "--scheduler-limit", "500",
             "--run-limit", "500",
         ]
-        if expected_sha:
+        if expected_sha is not None:
             argv.extend(["--expected-deploy-sha", expected_sha])
         if extra_args:
             argv.extend(extra_args)
@@ -2212,10 +2357,10 @@ class SchedulerRestartExportTest(unittest.TestCase):
             },
         ]
 
-    def _base_deploy_run(self):
+    def _base_deploy_run(self, definition_sha=SHA_DEPLOY):
         return {
             "databaseId": int(self.DEPLOY_RUN_ID),
-            "headSha": self.SHA_DEPLOY,
+            "headSha": definition_sha,
             "status": "completed",
             "conclusion": "success",
             "createdAt": "2026-12-21T01:33:44Z",
@@ -2497,11 +2642,11 @@ class SchedulerRestartExportTest(unittest.TestCase):
         })
         return sched_logs, run_logs
 
-    def _base_state(self):
+    def _base_state(self, definition_sha=SHA_DEPLOY):
         sched_logs, run_logs = self._base_logs()
         return {
             "scheduler_jobs_list": {"rc": 0, "stdout": self._base_jobs()},
-            "gh_run_view": {"rc": 0, "stdout": self._base_deploy_run()},
+            "gh_run_view": {"rc": 0, "stdout": self._base_deploy_run(definition_sha)},
             "run_revisions_list": {"rc": 0, "stdout": self._base_revisions()},
             "scheduler_logs": {"rc": 0, "stdout": sched_logs},
             "run_logs": {"rc": 0, "stdout": run_logs},
@@ -2531,6 +2676,8 @@ class SchedulerRestartExportTest(unittest.TestCase):
         self.assertEqual(manifest["restarted_at"], self.RESTARTED_AT)
         self.assertEqual(manifest["restarted_at_source"], "ContainerHealthy")
         self.assertEqual(manifest["deploy_revisions"], [self.REV_MID, self.REV_AFTER])
+        self.assertEqual(manifest["deploy_definition_sha"], self.SHA_DEPLOY)
+        self.assertEqual(manifest["deployed_candidate_sha"], self.SHA_DEPLOY)
         self.assertEqual(manifest["live_acceptance_status"], "not_live_acceptance")
         self.assertEqual(
             manifest["job_ids"],
@@ -2592,7 +2739,10 @@ class SchedulerRestartExportTest(unittest.TestCase):
         self.assertEqual(assessment["candidate_binding"], "candidate_bound")
         self.assertEqual(assessment["cloud_run"]["revision_corroboration"]["status"], "corroborated")
         self.assertEqual(assessment["restart_receipt"]["receipt_id"], f"deploy-run-{self.DEPLOY_RUN_ID}")
-        self.assertEqual(assessment["restart_receipt"]["restart_type"], "controlled_revision_restart")
+        # A receipt built from a deployment run is a rollout, not a controlled restart.
+        receipt = json.loads((self.out_dir / "restart-receipt.json").read_text())
+        self.assertEqual(receipt["restart_type"], "deployment_rollout")
+        self.assertEqual(assessment["restart_receipt"]["restart_type"], "deployment_rollout")
         self.assertEqual(assessment["live_acceptance_status"], "not_live_acceptance")
         for job_id in (self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB):
             job = assessment["jobs"][job_id]
@@ -2771,10 +2921,10 @@ class SchedulerRestartExportTest(unittest.TestCase):
         s2["gh_run_view"]["stdout"]["conclusion"] = "failure"
         cases.append(("deploy_failed", s2, "deploy_run_not_succeeded"))
 
-        # 3) Deploy SHA mismatch
+        # 3) Revisions of this deploy carry a different deployed SHA than expected
         s3 = self._base_state()
-        s3["gh_run_view"]["stdout"]["headSha"] = "2" * 40
-        cases.append(("sha_mismatch", s3, "deploy_sha_mismatch"))
+        self._set_window_revision_sha(s3, "2" * 40)
+        cases.append(("sha_mismatch", s3, "missing_after_revision_for_deploy"))
 
         # 4) Missing Deploy services job
         s4 = self._base_state()
@@ -2806,6 +2956,142 @@ class SchedulerRestartExportTest(unittest.TestCase):
                 self.assertFalse((self.out_dir / "restart-receipt.json").exists())
                 manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
                 self.assertEqual(manifest["failure_code"], expected_code)
+                for name in scheduler_export.STALE_DATA_FILENAMES:
+                    self.assertFalse((self.out_dir / name).exists())
+
+    def _set_window_revision_sha(self, state, sha):
+        """Set the deployed SHA of both revisions created by the deploy; None removes it."""
+        for rev in state["run_revisions_list"]["stdout"][1:]:
+            env = [] if sha is None else [{"name": "DRTS_CANDIDATE_SHA", "value": sha}]
+            rev["spec"]["containers"][0]["env"] = env
+
+    def _assert_export_refused(self, expected_code, **run_kwargs):
+        self._seed_stale_files()
+        rc, _, stderr = self._run_export(**run_kwargs)
+        self.assertEqual(rc, 1)
+        self.assertIn(expected_code, stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["failure_code"], expected_code)
+        for name in scheduler_export.STALE_DATA_FILENAMES:
+            self.assertFalse((self.out_dir / name).exists(), msg=name)
+
+    def test_deploy_by_source_ref_exports_with_deployed_sha_and_records_definition_sha(self):
+        data_files = (
+            "scheduler-attempts.json",
+            "run-requests.json",
+            "schedules.json",
+            "revision-map.json",
+            "restart-receipt.json",
+        )
+        outputs = {}
+        for definition_sha in (self.SHA_DEPLOY, self.SHA_DEFINITION):
+            with self.subTest(definition_sha=definition_sha):
+                self._write_state(self._base_state(definition_sha))
+                self._seed_stale_files()
+                self._reset_log()
+                rc, _, stderr = self._run_export(expected_sha=self.SHA_DEPLOY)
+                self.assertEqual(rc, 0, msg=stderr)
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["status"], "exported")
+                self.assertEqual(sorted(manifest["files"].values()), sorted(data_files))
+                self.assertEqual(manifest["deploy_definition_sha"], definition_sha)
+                self.assertEqual(manifest["deployed_candidate_sha"], self.SHA_DEPLOY)
+                self.assertNotIn("deploy_head_sha", manifest)
+                self.assertEqual(manifest["after_revision"], self.REV_AFTER)
+                data = {name: (self.out_dir / name).read_text() for name in data_files}
+                rev_map = json.loads(data["revision-map.json"])
+                self.assertEqual(rev_map[self.REV_AFTER]["candidate_sha"], self.SHA_DEPLOY)
+                assessment = scheduler_restart.assess_files(
+                    scheduler_export=self.out_dir / "scheduler-attempts.json",
+                    run_export=self.out_dir / "run-requests.json",
+                    schedules_file=self.out_dir / "schedules.json",
+                    revision_map_file=self.out_dir / "revision-map.json",
+                    restart_receipt_file=self.out_dir / "restart-receipt.json",
+                    window_start=manifest["window_start"],
+                    window_end=manifest["window_end"],
+                    scheduler_limit=manifest["scheduler_limit"],
+                    run_limit=manifest["run_limit"],
+                )
+                self.assertEqual(assessment["candidate_binding"], "candidate_bound")
+                manifest.pop("deploy_definition_sha")
+                outputs[definition_sha] = (data, manifest, assessment, self._calls())
+        # The definition SHA changes its own manifest field and nothing else:
+        # not the five files, the assessment, or the read-only commands.
+        self.assertEqual(outputs[self.SHA_DEPLOY], outputs[self.SHA_DEFINITION])
+
+        # A revision in the window that carries the definition SHA is not one of this deploy's.
+        state = self._base_state(self.SHA_DEFINITION)
+        mid = state["run_revisions_list"]["stdout"][1]
+        mid["spec"]["containers"][0]["env"] = [{"name": "DRTS_CANDIDATE_SHA", "value": self.SHA_DEFINITION}]
+        self._write_state(state)
+        rc, _, stderr = self._run_export(expected_sha=self.SHA_DEPLOY)
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["deploy_revisions"], [self.REV_AFTER])
+
+    def test_wrong_deployed_sha_is_refused_with_same_or_different_definition_sha(self):
+        refused = "missing_after_revision_for_deploy"
+        for definition_sha in (self.SHA_DEPLOY, self.SHA_DEFINITION):
+            base = lambda: self._base_state(definition_sha)
+            cases = []
+
+            for label, sha in (
+                ("other_sha", "2" * 40),
+                ("definition_sha", self.SHA_DEFINITION),
+                ("missing_sha", None),
+                ("short_sha", self.SHA_DEPLOY[:12]),
+            ):
+                state = base()
+                self._set_window_revision_sha(state, sha)
+                cases.append((f"revision_{label}", state, self.SHA_DEPLOY))
+
+            cases.append(("expected_definition_sha", base(), self.SHA_DEFINITION))
+            cases.append(("expected_previous_release", base(), self.SHA_BEFORE))
+
+            state = base()
+            for rev in state["run_revisions_list"]["stdout"][1:]:
+                rev["metadata"]["creationTimestamp"] = "2026-12-21T05:30:00Z"
+            cases.append(("outside_deploy_window", state, self.SHA_DEPLOY))
+
+            state = base()
+            for rev in state["run_revisions_list"]["stdout"][1:]:
+                rev["status"]["conditions"][0]["status"] = "False"
+            cases.append(("not_ready", state, self.SHA_DEPLOY))
+
+            # The list omits the digest, so the revision is read again; that second
+            # answer must carry the expected deployed SHA too.
+            for label, sha in (("other_sha", "2" * 40), ("missing_sha", None)):
+                state = base()
+                listed = state["run_revisions_list"]["stdout"][2]
+                described = json.loads(json.dumps(listed))
+                described["spec"]["containers"][0]["env"] = (
+                    [] if sha is None else [{"name": "DRTS_CANDIDATE_SHA", "value": sha}]
+                )
+                listed["status"].pop("imageDigest")
+                listed["spec"]["containers"][0]["image"] = "drts/api:latest"
+                state["run_revisions_describe"] = {self.REV_AFTER: {"rc": 0, "stdout": described}}
+                cases.append((f"described_{label}", state, self.SHA_DEPLOY))
+
+            for label, state, expected_sha in cases:
+                with self.subTest(definition_sha=definition_sha, case=label):
+                    self._write_state(state)
+                    self._assert_export_refused(refused, expected_sha=expected_sha)
+
+    def test_expected_deploy_sha_is_required_and_definition_sha_format_is_checked(self):
+        self._write_state(self._base_state(self.SHA_DEFINITION))
+        with self.assertRaises(SystemExit) as missing:
+            self._run_export(expected_sha=None)
+        self.assertEqual(missing.exception.code, 2)
+        for bad_sha in ("", self.SHA_DEPLOY[:12], self.SHA_DEPLOY.upper(), "dev"):
+            with self.subTest(expected_sha=bad_sha):
+                self._assert_export_refused("invalid_expected_deploy_sha", expected_sha=bad_sha)
+        self.assertEqual(self._calls(), [])
+
+        for bad_head in (None, "", self.SHA_DEFINITION[:12], "dev"):
+            with self.subTest(head_sha=bad_head):
+                self._write_state(self._base_state(bad_head))
+                self._assert_export_refused("missing_deploy_definition_sha")
 
     def test_missed_tick_and_failed_attempt_preserve_evidence_for_degraded_verdict(self):
         # Missed 5-minute reminder tick at 04:05:00Z.
@@ -2861,6 +3147,47 @@ class SchedulerRestartExportTest(unittest.TestCase):
         mail = failed_assessment["jobs"][self.MAIL_JOB]
         self.assertEqual(mail["failed_count"], 1)
         self.assertEqual([a["insert_id"] for a in mail["failed_attempts"]], [failed_id])
+
+    def test_rollout_with_any_job_lacking_success_on_either_side_is_not_established(self):
+        # "before" with the expiry job is the deployment that first loads a repaired
+        # registry: the job succeeds afterwards but had only 401s before the switch.
+        for job_id in (self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB):
+            for side, reason in (
+                ("before", "missing_pre_restart_success"),
+                ("after", "missing_post_restart_success"),
+            ):
+                with self.subTest(job=job_id, side=side):
+                    state = self._base_state()
+                    for record in state["scheduler_logs"]["stdout"]:
+                        is_before = record["timestamp"] < self.RESTARTED_AT
+                        if record["resource"]["labels"]["job_id"] == job_id and is_before == (side == "before"):
+                            record["jsonPayload"]["status"] = "UNAUTHENTICATED"
+                            record["httpRequest"]["status"] = 401
+                    self._write_state(state)
+                    rc, _, stderr = self._run_export()
+                    self.assertEqual(rc, 0, msg=stderr)
+                    manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                    result = scheduler_restart.assess_files(
+                        scheduler_export=self.out_dir / "scheduler-attempts.json",
+                        run_export=self.out_dir / "run-requests.json",
+                        schedules_file=self.out_dir / "schedules.json",
+                        revision_map_file=self.out_dir / "revision-map.json",
+                        restart_receipt_file=self.out_dir / "restart-receipt.json",
+                        window_start=manifest["window_start"],
+                        window_end=manifest["window_end"],
+                        scheduler_limit=manifest["scheduler_limit"],
+                        run_limit=manifest["run_limit"],
+                    )
+                    self.assertEqual(result["restart_receipt"]["restart_type"], "deployment_rollout")
+                    self.assertEqual(result["verdict"], "restart_not_established")
+                    self.assertIn("insufficient_before_or_after_success", result["verdict_reasons"])
+                    for other in (self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB):
+                        job = result["jobs"][other]
+                        if other == job_id:
+                            self.assertEqual(job["restart_reasons"], [reason])
+                            self.assertEqual(job["restart_status"], "restart_not_established")
+                        else:
+                            self.assertEqual(job["restart_status"], "restart_continuity_observed")
 
     def test_command_failure_malformed_json_and_disallowed_command_fail_closed(self):
         # Non-permission exit 1

@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  type ExecutionContext,
   Get,
   Headers,
   Optional,
@@ -10,6 +11,7 @@ import {
   Req,
   Res,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import {
   VoiceCapabilityScopeSchema,
   VoiceContactCorrectionSchema,
@@ -18,6 +20,7 @@ import {
   voiceRecordingManifestRefSchema,
   voiceRecordingScopeSchema,
   type VoiceCapabilityScope,
+  type VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
 
 import {
@@ -32,6 +35,11 @@ import {
   CurrentIdentity,
 } from "../../common/auth";
 import type { BootstrapRequestIdentity } from "../../common/auth";
+import {
+  GLOBAL_RATE_LIMIT,
+  VOICE_INTERNAL_RATE_LIMIT,
+  VOICE_OPS_RATE_LIMIT,
+} from "../../common/throttling/rate-limit.constants";
 import { IdempotencyService } from "../../common/idempotency";
 import {
   VoiceCapabilityService,
@@ -91,6 +99,10 @@ import { GeoService } from "../geo/geo.service";
 import { VoiceLocationService } from "../geo/voice-location.service";
 import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import {
+  InjectMaskedCallPort,
+  type MaskedCallPort,
+} from "../multi-taxi/masked-call.port";
 import { ServiceProductService } from "../service-product/service-product.service";
 import { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
@@ -448,7 +460,97 @@ function readPbxCallbackEvidence(
   };
 }
 
+function firstHeaderValue(header: unknown): string | null {
+  if (typeof header === "string") {
+    const value = header.trim();
+    return value.length > 0 ? value : null;
+  }
+  if (Array.isArray(header)) {
+    for (const item of header) {
+      if (typeof item !== "string") continue;
+      const value = item.trim();
+      if (value.length > 0) return value;
+    }
+  }
+  return null;
+}
+
+const voiceCapabilityVerifier = new VoiceCapabilityService();
+const verifiedCapabilityCache = new WeakMap<
+  object,
+  {
+    rawAuth: string | null;
+    checkedAtMs: number;
+    claims: VoiceCapabilityTokenClaims | null;
+  }
+>();
+
+function verifiedVoiceCapability(
+  req: Record<string, unknown> | undefined,
+): VoiceCapabilityTokenClaims | null {
+  if (!req || typeof req !== "object") {
+    return null;
+  }
+  const headers = req.headers as Record<string, unknown> | undefined;
+  const rawAuth =
+    firstHeaderValue(headers?.authorization) ??
+    firstHeaderValue(headers?.Authorization);
+  const nowMs = Date.now();
+  const cached = verifiedCapabilityCache.get(req);
+  if (cached && cached.rawAuth === rawAuth && cached.checkedAtMs === nowMs) {
+    return cached.claims;
+  }
+
+  let claims: VoiceCapabilityTokenClaims | null = null;
+  if (rawAuth) {
+    const token = /^Bearer\s+(.+)$/i.exec(rawAuth)?.[1]?.trim();
+    if (token) {
+      try {
+        claims = voiceCapabilityVerifier.verify(token);
+      } catch {
+        claims = null;
+      }
+    }
+  }
+
+  verifiedCapabilityCache.set(req, { rawAuth, checkedAtMs: nowMs, claims });
+  return claims;
+}
+
+const VOICE_CAPABILITY_ROUTE_RATE_LIMIT = {
+  default: {
+    ttl: VOICE_INTERNAL_RATE_LIMIT.default.ttl,
+    limit: (context: ExecutionContext) =>
+      verifiedVoiceCapability(
+        context.switchToHttp().getRequest<Record<string, unknown>>(),
+      )
+        ? VOICE_INTERNAL_RATE_LIMIT.default.limit
+        : GLOBAL_RATE_LIMIT[0].limit,
+    blockDuration: (context: ExecutionContext) =>
+      verifiedVoiceCapability(
+        context.switchToHttp().getRequest<Record<string, unknown>>(),
+      )
+        ? VOICE_INTERNAL_RATE_LIMIT.default.blockDuration
+        : GLOBAL_RATE_LIMIT[0].blockDuration,
+    getTracker: (req: Record<string, unknown>) => {
+      const claims = verifiedVoiceCapability(req);
+      if (claims) {
+        return `voice-capability:${claims.servicePrincipalId}`;
+      }
+      const headers = req?.headers as Record<string, unknown> | undefined;
+      const forwarded = firstHeaderValue(headers?.["x-forwarded-for"]);
+      const clientIp = forwarded?.split(",")[0]?.trim() ?? "";
+      const fallbackIp =
+        typeof req?.ip === "string" && req.ip.trim().length > 0
+          ? req.ip.trim()
+          : "";
+      return `unauth:ip:${clientIp || fallbackIp || "unknown"}`;
+    },
+  },
+};
+
 @Controller("callcenter/voice")
+@Throttle(VOICE_INTERNAL_RATE_LIMIT)
 export class VoiceBookingController {
   constructor(
     private readonly voiceBookingMetricsService: VoiceBookingMetricsService,
@@ -515,6 +617,9 @@ export class VoiceBookingController {
     @Optional()
     private readonly ownedMobilityRepository?: OwnedMobilityRepository,
     @Optional() private readonly serviceProducts?: ServiceProductService,
+    @Optional()
+    @InjectMaskedCallPort()
+    private readonly maskedCallPort?: MaskedCallPort,
   ) {}
 
   /**
@@ -543,6 +648,7 @@ export class VoiceBookingController {
 
   @Get("metrics/cohort")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async getCohortMetrics(
     @Query("windowStart") windowStart?: string,
     @Query("windowEnd") windowEnd?: string,
@@ -579,6 +685,7 @@ export class VoiceBookingController {
 
   @Get("usage/records")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   listUsageRecords(
     @Query("voiceSessionId") voiceSessionId?: string,
     @Query("admissionId") admissionId?: string,
@@ -608,6 +715,7 @@ export class VoiceBookingController {
 
   @Get("usage/rate-cards")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   listRateCards(@Headers("x-request-id") requestId?: string) {
     const cards = this.voiceUsageService.listRateCards();
     return toApiSuccessEnvelope({ items: cards }, requestId);
@@ -615,6 +723,7 @@ export class VoiceBookingController {
 
   @Post("usage/reconcile")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   reconcileInvoice(
     @Body()
     body: {
@@ -636,6 +745,7 @@ export class VoiceBookingController {
 
   @Post("work-items/:workId/repair")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async repairWorkItem(
     @Param("workId") workId: string,
     @Body()
@@ -874,6 +984,107 @@ export class VoiceBookingController {
       carrierChannelId: body.carrierChannelId,
       expectedBridgeAttempt: body.expectedBridgeAttempt,
       proof,
+    });
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  /**
+   * Completes a human-controlled (or explicitly flagged simulated) handoff,
+   * records a durable `human_handoff_resolved` event, and atomically returns
+   * session control to AI at `leaseEpoch + 1`. Rejects PBX-bridged handoffs
+   * whose PBX human media teardown has not been confirmed, regardless of
+   * `body.simulated` (Doc 3 §8.2).
+   */
+  @Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai")
+  @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
+  async returnHandoffToAi(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Body()
+    body: {
+      agentId?: string;
+      expectedLeaseEpoch: number;
+      expectedSessionVersion: number;
+      resolutionSummary: string;
+      resolutionOutcome?: "resolved" | "followup_required";
+      handledActions?: string[];
+      simulated?: boolean;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const operatorId = identity?.actorId?.trim() ?? "";
+    if (
+      !identity ||
+      !operatorId ||
+      identity.realm !== "ops" ||
+      identity.actorType !== "ops_user" ||
+      !Array.isArray(identity.scopes) ||
+      !identity.scopes.includes("callcenter:write")
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        "Returning a handoff to AI requires an authenticated callcenter operator.",
+      );
+    }
+    if (
+      (body?.agentId !== undefined &&
+        (typeof body.agentId !== "string" || !body.agentId.trim())) ||
+      !Number.isSafeInteger(body?.expectedLeaseEpoch) ||
+      body.expectedLeaseEpoch < 1 ||
+      !Number.isSafeInteger(body?.expectedSessionVersion) ||
+      body.expectedSessionVersion < 1 ||
+      typeof body?.resolutionSummary !== "string" ||
+      !body.resolutionSummary.trim() ||
+      (body.resolutionOutcome !== undefined &&
+        body.resolutionOutcome !== "resolved" &&
+        body.resolutionOutcome !== "followup_required") ||
+      (body.handledActions !== undefined &&
+        (!Array.isArray(body.handledActions) ||
+          body.handledActions.some((entry) => typeof entry !== "string"))) ||
+      (body.simulated !== undefined && typeof body.simulated !== "boolean")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_RESOLUTION_INVALID",
+        "Invalid handoff return-to-ai payload.",
+      );
+    }
+    if (body.agentId !== undefined && body.agentId.trim() !== operatorId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        "Body agentId must match the authenticated callcenter operator.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.completeHumanResolutionAndReturnToAi({
+      voiceSessionId: sessionId,
+      handoffId,
+      operator: {
+        actorId: operatorId,
+        actorType: identity.actorType,
+        realm: identity.realm,
+        tenantId: identity.tenantId ?? null,
+        principalId: identity.principalId ?? null,
+        scopes: identity.scopes,
+      },
+      ...(body.agentId !== undefined ? { agentId: body.agentId } : {}),
+      expectedLeaseEpoch: body.expectedLeaseEpoch,
+      expectedSessionVersion: body.expectedSessionVersion,
+      resolutionSummary: body.resolutionSummary,
+      ...(body.resolutionOutcome !== undefined
+        ? { resolutionOutcome: body.resolutionOutcome }
+        : {}),
+      ...(body.handledActions !== undefined
+        ? { handledActions: body.handledActions }
+        : {}),
+      ...(body.simulated !== undefined ? { simulated: body.simulated } : {}),
     });
     return toApiSuccessEnvelope(result, requestId);
   }
@@ -1748,6 +1959,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/recording-checkpoints")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async createRecordingCheckpoint(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -1867,6 +2079,7 @@ export class VoiceBookingController {
 
   @Get("sessions/:sessionId/contacts")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async getContacts(
     @Param("sessionId") sessionId: string,
     @Headers("x-request-id") requestId?: string,
@@ -1883,6 +2096,7 @@ export class VoiceBookingController {
 
   @Post("sessions/:sessionId/contacts")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async writeContacts(
     @Param("sessionId") sessionId: string,
     @Body() body: unknown,
@@ -1942,6 +2156,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/input-resolutions")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async resolveInput(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -1998,6 +2213,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/events")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async recordControlEvent(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2097,6 +2313,7 @@ export class VoiceBookingController {
   @Post("recording-confirmation-evidence/query")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async readPbxRecordingConfirmation(
     @Headers("authorization") credential: string,
     @Body()
@@ -2556,6 +2773,7 @@ export class VoiceBookingController {
   ])
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async readPbxBookingReceipt(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string | undefined,
@@ -2801,6 +3019,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/tool-executions")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async executeToolCall(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2919,6 +3138,9 @@ export class VoiceBookingController {
             ...(this.vehicleMatrix
               ? { vehicleMatrix: this.vehicleMatrix }
               : {}),
+            ...(this.maskedCallPort
+              ? { maskedCallPort: this.maskedCallPort }
+              : {}),
             handoffService: voiceHandoffService,
           },
         ),
@@ -2930,6 +3152,16 @@ export class VoiceBookingController {
       );
       const result = await gateway.executeToolCall(body);
       return toApiSuccessEnvelope(result, requestId);
+    } catch (error) {
+      // Expected once the caller has hung up, so say it. A plain Error becomes
+      // a 500 without a reason, like any fault of the server.
+      if (error instanceof Error && error.message === "voice_session_not_owner")
+        throw new ApiRequestError(
+          409,
+          "VOICE_SESSION_NOT_OWNER",
+          "voice_session_not_owner: this call has ended or has another owner.",
+        );
+      throw error;
     } finally {
       cleanup();
     }
@@ -2942,6 +3174,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/confirmations/:confirmationId/readback-completed")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async markConfirmationReadbackCompleted(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string,
@@ -3105,6 +3338,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async persistDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3174,6 +3408,7 @@ export class VoiceBookingController {
   @Post("sessions/:sessionId/dialogue-snapshot/resolve")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async resolveDialogueSnapshotOutcome(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3227,6 +3462,7 @@ export class VoiceBookingController {
   @Get("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
   @VoiceCapabilityRoute()
+  @Throttle(VOICE_CAPABILITY_ROUTE_RATE_LIMIT)
   async getDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,

@@ -29,6 +29,12 @@ const { playbackAssets } = await validateCorpus(manifest, {
   assetRoot: new URL("../../../fixtures/voice-audio-e2e/", import.meta.url),
 });
 const realPlaybackIndex = indexPlaybackAssets(playbackAssets);
+const CALLS = {
+  "VA-B05": ["inside_free_window", "late_cancel_brand_b", "waiver"],
+  "VA-B06": ["live_eta_and_fare", "eta_unknown_or_stale"],
+  "VA-G03": ["not_entrance", "separate_rear_entrance_case"],
+  "VA-C06": ["bystander", "aside_to_family", "quoted_speech"],
+};
 
 // ---------------------------------------------------------------------------
 // Compiler: read-only load of the real 86 cases, honest gap reporting.
@@ -49,6 +55,15 @@ test("compiles all 86 canonical cases without throwing and without inventing med
       assert.ok(plan.gaps.length > 0, plan.case_id);
     } else {
       assert.deepEqual(plan.gaps, [], plan.case_id);
+    }
+    // Four cases describe more than one call. None may pick one by itself.
+    if (Object.hasOwn(CALLS, plan.case_id)) {
+      assert.deepEqual(plan.gaps, [
+        { reason: "scenario_required", scenarios: CALLS[plan.case_id] },
+      ]);
+      assert.deepEqual(plan.media_plan, []);
+      assert.ok(plan.steps.every(({ media }) => media === null));
+      continue;
     }
     const missing = [];
     for (const step of plan.steps) {
@@ -117,19 +132,30 @@ for (const [caseId, ...turns] of [
   ["VA-B02", "utt_b02_01", "utt_b02_02"],
   ["VA-B04", "utt_b04_01", "utt_b04_02"],
   ["VA-L01", "utt_l01_01", "utt_l01_02", "utt_l01_03"],
+  ["VA-L03", "utt_l03_01", "utt_l03_02"],
   ["VA-L05", "utt_l05_01", "utt_l05_02", "utt_l05_03", "utt_l05_04"],
   ["VA-L06", "utt_l06_01", "utt_l06_02"],
   ["VA-L07", "utt_l07_01"],
   ["VA-L08", "utt_l08_01", "utt_l08_02"],
+  ["VA-B08", "utt_b08_01", "utt_b08_02"],
+  ["VA-B10", "utt_b10_01", "utt_b10_02"],
+  ["VA-C01", "utt_c01_01"],
   ["VA-C02", "utt_c02_01", "utt_c02_02"],
   ["VA-C03", "utt_c03_01", "utt_c03_02"],
   ["VA-C04", "utt_c04_01"],
   ["VA-C05", "utt_c05_01"],
+  ["VA-C09", "utt_c09_01"],
+  ["VA-C11", "utt_c11_01", "utt_c11_02"],
+  ["VA-H02", "utt_h02_01"],
+  ["VA-H03", "utt_h03_01"],
+  ["VA-H04", "utt_h04_01", "utt_h04_02"],
   ["VA-H05", "utt_h05_01"],
   ["VA-H08", "utt_h08_01"],
   ["VA-G01", "utt_g01_01", "utt_g01_02"],
   ["VA-G04", "utt_g04_01"],
   ["VA-G05", "utt_g05_01", "utt_g05_02"],
+  ["VA-S02", "utt_s02_01", "utt_s02_02"],
+  ["VA-S04", "utt_s04_01"],
 ]) {
   test(`${caseId} is ready with every caller turn bound to its manifest audio`, () => {
     const plan = compileCase(caseId, realPlaybackIndex);
@@ -161,7 +187,6 @@ test("VA-B03 keeps its covered turns but stays blocked on the unscripted negativ
 // Recognisers wrote these turns down as other words, so no clip is registered.
 for (const [caseId, gaps, ...turns] of [
   ["VA-L02", { utt_l02_01: 1 }, "utt_l02_02", "utt_l02_03"],
-  ["VA-L03", { utt_l03_02: 3 }, "utt_l03_01"],
   ["VA-L04", { utt_l04_01: 1, utt_l04_02: 3, utt_l04_03: 5 }],
   ["VA-L09", { utt_l09_01: 1, utt_l09_02: 2 }, "utt_l09_03"],
 ]) {
@@ -183,13 +208,81 @@ for (const [caseId, gaps, ...turns] of [
   });
 }
 
+for (const [caseId, gaps, ...turns] of [
+  ["VA-B07", { utt_b07_01: 1 }, "utt_b07_02"],
+  ["VA-B09", { utt_b09_02: 3 }, "utt_b09_01"],
+  ["VA-B11", { utt_b11_01: 1 }, "utt_b11_02"],
+  ["VA-G02", { utt_g02_01: 1 }, "utt_g02_02"],
+  // Reviewed lines of scripts that also hold a stage cue. The other turns are
+  // two lines in one, Taiwanese or not yet understandable.
+  ["VA-C10", { utt_c10_02: 3 }, "utt_c10_01", "utt_c10_03"],
+  ["VA-H01", { utt_h01_02: 2 }, "utt_h01_01"],
+  ["VA-M02", { utt_m02_01: 1, utt_m02_02: 2 }, "utt_m02_03"],
+  // Two calls: the taxi one has no recording, so the shuttle one waits too.
+  ["VA-G09", { utt_g09_01: 1 }, "utt_g09_02"],
+]) {
+  test(`${caseId} binds its verified turn and stays blocked on remaining missing turns`, () => {
+    const plan = compileCase(caseId, realPlaybackIndex);
+    assert.equal(plan.readiness, "blocked");
+    assert.deepEqual(
+      plan.gaps,
+      Object.entries(gaps).map(([turn_id, step]) => ({
+        step,
+        turn_id,
+        reason: "no_playback_asset_for_case_turn",
+      })),
+    );
+    assert.deepEqual(
+      plannedAudio(plan),
+      turns.map((turnId) => manifestAudio(caseId, turnId)),
+    );
+  });
+}
+
+test("each of the 86 cases has a plan per call, and only four cases have more", () => {
+  const runs = compileAllCases(realPlaybackIndex).flatMap(({ case_id }) =>
+    (CALLS[case_id] ?? [undefined]).map((scenario) =>
+      compileCase(case_id, realPlaybackIndex, { scenario }),
+    ),
+  );
+  assert.equal(runs.length, 92);
+  assert.equal(runs.filter(({ gaps }) => gaps.length === 0).length, 65);
+  for (const plan of runs) {
+    // The other 82 plans are what they were, without any field about calls.
+    const calls = Object.hasOwn(CALLS, plan.case_id);
+    assert.equal(Object.hasOwn(plan, "scenario"), calls, plan.case_id);
+    for (const step of plan.steps)
+      for (const key of ["role", "release"])
+        assert.equal(
+          Object.hasOwn(step, key),
+          calls && step.kind === "caller_audio",
+          plan.case_id,
+        );
+  }
+});
+
+test("expected results of a case never change the plan of one of its calls", () => {
+  for (const [caseId, scenarios] of Object.entries(CALLS))
+    for (const scenario of scenarios) {
+      const row = structuredClone(fixtureFor(caseId));
+      const inputs = row.reproducible_inputs;
+      inputs.expected_tools = ["a_totally_different_tool"];
+      inputs.allowed_error_codes = ["unexpected_error"];
+      inputs.expected_proposal_effects = ["create_booking"];
+      assert.deepEqual(
+        compileCasePlan(row, realPlaybackIndex, { scenario }),
+        compileCase(caseId, realPlaybackIndex, { scenario }),
+      );
+    }
+});
+
 test("a case without corpus speech reports every caller turn as a real gap", () => {
-  const plan = compileCase("VA-B05", realPlaybackIndex);
+  const plan = compileCase("VA-M07", realPlaybackIndex);
   assert.equal(plan.readiness, "blocked");
   assert.deepEqual(plan.media_plan, []);
   assert.deepEqual(
     plan.gaps,
-    ["utt_b05_01", "utt_b05_02", "utt_b05_03"].map((turn_id, i) => ({
+    ["utt_m07_01", "utt_m07_02", "utt_m07_03"].map((turn_id, i) => ({
       step: i + 1,
       turn_id,
       reason: "no_playback_asset_for_case_turn",
