@@ -1,3 +1,4 @@
+import { paymentEvidence } from "./pax-review-shared-order/payment-binding";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -315,15 +316,9 @@ async function linkedOrders(pax: Page, snapshotId: string) {
 
 type CancelCleanupOutcome = "cancel-passed" | "already-cancelled";
 
-// A step that throws after the browser's own cancel click already reached the
-// backend (e.g. the response arrived after this step's own wait budget) still
-// leaves `cancelled` false. Re-posting a cancel for that same order would only
-// ever get rejected by the backend, so check the authoritative status first
-// instead of re-submitting a cancel the order has already received. The
-// check must confirm the *same* orderId is cancelled: a misread or wrong-order
-// authority response must never be read as "nothing left to do" here, and
-// must never cause this helper to touch any order other than the one passed
-// in, so a readback failure always still attempts the real cancel for it.
+// A late 201 cannot turn a timed-out UI action into a pass. Cleanup may
+// record a terminal state only for this exact order, independently of the
+// original action's result.
 function isConfirmedCancelled(
   orderId: string,
   snapshot: { order: { orderId?: string; status: string } },
@@ -333,11 +328,6 @@ function isConfirmedCancelled(
   );
 }
 
-// A readback that throws (non-200, unparseable body, network failure) proves
-// nothing about this order's status. It must never be treated as "already
-// cancelled" — that would skip the real cancel attempt below entirely. Only a
-// readback that actually resolves and names this exact orderId as cancelled
-// may short-circuit the cleanup.
 async function tryConfirmedCancelled(
   pax: Page,
   orderId: string,
@@ -357,6 +347,15 @@ export async function cleanupUnfinishedCancel(
 ): Promise<CancelCleanupOutcome> {
   try {
     if (await tryConfirmedCancelled(pax, orderId)) return "already-cancelled";
+    // Once we enter the browser cancellation step, its click may have
+    // reached the server even without a request/response event. Reconcile
+    // with one further GET only. Never race that click with a second POST.
+    if (trace) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (await tryConfirmedCancelled(pax, orderId)) return "already-cancelled";
+      throw new Error("Recovered order cancellation remains unresolved");
+    }
+    // The earlier steps failed before entering the browser cancellation.
     const response = await pax.request.post(
       `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
       {
@@ -372,11 +371,7 @@ export async function cleanupUnfinishedCancel(
       }),
     });
     if (response.status() === 201) return "cancel-passed";
-    // The browser's own cancel attempt can still land between the read above
-    // and this re-post, so the backend correctly refuses a second cancel with
-    // a conflict. Only a confirmed same-order cancelled status may read that as
-    // success; a failed or inconclusive recheck must fall through to the
-    // genuine-failure assertion below, same as any other non-201 response.
+    // A conflict alone is insufficient. Re-read the exact order.
     if (await tryConfirmedCancelled(pax, orderId)) return "already-cancelled";
     expect(response.status()).toBe(201);
     return "cancel-passed";
@@ -389,6 +384,7 @@ export async function cleanupUnfinishedCancel(
     // which outcome this function returns above — it is evidence attached
     // after the fact, not a basis for skipping or retrying the cancel.
     if (trace) {
+      trace.detach();
       await info.attach(
         "quote-expiry-recovered-cancel-late-observation-diagnostic",
         {
@@ -401,7 +397,6 @@ export async function cleanupUnfinishedCancel(
           }),
         },
       );
-      trace.detach();
     }
   }
 }
@@ -807,7 +802,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
       signInOnReviewPage(pax, 77),
     );
     const paymentMethodId = await step(
-      "Bind simulated external PSP through the original payment UI",
+      "Bind the active review provider through the original payment UI",
       () => bind(pax, "success"),
     );
     const scheduledAt = await step(
@@ -1129,7 +1124,8 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
           actualInternalNetworkMocks: false,
           actualClockAdvanced: false,
           actualBackendExpiryConfigurationChanged: false,
-          externalSMSandPSPSimulated: true,
+          externalSMSSimulated: true,
+          ...paymentEvidence(pax),
         }),
       },
     );
@@ -1152,14 +1148,15 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
   } finally {
     try {
       if (orderId && !cancelled) {
-        confirmation.cleanup.push(
-          await cleanupUnfinishedCancel(
-            pax,
-            orderId,
-            info,
-            sameOrderCancelTrace,
-          ),
+        const cleanup = await cleanupUnfinishedCancel(
+          pax,
+          orderId,
+          info,
+          sameOrderCancelTrace,
         );
+        if (cleanup === "cancel-passed")
+          await confirmSameOrderCancelled(pax, orderId);
+        confirmation.cleanup.push(cleanup);
       }
     } catch (error) {
       cleanupError = error;

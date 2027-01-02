@@ -268,11 +268,10 @@ def _validate_inputs(
     _fail(isinstance(region, str) and bool(GCP_NAME_RE.fullmatch(region)), "invalid_region")
     _fail(isinstance(service, str) and bool(GCP_NAME_RE.fullmatch(service)), "invalid_service")
     _fail(isinstance(deploy_run_id, str) and bool(RUN_ID_RE.fullmatch(deploy_run_id)), "invalid_deploy_run_id")
-    if expected_deploy_sha is not None and expected_deploy_sha != "":
-        _fail(
-            isinstance(expected_deploy_sha, str) and bool(SHA_RE.fullmatch(expected_deploy_sha)),
-            "invalid_expected_deploy_sha",
-        )
+    _fail(
+        isinstance(expected_deploy_sha, str) and bool(SHA_RE.fullmatch(expected_deploy_sha)),
+        "invalid_expected_deploy_sha",
+    )
     _fail(isinstance(repo, str) and bool(REPO_RE.fullmatch(repo)), "invalid_repo")
     _fail(type(scheduler_limit) is int and scheduler_limit > 0, "invalid_query_limit")
     _fail(type(run_limit) is int and run_limit > 0, "invalid_query_limit")
@@ -381,7 +380,7 @@ def _read_schedules(*, project, region):
     return ordered_schedules, sorted(route_paths), max_interval_seconds
 
 
-def _read_deploy_run(*, deploy_run_id, repo, expected_workflow_name, expected_deploy_sha):
+def _read_deploy_run(*, deploy_run_id, repo, expected_workflow_name):
     _fail(
         isinstance(expected_workflow_name, str) and bool(expected_workflow_name.strip()),
         "invalid_expected_workflow_name",
@@ -399,14 +398,15 @@ def _read_deploy_run(*, deploy_run_id, repo, expected_workflow_name, expected_de
         "deploy_run_not_succeeded",
         denied_command=sanitized_cmd,
     )
-    deploy_head_sha = run_data.get("headSha")
+    # headSha is the commit the workflow was started from. deploy-dev.yml can build
+    # another commit (its source_ref input), so this is not the deployed SHA. The
+    # deployed SHA is matched against the revisions in _select_deploy_revisions.
+    definition_sha = run_data.get("headSha")
     _fail(
-        isinstance(deploy_head_sha, str) and bool(SHA_RE.fullmatch(deploy_head_sha)),
-        "missing_deploy_head_sha",
+        isinstance(definition_sha, str) and bool(SHA_RE.fullmatch(definition_sha)),
+        "missing_deploy_definition_sha",
         denied_command=sanitized_cmd,
     )
-    if expected_deploy_sha:
-        _fail(deploy_head_sha == expected_deploy_sha, "deploy_sha_mismatch", denied_command=sanitized_cmd)
 
     jobs = run_data.get("jobs")
     _fail(isinstance(jobs, list) and len(jobs) > 0, "missing_deploy_job_record", denied_command=sanitized_cmd)
@@ -447,7 +447,7 @@ def _read_deploy_run(*, deploy_run_id, repo, expected_workflow_name, expected_de
     _fail(deploy_start_utc <= job_completed_utc, "invalid_deploy_window", denied_command=sanitized_cmd)
     return {
         "deploy_run_id": deploy_run_id,
-        "head_sha": deploy_head_sha,
+        "definition_sha": definition_sha,
         "workflow_name": run_data.get("workflowName"),
         "deploy_window_start_utc": deploy_start_utc,
         "deploy_window_start": format_utc_timestamp(deploy_start_utc, deploy_start_nanos),
@@ -596,18 +596,17 @@ def _read_revisions(*, project, region, service):
     return revisions
 
 
-def _select_deploy_revisions(revisions, deploy_info, *, project, region, service):
+def _select_deploy_revisions(revisions, deploy_info, *, expected_deploy_sha, project, region, service):
     skew = dt.timedelta(seconds=DEPLOY_CLOCK_SKEW_SECONDS)
     start_bound = deploy_info["deploy_window_start_utc"] - skew
     end_bound = deploy_info["deploy_window_end_utc"] + skew
-    deploy_sha = deploy_info["head_sha"]
 
     deploy_revisions = [
         rev
         for rev in revisions
         if rev["is_ready"]
         and start_bound <= rev["created_utc"] <= end_bound
-        and rev["candidate_sha"] == deploy_sha
+        and rev["candidate_sha"] == expected_deploy_sha
     ]
     _fail(len(deploy_revisions) >= 1, "missing_after_revision_for_deploy")
     after_rev = deploy_revisions[-1]
@@ -635,7 +634,10 @@ def _select_deploy_revisions(revisions, deploy_info, *, project, region, service
     after_rev = rev_by_name[after_rev["name"]]
 
     _fail(before_rev["is_ready"], "missing_before_revision_for_deploy")
-    _fail(after_rev["is_ready"], "missing_after_revision_for_deploy")
+    _fail(
+        after_rev["is_ready"] and after_rev["candidate_sha"] == expected_deploy_sha,
+        "missing_after_revision_for_deploy",
+    )
     _fail(after_rev["ready_utc"] is not None, "missing_revision_ready_timestamp")
     restarted_utc, restarted_nanos = after_rev["ready_utc"], after_rev["ready_nanos"]
     _fail(
@@ -896,7 +898,7 @@ def export_scheduler_restart(
     *,
     deploy_run_id,
     output_dir,
-    expected_deploy_sha=None,
+    expected_deploy_sha,
     project=PROJECT,
     region=REGION,
     service=SERVICE,
@@ -923,11 +925,15 @@ def export_scheduler_restart(
         deploy_run_id=deploy_run_id,
         repo=repo,
         expected_workflow_name=expected_workflow_name,
-        expected_deploy_sha=expected_deploy_sha,
     )
     revisions = _read_revisions(project=project, region=region, service=service)
     before_rev, after_rev, restarted_utc, restarted_nanos, rev_by_name, deploy_revision_names = _select_deploy_revisions(
-        revisions, deploy_info, project=project, region=region, service=service
+        revisions,
+        deploy_info,
+        expected_deploy_sha=expected_deploy_sha,
+        project=project,
+        region=region,
+        service=service,
     )
 
     max_grace_seconds = min(60, max_interval_seconds // 2)
@@ -977,7 +983,7 @@ def export_scheduler_restart(
 
     restart_receipt = {
         "receipt_id": f"deploy-run-{deploy_run_id}",
-        "restart_type": "controlled_revision_restart",
+        "restart_type": "deployment_rollout",
         "project": project,
         "region": region,
         "service": service,
@@ -994,7 +1000,8 @@ def export_scheduler_restart(
         "region": region,
         "service": service,
         "deploy_run_id": deploy_run_id,
-        "deploy_head_sha": deploy_info["head_sha"],
+        "deploy_definition_sha": deploy_info["definition_sha"],
+        "deployed_candidate_sha": after_rev["candidate_sha"],
         "deploy_workflow_name": deploy_info["workflow_name"],
         "deploy_window_start": deploy_info["deploy_window_start"],
         "deploy_window_end": deploy_info["deploy_window_end"],
@@ -1059,7 +1066,11 @@ def main(argv=None):
         description="Read-only export of Cloud Scheduler restart evidence for assess_scheduler_restart.py."
     )
     parser.add_argument("--deploy-run-id", required=True)
-    parser.add_argument("--expected-deploy-sha")
+    parser.add_argument(
+        "--expected-deploy-sha",
+        required=True,
+        help="Full SHA actually deployed (DRTS_CANDIDATE_SHA on the revision), not the workflow run headSha",
+    )
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--project", default=PROJECT)
     parser.add_argument("--region", default=REGION)

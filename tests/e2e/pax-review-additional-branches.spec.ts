@@ -39,6 +39,16 @@ const privateDriverOrigin = process.env.PAX_REVIEW_DRIVER_ORIGIN?.replace(
 if (sharedDev && !privateDriverOrigin)
   throw new Error("Missing configured private Driver origin");
 
+// Matches playwright.pax-review-additional-branches.config.ts without importing
+// the config (whose base throws when GITHUB_ACTIONS !== "true").
+const SHARED_DEV_ADDITIONAL_BRANCHES_TIMEOUT_MS = 1_080_000;
+
+// Playwright requires a destructured fixture argument even when only info is used.
+// eslint-disable-next-line no-empty-pattern
+test.beforeEach(async ({}, info) => {
+  if (sharedDev) info.setTimeout(SHARED_DEV_ADDITIONAL_BRANCHES_TIMEOUT_MS);
+});
+
 test("additional real orders cover booking prerequisites, contact fallback, accepted and arrived cancellation, rating, standard geolocation and owned Driver rejection", async ({
   browser,
 }, info) => {
@@ -111,7 +121,7 @@ test("additional real orders cover booking prerequisites, contact fallback, acce
       ).toBeNull();
     });
     const method = await step(
-      "Bind external simulated PSP through actual API",
+      "Bind the active review provider through the actual API",
       () => bind(pax, "success"),
     );
     const cancelled = await step(

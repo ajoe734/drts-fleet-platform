@@ -235,6 +235,17 @@ async function createAuthoritativeReadHarness(options?: {
       return { rows: [], rowCount: 1 };
     }
 
+    if (sql.includes("jsonb_array_elements(invoices.record->'lines')")) {
+      const [requestedTenantId, orderIds] = values as [string, string[]];
+      return {
+        rows: [...state.persistedInvoices.values()]
+          .filter((invoice) => invoice.tenantId === requestedTenantId)
+          .flatMap((invoice) => invoice.lines)
+          .filter((line) => orderIds.includes(line.orderId))
+          .map((line) => ({ order_id: line.orderId })),
+      };
+    }
+
     if (
       sql.includes("FROM billing.phase1_tenant_invoices") &&
       sql.includes("WHERE tenant_id = $1 AND invoice_id = $2")
@@ -254,9 +265,15 @@ async function createAuthoritativeReadHarness(options?: {
       sql.includes("FROM billing.phase1_tenant_invoices") &&
       sql.includes("WHERE tenant_id = $1")
     ) {
-      const [requestedTenantId] = values as [string];
+      const [requestedTenantId, periodStart, periodEnd] = values as string[];
       const rows = [...state.persistedInvoices.values()]
         .filter((invoice) => invoice.tenantId === requestedTenantId)
+        .filter(
+          (invoice) =>
+            !sql.includes("period_start = $2") ||
+            (invoice.periodStart === periodStart &&
+              invoice.periodEnd === periodEnd),
+        )
         .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
         .map((invoice) => ({ record: structuredClone(invoice) }));
       return { rows };
@@ -295,6 +312,8 @@ async function createAuthoritativeReadHarness(options?: {
   const databaseService = {
     isEnabled: () => true,
     query,
+    withTransaction: (run: (client: { query: typeof query }) => unknown) =>
+      run({ query }),
   } as unknown as DatabaseService;
 
   const repository = new BillingSettlementRepository(databaseService);

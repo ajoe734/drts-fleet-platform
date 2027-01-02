@@ -8,6 +8,144 @@
 
 **接回位置**由原卡 `VOICE-E2E-FAULT-001` 在 `VOICE-E2E-COMPOSE-001` 的唯一入口接事件來源、隔離邊界與 API-DB 讀回；本卡的執行帳本只接在 `scheduleFaults` 之後、原卡的真實邊界呼叫之前，兩者均不啟動通話、不操作邊界、不送工具、不連 DB、不觸發重連。`ok` 只表示輸入符合本次離線條件。以下合成向量的實際通話、真人、真 PG 及 D2 驗收數均為 0。
 
+## 隔離實機執行
+
+原卡 `VOICE-E2E-FAULT-001` 把以下各節的純函式接到真的通話。[isolated/run.mjs](./isolated/run.mjs) 逐案打一通電話、注入一次故障，再從正式資料庫讀回同一張訂單。
+
+```sh
+# 三個參數：新的私有證據目錄、PBX 封裝、可重複使用的私有建置目錄。最後可只列要跑的案例。
+tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE" "$BUILD" [案例 ...]
+```
+
+不列案例時，11 案分四組，每組一個容器，同時執行兩組，約 12 至 17 分鐘，視主機負載而定。須先提交候選。PBX 封裝由 [verify_pbx.py](../asterisk/isolated/verify_pbx.py) 核對。只有建置映像與候選時會連外，通話所在的容器只有 loopback。任何一案不符、有殘留程序、監聽埠、封包規則或帳密寫進證據，指令都回傳非零。`summary.json` 是各案結果，`*.debug.json`、封包與日誌含原始識別，只能留在私有證據目錄。
+
+### 哪些是真的
+
+| 部分                                        | 執行內容                                                                                                                    |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 來電端                                      | PJSUA2，播放[已登錄的合成語音](../../../fixtures/voice-audio-e2e/manifest.json)                                             |
+| PBX、Worker、API                            | 固定版本的 Asterisk，以及候選自己建置的正式 Worker 與正式 API                                                               |
+| 資料庫                                      | PostgreSQL 16 與 PostGIS，跑完全部正式 migration                                                                            |
+| 收據、訂單、派遣工作                        | 由正式服務寫入，再經[正式讀回](../api-db/readback.ts)與產品的收據查詢各讀一次                                               |
+| 故障                                        | 用本目錄的控制函式作用在真實邊界：SIP BYE、nft 與 tc、關閉 provider 的 WebSocket、扣住 API 回覆、終止 Worker 程序           |
+| **替身**：語音模型                          | [provider-peer.mjs](./isolated/provider-peer.mjs) 以 OpenAI Realtime 的協定連線，依實際聽到的音檔決定回應。沒有任何付費請求 |
+| **替身**：Google 地址查詢與 Google 身分簽章 | 只回兩個合成地址，以及本輪自產的身分權杖                                                                                    |
+
+因此這裡證明的是故障、恢復與交易。語音模型的理解能力、真人、PSTN 及共用環境都不在內。
+
+### DEV-29 缺口②：拒絕語料與 provider-peer 決策（VOICE-COMPOSE-GAP2-REJECT-CORPUS-20261226）
+
+| Finding／驗收                               | 正式路徑與修正                                                                                                                                                                                                                                                                                                                                                                                                                               | 舊版重現 → 修後核對                                                                                                                                                                                                                                                                                                                                     | 環境／限制                                                                                                                                                                           |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 明確拒絕音訊未登錄                          | `tests/fixtures/voice-audio-e2e/sources.mjs` 的 `ttsSeeds` 與 `manifest.json`：VA-C12 `utt_c12_01`，Kokoro 2.0.4 voice 68、`synthetic_tts`／`synthetic_test_only`，WAV SHA-256 `68490c6b104f8a9bdfa08059e86c7c0a79be5c68978db1f10136d4f5961ed7d3`，PCMU SHA-256 `f8087bd0d3e42824bfd49eb1656acb5ee91b4f08eaa4ff5566bcbe4a58fef837`；腳本取 `cases-86.json` C12 原句，雜湊 `4e7a3151faf722490f3135d920b834807ed1fd6d51ffaf05ec6fc34d020a7892` | 舊版無此輪 → manifest 驗證固定配方／雙格式 SHA；`seed.mjs --check` 核對原檔及轉碼                                                                                                                                                                                                                                                                       | 本機合成錄音，非真人。尚未做雙辨識器多位置語意量測，不代表模型聽懂。                                                                                                                 |
+| provider-peer 未回 `reject`，疑義有誤判風險 | `Session.answer` 依 `createRecogniser` 實際收到的音訊及 `script.reject` 白名單送正式 `respond_to_confirmation({proposal_ref, decision})`；非同意、非明確拒絕仍 `unclear`。                                                                                                                                                                                                                                                                   | `provider-peer-reject.test.mjs` 透過真 loopback HTTP Upgrade／masked audio 的 `response.create` 呼叫正式 Session：新 C12 素材搭配基準 `84ef2d6ccd399791c782f130ac2fe0d296a95958` 的未修 provider-peer 源碼時回傳 `unclear`≠`reject`（測試退出 1；0 skip）；修後 `reject`／`confirm`／`unclear` 各一筆，拒絕案無任何 `confirm`／`prepare_booking` 請求。 | 僅離線 provider-peer 和語料；外部 API／PG 訂單與真實通話沒有在此 mock 驗收。`run.mjs` 原 11 故障案例未加拒絕劇本，只有提供已登錄 reject clip 與 `script.reject` 的呼叫端啟用此分支。 |
+
+本機 Node.js 22.23.2，anchor SHA `9665eccc6f757a41c5dd869e6434e4c6356345e2`：`timeout -k 5s 150s node --test --test-reporter=spec tests/fixtures/voice-audio-e2e/{corpus,provider-peer-reject}.test.mjs` 111 過／0 敗／0 skip，退出 0；`seed.mjs --check`（25 個舊 eSpeak 種子＋程序噪音、14 個固定 Kokoro 種子、81 檔）與 `validate.mjs`（40 筆、synthetic 39、human 0）退出 0。`timeout -k 5s 330s node --test --test-concurrency=1 --test-reporter=spec tests/e2e/voice-audio/faults/*.test.mjs tests/e2e/voice-audio/faults/isolated/isolated.test.mjs` 579 過／0 敗／0 skip，退出 0。並行首次跑 406 過／22 敗／0 skip（舊 node_modules 缺依賴及測試讀回初始化競態），修復本工作樹 Node 依賴、建置 control-plane-auth 並改用序列測試才全過；不得將首次失敗改寫為成功。額外非驗收探針 Google-native `answer-probe.mjs` 用 C12 片段跑 5 過／1 敗（第一輪未觸發 native VAD 判斷，轉 handoff 且無訂單）；此探針不是 provider-peer，該素材尚不能宣稱 native provider／ASR 理解通過。完整命令、版本、失敗與綠燈分列於 canonical `.local/voice-compose-gap2-reject-corpus-20261226/evidence.md`。獨審、hosted CI、dev merge 仍待同 SHA candidate lifecycle，不以本機測試冒充。
+
+**F20 退修（Codex2；前候選 `acd7dd94490dd5a0c7a797f1aff7021939261635`，PR #4792）：** 上輪 corpus 已過，但 scenario 共用 `validateCorpus → indexPlaybackAssets → compileAllCases → executeCase` 會讀入新增的 VA-C12 `utt_c12_01`。前候選在 Node 22.23.2、隔離 VM 跑限時 86 案目標測試，0 過／3 敗／0 skip（`execution-clock-failure.test.mjs` 兩入口實得 44、舊預期 43；`execution.test.mjs` 實得 42 缺件案、舊預期 43），完整紀錄在 canonical `.local/voice-compose-gap2-reject-corpus-20261226/review-f20-repro.log`。同一缺口 70 段，舊測試預期 71；不改素材或正式編譯／執行器。Supervisor 授權後於 `scenario/execution.test.mjs` 與 `execution-clock-failure.test.mjs` 嚴格改為 42 缺件／70 缺段及 44 可訂閱，`scenario/execution.md` 的 86 列逐格表只改 C12（已有語音、`missing_event(session_ready)`、0 指令）及缺件分類 28→27，保持原始 86 案逐格比較和兩個 clock 入口。
+
+| Finding／驗收                               | 修正版檢查（本機隔離 VM，Node 22.23.2）                                                                                                                                                                                                                                                                                                                                                                                                                                         | 未驗項                            |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| F20：C12 語料造成 scenario 計數及逐案表過時 | `timeout -k 5s 300s node --unhandled-rejections=strict --test --test-concurrency=2 --test-reporter=spec tests/e2e/voice-audio/scenario/*.test.mjs`：503 過／0 敗／0 skip，exit 0，`f20-scenario.log`。                                                                                                                                                                                                                                                                          | 外部通話／PG 不由此離線測試證明。 |
+| 原拒絕語料及正反分支回歸                    | `timeout -k 5s 150s node --test --test-reporter=spec tests/fixtures/voice-audio-e2e/{corpus,provider-peer-reject}.test.mjs`：111 過／0 敗／0 skip，exit 0，`f20-corpus.log`；`seed.mjs --check`：81 相符、exit 0；`validate.mjs`：39 synthetic／0 human、exit 0。                                                                                                                                                                                                               | 合成音訊不代表真人或雙 ASR 驗收。 |
+| fault 回歸                                  | 首次序列執行 406 過／22 敗，缺本工作樹 `@drts/control-plane-auth`（`f20-faults-serial.log`），非綠燈；按工作樹指引檢查可用空間 38579M，執行 `ensure-local-node-modules.py repair` + `pnpm --filter @drts/control-plane-auth build` 後重跑 `timeout -k 5s 330s node --test --test-concurrency=1 --test-reporter=spec tests/e2e/voice-audio/faults/*.test.mjs tests/e2e/voice-audio/faults/isolated/isolated.test.mjs`：579 過／0 敗／0 skip，exit 0，`f20-faults-repaired.log`。 | 真通話／真 DB 仍未跑。            |
+| `same_sha_independent_review_ci_dev_merge`  | 新候選需 Codex2 同 SHA 獨審與 hosted CI，再合併 dev；以上僅為本機離線證據。                                                                                                                                                                                                                                                                                                                                                                                                     | Pending reviewer、CI、merge。     |
+
+`f20-*.log` 存放於 canonical `.local/voice-compose-gap2-reject-corpus-20261226/`，各 SHA256 及新候選完整 SHA 見同目錄 `evidence.md`。本節與舊輪結果分列，未將前候選 CI 失敗改寫為成功。
+
+### 案例
+
+固定種子 `voice-fault-20261225`。每案都由當次觀測到的事件觸發，不預設時間。
+
+| 案例                                    | 觸發事件                               | 必須看到的恢復                                                                                          |
+| --------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `booked`                                | 無故障                                 | 對照組：剛好一張訂單、一筆收據、一件派遣                                                                |
+| `late_confirmation`                     | 網路扣住「好」的請求，過期後才送到 API | 以 `voice_session_not_owner` 拒絕，沒有寫入                                                             |
+| `hangup`                                | 訂單受理                               | API 得知掛斷後關閉通話，重送的確認被拒絕，原收據不變                                                    |
+| `provider_disconnect`                   | 訂單受理                               | 新代次的連線讀回對話快照並查到原訂單。舊連線的「好」被拒絕                                              |
+| `api_timeout`                           | 收據已提交而回覆未送出                 | Worker 放棄等待後以狀態查詢找到原訂單                                                                   |
+| `worker_restart`                        | 訂單受理                               | 新程序接回同一通電話並查到原訂單                                                                        |
+| `rtp_loss`、`rtp_jitter`、`rtp_reorder` | 訂單受理後，來電方向第一個準時的封包   | 同一份擷取檔裡量得到損傷，之後來電者的話仍被完整聽到                                                    |
+| `barge_in`                              | 助理的回答開始播出                     | 助理停止舊回答，聽到來電者後說新的回答                                                                  |
+| `echo`                                  | 助理的回答開始播出，線路把它送回來     | 回音不算答覆，助理繼續對話。複誦時的回音也不算同意：緊接著的「好」不採用，重問後隔 1.2 秒的「好」才成立 |
+
+每案另外核對：
+
+- **不重複交易。** 訂單、收據、派遣、已用確認都只增加一筆，沒有派遣單，也沒有轉接。通話中把原請求重送一次，得到 `idempotent_replay`。來電者掛斷後通話已關閉，確認過期後再重送一次會被拒絕（`voice_session_not_owner`）。只有 API 回 HTTP 409 與 `VOICE_SESSION_NOT_OWNER`，且沒有夾帶結果，才算這種拒絕。空白回覆、500、503、其他代碼，或結果自稱是拒絕或原收據，都記為 `unrecognised`，該案失敗。`worker_restart` 例外：通話中被停掉的 Worker 不會回報掛斷，接手的 Worker 也不會，通話仍開著，所以仍是 `idempotent_replay`。`hangup` 的第一次重送就在掛斷之後，結果相同。兩次之後收據都不變，第二次重送前後資料庫筆數相同。
+- **不重做注入。** 以同一資料庫重建帳本後再執行同一觸發，邊界不會被呼叫（`injectedAgain: 0`）。寫入收據前結果是 `unknown`，寫入後是 `succeeded`。別的認領寫入的收據不被接受。
+- **不跨通話拼接。** 每次把另一通電話的一項真實觀測換進來（確認、故障前讀回、故障、恢復、擷取檔、清場、訂單、命令），判定都必須失敗。`splices` 記錄拒絕原因。
+- **清場。** 正式生命週期報告的通道、橋接、外部媒體、provider 連線、轉接與錄音殘留都是 0。
+- **有界。** 恢復期限 60 秒，清場期限 90 秒。`recoveryMs` 是從觸發到恢復的實際時間，失敗時 `lastSuccessfulStage` 與 `firstFailedStage` 指出階段。
+
+### 為真實通話放寬的判定
+
+先前的判定以合成封包開發，遇到真實線路會誤判。以下六處有正反例，見各測試檔。
+
+| 判定                                         | 真實情況                                                                  | 規則                                                                                                                                                                                                                    |
+| -------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [RTP 抖動](./fault-media-evidence.mjs)       | 封包到達時間本來就會變動                                                  | 觸發前至少 100 個封包的 99 百分位為基準。超過四倍且至少 5 個封包才算抖動，樣本不足則拒絕                                                                                                                                |
+| [RTP 時鐘](./fault-media-evidence.mjs)       | Asterisk 沒有聲音時不送封包，序號不跳                                     | 以分析器核對過的停頓還原時鐘。損傷期間另一方向沒有封包仍然拒絕                                                                                                                                                          |
+| [RTP 對時](./fault-media-evidence.mjs)       | 線路偶爾把單一封包延後約一個封包的時間                                    | 觸發封包須與之前封包的中位時鐘一致。零星的遲到封包不算第二套時鐘                                                                                                                                                        |
+| [掛斷重送](./fault-policy.mjs)               | 沒有轉接的通話掛斷時，產品就關閉語音 session，沒有錄音就沒有後續工作      | API 明確回覆 `session_closed: true` 後，重送須為 `voice_session_not_owner`，讀回須是已關閉的通話、有掛斷事件且沒有錄音工作。另有關閉後讀回（`closed`）時仍用原本的 `voice_session_not_owner` 規則，兩種觀測都沒有就拒絕 |
+| [插話與回音](./fault-conversation-media.mjs) | Worker 的偵測器對少數語音框無法判定                                       | 只接受偵測器在同一份擷取上也無法判定的框，且須少於一半。能判定卻未檢查的框仍然拒絕                                                                                                                                      |
+| [殘留回音](./fault-conversation-media.mjs)   | Worker 的偵測器約每一百個語音框把一個來電者自己的框當成回音，都是單獨一框 | 只有緊接在三個已確認不是回音的框之後的單獨一框不算，且須在語音框的 5% 以內。連續兩框就是殘留回音                                                                                                                        |
+
+### 實跑結果
+
+2026-12-25 在開發 VM 的隔離容器執行。前兩輪的程式為 `d91c3e6ea410084890c80eb6bdd55df9eae7655e`。dev 隨後併入 [#4563](https://github.com/ajoe734/drts-fleet-platform/pull/4563)，它改到 Worker 的斷線恢復，所以合併後以 `1ac24d71d78841df61f32dff5b1d780715b0da72` 再跑第三輪，之後只改本檔。PBX 封裝為 Asterisk 22.12.0，SHA-256 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`，Node.js 22.23.2。三輪各 11 案都通過，沒有殘留。
+
+| 案例                  | 第一輪恢復（ms）                        | 第二輪恢復（ms） | 第三輪恢復（ms） | 最後成功階段 |
+| --------------------- | --------------------------------------- | ---------------- | ---------------- | ------------ |
+| `hangup`              | 153                                     | 236              | 245              | 清場         |
+| `provider_disconnect` | 1504                                    | 1619             | 1562             | 清場         |
+| `api_timeout`         | 7487                                    | 7562             | 7690             | 清場         |
+| `worker_restart`      | 18285                                   | 17865            | 17764            | 清場         |
+| `barge_in`            | 4688                                    | 4669             | 4676             | 清場         |
+| `echo`                | 9605                                    | 9614             | 9565             | 清場         |
+| `rtp_loss`            | 8368                                    | 8261             | 8283             | 清場         |
+| `rtp_jitter`          | 8282                                    | 8343             | 8282             | 清場         |
+| `rtp_reorder`         | 8342                                    | 8282             | 8301             | 清場         |
+| `booked`              | 無故障，一張訂單                        | 同左             | 同左             | 不適用       |
+| `late_confirmation`   | API 回覆 `rejected`，沒有訂單與任何寫入 | 同左             | 同左             | 不適用       |
+
+`barge_in`、`echo` 與三個 RTP 案例要等來電者在故障後的話被完整聽到才算恢復，所以數字包含說話的時間。
+
+原始證據留在私有目錄 `.local/voice-e2e-fault-001/`，以 `SHA256SUMS` 的 SHA-256 識別：
+
+- 第一輪 `full-3`：`18888b378ea9f30a3b26155b1385a4173e710a78829c433527cc898dbecab0c8`
+- 第二輪 `full-4`：`ccf6edfcfce8d71d875cb24b45fec177fa627e0a6719030635e301816c123fe7`
+- 第三輪 `full-6`：`3579cb7dcbf0250ffb3b641ef10dedbb4c437127c144773ee2d97055f175062e`
+
+`full-5` 與第三輪同一程式，執行的 session 中途結束而沒有跑完，不列入結果。
+
+先前兩輪各有兩案失敗，原因都已修正並補上測試：
+
+| 輪次（程式）            | 失敗案例              | 首敗階段 | 原因                                                                                           |
+| ----------------------- | --------------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| `full-1`（`e6c72d127`） | `provider_disconnect` | 收據寫入 | 觀測紀錄含未定義欄位，收據庫拒絕寫入                                                           |
+| `full-1`（`e6c72d127`） | `rtp_jitter`          | 故障     | 四個容器同時跑，線路自身的抖動太大，40 ms 的注入分不出來。改為 80 ms、兩組。另有下列的對時問題 |
+| `full-2`（`fd58cc269`） | `rtp_jitter`          | 故障     | 觸發前一個遲到封包被當成第二套時鐘                                                             |
+| `full-2`（`fd58cc269`） | `echo`                | 故障     | 偵測器把來電者的兩個單獨語音框當成回音                                                         |
+
+`1ac24d71d` 的其他檢查：
+
+- 離線測試 17 檔 579 項全部通過，沒有略過。
+- [run-rtp-controls-isolated.sh](./run-rtp-controls-isolated.sh) 以真實的 nft 與 tc 執行 11 項，全部通過。
+- 對放寬的判定與新的觀測函式做 22 項突變，每項都使測試失敗。突變在 `d91c3e6ea` 執行，本目錄的程式與測試之後沒有改變。
+
+目前沒有任何 GitHub 工作流執行本目錄的測試或實機，以上結果都來自開發 VM。
+
+### 發現的產品缺陷
+
+`late_confirmation` 沒有錯單，但暴露一個產品問題，不在本目錄的修改範圍：
+
+1. 來電者說「好」，請求卻沒有到達 API。Worker 等 10 秒後告訴模型結果未定。
+2. 模型查詢狀態，API 據實回答 `drafting`，也就是沒有受理。
+3. Worker 的 [checkOperation](../../../../apps/voice-media-worker/src/server/native-provider-recovery.ts) 認為本機狀態仍是等待中，不接受 `drafting`，於是結束對話。
+4. OpenAI Realtime 這條路徑沒有靜默保護（`guardsSilence` 只對 Gemini 為真），來電者聽不到任何回應，也沒有轉接真人。
+
+實跑記錄為 `late: { status: "drafting", dialogue: "ended" }`，跑完的五輪都相同，包含併入 #4563 之後。
+
 ## C06 工具事件的來源
 
 `VOICE-E2E-FAULT-001-DEV-3` 起步時 `git fetch origin` 後的 `origin/dev` 和工作樹同為 `2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d`。依[固定規格 C06](https://github.com/ajoe734/drts-fleet-platform/blob/ffbef55066ee3f6a3568df140df697515ee1a726/docs/03-runbooks/project-supervisor-continuation-20261216.md#c06)，由母卡 `VOICE-E2E-FAULT-001` 在 COMPOSE 入口把獨立觀測關聯到下列欄位，經 [fault-authority.mjs](./fault-authority.mjs) 核對，再由 `scheduleFaults → executeFault → assessExecutedRecovery` 接真實邊界和正式讀回。每筆任務各自排程，共用同一 run 的帳本。
@@ -323,13 +461,13 @@ COMPOSE 須提供的選項：
 | `clock`                | 與 `createFaultBoundaries` 相同                                                                                                                                                                               |
 | `requiredPackets` 選填 | 各故障需命中的封包數，預設 `rtp_loss` 3、`rtp_jitter` 10、`rtp_reorder` 3                                                                                                                                     |
 
-- **範圍。** 每次注入有自己的 nft table，名稱是 `fault_` 加上 `claimId`（`-` 換成 `_`），只比對一個 UDP 目的埠。丟包每 16 包丟 1 包，重排每 16 包讓 1 包晚 50 ms，抖動讓每包晚 32 至 48 ms。
+- **範圍。** 每次注入有自己的 nft table，名稱是 `fault_` 加上 `claimId`（`-` 換成 `_`），只比對一個 UDP 目的埠。丟包每 16 包丟 1 包，重排每 16 包讓 1 包晚 50 ms，抖動讓每包晚 72 至 88 ms，遠大於忙碌機器自己造成的十幾毫秒。
 - **拒絕。** `claimId` 或埠號格式不符、查不到埠、`claimId` 已用過、`lo` 的 root qdisc 已被占用，都以 `FaultExecutionCancelled` 拒絕，不留下任何改動。抖動與重排都要用 root qdisc，不能同時執行。丟包不需要，可與兩者並行。
 - **移除。** `remove` 先等 `apply` 已送出的指令結束，再刪除自己的項目，讀回確認後才回傳 `true`。讀不到或仍存在時拋錯，可以再呼叫。qdisc 以由 `claimId` 算出的 handle 識別，核心只會刪除 handle 相符的那一個。
 - **排空。** `affected` 數到的封包可能還在 netem 佇列裡，直接刪除 qdisc 會把它們變成遺失。`remove` 因此先取消延遲並等佇列清空，且不讓新封包超前。
 - **命中數只證明規則生效。** 實際遺失、抖動與重排仍由 `mediaCapture` 判定。
 
-以 20 ms 一包計，丟包與重排約需 0.9 秒才命中 3 包，抖動約需 0.25 秒。移除在實跑中最長 123 ms。`recoveryTimeoutMs` 與 `cleanupTimeoutMs` 須留有餘裕。
+以 20 ms 一包計，丟包與重排約需 0.9 秒才命中 3 包，抖動約需 0.25 秒。移除在實跑中最長 179 ms。`recoveryTimeoutMs` 與 `cleanupTimeoutMs` 須留有餘裕。
 
 **已知限制。** 裝上或刪除 root qdisc 時，核心會短暫丟棄 `lo` 上所有送出的封包，其他通道與 TCP 連線也包括在內。以每約 12 µs 一包的流量量測各 60 次，新增最長 0.02 ms，刪除中位數 0.4 ms、最長 3.7 ms。每次抖動或重排因此可能讓任一路另外遺失封包。丟包故障不換 qdisc，沒有這個問題。若原卡不能接受，須在通話開始前就裝好共用的 qdisc，這會改變「root qdisc 已被占用就拒絕」的規則。
 
@@ -1305,7 +1443,7 @@ pnpm exec prettier --check "$faults"/fault-rtp-controls{,.test}.mjs "$faults/REA
 
 實跑另外發現兩件事，須由原卡處理：
 
-1. **抖動的正式判定無法用於真實封包。** [fault-media-evidence.mjs](./fault-media-evidence.mjs) 把超過 `1e-9` ms 的到達變化都算作抖動。封包只要有 1 µs 的自然變化，沒有注入時也會判為抖動成立，注入並恢復後則一律是 `missing_recovery_audio`。六次抖動實跑都是這個結果，丟包與重排的判定則全部通過。該檔不在本卡範圍，沒有修改。
+1. **抖動的正式判定無法用於真實封包。** [fault-media-evidence.mjs](./fault-media-evidence.mjs) 把超過 `1e-9` ms 的到達變化都算作抖動。封包只要有 1 µs 的自然變化，沒有注入時也會判為抖動成立，注入並恢復後則一律是 `missing_recovery_audio`。六次抖動實跑都是這個結果，丟包與重排的判定則全部通過。該檔不在本卡範圍，沒有修改。原卡已改正，見[為真實通話放寬的判定](#為真實通話放寬的判定)。
 2. **換 root qdisc 會讓其他通道遺失封包。** 第一次試跑（`trial-1`）因此有一路少了 1 包。隔離測試現在只容許指令執行期間送出的封包遺失，並另外記錄。三次正式實跑都是 0 包。
 
 合併後交回 `VOICE-E2E-FAULT-001`，由 `VOICE-E2E-COMPOSE-001` 提供 `rtpPort` 與 `run` 並接線。這些封包不是通話，結果不能登錄 `repeatable_faults` 或 `durable_reconciliation`。兩者仍須以同一通電話實測，並核對資料庫收據。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。

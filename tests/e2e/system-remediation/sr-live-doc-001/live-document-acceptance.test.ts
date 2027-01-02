@@ -29,9 +29,11 @@ import { ControlledDownloadController } from "../../../../apps/api/src/modules/c
 import { createControlledDownloadMetadata } from "../../../../apps/api/src/common/controlled-download";
 
 import {
+  buildControlledDownloadHeaders,
   createDecodedReportFetch,
   downloadArtifact,
   listMissingLiveInputs,
+  LIVE_CASE_TIMEOUT_MS,
   liveSigningGatePassed,
   resolveRuntimeShaBinding,
   runIndependentBankVerifier,
@@ -760,6 +762,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
 
         expect(liveSigningGatePassed(verifierOutcome)).toBe(true);
       },
+      LIVE_CASE_TIMEOUT_MS,
     );
 
     it.runIf(Boolean(liveTargetOrigin))(
@@ -838,6 +841,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         expect(blankOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
       },
+      LIVE_CASE_TIMEOUT_MS,
     );
 
     it.runIf(Boolean(apiOrigin))(
@@ -859,8 +863,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           await import("./live-document-runner");
 
         const apiIdToken = await getGoogleIdToken(apiOrigin!);
-        const apiHeaders: Record<string, string> = {};
-        if (apiIdToken) apiHeaders["authorization"] = `Bearer ${apiIdToken}`;
+        const apiHeaders = buildControlledDownloadHeaders(apiIdToken);
 
         // 1. Expired link rejects with 410
         const expiredOutcome = await downloadArtifact(
@@ -1016,6 +1019,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           process.env.CANDIDATE_SHA,
         );
       },
+      LIVE_CASE_TIMEOUT_MS,
     );
 
     it.runIf(Boolean(apiOrigin) && Boolean(platformAdminOrigin))(
@@ -1037,8 +1041,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           await import("./live-document-runner");
 
         const apiIdToken = await getGoogleIdToken(apiOrigin!);
-        const apiHeaders: Record<string, string> = {};
-        if (apiIdToken) apiHeaders["authorization"] = `Bearer ${apiIdToken}`;
+        const apiHeaders = buildControlledDownloadHeaders(apiIdToken);
 
         const platformAdminOriginStrict = platformAdminOrigin!;
         const platformIdToken = await getGoogleIdToken(
@@ -1247,6 +1250,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           candidateSha: process.env.CANDIDATE_SHA,
         });
       },
+      LIVE_CASE_TIMEOUT_MS,
     );
   });
 });

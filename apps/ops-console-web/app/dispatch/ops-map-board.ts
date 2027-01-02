@@ -15,6 +15,33 @@ export type OpsMapProviderStatus =
 
 export type OpsMapPointKind = "pickup" | "dropoff" | "candidate";
 
+/** What the dispatcher can currently see of one queue order on the map. */
+export type OpsMapOrderPlacement =
+  | "on_map"
+  | "pickup_missing"
+  | "outside_view"
+  | "excluded_by_filter"
+  | "over_limit"
+  | "missing_coordinates";
+
+/** Load state published by the external (Google) base layer. */
+export type OpsMapExternalLayerStatus =
+  | "loading"
+  | "ready"
+  | "fallback"
+  | "error";
+
+/**
+ * Whether a basemap is really on screen. Independent from
+ * `OpsMapProviderStatus`, which only describes order and supply coordinates.
+ */
+export type OpsMapBasemapStatus =
+  | "loading"
+  | "ready"
+  | "partial"
+  | "failed"
+  | "unconfigured";
+
 export interface OpsMapPoint {
   key: string;
   kind: OpsMapPointKind;
@@ -55,6 +82,8 @@ export interface BuildOpsMapBoardInput {
   orderJobMap: Record<string, DispatchJobRecord | undefined>;
   candidatesByJobId: Record<string, DispatchCandidate[] | undefined>;
   visibleLimit?: number;
+  /** Drawn even when it falls outside `visibleLimit`. */
+  focusOrderId?: string | null;
 }
 
 export interface OpsMapBoardModel {
@@ -122,6 +151,8 @@ export interface OpsMapViewportPoint {
 const WEB_MERCATOR_MAX_LAT = 85.05112878;
 export const OPS_MAP_MIN_ZOOM = 3;
 export const OPS_MAP_MAX_ZOOM = 18;
+export const OPS_MAP_VISIBLE_ORDER_LIMIT = 10;
+const OPS_MAP_FOCUS_MAX_ZOOM = 15;
 export const OPS_MAP_MOCK_TILE_URL_TEMPLATE = "/mock-map-tiles/{z}/{x}/{y}.svg";
 
 type OpsMapTileEnv = Partial<
@@ -150,9 +181,12 @@ export function buildOpsMapBoardModel({
   orders,
   orderJobMap,
   candidatesByJobId,
-  visibleLimit = 10,
+  visibleLimit = OPS_MAP_VISIBLE_ORDER_LIMIT,
+  focusOrderId = null,
 }: BuildOpsMapBoardInput): OpsMapBoardModel {
-  const visibleOrders = orders.slice(0, visibleLimit);
+  const visibleOrders = orders.filter(
+    (order, index) => index < visibleLimit || order.orderId === focusOrderId,
+  );
   const points: OpsMapPoint[] = [];
   const routeSegments: OpsMapRouteSegment[] = [];
   let candidateSupplyPoints = 0;
@@ -264,6 +298,107 @@ export function buildOpsMapBoardModel({
     staleCandidatePoints,
     noLocationCandidateCount,
   };
+}
+
+/**
+ * Says where one queue order is on the map, so a map-only filter, the drawing
+ * limit or a panned view never looks like a successful locate.
+ */
+export function resolveOpsMapOrderPlacement({
+  order,
+  matchesMapFilters,
+  model,
+  viewport,
+}: {
+  order: Pick<OwnedOrderRecord, "orderId" | "pickup" | "dropoff">;
+  matchesMapFilters: boolean;
+  model: OpsMapBoardModel;
+  viewport: OpsMapTileViewport | null;
+}): OpsMapOrderPlacement {
+  if (!matchesMapFilters) {
+    return "excluded_by_filter";
+  }
+  const hasPickup = hasOpsMapCoordinates(order.pickup);
+  if (!hasPickup && !hasOpsMapCoordinates(order.dropoff)) {
+    return "missing_coordinates";
+  }
+  const anchor = model.points.find(
+    (point) =>
+      point.orderId === order.orderId &&
+      point.kind === (hasPickup ? "pickup" : "dropoff"),
+  );
+  if (!anchor || !viewport) {
+    return "over_limit";
+  }
+  const { leftPct, topPct } = projectOpsMapPointToViewport(anchor, viewport);
+  if (leftPct < 0 || leftPct > 100 || topPct < 0 || topPct > 100) {
+    return "outside_view";
+  }
+  return hasPickup ? "on_map" : "pickup_missing";
+}
+
+/** Centre and zoom that show one order's own pickup and dropoff. */
+export function getOpsMapOrderFocusView(
+  order: Pick<OwnedOrderRecord, "pickup" | "dropoff">,
+): { lat: number; lng: number; zoom: number } | null {
+  const stops = [order.pickup, order.dropoff].flatMap((stop) =>
+    hasOpsMapCoordinates(stop) ? [{ lat: stop.lat, lng: stop.lng }] : [],
+  );
+  if (stops.length === 0) {
+    return null;
+  }
+  const latitudes = stops.map((stop) => stop.lat);
+  const longitudes = stops.map((stop) => stop.lng);
+  const maxLat = Math.max(...latitudes);
+  const minLat = Math.min(...latitudes);
+  const maxLng = Math.max(...longitudes);
+  const minLng = Math.min(...longitudes);
+  const northWest = lngLatToWorldPixel(minLng, maxLat, 0, 256);
+  const southEast = lngLatToWorldPixel(maxLng, minLat, 0, 256);
+  const fitScale =
+    Math.min(
+      720 / Math.abs(southEast.x - northWest.x),
+      360 / Math.abs(southEast.y - northWest.y),
+    ) * 0.72;
+
+  return {
+    lat: (minLat + maxLat) / 2,
+    lng: (minLng + maxLng) / 2,
+    zoom: clampZoom(
+      Math.min(OPS_MAP_FOCUS_MAX_ZOOM, Math.floor(Math.log2(fitScale))),
+    ),
+  };
+}
+
+export function resolveOpsMapBasemapStatus({
+  externalLayer,
+  tileCount,
+  loadedTileCount,
+  failedTileCount,
+}: {
+  externalLayer: OpsMapExternalLayerStatus;
+  tileCount: number;
+  loadedTileCount: number;
+  failedTileCount: number;
+}): OpsMapBasemapStatus {
+  if (
+    externalLayer === "ready" ||
+    (tileCount > 0 && loadedTileCount === tileCount)
+  ) {
+    return "ready";
+  }
+  // The external layer covers the tiles once ready, so a missing tile is not
+  // reported while that layer can still arrive.
+  if (externalLayer === "loading") {
+    return "loading";
+  }
+  if (tileCount === 0) {
+    return externalLayer === "error" ? "failed" : "unconfigured";
+  }
+  if (failedTileCount === 0) {
+    return "loading";
+  }
+  return failedTileCount === tileCount ? "failed" : "partial";
 }
 
 export function resolveOpsMapTileUrlTemplate(env: OpsMapTileEnv) {

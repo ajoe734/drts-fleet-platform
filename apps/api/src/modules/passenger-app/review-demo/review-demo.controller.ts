@@ -71,8 +71,12 @@ export class ReviewDemoController {
   @Get("config")
   @OpenRoute()
   config() {
+    const enabled = reviewDemoEnabled(process.env);
     return toApiSuccessEnvelope({
-      enabled: reviewDemoEnabled(process.env),
+      enabled,
+      ...(enabled && {
+        paymentProvider: this.charges?.reviewPaymentProvider() ?? "unavailable",
+      }),
       opsUrl: process.env.PAX_REVIEW_OPS_URL || "",
     });
   }
@@ -190,7 +194,8 @@ export class ReviewDemoController {
     );
     const actual = trip.rows[0]?.record;
     return toApiSuccessEnvelope({
-      notice: "演練紀錄・非正式憑證。外部資格、圖資、GPS、付款及通知均為模擬。",
+      notice:
+        "演練紀錄・非正式憑證。車司資格、GPS 及通知為模擬。付款為測試紀錄，未實際扣款。",
       ride,
       trip: actual
         ? {

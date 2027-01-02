@@ -15,13 +15,23 @@ import type { ReactNode } from "react";
 import ts from "typescript";
 import type { Page } from "@playwright/test";
 import Home from "../../../apps/passenger-app-web/app/page";
+import { PassengerLocaleProvider } from "../../../apps/passenger-app-web/lib/i18n";
 import { ReviewDemoProvider } from "../../../apps/passenger-app-web/components/review-demo/review-context";
 import { ReviewRideControls } from "../../../apps/passenger-app-web/components/review-demo/ride-controls";
 import { bookingFixture } from "../pax-web-booking-ui-20261009/fixture";
 import { apiWireResponse } from "../pax-web-shell-20261009/api-wire-fixtures";
 import { bookingResponseDiagnostic } from "../../e2e/pax-review-shared-order/booking-diagnostic";
 
-const navigation = vi.hoisted(() => ({ push: vi.fn() }));
+const navigation = vi.hoisted(() => ({ push: vi.fn<(url: string) => void>() }));
+const requestHeaders = vi.hoisted(() => () => ({
+  cookies: async () =>
+    new Map([["pax_session", { value: "synthetic-passenger-session" }]]),
+}));
+vi.mock(
+  "../../../apps/passenger-app-web/node_modules/next/headers",
+  requestHeaders,
+);
+vi.mock("next/headers", requestHeaders);
 vi.mock("next/link", () => ({ default: "a" }));
 const appRequire = createRequire(
   resolve("apps/passenger-app-web/package.json"),
@@ -60,6 +70,33 @@ afterEach(() => {
   navigation.push.mockReset();
 });
 
+it("wraps the four English rehearsal links as separate focus targets", async () => {
+  vi.stubGlobal("fetch", async () => apiWireResponse({ enabled: true }));
+  render(
+    <PassengerLocaleProvider initialLocale="en-US">
+      <PageContext>{null}</PageContext>
+    </PassengerLocaleProvider>,
+  );
+  const nav = await screen.findByRole("navigation");
+  const links = [...nav.querySelectorAll("a")];
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "/review",
+    "/",
+    "/rides",
+    "/account/payment-methods",
+  ]);
+  // Inline text can split one anchor across rows, leaving its center outside
+  // either fragment. The public browser probe hit-tests each focused center.
+  expect(getComputedStyle(nav).display).toBe("flex");
+  expect(getComputedStyle(nav).flexWrap).toBe("wrap");
+  const payment = screen.getByRole("link", {
+    name: "Rehearsal payment methods",
+  });
+  expect(payment.parentElement).toBe(nav);
+  payment.focus();
+  expect(document.activeElement).toBe(payment);
+});
+
 /** Socket-free DOM driver for the actual hosted book() caller. Only the browser
  * driver/assertion adapter and upstream HTTP are simulated: Home, review context,
  * SDK, BFF, disclosure, form and confirmation/payment controls are production.
@@ -89,10 +126,21 @@ function hostedBook() {
       },
       toHaveURL: async (pattern: RegExp) => {
         await waitFor(() =>
-          expect(navigation.push).toHaveBeenCalledWith(
+          expect(navigation.push).toHaveBeenLastCalledWith(
             expect.stringMatching(pattern),
           ),
         );
+        // The router records the destination. Mount it after the booking
+        // event has settled so its async review configuration runs in act.
+        const [url] = navigation.push.mock.lastCall!;
+        await act(async () => {
+          cleanup();
+          render(
+            <PageContext>
+              <ReviewRideControls orderId={url.split("/").at(-1)!} />
+            </PageContext>,
+          );
+        });
       },
       toHaveText: async (text: string) => {
         await waitFor(() =>
@@ -255,11 +303,7 @@ it.each([
     });
     const page = {
       goto: async () => {
-        render(
-          <PageContext>
-            <Home />
-          </PageContext>,
-        );
+        render(<PageContext>{await Home()}</PageContext>);
       },
       getByRole: (
         role: Parameters<typeof screen.queryByRole>[0],
@@ -284,14 +328,6 @@ it.each([
         return result;
       },
     } as unknown as Page;
-    navigation.push.mockImplementation((url: string) => {
-      cleanup();
-      render(
-        <PageContext>
-          <ReviewRideControls orderId={url.split("/").at(-1)!} />
-        </PageContext>,
-      );
-    });
     if (failure) {
       // Exercise the actual spec function through Home, SDK and BFF. A 409
       // must still fail, now with only its known public code in the assertion.

@@ -54,3 +54,19 @@ export const REPORT_JOBS_RATE_LIMIT = {
 
 export const REPORTING_RATE_LIMIT = REPORT_JOBS_RATE_LIMIT;
 
+export const VOICE_INTERNAL_RATE_LIMIT = {
+  default: {
+    ttl: minutes(1),
+    limit: 1200,
+    blockDuration: seconds(1),
+  },
+} as const;
+
+export const VOICE_OPS_RATE_LIMIT = {
+  default: {
+    ttl: minutes(1),
+    limit: 300,
+    blockDuration: seconds(1),
+  },
+} as const;
+

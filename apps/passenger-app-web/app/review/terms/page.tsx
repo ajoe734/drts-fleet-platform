@@ -1,5 +1,10 @@
-import { t } from "../../../components/review-demo/translations";
+"use client";
+
+import { usePassengerMessages } from "../../../lib/i18n";
+
 export default function ReviewTerms() {
+  const { review: t } = usePassengerMessages();
+
   return (
     <main style={{ padding: 18 }}>
       <h1>{t.termsTitle}</h1>

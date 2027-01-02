@@ -3,20 +3,17 @@ import { constants } from "node:fs";
 import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   check,
-  caseShape,
   controlledArtifact,
   digestBytes,
-  hash,
   LIVE,
   manifestBytes,
   manifestSha256,
-  planShape,
   providerInputDeliveryProjection,
-  runShape,
 } from "./format.mjs";
-import { validateBundle } from "./validate.mjs";
+import { decodeStoredBundle, validateBundle } from "./validate.mjs";
 
 // Load the worker's shared decoder from its CommonJS package with Node 22.
 const {
@@ -29,7 +26,6 @@ const {
 
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 const filePath = (root, kind, sha256) => join(root, kind, `${sha256}.json`);
-const manifests = { runs: runShape, cases: caseShape, plans: planShape };
 
 export function verifyArtifactBytes(reference, bytes) {
   controlledArtifact(reference, "artifact");
@@ -247,6 +243,21 @@ function expectedUtteranceEvidence(item, readback) {
   });
 }
 
+function verifyInputWav(bytes, expectedPcmu) {
+  let pcmu;
+  try {
+    pcmu = transcodeWavToPcmu(bytes).bytes;
+  } catch {
+    check(false, "artifact", "invalid_input_wav");
+  }
+  // The same WAV must reproduce every declared PCMU, even across cases.
+  check(
+    expectedPcmu.size === 1 && expectedPcmu.has(digestBytes(pcmu)),
+    "artifact",
+    "input_transcode_mismatch",
+  );
+}
+
 function verifyTrackWav(bytes, claims) {
   const data = getAsteriskWavPcm(bytes, "closed");
   check(data, "artifact", `invalid_${claims[0].direction}_wav`);
@@ -308,13 +319,13 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   check(typeof resolveArtifact === "function", "artifact", "resolver_required");
   const references = new Map();
   const trackWavs = new Map();
+  const inputTranscodes = new Map();
   const confirmationChecks = [];
   // Snapshot the byte checks alongside the references before awaiting the resolver.
   for (const record of bundle.cases) {
     if (record.status !== "pass") continue;
     const { observed } = record.execution;
     const { media, confirmations, provider } = observed;
-    const live = record.evidenceLabel === LIVE;
     const output = media.assistantOutput;
     const segments = { caller: [], assistant: [] };
     for (const event of provider.events) {
@@ -333,7 +344,12 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
         kind: "provider_input",
       });
     }
-    if (live) {
+    if (record.evidenceLabel === LIVE) {
+      for (const { wav, transcoded } of media.inputs) {
+        const expected = inputTranscodes.get(wav.sha256) ?? new Set();
+        expected.add(transcoded.sha256);
+        inputTranscodes.set(wav.sha256, expected);
+      }
       const readbacks = new Map(
         (media.confirmationReadbacks ?? []).map((item) => [
           item.playbackIdHash,
@@ -410,13 +426,18 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   }
   collect({ run: bundle.run, cases: bundle.cases });
   for (const reference of references.values()) {
+    const expectedPcmu = inputTranscodes.get(reference.sha256);
     let bytes;
     try {
       bytes = await resolveArtifact(reference.uri);
+      // Hash and transcode the same private copy of the resolver's byte view.
+      if (expectedPcmu && bytes instanceof Uint8Array)
+        bytes = Buffer.from(bytes);
     } catch {
       check(false, "artifact", "artifact_unavailable");
     }
     verifyArtifactBytes(reference, bytes);
+    if (expectedPcmu) verifyInputWav(bytes, expectedPcmu);
     const claims = trackWavs.get(reference.sha256);
     if (claims) verifyTrackWav(bytes, claims);
   }
@@ -451,8 +472,7 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   };
 }
 
-async function readManifest(root, kind, sha256) {
-  hash(sha256, "sha256");
+async function readManifestBytes(root, kind, sha256) {
   const path = filePath(root, kind, sha256);
   const file = await open(
     path,
@@ -470,21 +490,8 @@ async function readManifest(root, kind, sha256) {
   } finally {
     await file.close();
   }
-  check(
-    bytes.length <= MAX_MANIFEST_BYTES && digestBytes(bytes) === sha256,
-    kind,
-    "manifest_file_digest_mismatch",
-  );
-  let value;
-  try {
-    value = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    check(false, kind, "invalid_manifest_json");
-  }
-  manifests[kind](value, kind);
-  // This rejects duplicate keys, unsafe numbers, and same-value alternate encodings.
-  check(bytes.equals(manifestBytes(value)), kind, "noncanonical_manifest_file");
-  return value;
+  check(bytes.length <= MAX_MANIFEST_BYTES, kind, "invalid_manifest_file");
+  return bytes;
 }
 
 async function writeManifest(root, kind, value) {
@@ -512,7 +519,8 @@ async function writeManifest(root, kind, value) {
       await link(temporary, path);
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      await readManifest(root, kind, sha256);
+      const existing = await readManifestBytes(root, kind, sha256);
+      check(existing.equals(bytes), kind, "manifest_file_digest_mismatch");
     }
   } finally {
     await unlink(temporary);
@@ -540,11 +548,7 @@ export async function publishBundle(root, bundle, pins) {
 }
 
 export async function readBundle(root, runSha256, pins) {
-  const run = await readManifest(root, "runs", runSha256);
-  const plan = await readManifest(root, "plans", run.planSha256);
-  const cases = [];
-  for (const entry of run.cases)
-    cases.push(await readManifest(root, "cases", entry.caseSha256));
-  const summary = validateBundle({ run, plan, cases }, pins);
-  return { run, plan, cases, summary };
+  return decodeStoredBundle(runSha256, pins, (kind, sha256) =>
+    readManifestBytes(root, kind, sha256),
+  );
 }

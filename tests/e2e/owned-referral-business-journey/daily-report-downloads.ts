@@ -16,6 +16,7 @@ import {
   integer,
   JourneyFailure,
   object,
+  OPS_EVENT_STREAM_PATH,
   records,
   requireFact,
   text,
@@ -1785,12 +1786,101 @@ const SAFE_REPORT_ERROR_CODES = new Set([
   "REPORT_FORMAT_NOT_IMPLEMENTED",
   "REPORT_TENANT_SCOPE_MISMATCH",
   "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+  "REPORT_TENANT_FILTER_INVALID",
+  "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+  "EVIDENCE_ACCESS_FORBIDDEN",
+  "AUTH_REALM_DENIED",
+  "AUTH_SCOPE_DENIED",
+  "AUTH_REQUIRED",
+  "JWT_INVALID",
+  "INTERNAL_KEY_NOT_CONFIGURED",
+  "INTERNAL_KEY_REQUIRED",
+  "INTERNAL_KEY_INVALID",
+  "SERVICE_DEGRADED",
+  "SERVICE_UNAVAILABLE",
+  "INTERNAL_SERVER_ERROR",
+  "TOO_MANY_REQUESTS",
+  "RATE_LIMIT_EXCEEDED",
   "FORBIDDEN",
   "UNAUTHORIZED",
   "IAP_AUDIENCE_MISMATCH",
   "IAP_SUBJECT_FORBIDDEN",
   "IAP_ASSERTION_INVALID",
 ]);
+
+export type DailyReportHttpFailureCategory =
+  | "service-read-failure"
+  | "access-denied"
+  | "proxy-or-upstream-failure"
+  | "report-contract-failure"
+  | "http-failure";
+
+const SERVICE_READ_FAILURE_CODES = new Set([
+  "REPORT_READ_FAILED",
+  "REPORT_REBUILD_FAILED",
+  "REPORT_SOURCE_UNAVAILABLE",
+  "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+  "SERVICE_DEGRADED",
+  "SERVICE_UNAVAILABLE",
+  "INTERNAL_SERVER_ERROR",
+]);
+
+const ACCESS_DENIED_CODES = new Set([
+  "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+  "EVIDENCE_ACCESS_FORBIDDEN",
+  "AUTH_REALM_DENIED",
+  "AUTH_SCOPE_DENIED",
+  "AUTH_REQUIRED",
+  "JWT_INVALID",
+  "INTERNAL_KEY_REQUIRED",
+  "INTERNAL_KEY_INVALID",
+  "FORBIDDEN",
+  "UNAUTHORIZED",
+]);
+
+const PROXY_OR_UPSTREAM_CODES = new Set([
+  "REPORT_TENANT_FILTER_INVALID",
+  "INTERNAL_KEY_NOT_CONFIGURED",
+  "IAP_AUDIENCE_MISMATCH",
+  "IAP_SUBJECT_FORBIDDEN",
+  "IAP_ASSERTION_INVALID",
+  "TOO_MANY_REQUESTS",
+  "RATE_LIMIT_EXCEEDED",
+]);
+
+const REPORT_CONTRACT_CODES = new Set([
+  "REPORT_QUERY_INVALID",
+  "REPORT_WINDOW_TOO_LARGE",
+  "REPORT_JOB_NOT_FOUND",
+  "REPORT_ARTIFACT_NOT_READY",
+  "REPORT_FORMAT_UNKNOWN",
+  "REPORT_FORMAT_NOT_IMPLEMENTED",
+  "REPORT_TENANT_SCOPE_MISMATCH",
+]);
+
+export function classifyDailyReportHttpFailure(input: {
+  status: number;
+  code?: string;
+  requestId?: string;
+}): DailyReportHttpFailureCategory {
+  if (input.code !== undefined) {
+    if (SERVICE_READ_FAILURE_CODES.has(input.code))
+      return "service-read-failure";
+    if (ACCESS_DENIED_CODES.has(input.code)) return "access-denied";
+    if (PROXY_OR_UPSTREAM_CODES.has(input.code))
+      return "proxy-or-upstream-failure";
+    if (REPORT_CONTRACT_CODES.has(input.code)) return "report-contract-failure";
+  }
+  if (input.status === 401 || input.status === 403) return "access-denied";
+  if (
+    input.status === 502 ||
+    input.status === 504 ||
+    (input.status === 503 && input.requestId === undefined)
+  )
+    return "proxy-or-upstream-failure";
+  if (input.status >= 500) return "service-read-failure";
+  return "http-failure";
+}
 
 export type DailyReportHttpContext = Readonly<{
   phase: DailyReportHttpPhase;
@@ -1800,6 +1890,7 @@ export type DailyReportHttpContext = Readonly<{
   status: number;
   code?: string;
   requestId?: string;
+  failureCategory?: DailyReportHttpFailureCategory;
 }>;
 
 export class DailyReportHttpFailure extends JourneyFailure {
@@ -1868,6 +1959,11 @@ export function assertDailyReportHttpStatus(
       /* Non-JSON upstream errors only retain status and static route. */
     }
   }
+  const failureCategory = classifyDailyReportHttpFailure({
+    status: exchange.status,
+    ...(code === undefined ? {} : { code }),
+    ...(requestId === undefined ? {} : { requestId }),
+  });
   const context: DailyReportHttpContext = Object.freeze({
     phase,
     method: route.method as "GET" | "POST",
@@ -1876,13 +1972,16 @@ export function assertDailyReportHttpStatus(
     status: exchange.status,
     ...(code === undefined ? {} : { code }),
     ...(requestId === undefined ? {} : { requestId }),
+    failureCategory,
   });
   evidence.record({
     stage: `daily-report-http-${phase}-${route.method.toLowerCase()}-${route.label}`,
     status: context.status,
     ...(code === undefined ? {} : { code }),
-    // SafeEvent is an existing fixed allowlist: objectKey carries validated trace UUID only.
+    // SafeEvent is an existing fixed allowlist: objectKey carries validated trace UUID only,
+    // and nativeFailureClass carries the bounded failureCategory classification.
     ...(requestId === undefined ? {} : { objectKey: requestId }),
+    nativeFailureClass: failureCategory,
     result: "failed",
   });
   const failureStage = {
@@ -2662,6 +2761,10 @@ export async function runOwnedDailyReportDownloads(
           !parsedUrl.password,
         "daily-report-ops-origin-isolation",
       );
+      if (method === "GET" && parsedUrl.pathname === OPS_EVENT_STREAM_PATH) {
+        await route.fulfill({ status: 204 }).catch(() => undefined);
+        return;
+      }
       const authHeaders = opsHeaders(url);
       const response = await route.fetch({
         headers: {
@@ -2672,46 +2775,52 @@ export async function runOwnedDailyReportDownloads(
         maxRetries: 0,
         timeout: 15_000,
       });
-      failurePhase = "body";
-      const bytes = await response.body();
-      failurePhase = "validate";
-      const status = response.status();
-      const responseUrl = response.url();
-      const headers = response.headers();
-      const servedSha = headers["x-drts-candidate-sha"] ?? "";
+      try {
+        failurePhase = "body";
+        const bytes = await response.body();
+        failurePhase = "validate";
+        const status = response.status();
+        const responseUrl = response.url();
+        const headers = response.headers();
+        const servedSha = headers["x-drts-candidate-sha"] ?? "";
 
-      const isDocumentOrProxy =
-        parsedUrl.pathname === "/reports" ||
-        parsedUrl.pathname.startsWith("/control-plane-proxy/");
-      if (isDocumentOrProxy) {
-        requireFact(
-          servedSha === runtimeSha,
-          "daily-report-ops-runtime-sha-mismatch",
-        );
-      }
-
-      const exchange: CapturedOpsExchange = Object.freeze({
-        method,
-        url,
-        pathname: parsedUrl.pathname,
-        searchParams: parsedUrl.searchParams,
-        requestBody,
-        status,
-        responseUrl,
-        headers: Object.freeze({ ...headers }),
-        runtimeSha: servedSha,
-        bytes,
-      });
-
-      await route.fulfill({ response, body: bytes }).catch(() => undefined);
-
-      for (let i = 0; i < waiters.length; i += 1) {
-        const waiter = waiters[i]!;
-        if (waiter.predicate(exchange)) {
-          waiters.splice(i, 1);
-          waiter.resolve(exchange);
-          break;
+        const isDocumentOrProxy =
+          parsedUrl.pathname === "/reports" ||
+          parsedUrl.pathname.startsWith("/control-plane-proxy/");
+        if (isDocumentOrProxy) {
+          requireFact(
+            servedSha === runtimeSha,
+            "daily-report-ops-runtime-sha-mismatch",
+          );
         }
+
+        const exchange: CapturedOpsExchange = Object.freeze({
+          method,
+          url,
+          pathname: parsedUrl.pathname,
+          searchParams: parsedUrl.searchParams,
+          requestBody,
+          status,
+          responseUrl,
+          headers: Object.freeze({ ...headers }),
+          runtimeSha: servedSha,
+          bytes,
+        });
+
+        await route.fulfill({ response, body: bytes }).catch(() => undefined);
+
+        for (let i = 0; i < waiters.length; i += 1) {
+          const waiter = waiters[i]!;
+          if (waiter.predicate(exchange)) {
+            waiters.splice(i, 1);
+            waiter.resolve(exchange);
+            break;
+          }
+        }
+      } finally {
+        await (response as { dispose?: () => Promise<void> })
+          .dispose?.()
+          .catch(() => undefined);
       }
     } catch (error) {
       // Classify only with closed labels; never persist request identities,

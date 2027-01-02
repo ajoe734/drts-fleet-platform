@@ -65,8 +65,21 @@ describe("FLEET-ONB-007 SA/SD §9: a disabled Fleet staff membership blocks the 
     const repository = new IdentityRepository();
     const link = new PartnerUserIdentityLinkRepository();
     const tenant = new TenantPartnerService(new AuditNotificationService());
-    const jwt = new JwtAuthService(repository, tenant, undefined, undefined, link);
-    const oidc = new OidcPkceService(jwt, tenant, undefined, link, undefined, repository);
+    const jwt = new JwtAuthService(
+      repository,
+      tenant,
+      undefined,
+      undefined,
+      link,
+    );
+    const oidc = new OidcPkceService(
+      jwt,
+      tenant,
+      undefined,
+      link,
+      undefined,
+      repository,
+    );
     // A fixed timestamp strictly in the past (matching the convention in
     // apps/api/tests/unit/identity-fleet-staff-sourceref.test.ts), not
     // "today" at authoring time: exchangePartnerCallbackSession's active-role
@@ -118,7 +131,9 @@ describe("FLEET-ONB-007 SA/SD §9: a disabled Fleet staff membership blocks the 
     });
 
     async function login() {
-      const state = oidc.generateLoginParameters("partner", { partnerId: ENTRY });
+      const state = oidc.generateLoginParameters("partner", {
+        partnerId: ENTRY,
+      });
       return oidc.exchangePartnerCallbackSession(
         {
           provider: "oidc",
@@ -131,7 +146,7 @@ describe("FLEET-ONB-007 SA/SD §9: a disabled Fleet staff membership blocks the 
       );
     }
 
-    return { membership, login };
+    return { membership, login, repository };
   }
 
   it("grants the managed Fleet role while the membership is active (control case)", async () => {
@@ -140,21 +155,13 @@ describe("FLEET-ONB-007 SA/SD §9: a disabled Fleet staff membership blocks the 
     expect(granted.identity.membershipId).toBeTruthy();
   });
 
-  it("grants no managed Fleet role once the membership is disabled, even though the identity link, principal and role binding are all otherwise valid", async () => {
-    const { login } = await setup("disabled");
-    const denied = await login();
-    // Matches the "unassigned"/no-managed-role assertion convention in
-    // tests/unit/fleet-partner-human-role-authority-20261026.test.ts and
-    // apps/api/tests/unit/identity-fleet-staff-sourceref.test.ts:
-    // exchangePartnerCallbackSession always falls back to the legacy,
-    // non-Fleet "partner_admin" label with only partner:read/partner:write
-    // scopes when there is no managed role -- it never returns an empty
-    // roles array. The real security gate a disabled membership trips is
-    // the absence of principalId/membershipId and of the Fleet-specific
-    // role/scopes, not an empty roles array.
-    expect(denied.identity.membershipId).toBeUndefined();
-    expect(denied.identity.roles).not.toContain("fleet_partner_ops");
-    expect(denied.identity.scopes).not.toContain("fleet:read");
+  it("refuses a disabled invited user without issuing a legacy session or replacing the Google binding", async () => {
+    const { login, repository } = await setup("disabled");
+    const before = await repository.findPrincipalById(PRINCIPAL_ID);
+    await expect(login()).rejects.toMatchObject({
+      code: "IAM_MEMBERSHIP_NOT_ACTIVE",
+    });
+    expect(await repository.findPrincipalById(PRINCIPAL_ID)).toEqual(before);
   });
 
   it("FLEET-REINVITE-SAME-GOOGLE-ACCOUNT-20261122: blocks direct ordinary Google login while a re-invited member is in 'invited' status before re-verifying the fresh invitation, then restores login with the newly granted role once re-verified", async () => {

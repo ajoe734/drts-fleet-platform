@@ -43,7 +43,7 @@ vi.mock("expo-web-browser", () => ({
 }));
 vi.mock("expo-linking", () => ({
   openURL: vi.fn(async () => {}),
-  getInitialURL: vi.fn(async () => external.initialURL),
+  getLinkingURL: vi.fn(() => external.initialURL),
 }));
 vi.mock("expo-modules-core", () => ({
   uuid: { v4: vi.fn(() => "bootstrap-platform-request") },

@@ -156,8 +156,8 @@ function EnterpriseShellControls({
     healthy: {
       label: tr("shell.health.healthy"),
       fg: t.success,
-      bg: "rgba(20,184,166,.12)",
-      border: "rgba(20,184,166,.28)",
+      bg: t.successBg,
+      border: t.successBd,
     },
     degraded: {
       label: tr("shell.health.degraded"),
@@ -283,8 +283,8 @@ export function EnterpriseShell({
   const resolvedUserRole = demoUser
     ? demoUser.role
     : sessionStatus === "authenticated"
-      ? formatEnterpriseRoleLabel(sessionContext?.userRole, locale) ??
-        tr("shell.role.unknown")
+      ? (formatEnterpriseRoleLabel(sessionContext?.userRole, locale) ??
+        tr("shell.role.unknown"))
       : sessionStatus === "error"
         ? tr("shell.user.errorSub")
         : tr("shell.user.unauthenticatedSub");
@@ -479,7 +479,7 @@ export function EnterpriseShell({
           gap: 16,
           flexWrap: "wrap",
           fontSize: 11,
-          color: t.faint,
+          color: t.ink2,
           boxSizing: "border-box",
         }}
       >
@@ -770,7 +770,7 @@ export function EnterpriseEmbedShell({
           style={{ width: 6, height: 6, borderRadius: 3, background: dotC }}
         />
         <span style={{ fontFamily: t.mono }}>webview</span>
-        <span style={{ color: t.faint }}>
+        <span style={{ color: t.muted }}>
           {tr("shell.embed.status", { tenant: resolvedTenantName })}
         </span>
       </div>

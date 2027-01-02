@@ -9,6 +9,7 @@ import {
   OnModuleDestroy,
   Optional,
 } from "@nestjs/common";
+import type { PoolClient } from "pg";
 
 import type {
   AuditLogRecord,
@@ -94,6 +95,7 @@ import {
   parseOpsRevenueExportQuery,
   renderOpsRevenueCsv,
 } from "./ops-revenue-export";
+import { toTaipeiMonth } from "../reporting/operations-metrics";
 import type { DailyDispatchRecordQuery } from "../reporting/reporting.repository";
 import {
   ReportingFilingRepository,
@@ -238,6 +240,7 @@ export class ReportingFilingService
   private reportWorkerWake: NodeJS.Immediate | null = null;
   private reportRecoveryTimer: NodeJS.Timeout | null = null;
   private reportEnqueues = new Set<Promise<unknown>>();
+  private inMemoryExportTail = Promise.resolve();
 
   private readonly scheduledFilingPackageIds = new Set<string>();
 
@@ -672,6 +675,20 @@ export class ReportingFilingService
       rows,
       identity,
     );
+    return this.commitInMemoryTripExport(
+      job,
+      idempotentReplay,
+      identity,
+      requestId,
+    );
+  }
+
+  private commitInMemoryTripExport(
+    job: StoredReportJob,
+    idempotentReplay: boolean,
+    identity: EvidenceAccessIdentity | null,
+    requestId?: string,
+  ) {
     if (!idempotentReplay) {
       this.publishCommittedReport(job);
       this.persistChanges(
@@ -693,15 +710,46 @@ export class ReportingFilingService
     rows: readonly MultiTaxiTripOperationalExportRow[],
     identity: EvidenceAccessIdentity | null,
     requestId?: string,
+    beforeCommit?: (
+      jobId: string,
+      recordCount: number,
+      client?: PoolClient,
+    ) => Promise<void>,
   ): Promise<MultiTaxiTripOperationalExportJobAccepted> {
     if (this.reportWorkerStopping) throw new Error("Report worker is stopping");
     if (!this.hasDurableReports()) {
-      return this.createMultiTaxiTripExportJob(
-        command,
-        rows,
-        identity,
-        requestId,
+      if (!beforeCommit) {
+        return this.createMultiTaxiTripExportJob(
+          command,
+          rows,
+          identity,
+          requestId,
+        );
+      }
+      // Awaiting the audit opens a race between lookup and publication. Keep
+      // concurrent retries serialized in the absence of the PG advisory lock.
+      const enqueue = this.inMemoryExportTail.then(async () => {
+        const { job, idempotentReplay } = this.prepareMultiTaxiTripExportJob(
+          command,
+          rows,
+          identity,
+        );
+        await beforeCommit(
+          job.jobId,
+          this.requireMultiTaxiTripExportMetadata(job).recordCount,
+        );
+        return this.commitInMemoryTripExport(
+          job,
+          idempotentReplay,
+          identity,
+          requestId,
+        );
+      });
+      this.inMemoryExportTail = enqueue.then(
+        () => undefined,
+        () => undefined,
       );
+      return enqueue;
     }
     // Validate the original actor/purpose/scope contract before any write. The
     // repository resolves actor-key replay from committed storage under a lock,
@@ -716,6 +764,22 @@ export class ReportingFilingService
     const enqueue =
       this.reportingFilingRepository!.enqueueMultiTaxiTripExportJob(
         this.cloneStoredReportJob(proposed),
+        beforeCommit &&
+          (async (existing, client) => {
+            if (existing) {
+              this.prepareMultiTaxiTripExportJob(command, rows, identity, {
+                ...existing,
+                partnerRevenueRows: existing.partnerRevenueRows ?? [],
+                settlementMatrix: existing.settlementMatrix ?? [],
+              });
+            }
+            const job = existing ?? proposed;
+            await beforeCommit(
+              job.jobId,
+              this.requireMultiTaxiTripExportMetadata(job).recordCount,
+              client,
+            );
+          }),
       );
     this.reportEnqueues.add(enqueue);
     let committed: Awaited<typeof enqueue>;
@@ -729,7 +793,7 @@ export class ReportingFilingService
       partnerRevenueRows: committed.job.partnerRevenueRows ?? [],
       settlementMatrix: committed.job.settlementMatrix ?? [],
     });
-    if (committed.idempotentReplay) {
+    if (committed.idempotentReplay && !beforeCommit) {
       // Keep the original conflict rule and canonical rows/metadata on replay.
       this.prepareMultiTaxiTripExportJob(command, rows, identity, job);
     }
@@ -1515,6 +1579,12 @@ export class ReportingFilingService
     if (!this.hasDurableReports()) {
       return this.listReportJobs(requestId, identity, tenantScopeId);
     }
+    const normalizedTenantScopeId = tenantScopeId?.trim() || null;
+    assertEvidenceAccess({
+      family: "report_artifact",
+      identity,
+      tenantId: normalizedTenantScopeId,
+    });
     let jobs: StoredReportJob[];
     try {
       jobs = (await this.reportingFilingRepository!.listReportJobs()).map(
@@ -1536,7 +1606,12 @@ export class ReportingFilingService
         "Report jobs could not be loaded.",
       );
     }
-    return this.listReportJobsFrom(jobs, requestId, identity, tenantScopeId);
+    return this.listReportJobsFrom(
+      jobs,
+      requestId,
+      identity,
+      normalizedTenantScopeId,
+    );
   }
 
   listReportJobs(
@@ -1598,15 +1673,64 @@ export class ReportingFilingService
     tenantScopeId?: string | null,
   ): Promise<ReportJobView> {
     const job = await this.readCommittedReportJob(jobId);
-    return this.getReportJobFrom(job, requestId, identity, tenantScopeId);
+    const access = this.resolveReportJobReadPolicy(
+      job,
+      identity,
+      tenantScopeId,
+    );
+    // Recover transient startup/outage governance state before synchronous
+    // projection. Genuine outages and unconfirmed writes still fail closed
+    // with 503 EVIDENCE_GOVERNANCE_UNAVAILABLE.
+    if (job.artifact) {
+      await this.auditNotificationService.recoverEvidenceGovernance?.({
+        context: "governance recovery",
+      });
+    }
+    return this.getReportJobFrom(job, requestId, identity, access);
   }
 
   private async readCommittedReportJob(
     jobId: string,
   ): Promise<StoredReportJob> {
-    return this.requireGenericReportRecord(
+    const job = this.requireGenericReportRecord(
       await this.readCommittedReportRecord(jobId),
     );
+    if (
+      job.artifact &&
+      (typeof job.artifact.manifestHash !== "string" ||
+        !job.artifact.manifestHash.trim() ||
+        !job.artifact.downloadMetadata ||
+        typeof job.artifact.downloadMetadata !== "object" ||
+        Array.isArray(job.artifact.downloadMetadata))
+    ) {
+      this.reportingFilingRepository?.reportPersistenceFailure(
+        new Error("Invalid persisted generic report job artifact metadata"),
+        "read report job",
+      );
+      throw new ApiRequestError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        "REPORT_READ_FAILED",
+        "Report job could not be loaded.",
+      );
+    }
+    return job;
+  }
+
+  private resolveReportJobReadPolicy(
+    job: StoredReportJob,
+    identity?: EvidenceAccessIdentity | null,
+    tenantScopeId?: string | null,
+  ) {
+    const normalizedTenantScopeId = tenantScopeId?.trim() || null;
+    if (normalizedTenantScopeId) {
+      this.assertReportJobTenantScope(job, normalizedTenantScopeId);
+    }
+    const policy = assertEvidenceAccess({
+      family: "report_artifact",
+      identity,
+      tenantId: normalizedTenantScopeId,
+    });
+    return { normalizedTenantScopeId, policy };
   }
 
   private async readCommittedReportRecord(
@@ -1653,24 +1777,21 @@ export class ReportingFilingService
     tenantScopeId?: string | null,
   ): ReportJobView {
     const job = this.requireGenericReportJob(jobId);
-    return this.getReportJobFrom(job, requestId, identity, tenantScopeId);
+    const access = this.resolveReportJobReadPolicy(
+      job,
+      identity,
+      tenantScopeId,
+    );
+    return this.getReportJobFrom(job, requestId, identity, access);
   }
 
   private getReportJobFrom(
     job: StoredReportJob,
-    requestId?: string,
-    identity?: EvidenceAccessIdentity | null,
-    tenantScopeId?: string | null,
+    requestId: string | undefined,
+    identity: EvidenceAccessIdentity | null | undefined,
+    access: ReturnType<ReportingFilingService["resolveReportJobReadPolicy"]>,
   ): ReportJobView {
-    const normalizedTenantScopeId = tenantScopeId?.trim() || null;
-    if (normalizedTenantScopeId) {
-      this.assertReportJobTenantScope(job, normalizedTenantScopeId);
-    }
-    const policy = assertEvidenceAccess({
-      family: "report_artifact",
-      identity,
-      tenantId: normalizedTenantScopeId,
-    });
+    const { normalizedTenantScopeId, policy } = access;
     const reportJob = this.cloneReportJob(job);
     if (reportJob.artifact) {
       reportJob.evidenceGovernance =
@@ -2787,6 +2908,14 @@ export class ReportingFilingService
       const value = job.filters[camelKey] ?? job.filters[snakeKey];
       return typeof value === "string" && value.trim() ? value.trim() : null;
     };
+    const period = this.extractFilterText(job.filters, ["period"]);
+    // Both report forms use tenant passenger IDs. userId remains the cost center owner.
+    const passengerIds = [
+      "passengerUserId",
+      "passengerId",
+      "passenger_user_id",
+      "passenger_id",
+    ].map((key) => this.extractFilterText(job.filters, [key]));
     const tenantId = filterString("tenantId", "tenant_id");
     const orderId = filterString("orderId", "order_id");
     const userId = filterString("userId", "user_id");
@@ -2822,6 +2951,18 @@ export class ReportingFilingService
       })
       .filter(({ order, resolvedServiceProduct, costCenter }) => {
         if (tenantId && order.tenantId !== tenantId) {
+          return false;
+        }
+        if (
+          period &&
+          toTaipeiMonth(order.reservationWindowStart ?? order.createdAt) !==
+            period
+        ) {
+          return false;
+        }
+        if (
+          passengerIds.some((id) => id && order.passenger?.passengerId !== id)
+        ) {
           return false;
         }
         if (orderId && order.orderId !== orderId) {
@@ -3253,7 +3394,9 @@ export class ReportingFilingService
     return job;
   }
 
-  private requireMultiTaxiTripExportMetadata(job: StoredReportJob) {
+  private requireMultiTaxiTripExportMetadata(
+    job: Pick<StoredReportJob, "jobId" | "multiTaxiTripExport">,
+  ) {
     if (!job.multiTaxiTripExport) {
       throw new Error(
         `Report job ${job.jobId} is missing multi-taxi export metadata.`,

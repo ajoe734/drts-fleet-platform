@@ -19,6 +19,37 @@ import { MemoryPassengerStore } from "../pax-account-session-20261009/memory-sto
 import type { AuthProvider, RequestOtpCommand } from "@drts/contracts";
 
 export const origin = "http://localhost:3000";
+export function createBrowserFetch(jar: Map<string, string>) {
+  return async (url: string, options?: FetchOptions) => {
+    const request = new NextRequest(new URL(url, origin), {
+      method: options?.method ?? "GET",
+      headers: {
+        ...options?.headers,
+        origin,
+        cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
+      },
+      ...(options?.body ? { body: options.body } : {}),
+    });
+    const path = request.nextUrl.pathname
+      .slice("/api/passenger-app/".length)
+      .split("/");
+    const handlers: Record<string, typeof bff.GET> = {
+      GET: bff.GET,
+      POST: bff.POST,
+      PATCH: bff.PATCH,
+      DELETE: bff.DELETE,
+    };
+    const response = await handlers[request.method]!(request, {
+      params: Promise.resolve({ path }),
+    });
+    for (const cookie of response.cookies.getAll()) {
+      if (cookie.maxAge === 0) jar.delete(cookie.name);
+      else jar.set(cookie.name, cookie.value);
+    }
+    return response;
+  };
+}
+
 export function createFixture({ review = false } = {}) {
   vi.stubEnv("DRTS_ENV", "test");
   vi.stubEnv("PAX_REVIEW_DEMO_ENABLED", String(review));
@@ -286,36 +317,7 @@ export function createFixture({ review = false } = {}) {
       throw err;
     }
   };
-  const browserFetch = async (url: string, options?: FetchOptions) => {
-    const request = new NextRequest(new URL(url, origin), {
-      method: options?.method ?? "GET",
-      headers: {
-        ...options?.headers,
-        origin,
-        cookie: [...fixture.jar]
-          .map(([name, value]) => `${name}=${value}`)
-          .join("; "),
-      },
-      ...(options?.body ? { body: options.body } : {}),
-    });
-    const path = request.nextUrl.pathname
-      .slice("/api/passenger-app/".length)
-      .split("/");
-    const handlers: Record<string, typeof bff.GET> = {
-      GET: bff.GET,
-      POST: bff.POST,
-      PATCH: bff.PATCH,
-      DELETE: bff.DELETE,
-    };
-    const response = await handlers[request.method]!(request, {
-      params: Promise.resolve({ path }),
-    });
-    for (const cookie of response.cookies.getAll()) {
-      if (cookie.maxAge === 0) fixture.jar.delete(cookie.name);
-      else fixture.jar.set(cookie.name, cookie.value);
-    }
-    return response;
-  };
+  const browserFetch = createBrowserFetch(fixture.jar);
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string, init?: RequestInit) =>

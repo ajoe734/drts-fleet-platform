@@ -64,10 +64,20 @@ test("Tenant quotas and approval decisions have real HTTP/DB readback", async ({
       },
     );
     ctx.evidence.recordResourceId("approval_rule", rule.ruleId);
+    const periodOf = (at: number) =>
+      new Date(at + 8 * 3600_000).toISOString().slice(0, 7);
+    const nowMs = Date.now();
+    const currentPeriodKey = periodOf(nowMs);
+    const startMs =
+      [360, 60, 20]
+        .map((minutes) => nowMs + minutes * 60_000)
+        .find((at) => periodOf(at) === currentPeriodKey) ??
+      nowMs + 6 * 3600_000;
+    const bookingPeriodKey = periodOf(startMs);
     const command = {
       businessDispatchSubtype: "enterprise_dispatch",
-      reservationWindowStart: new Date(Date.now() + 6 * 3600_000).toISOString(),
-      reservationWindowEnd: new Date(Date.now() + 7 * 3600_000).toISOString(),
+      reservationWindowStart: new Date(startMs).toISOString(),
+      reservationWindowEnd: new Date(startMs + 3600_000).toISOString(),
       pickup: { address: "QA pickup", lat: 25.033, lng: 121.565 },
       dropoff: { address: "QA dropoff", lat: 25.047, lng: 121.517 },
       passenger: { name: "QA passenger", phone: "0900000000" },
@@ -157,8 +167,12 @@ test("Tenant quotas and approval decisions have real HTTP/DB readback", async ({
       `tenant/quotas/ledger?bookingId=${encodeURIComponent(booking.bookingId)}`,
     );
     expect(ledger.items.length).toBeGreaterThan(0);
-    expect(ledger.items.some((item) => item.costCenterCode === code)).toBe(true);
-    expect(ledger.items.some((item) => item.costCenterCode === null)).toBe(true);
+    expect(ledger.items.some((item) => item.costCenterCode === code)).toBe(
+      true,
+    );
+    expect(ledger.items.some((item) => item.costCenterCode === null)).toBe(
+      true,
+    );
     for (const entry of ledger.items) {
       await ctx.checkpoint({
         apiPath: `tenant/quotas/ledger?bookingId=${encodeURIComponent(booking.bookingId)}`,
@@ -181,16 +195,34 @@ test("Tenant quotas and approval decisions have real HTTP/DB readback", async ({
         )
       ).items,
     ).toHaveLength(0);
-    const summary = await ctx.data<{
-      usage: {
-        confirmedBookingCount: number;
-        pendingReservedBookingCount: number;
-      };
-    }>(`tenant/cost-centers/${code}/quota`);
+    const snapshot = await ctx.db.query(
+      "SELECT record FROM core.phase1_tenant_quota_monthly_snapshots WHERE tenant_id=$1 AND cost_center_code=$2 AND period=$3 AND period_key=$4",
+      [ctx.tenantA, code, "monthly", bookingPeriodKey],
+    );
+    expect(snapshot.rows).toHaveLength(1);
+    const stored = (
+      snapshot.rows[0]!.record as {
+        usage: {
+          confirmedBookingCount: number;
+          pendingReservedBookingCount: number;
+        };
+      }
+    ).usage;
     expect(
-      summary.usage.confirmedBookingCount +
-        summary.usage.pendingReservedBookingCount,
+      stored.confirmedBookingCount + stored.pendingReservedBookingCount,
     ).toBe(1);
+    if (bookingPeriodKey === currentPeriodKey) {
+      const summary = await ctx.data<{
+        usage: {
+          confirmedBookingCount: number;
+          pendingReservedBookingCount: number;
+        };
+      }>(`tenant/cost-centers/${code}/quota`);
+      expect(
+        summary.usage.confirmedBookingCount +
+          summary.usage.pendingReservedBookingCount,
+      ).toBe(1);
+    }
     const zeroCode = `QA-Z-${ctx.runId.slice(0, 8)}`.toUpperCase();
     await ctx.data("tenant/cost-centers", "adminA", "POST", {
       code: zeroCode,

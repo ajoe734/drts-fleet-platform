@@ -69,6 +69,10 @@
           "responseKind": "json",
           "resultIdPath": "data.orderId",
           "resultIdQueryParam": "orderId",
+          "resultPage": {
+            "screen": "trip",
+            "ready": "[data-drt-operation='referral-cancel']"
+          },
           "readback": {
             "url": "/api/referral/history/{resultId}",
             "idPath": "data.orderId",
@@ -80,11 +84,15 @@
           "kind": "request",
           "name": "cancel",
           "control": "[data-drt-operation='referral-cancel']",
-          "requestUrlIncludes": "/api/referral/cancel",
+          "requestUrlIncludes": "/api/referral/cancel/{resultId}",
           "requestMethod": "POST",
           "responseKind": "json",
           "resultIdPath": "data.orderId",
           "resultIdQueryParam": "orderId",
+          "resultPage": {
+            "screen": "cancelled",
+            "ready": "text=\"取消時間\""
+          },
           "readback": {
             "url": "/api/referral/history/{resultId}",
             "idPath": "data.orderId",

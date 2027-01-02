@@ -28,6 +28,8 @@ import {
 
 const theme = buildCanvasTheme({ surface: "platform", density: "compact" });
 
+type QueueRow = SupplyQueueRow & { fleetOptionLabel: string };
+
 const pageContainerStyle: CSSProperties = {
   padding: 24,
   display: "flex",
@@ -81,7 +83,7 @@ export default function SupplyReviewQueuePage() {
   const [activeTab, setActiveTab] = useState<"pending" | "mine" | "history">(
     "pending",
   );
-  const [submissions, setSubmissions] = useState<SupplyQueueRow[]>([]);
+  const [submissions, setSubmissions] = useState<QueueRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [startingId, setStartingId] = useState<string | null>(null);
   const [filtersExpanded, setFiltersExpanded] = useState(true);
@@ -99,12 +101,16 @@ export default function SupplyReviewQueuePage() {
     setError(null);
     try {
       const remoteList = await client.listAdminSupplyReviewSubmissions();
-      const mapped: SupplyQueueRow[] = (remoteList || []).map((sub: any) => {
+      const mapped: QueueRow[] = (remoteList || []).map((sub: any) => {
         const fleetName =
           sub.fleetPartnerName ||
           (sub.fleetPartnerId
             ? t("supplyReview.fleetWithId", { id: sub.fleetPartnerId })
             : t("supplyReview.unspecifiedFleet"));
+        const fleet =
+          sub.fleetPartnerActive === false
+            ? `${fleetName} · ${t("fleetPartners.status.inactive")}`
+            : fleetName;
         const subject = sub.subject || `Submission #${sub.submissionId}`;
         const area =
           sub.businessArea === "yilan"
@@ -138,8 +144,12 @@ export default function SupplyReviewQueuePage() {
           submissionId: sub.submissionId,
           type: mapSubmissionToTypeZh(sub.submissionType, t),
           submissionType: sub.submissionType,
-          fleet: fleetName,
+          fleet,
           fleetPartnerId: sub.fleetPartnerId || "",
+          fleetOptionLabel:
+            sub.fleetPartnerName && sub.fleetPartnerActive !== null
+              ? `${fleet} · ${sub.fleetPartnerId}`
+              : fleet,
           subject,
           rev: sub.revisionNo || 1,
           revisionNo: sub.revisionNo || 1,
@@ -203,6 +213,14 @@ export default function SupplyReviewQueuePage() {
     [submissions, currentActorId],
   );
 
+  const fleetOptions = useMemo(() => {
+    const options = new Map<string, string>();
+    for (const { fleetPartnerId, fleetOptionLabel } of submissions) {
+      if (fleetPartnerId) options.set(fleetPartnerId, fleetOptionLabel);
+    }
+    return Array.from(options);
+  }, [submissions]);
+
   const filteredSubmissions = useMemo(() => {
     return submissions.filter((r) => {
       if (activeTab === "pending" && r.status !== "submitted") return false;
@@ -219,18 +237,8 @@ export default function SupplyReviewQueuePage() {
         return false;
       }
 
-      if (fleetFilter !== "all") {
-        const matchFleet =
-          r.fleet === fleetFilter ||
-          r.fleetPartnerId === fleetFilter ||
-          (fleetFilter === "Metropolitan" &&
-            (r.fleet.includes("Metropolitan") || r.fleet.includes("大都會"))) ||
-          (fleetFilter === "Lanyang" &&
-            (r.fleet.includes("Lanyang") || r.fleet.includes("蘭陽"))) ||
-          (fleetFilter === "Coastal" &&
-            (r.fleet.includes("Coastal") || r.fleet.includes("海線")));
-        if (!matchFleet) return false;
-      }
+      if (fleetFilter !== "all" && r.fleetPartnerId !== fleetFilter)
+        return false;
 
       if (typeFilter !== "all") {
         const matchType =
@@ -508,15 +516,11 @@ export default function SupplyReviewQueuePage() {
                 }
               >
                 <option value="all">{t("supplyReview.filter.fleetAll")}</option>
-                <option value="Metropolitan">
-                  {t("supplyReview.filter.fleetMetropolitan")}
-                </option>
-                <option value="Lanyang">
-                  {t("supplyReview.filter.fleetLanyang")}
-                </option>
-                <option value="Coastal">
-                  {t("supplyReview.filter.fleetCoastal")}
-                </option>
+                {fleetOptions.map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
               </select>
 
               {/* Filter 2: Type */}

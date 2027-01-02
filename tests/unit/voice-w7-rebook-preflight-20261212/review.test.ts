@@ -11,6 +11,7 @@ import {
   isOrderWithinVoiceScope,
   resolveOrderOwnershipRoleForPhone,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import type { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import {
   applyVoiceBookingQualification,
@@ -1767,6 +1768,9 @@ function cancellationWriter(
       .fn<(tx: unknown, workflow: unknown) => Promise<void>>()
       .mockResolvedValue(undefined),
     releaseDispatchResourceReservations: vi.fn(async () => {}),
+    updateActiveDispatchBooking: vi.fn<
+      OwnedMobilityRepository["updateActiveDispatchBooking"]
+    >(async () => {}),
   };
   const service: OwnedMobilityService = Object.assign(
     Object.create(OwnedMobilityService.prototype),
@@ -2610,6 +2614,16 @@ describe("Codex review of 29162cf4c", () => {
       expect(written.luggageCount).toBe(luggage);
     }
     expect.soft(updateOrderWithCas).toHaveBeenCalledTimes(Number(fits));
+    // The kept driver gets the same conditions as the order.
+    const synced = writer.updateActiveDispatchBooking.mock.calls;
+    expect(synced).toHaveLength(Number(fits && mode !== "unassigned"));
+    for (const [, assignment, order] of synced) {
+      expect(assignment).toMatchObject({
+        assignmentId: bundle.assignment.assignmentId,
+        taskId: bundle.task.taskId,
+      });
+      expect(order.bookingRequirements!.luggageCount).toBe(luggage);
+    }
     expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
     expect(writer.releaseDispatchResourceReservations).not.toHaveBeenCalled();
   });

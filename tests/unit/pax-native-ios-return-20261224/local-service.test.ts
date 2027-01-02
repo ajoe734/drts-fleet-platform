@@ -14,8 +14,10 @@ import {
   type RequestListener,
   type Server,
 } from "node:http";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NATIVE_PASSENGER_PAYMENT_RETURN_URI } from "../../../apps/passenger-app/app/+native-intent";
@@ -61,9 +63,11 @@ interface RequestEvent {
   status: number | null;
   query?: Record<string, string>;
   note?: {
+    account?: string;
     cards?: number;
     result?: string;
     login?: number | null;
+    binding?: number | null;
     scripts?: string;
   };
 }
@@ -83,6 +87,8 @@ interface LocalServiceModule {
   HOSTS: Record<string, string>;
   REFUSED_HOSTS: string[];
   SCENARIOS: Record<string, { acceptance: string }>;
+  ANDROID_SCENARIOS: Record<string, { acceptance: string }>;
+  scenariosOf(platform?: string): string[];
   OAUTH_CALLBACK_URI: string;
   GOOGLE_REDIRECT_URI: string;
   encodeGoogleState(rawState: string): string;
@@ -107,6 +113,8 @@ const {
   HOSTS,
   REFUSED_HOSTS,
   SCENARIOS,
+  ANDROID_SCENARIOS,
+  scenariosOf,
   OAUTH_CALLBACK_URI,
   GOOGLE_REDIRECT_URI,
   encodeGoogleState,
@@ -119,6 +127,9 @@ const {
 )) as LocalServiceModule;
 
 const API_BASE = `https://${HOSTS.api}`;
+/** On the simulated LINE page: the first passenger, and the second one. */
+const A_BUTTON = "以測試帳號登入";
+const B_BUTTON = "以第二位乘客登入";
 
 let service: LocalService;
 let servers: Server[];
@@ -249,14 +260,39 @@ class AppUnderTest {
     fetchFn: this.fetchFn,
   });
 
-  async signIn() {
+  /** What the App's own button does; it forgets the session either way. */
+  async signOut() {
+    expect(await this.session.logout()).toMatchObject({
+      localCleared: true,
+      remoteRevocation: "confirmed",
+    });
+  }
+
+  /** Up to the simulated LINE page. */
+  async openLine() {
     const start = await this.session.oauthStart({
       provider: "line",
       redirectUri: OAUTH_CALLBACK_URI,
       purpose: "login",
     });
+    return { start, page: await send(start.authUrl) };
+  }
+
+  /** The first requests of the home screen, which reads the card list too. */
+  async openHome() {
+    await this.passenger.getAccount();
+    await this.fetchFn(`${API_BASE}/api/passenger-app/fares`);
+    await this.payment.getMethods();
+  }
+
+  async finishLine(
+    start: Awaited<ReturnType<NativePassengerSession["oauthStart"]>>,
+    button = A_BUTTON,
+  ) {
     const page = await send(start.authUrl);
-    const link = /href="([^"]+)"/.exec(page.text)![1]!.replace(/&amp;/g, "&");
+    const link = new RegExp(`href="([^"]+)">${button}</a>`)
+      .exec(page.text)![1]!
+      .replace(/&amp;/g, "&");
     expect(link.startsWith(`${OAUTH_CALLBACK_URI}?`)).toBe(true);
     const query = new URLSearchParams(link.split("?")[1]);
     expect(query.get("state")).toBe(start.state);
@@ -267,6 +303,11 @@ class AppUnderTest {
       transactionId: start.transactionId,
     });
     return this.passenger.getAccount();
+  }
+
+  async signIn(button = A_BUTTON) {
+    const { start } = await this.openLine();
+    return this.finishLine(start, button);
   }
 
   /** Up to Google's page. */
@@ -444,6 +485,58 @@ async function runReturn(app: AppUnderTest, name: string) {
   return { before, location, after };
 }
 
+/** What return-flow.yaml does in account_switch_pending. */
+async function runAccountSwitch(app: AppUnderTest) {
+  await control("scenario/account_switch_pending");
+  await control("mark/signed_out");
+  await app.signIn();
+  const { after: ofA } = await cancel3ds(app);
+  await app.signOut();
+
+  await app.signIn(B_BUTTON);
+  await app.openHome();
+  await control("mark/b_payment_screen");
+  const { methods: ofB } = await app.payment.getMethods();
+  await app.payment.getBindingSession();
+  await control("mark/old_link_opened");
+  await app.payment.getMethods();
+  await control("mark/cold_start");
+  await app.openHome();
+  await control("mark/cold_start_seen");
+  await control("mark/b_payment_screen_again");
+  await app.payment.getMethods();
+  await app.signOut();
+
+  await app.signIn();
+  await control("mark/a_payment_screen");
+  const { methods: ofAAgain } = await app.payment.getMethods();
+  return { ofA, ofB, ofAAgain };
+}
+/** What return-flow.yaml does in pending_dismissed. */
+async function runPendingDismissed(app: AppUnderTest) {
+  await control("scenario/pending_dismissed");
+  await control("mark/signed_out");
+  await app.signIn();
+  const { before } = await cancel3ds(app);
+  await control("mark/cold_start");
+  await app.openHome();
+  await control("mark/cold_start_seen");
+  await app.payment.getMethods();
+  await control("mark/dismiss_pending");
+  await answer3ds(await app.bind(), "完成驗證");
+  await control("mark/return_tap");
+  const { methods: after } = await app.payment.getMethods();
+  return { before, after };
+}
+async function cancel3ds(app: AppUnderTest) {
+  const { methods: before } = await app.payment.getMethods();
+  await answer3ds(await app.bind(), "取消驗證");
+  await control("mark/return_tap");
+  const { methods: after } = await app.payment.getMethods();
+  return { before, after };
+}
+const SWITCH_SCENARIOS = ["account_switch_pending", "pending_dismissed"];
+
 beforeEach(async () => {
   servers = [];
   const webPort = await listen(passengerWeb);
@@ -522,11 +615,319 @@ describe("the local service satisfies the App's own SDK", () => {
     const app = new AppUnderTest();
     await app.signIn();
     await runReturn(app, "completed");
+    await runAccountSwitch(app);
+    await runPendingDismissed(app);
     for (const name of GOOGLE_SCENARIOS) await runGoogle(app, name);
     const log = JSON.stringify(service.events);
     expect(log).not.toMatch(/sim-(access|refresh|code|state|login|3ds)-/);
     expect(log).not.toContain("simulated-");
     expect(log).not.toContain("drtspassenger.");
+  });
+});
+
+describe("two passengers", () => {
+  const idsOf = async (app: AppUnderTest) =>
+    (await app.payment.getMethods()).methods.map(
+      (card) => card.paymentMethodId,
+    );
+
+  it("keeps the first button and adds one for the second passenger", async () => {
+    const { page } = await new AppUnderTest().openLine();
+    const labels = [...page.text.matchAll(/<a [^>]+>([^<]+)<\/a>/g)];
+    expect(labels.map((match) => match[1])).toEqual([A_BUTTON, B_BUTTON]);
+    const [a, b] = [new AppUnderTest(), new AppUnderTest()];
+    expect(await a.signIn()).toMatchObject({
+      drtsPassengerId: "sim-passenger-1",
+    });
+    expect(await b.signIn(B_BUTTON)).toMatchObject({
+      drtsPassengerId: "sim-passenger-2",
+    });
+    const identityOf = async (app: AppUnderTest) =>
+      (await app.passenger.getIdentities()).identities[0]!;
+    const [ofA, ofB] = [await identityOf(a), await identityOf(b)];
+    expect(ofA.drtsPassengerId).toBe("sim-passenger-1");
+    expect(ofB.drtsPassengerId).toBe("sim-passenger-2");
+    expect(ofA.identityId).not.toBe(ofB.identityId);
+  });
+
+  it("never gives B's token a card of A, or the reverse", async () => {
+    const [a, b] = [new AppUnderTest(), new AppUnderTest()];
+    await a.signIn();
+    await b.signIn(B_BUTTON);
+    await control("scenario/completed");
+    const ofA = await a.bind();
+    await answer3ds(ofA, "完成驗證");
+    expect(await idsOf(a)).toEqual(["sim-card-completed"]);
+    expect(await idsOf(b)).toEqual([]);
+
+    // Whoever opened 3DS gets the card, not whoever asks first afterwards.
+    const ofB = await b.bind();
+    expect(await idsOf(a)).toHaveLength(1);
+    await answer3ds(ofB, "完成驗證");
+    expect(await idsOf(b)).toEqual(["sim-card-b-completed"]);
+    expect(await idsOf(a)).toEqual(["sim-card-completed"]);
+
+    // A refreshed session still belongs to the same passenger.
+    const refreshed = await b.auth.refresh(b.stored!.refreshToken);
+    const reply = await send(`${API_BASE}/api/passenger-app/payment-methods`, {
+      headers: { Authorization: `Bearer ${refreshed.accessToken}` },
+    });
+    expect(reply.text).toContain("sim-card-b-completed");
+    expect(reply.text).not.toContain("sim-card-completed");
+    const accounts = service.events
+      .filter((event) => event.path.endsWith("/payment-methods"))
+      .map((event) => event.note?.account);
+    expect(new Set(accounts.filter(Boolean))).toEqual(new Set(["A", "B"]));
+  });
+
+  it("starts the new scenarios with one card each, whatever came before", async () => {
+    const [a, b] = [new AppUnderTest(), new AppUnderTest()];
+    await a.signIn();
+    await b.signIn(B_BUTTON);
+    await runReturn(a, "completed");
+    for (const name of SWITCH_SCENARIOS) {
+      await control(`scenario/${name}`);
+      expect(await idsOf(a)).toEqual(["sim-card-own"]);
+      expect(await idsOf(b)).toEqual(["sim-card-b-own"]);
+      await control("deliver-card");
+      expect(await idsOf(a)).toEqual(["sim-card-own", `sim-card-${name}`]);
+      expect(await idsOf(b)).toEqual(["sim-card-b-own"]);
+    }
+  });
+});
+
+describe("another passenger signs in while a 3DS check is unconfirmed", () => {
+  const name = "account_switch_pending";
+  const problems = (events: RequestEvent[]) =>
+    checkScenario(name, events).problems;
+  const isB = (event: RequestEvent) => event.note?.account === "B";
+  const isList = (event: RequestEvent) =>
+    event.method === "GET" &&
+    event.path.endsWith("/payment-methods") &&
+    event.note?.cards !== undefined;
+  const at = (label: string) =>
+    service.events.find((event) => event.path === label)!;
+
+  it("shows each passenger only their own card, in the expected order", async () => {
+    const lists = await runAccountSwitch(new AppUnderTest());
+    const ids = Object.values(lists).map((methods) =>
+      methods.map((card) => card.paymentMethodId),
+    );
+    expect(ids).toEqual([
+      ["sim-card-own"],
+      ["sim-card-b-own"],
+      ["sim-card-own"],
+    ]);
+    const result = checkScenario(name, service.events);
+    expect(result).toMatchObject({ passed: true, problems: [] });
+    const order = Object.values(result.sequence);
+    expect(order).not.toContain(null);
+    expect(order).toEqual([...order].sort((a, b) => a! - b!));
+  });
+
+  it("does not depend on the passenger who was signed in before", async () => {
+    const app = new AppUnderTest();
+    await app.signIn(B_BUTTON);
+    await runReturn(app, "completed");
+    await control(`scenario/${name}`);
+    await app.openHome();
+    await app.signOut();
+    await runAccountSwitch(app);
+    expect(problems(service.events)).toEqual([]);
+  });
+
+  it("fails when B reads a list that holds a card of A", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    const ofB = service.events.filter((event) => isList(event) && isB(event));
+    expect(ofB.length).toBeGreaterThan(3);
+    for (const leaked of ofB)
+      expect(
+        problems(
+          service.events.map((event) =>
+            event === leaked
+              ? { ...event, note: { ...event.note, cards: 2 } }
+              : event,
+          ),
+        ),
+      ).toEqual(["a card list did not hold exactly the passenger's own card"]);
+  });
+
+  it("fails when the App goes on with the session of the other passenger", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    const ofA = service.events.find(
+      (event) => isList(event) && event.note!.account === "A",
+    )!;
+    const ofB = service.events.find((event) => isList(event) && isB(event))!;
+    expect(
+      problems([
+        ...service.events,
+        { ...ofA, seq: at("old_link_opened").seq + 0.5 },
+      ]),
+    ).toEqual(["the App used A's session while B was signed in"]);
+    expect(
+      problems([
+        ...service.events,
+        { ...ofB, seq: at("a_payment_screen").seq + 0.5 },
+      ]),
+    ).toEqual(["the App used B's session while A was signed in"]);
+  });
+
+  it("fails when anything is bound as B, accepted or not", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    const bind = service.events.find(
+      (event) => event.method === "POST" && event.note?.result,
+    )!;
+    const seq = at("old_link_opened").seq + 0.5;
+    const accepted = { ...bind, seq, note: { ...bind.note, account: "B" } };
+    const refused: RequestEvent = { ...bind, seq, status: 401 };
+    delete refused.note;
+    for (const asB of [accepted, refused])
+      expect(problems([...service.events, asB])).toEqual([
+        "a card binding was sent that was not A's own",
+      ]);
+    expect(
+      problems([
+        ...service.events,
+        { ...bind, seq: service.events.length + 1 },
+      ]),
+    ).toEqual(["the App sent 2 card bindings, expected 1"]);
+  });
+
+  it("fails when one step is missing", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    for (const label of [
+      "signed_out",
+      "b_payment_screen",
+      "old_link_opened",
+      "cold_start",
+      "cold_start_seen",
+      "b_payment_screen_again",
+      "a_payment_screen",
+    ])
+      expect(
+        problems(service.events.filter((event) => event.path !== label)),
+      ).toEqual([`missing: flow marker ${label}`]);
+    const without = (matches: (event: RequestEvent) => boolean) =>
+      problems(service.events.filter((event) => !matches(event)));
+    const isLogout = (event: RequestEvent) =>
+      event.path.endsWith("/auth/logout");
+    expect(without((event) => isLogout(event) && !isB(event))).toEqual([
+      "missing: sign-out of A in the App",
+    ]);
+    expect(without((event) => isLogout(event) && isB(event))).toEqual([
+      "missing: sign-out of B in the App",
+    ]);
+    expect(without((event) => Boolean(event.query?.binding_session))).toEqual([
+      "missing: card form opened as B",
+    ]);
+    // Only the App's own list read after the link shows what it did with it.
+    const readList = (event: RequestEvent) =>
+      isList(event) &&
+      event.seq > at("old_link_opened").seq &&
+      event.seq < at("cold_start_seen").seq;
+    expect(without(readList)).toEqual(["missing: flow marker cold_start"]);
+  });
+
+  it("fails when the second passenger is A again", async () => {
+    const app = new AppUnderTest();
+    const signIn = app.signIn.bind(app);
+    app.signIn = () => signIn(A_BUTTON);
+    await runAccountSwitch(app);
+    expect(problems(service.events)).toEqual([
+      "missing: App exchanged the returned code as B",
+    ]);
+  });
+});
+
+describe("the passenger closes an unconfirmed 3DS check and binds again", () => {
+  const name = "pending_dismissed";
+  const problems = (events: RequestEvent[]) =>
+    checkScenario(name, events).problems;
+  const at = (label: string) =>
+    service.events.find((event) => event.path === label)!;
+  const isBind = (event: RequestEvent) => event.note?.result !== undefined;
+
+  it("ends with exactly one more card", async () => {
+    const { before, after } = await runPendingDismissed(new AppUnderTest());
+    expect(before.map((card) => card.paymentMethodId)).toEqual([
+      "sim-card-own",
+    ]);
+    expect(after.map((card) => card.paymentMethodId)).toEqual([
+      "sim-card-own",
+      "sim-card-pending_dismissed",
+    ]);
+    const result = checkScenario(name, service.events);
+    expect(result).toMatchObject({ passed: true, problems: [] });
+    const order = Object.values(result.sequence);
+    expect(order).not.toContain(null);
+    expect(order).toEqual([...order].sort((a, b) => a! - b!));
+  });
+
+  it("fails when a step is missing or the App did not start again", async () => {
+    await runPendingDismissed(new AppUnderTest());
+    for (const label of [
+      "signed_out",
+      "cold_start",
+      "cold_start_seen",
+      "dismiss_pending",
+    ])
+      expect(
+        problems(service.events.filter((event) => event.path !== label)),
+      ).toEqual([`missing: flow marker ${label}`]);
+    const start = at("cold_start").seq;
+    const dismissed = at("dismiss_pending").seq;
+    expect(
+      problems(
+        service.events.filter(
+          (event) => event.seq <= start || event.seq >= dismissed,
+        ),
+      ),
+    ).toEqual(["missing: App read the account after it was opened again"]);
+    expect(
+      problems(service.events.filter((event) => event.seq <= dismissed)),
+    ).toEqual([
+      "missing: card binding that asks for 3DS",
+      "missing: flow marker return_tap",
+    ]);
+  });
+
+  it("fails when a card was bound before the check was closed", async () => {
+    await runPendingDismissed(new AppUnderTest());
+    const bind = service.events.find(isBind)!;
+    expect(
+      problems([
+        ...service.events,
+        { ...bind, seq: at("dismiss_pending").seq - 0.5 },
+      ]),
+    ).toEqual(["the App sent 3 card bindings, expected 2"]);
+  });
+
+  it("fails when the list did not grow by one card", async () => {
+    await runPendingDismissed(new AppUnderTest());
+    const last = service.events.at(-1)!;
+    const withCards = (cards: number) =>
+      problems([
+        ...service.events.slice(0, -1),
+        { ...last, note: { ...last.note, cards } },
+      ]);
+    expect(withCards(2)).toEqual([]);
+    expect(withCards(1)).toEqual([
+      "the list after the return has 0 new card(s), expected 1",
+    ]);
+    expect(withCards(3)).toEqual([
+      "the list after the return has 2 new card(s), expected 1",
+    ]);
+    // The cancelled binding must not have left a card behind either.
+    const again = service.events.filter(isBind).at(-1)!;
+    expect(
+      problems(
+        service.events.map((event) =>
+          event.seq >= again.seq && event.note?.cards !== undefined
+            ? { ...event, note: { ...event.note, cards: event.note.cards + 1 } }
+            : event,
+        ),
+      ),
+    ).toEqual(["the list changed between the two card bindings"]);
   });
 });
 
@@ -1024,6 +1425,143 @@ describe("the request order decides, not the screen", () => {
   });
 });
 
+describe("Android's own scenarios", () => {
+  const returnPage = `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`;
+  const problems = (name: string, events = service.events) =>
+    checkScenario(name, events).problems;
+
+  it("adds three to the thirteen that the iPhone runs, each in its place", () => {
+    expect(scenariosOf()).toEqual(Object.keys(SCENARIOS));
+    expect(scenariosOf("ios")).toHaveLength(13);
+    const android = scenariosOf("android");
+    expect(android).toHaveLength(16);
+    expect(android.filter((name) => name in SCENARIOS)).toEqual(scenariosOf());
+    const own = Object.keys(ANDROID_SCENARIOS);
+    // The first two need the shared sign-in, which the ones after them end.
+    expect(android.slice(7, 13)).toEqual([
+      "cold_start_signed_in",
+      own[0],
+      own[1],
+      ...SWITCH_SCENARIOS,
+      "google_login_return",
+    ]);
+    expect(android.at(-1)).toBe(own[2]);
+    expect(own).toEqual([
+      "reopened_from_recents",
+      "system_ended_payment",
+      "system_ended_login",
+    ]);
+  });
+
+  it("accepts the link only when the payment screen opened, not the home screen", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    const coldStart = async (opensHome: boolean) => {
+      await control("scenario/system_ended_payment");
+      const before = service.events.length;
+      await send(await app.bind());
+      await send(returnPage);
+      await control("mark/cold_start");
+      if (opensHome) await app.openHome();
+      else await app.passenger.getAccount();
+      if (!opensHome) await app.payment.getMethods();
+      await control("mark/requery");
+      await app.payment.getMethods();
+      return problems("system_ended_payment", service.events.slice(before));
+    };
+    expect(await coldStart(false)).toEqual([]);
+    // What the App did before: it read the list there as well.
+    expect(await coldStart(true)).toEqual([
+      "the App opened the home screen, not the payment one",
+    ]);
+  });
+
+  it("fails when opening the App from the recent apps uses the old link again", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    const reopen = async (usesOldLink: boolean) => {
+      await control("scenario/reopened_from_recents");
+      const before = service.events.length;
+      await send(await app.bind());
+      await send(returnPage);
+      await control("mark/cold_start");
+      await app.passenger.getAccount();
+      await app.payment.getMethods();
+      await control("mark/reopened");
+      if (usesOldLink) {
+        await app.passenger.getAccount();
+        await app.payment.getMethods();
+      } else await app.openHome();
+      await control("mark/open_payment_screen");
+      await app.payment.getMethods();
+      return service.events.slice(before);
+    };
+    const passed = await reopen(false);
+    expect(checkScenario("reopened_from_recents", passed)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+    expect(problems("reopened_from_recents", await reopen(true))).toEqual([
+      "missing: home screen after opening the App from the recent apps",
+    ]);
+    // There is no old link to use again unless the link started the App.
+    const reopened = passed.find((event) => event.path === "reopened")!;
+    const home = passed.find((event) => event.path.endsWith("/fares"))!;
+    expect(
+      problems("reopened_from_recents", [
+        ...passed,
+        { ...home, seq: reopened.seq - 0.5 },
+      ]),
+    ).toEqual(["the link did not open the payment screen first"]);
+    expect(
+      problems(
+        "reopened_from_recents",
+        passed.filter((event) => event.path !== "/account/payment-methods"),
+      ),
+    ).toEqual(["missing: formal return page opened in the browser"]);
+  });
+
+  it("needs a new sign-in after the App ended during the first one", async () => {
+    await control("scenario/system_ended_login");
+    await new AppUnderTest().openLine();
+    // The page of the sign-in that ended does not count for the next one.
+    expect(await control("wait/login_page")).toEqual({ served: true });
+    await control("mark/cold_start");
+    const app = new AppUnderTest();
+    await app.auth.getProviders();
+    expect(problems("system_ended_login")).toEqual([
+      "missing: sign-in started by the App",
+    ]);
+    const next = await app.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    expect(next.transactionId).toBeTruthy();
+    expect(await control("wait/login_page")).toEqual({ served: false });
+    await app.finishLine(next);
+    expect(await control("wait/login_page")).toEqual({ served: true });
+    expect(checkScenario("system_ended_login", service.events)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+
+    const opened = service.events.find((event) => event.path === "cold_start")!;
+    for (const path of ["/me", "/payment-methods", "/auth/oauth/line/callback"])
+      expect(
+        problems("system_ended_login", [
+          ...service.events,
+          {
+            ...service.events.at(-1)!,
+            method: "GET",
+            path: `/api/passenger-app${path}`,
+            seq: opened.seq + 0.5,
+          },
+        ]),
+      ).toEqual(["the old sign-in link gave the App a session"]);
+  });
+});
+
 describe("waiting for a page without reading the screen", () => {
   const returnPage = `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`;
 
@@ -1061,6 +1599,30 @@ describe("waiting for a page without reading the screen", () => {
     await send(NATIVE_ECPAY_WEB_SDK_URLS.Stage);
     expect(await control("wait/card_form")).toEqual({ served: true });
     await answer3ds(await app.bind(), "完成驗證");
+    expect(await control("wait/three_ds_page")).toEqual({ served: true });
+    expect(await control("wait/return_page")).toEqual({ served: true });
+  });
+});
+
+describe("waiting for a page that a scenario opens twice", () => {
+  it("does not accept the card form, 3DS or return page of the first time", async () => {
+    const app = new AppUnderTest();
+    await control("scenario/pending_dismissed");
+    await app.signIn();
+    await send(NATIVE_ECPAY_WEB_SDK_URLS.Stage);
+    expect(await control("wait/card_form")).toEqual({ served: true });
+    await answer3ds(await app.bind(), "取消驗證");
+    expect(await control("wait/three_ds_page")).toEqual({ served: true });
+    expect(await control("wait/return_page")).toEqual({ served: true });
+
+    await app.openHome();
+    expect(await control("wait/card_form")).toEqual({ served: false });
+    await send(NATIVE_ECPAY_WEB_SDK_URLS.Stage);
+    expect(await control("wait/card_form")).toEqual({ served: true });
+    const next = await app.bind();
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/return_page")).toEqual({ served: false });
+    await answer3ds(next, "完成驗證");
     expect(await control("wait/three_ds_page")).toEqual({ served: true });
     expect(await control("wait/return_page")).toEqual({ served: true });
   });
@@ -1176,12 +1738,6 @@ describe("the receipt", () => {
       commit: build.commit,
       parentTask: "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123",
       signing: { signed: false, appleCertificate: false },
-      notVerified: {
-        physicalDevice: "unverified",
-        ecpayStage: "unverified",
-        googleRegistration: "unverified",
-        production: "unverified",
-      },
       google: {
         parentTask: "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123",
         automaticReturn: "not_tested",
@@ -1190,6 +1746,13 @@ describe("the receipt", () => {
       observations: { coldLoginLinkShowsUnmatchedRoute: false },
       // Screens alone are not enough: the server saw nothing here.
       passed: false,
+    });
+    expect(receipt.notVerified).toEqual({
+      physicalDevice: "unverified",
+      releaseSigning: "unverified",
+      ecpayStage: "unverified",
+      googleRegistration: "unverified",
+      production: "unverified",
     });
   });
 
@@ -1228,6 +1791,52 @@ describe("the receipt", () => {
     }));
     expect(google(swapped)).toEqual(["did_not_return", "not_tested"]);
   });
+
+  it.each([
+    ["account_switch_pending", runAccountSwitch],
+    ["pending_dismissed", runPendingDismissed],
+  ])(
+    "%s: fails when the screen or the requests are missing or wrong",
+    async (name, runScenario) => {
+      await (runScenario as (app: AppUnderTest) => Promise<unknown>)(
+        new AppUnderTest(),
+      );
+      const judge = (ui: Record<string, string>, events = service.events) =>
+        buildReceipt({ build, ui, events }).scenarios.find(
+          (entry: ScenarioResult) => entry.scenario === name,
+        );
+      expect(judge(allScreens)).toMatchObject({
+        screen: "passed",
+        server: "passed",
+        passed: true,
+      });
+      // The scenario was not run on the phone, or its screen was wrong.
+      expect(
+        judge({ ...allScreens, [name]: undefined as never }),
+      ).toMatchObject({ screen: "not_run", server: "passed", passed: false });
+      expect(judge({ ...allScreens, [name]: "failed" })).toMatchObject({
+        server: "passed",
+        passed: false,
+      });
+      // The server never saw it, or saw another order than the screen claims.
+      expect(judge(allScreens, [])).toMatchObject({
+        screen: "passed",
+        server: "failed",
+        problems: expect.arrayContaining(["missing: flow marker signed_out"]),
+        passed: false,
+      });
+      const reversed = service.events.map((event) => ({
+        ...event,
+        seq: service.events.length + 1 - event.seq,
+      }));
+      expect(
+        judge(
+          allScreens,
+          reversed.sort((a, b) => a.seq - b.seq),
+        ),
+      ).toMatchObject({ screen: "passed", server: "failed", passed: false });
+    },
+  );
 
   it("needs both the screen and the requests of every scenario", async () => {
     const app = new AppUnderTest();
@@ -1326,11 +1935,15 @@ describe("the simulator flow and the checks describe the same steps", () => {
   it("covers every scenario and sends every marker the checks look for", () => {
     for (const name of Object.keys(SCENARIOS))
       expect(flow).toContain(`'${name}'`);
-    const wanted = [...source.matchAll(/\.mark\("(\w+)"\)/g)].map(
-      (match) => match[1],
+    const wanted = [...source.matchAll(/\.mark(?:After)?\(\s*"(\w+)"/g)].map(
+      (match) => match[1]!,
     );
-    expect(wanted.length).toBeGreaterThan(5);
-    for (const label of wanted) expect(flow).toContain(`'/mark/${label}'`);
+    // Of the Android scenarios; tests/unit/pax-native-android-return-20261225.
+    const android = ["reopened", "open_payment_screen"];
+    expect(wanted).toEqual(expect.arrayContaining(android));
+    const shared = wanted.filter((label) => !android.includes(label));
+    expect(shared.length).toBeGreaterThan(5);
+    for (const label of shared) expect(flow).toContain(`'/mark/${label}'`);
   });
 
   it("waits only for what the local service knows", async () => {
@@ -1371,7 +1984,7 @@ describe("the simulator flow and the checks describe the same steps", () => {
 
   it("keeps the Google sign-ins away from the shared one", () => {
     const names = Object.keys(SCENARIOS);
-    expect(names.slice(-GOOGLE_SCENARIOS.length)).toEqual(GOOGLE_SCENARIOS);
+    expect(names.slice(-5)).toEqual([...SWITCH_SCENARIOS, ...GOOGLE_SCENARIOS]);
     // Each signs out before the marker that its checks start from.
     expect(flow.indexOf("id: account-logout")).toBeGreaterThan(0);
     expect(flow.indexOf("id: account-logout")).toBeLessThan(
@@ -1381,8 +1994,8 @@ describe("the simulator flow and the checks describe the same steps", () => {
 
   it("waits for each cold start after opening the link, then reads the screen", () => {
     const starts = flow.split("'/mark/cold_start'").slice(1);
-    expect(starts).toHaveLength(2);
-    const [signedOut, signedIn] = starts.map((rest) =>
+    expect(starts).toHaveLength(4);
+    const [signedOut, signedIn, oldLink, reopened] = starts.map((rest) =>
       rest
         .split("\n")
         .slice(1)
@@ -1396,10 +2009,29 @@ describe("the simulator flow and the checks describe the same steps", () => {
     const link = `- openLink: ${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=completed\n`;
     const tap = "- tapOn: 返回 App 付款方式\n";
     const steps = (first: string, id: string) => first + open + wait + see(id);
-    const outSteps = steps(link, "auth-oauth-line");
-    const inSteps = steps(tap, "native-passenger-application");
+    // The first link from each program: iOS may take long to ask about it.
+    const asked = (screen: string) =>
+      `- extendedWaitUntil:\nvisible: Open|${screen}\ntimeout: 90000\n`;
+    const outSteps = steps(link + asked("登入或註冊"), "auth-oauth-line");
+    const inSteps = steps(
+      tap + asked("重新查詢付款方式"),
+      "native-passenger-application",
+    );
+    expect(
+      read(
+        "apps/passenger-app/components/payment/native-payment-methods-screen.tsx",
+      ),
+    ).toContain('label="重新查詢付款方式"');
     expect(signedOut!.slice(0, outSteps.length)).toBe(outSteps);
     expect(signedIn!.slice(0, inSteps.length)).toBe(inSteps);
+    const oldSteps = steps(
+      link.replace("completed", "failed"),
+      "native-passenger-application",
+    );
+    expect(oldLink!.slice(0, oldSteps.length)).toBe(oldSteps);
+    // Opened by its icon, so there is no question to answer.
+    const iconSteps = "- launchApp\n" + wait + see("app-nav-account");
+    expect(reopened!.slice(0, iconSteps.length)).toBe(iconSteps);
   });
 
   it("opens the return address that the App declares", () => {
@@ -1412,5 +2044,705 @@ describe("the simulator flow and the checks describe the same steps", () => {
     expect(read(`${E2E}/run-simulator.sh`)).toContain(
       `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI=${OAUTH_CALLBACK_URI}`,
     );
+  });
+});
+
+describe("iOS browser confirmation (Continue) across all eight entry points", () => {
+  type Command = string | Record<string, any>;
+  interface Step {
+    kind: string;
+    value: any;
+  }
+  const load = createRequire(import.meta.url);
+  const yaml = createRequire(load.resolve("eslint/package.json"))("js-yaml");
+  const flowSource = read(`${E2E}/return-flow.yaml`);
+  const docs = yaml.loadAll(flowSource) as [unknown, Command[]];
+
+  const flattenCommands = (list: Command[]): Step[] =>
+    list.flatMap((command) => {
+      if (typeof command === "string") return [{ kind: command, value: null }];
+      const [kind, value] = Object.entries(command)[0]!;
+      return [{ kind, value }];
+    });
+
+  function scenarioCommands(scenario: string): Step[] {
+    const pick = (list: Command[]): Step[] =>
+      list.flatMap((command) => {
+        if (typeof command === "string")
+          return [{ kind: command, value: null }];
+        const [kind, value] = Object.entries(command)[0]!;
+        if (kind === "runFlow" && typeof value.when?.true === "string") {
+          const runs = Boolean(
+            runInNewContext(value.when.true.slice(2, -1), {
+              SCENARIO: scenario,
+            }),
+          );
+          return runs ? pick(value.commands) : [];
+        }
+        return [{ kind, value }];
+      });
+    return pick(docs[1]);
+  }
+
+  function findAllConfirmationBlocks(list: Command[]): Step[][] {
+    const found: Step[][] = [];
+    const scan = (commands: Command[]) => {
+      const steps = flattenCommands(commands);
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i]!;
+        if (
+          step.kind === "extendedWaitUntil" &&
+          String(step.value?.visible ?? "").startsWith("Continue|")
+        )
+          found.push(steps.slice(i, i + 6));
+        if (step.kind === "runFlow" && Array.isArray(step.value?.commands))
+          scan(step.value.commands);
+      }
+    };
+    scan(list);
+    return found;
+  }
+
+  /**
+   * Minimal Maestro interpreter for one extracted browser confirmation block.
+   * Executes real HTTP calls to local-service.mjs (`/served/<page>` and
+   * `/wait/<page>`) while reading screen state from `getVisible()`.
+   */
+  async function runConfirmationBlock(
+    block: Step[],
+    options: {
+      pollTexts: () => Promise<string[]>;
+      maxWaitPolls?: number;
+      onTapContinue?: () => Promise<void>;
+    },
+  ): Promise<{
+    tappedContinue: boolean;
+    skippedContinue: boolean;
+    failedAt: string;
+    error: string;
+  }> {
+    const maxPolls = options.maxWaitPolls ?? 5;
+    let tappedContinue = false;
+    let skippedContinue = false;
+    const output: Record<string, any> = {};
+    const isVisible = (pattern: string, texts: string[]) => {
+      const re = new RegExp(`^(?:${pattern})$`);
+      return texts.some((text) => re.test(text));
+    };
+    const evalMaestro = async (expr: string) => {
+      const assign =
+        /^\$\{output\.(\w+)\s*=\s*json\(http\.get\(CONTROL \+ '([^']+)'\)\.body\)\}$/.exec(
+          expr,
+        );
+      if (!assign) throw new Error(`unsupported Maestro expression: ${expr}`);
+      const [, key, controlPath] = assign;
+      const body = await control(controlPath!.replace(/^\//, ""));
+      output[key!] = body;
+    };
+    const assertMaestro = (expr: string) => {
+      const field = /^\$\{output\.(\w+)\.(\w+)\}$/.exec(expr);
+      if (!field) throw new Error(`unsupported assertTrue: ${expr}`);
+      const [, key, prop] = field;
+      if (output[key!]?.[prop!] !== true)
+        throw new Error(
+          `assertTrue failed: ${expr} => ${output[key!]?.[prop!]}`,
+        );
+    };
+
+    const [
+      waitPrompt,
+      ifContinue,
+      ifPage,
+      waitServer,
+      assertServer,
+      waitButton,
+    ] = block as [Step, Step, Step, Step, Step, Step];
+
+    let texts: string[] = [];
+    let matched = false;
+    for (let poll = 0; poll < maxPolls; poll += 1) {
+      texts = await options.pollTexts();
+      if (isVisible(waitPrompt.value.visible, texts)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return {
+        tappedContinue,
+        skippedContinue,
+        failedAt: "waitPrompt",
+        error: `timeout waiting for ${waitPrompt.value.visible}`,
+      };
+    }
+
+    if (isVisible(ifContinue.value.when.visible, texts)) {
+      tappedContinue = true;
+      await options.onTapContinue?.();
+      texts = await options.pollTexts();
+    }
+    if (isVisible(ifPage.value.when.visible, texts)) {
+      if (!tappedContinue) skippedContinue = true;
+      try {
+        for (const sub of flattenCommands(ifPage.value.commands)) {
+          if (sub.kind === "evalScript") await evalMaestro(sub.value);
+          else if (sub.kind === "assertTrue") assertMaestro(sub.value);
+        }
+      } catch (error) {
+        return {
+          tappedContinue,
+          skippedContinue,
+          failedAt: "ifPage",
+          error: (error as Error).message,
+        };
+      }
+    }
+    try {
+      await evalMaestro(waitServer.value);
+      assertMaestro(assertServer.value);
+    } catch (error) {
+      return {
+        tappedContinue,
+        skippedContinue,
+        failedAt: "waitServer",
+        error: (error as Error).message,
+      };
+    }
+    let buttonVisible = false;
+    for (let poll = 0; poll < maxPolls; poll += 1) {
+      texts = await options.pollTexts();
+      if (isVisible(waitButton.value.visible, texts)) {
+        buttonVisible = true;
+        break;
+      }
+    }
+    if (!buttonVisible) {
+      return {
+        tappedContinue,
+        skippedContinue,
+        failedAt: "waitButton",
+        error: `timeout waiting for ${waitButton.value.visible}`,
+      };
+    }
+    return { tappedContinue, skippedContinue, failedAt: "", error: "" };
+  }
+
+  const EXPECTED_SPECS = [
+    { wait: "login_page", heading: "模擬第三方登入", count: 4 },
+    { wait: "three_ds_page", heading: "模擬 3DS 驗證（非綠界）", count: 2 },
+    { wait: "google_page", heading: "模擬 Google 登入（非 Google）", count: 2 },
+  ] as const;
+
+  const extractBlockFor = (scenario: string, wait: string, occurrence = 0) => {
+    const steps = scenarioCommands(scenario);
+    const matches = steps.flatMap((step, index) =>
+      step.kind === "extendedWaitUntil" &&
+      String(step.value?.visible ?? "").startsWith("Continue|") &&
+      steps[index + 3]?.value?.includes(`/wait/${wait}'`)
+        ? [steps.slice(index, index + 6)]
+        : [],
+    );
+    expect(matches.length).toBeGreaterThan(occurrence);
+    return matches[occurrence]!;
+  };
+
+  it("replaces every unconditional tapOn Continue across all 8 entry points", async () => {
+    const blocks = findAllConfirmationBlocks(docs[1]);
+    expect(blocks).toHaveLength(8);
+    // AST walk: every tapOn targeting Continue must live only inside
+    // runFlow { when: { visible: "Continue" }, commands: [{ tapOn: "Continue" }] }.
+    let conditionalContinueTaps = 0;
+    const isContinueTap = (command: Command) => {
+      if (typeof command !== "object" || command === null) return false;
+      if (!("tapOn" in command)) return false;
+      const target = command.tapOn;
+      return (
+        target === "Continue" ||
+        (typeof target === "object" &&
+          target !== null &&
+          target.text === "Continue")
+      );
+    };
+    const walkContinueTaps = (list: Command[], insideGuard: boolean) => {
+      for (const command of list) {
+        if (isContinueTap(command)) {
+          expect(insideGuard, JSON.stringify(command)).toBe(true);
+          expect(command).toEqual({ tapOn: "Continue" });
+          conditionalContinueTaps += 1;
+        } else if (
+          typeof command === "object" &&
+          command !== null &&
+          "runFlow" in command
+        ) {
+          const rf = command.runFlow;
+          const guarded =
+            JSON.stringify(rf.when) ===
+              JSON.stringify({ visible: "Continue" }) &&
+            JSON.stringify(rf.commands) ===
+              JSON.stringify([{ tapOn: "Continue" }]);
+          walkContinueTaps(rf.commands, guarded);
+        }
+      }
+    };
+    walkContinueTaps(docs[1], false);
+    expect(conditionalContinueTaps).toBe(8);
+    const counts: Record<string, number> = {};
+    for (const block of blocks) {
+      const [
+        waitPrompt,
+        ifContinue,
+        ifPage,
+        waitServer,
+        assertServer,
+        waitButton,
+      ] = block as [Step, Step, Step, Step, Step, Step];
+      const heading = String(waitPrompt.value.visible).split("|")[1]!;
+      const spec = EXPECTED_SPECS.find((entry) => entry.heading === heading);
+      expect(spec, heading).toBeDefined();
+      counts[spec!.wait] = (counts[spec!.wait] ?? 0) + 1;
+      expect(waitPrompt.value).toEqual({
+        visible: `Continue|${spec!.heading}`,
+        timeout: 90000,
+      });
+      expect(ifContinue.value).toEqual({
+        when: { visible: "Continue" },
+        commands: [{ tapOn: "Continue" }],
+      });
+      expect(ifPage.value).toEqual({
+        when: { visible: spec!.heading },
+        commands: [
+          {
+            evalScript: `\${output.browserServed = json(http.get(CONTROL + '/served/${spec!.wait}').body)}`,
+          },
+          { assertTrue: "${output.browserServed.served}" },
+        ],
+      });
+      expect(waitServer).toEqual({
+        kind: "evalScript",
+        value: `\${output.browserPage = json(http.get(CONTROL + '/wait/${spec!.wait}').body)}`,
+      });
+      expect(assertServer).toEqual({
+        kind: "assertTrue",
+        value: "${output.browserPage.served}",
+      });
+      expect(waitButton.kind).toBe("extendedWaitUntil");
+      expect(waitButton.value.timeout).toBe(60000);
+    }
+    expect(counts).toEqual({
+      login_page: 4,
+      three_ds_page: 2,
+      google_page: 2,
+    });
+    // /served/<name> knows every /wait/<name> and rejects unknown names.
+    for (const name of [
+      "login_page",
+      "card_form",
+      "three_ds_page",
+      "return_page",
+      "cold_start",
+      "google_page",
+      "google_return_page",
+    ])
+      expect(await control(`served/${name}`)).toEqual({ served: false });
+    const unknown = await fetch(`http://127.0.0.1:${controlPort}/served/bogus`);
+    expect(unknown.status).toBe(404);
+  });
+
+  it("handles delayed Continue prompts for 3DS, LINE, and Google", async () => {
+    const app = new AppUnderTest();
+    // 3DS (completed_without_card)
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    const threeDsUrl = await app.bind();
+    let polls = 0;
+    let browserOpened = false;
+    const threeDsResult = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => {
+          polls += 1;
+          if (browserOpened) return ["模擬 3DS 驗證（非綠界）", "完成驗證"];
+          return polls >= 3 ? ["Continue"] : ["正在確認付款資料..."];
+        },
+        onTapContinue: async () => {
+          expect((await send(threeDsUrl)).status).toBe(200);
+          browserOpened = true;
+        },
+      },
+    );
+    expect(threeDsResult).toEqual({
+      tappedContinue: true,
+      skippedContinue: false,
+      failedAt: "",
+      error: "",
+    });
+    await answer3ds(threeDsUrl, "完成驗證");
+    await control("mark/return_tap");
+    await app.payment.getMethods();
+    await control("mark/requery");
+    await app.payment.getMethods();
+    expect(
+      checkScenario("completed_without_card", service.events),
+    ).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+
+    // LINE (login_return)
+    const lineApp = new AppUnderTest();
+    await control("scenario/login_return");
+    const line = await lineApp.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    polls = 0;
+    browserOpened = false;
+    const lineResult = await runConfirmationBlock(
+      extractBlockFor("login_return", "login_page"),
+      {
+        pollTexts: async () => {
+          polls += 1;
+          if (browserOpened) return ["模擬第三方登入", A_BUTTON];
+          return polls >= 3 ? ["Continue"] : ["登入或註冊"];
+        },
+        onTapContinue: async () => {
+          const reply = await send(line.authUrl);
+          expect(reply.status).toBe(200);
+          const link = new RegExp(`href="([^"]+)">${A_BUTTON}</a>`)
+            .exec(reply.text)![1]!
+            .replace(/&amp;/g, "&");
+          const query = new URLSearchParams(link.split("?")[1]);
+          await lineApp.session.oauthCallback({
+            provider: "line",
+            code: query.get("code")!,
+            state: query.get("state")!,
+            transactionId: line.transactionId,
+          });
+          await lineApp.passenger.getAccount();
+          browserOpened = true;
+        },
+      },
+    );
+    expect(lineResult).toEqual({
+      tappedContinue: true,
+      skippedContinue: false,
+      failedAt: "",
+      error: "",
+    });
+    expect(checkScenario("login_return", service.events)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+
+    // Google (google_login_return)
+    const googleApp = new AppUnderTest();
+    await control("scenario/google_login_return");
+    await control("mark/google_signed_out");
+    const google = await googleApp.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    polls = 0;
+    browserOpened = false;
+    let googlePageReply: Reply | undefined;
+    const googleResult = await runConfirmationBlock(
+      extractBlockFor("google_login_return", "google_page"),
+      {
+        pollTexts: async () => {
+          polls += 1;
+          if (browserOpened) return ["模擬 Google 登入（非 Google）", A_BUTTON];
+          return polls >= 3 ? ["Continue"] : ["登入或註冊"];
+        },
+        onTapContinue: async () => {
+          googlePageReply = await send(google.authUrl);
+          expect(googlePageReply.status).toBe(200);
+          browserOpened = true;
+        },
+      },
+    );
+    expect(googleResult).toEqual({
+      tappedContinue: true,
+      skippedContinue: false,
+      failedAt: "",
+      error: "",
+    });
+    const { fields } = await answerGoogle(googlePageReply!, "以測試帳號登入");
+    await googleApp.finishGoogle(google.transactionId, {
+      code: fields.get("code")!,
+      state: fields.get("state")!,
+    });
+    expect(checkScenario("google_login_return", service.events)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+  });
+
+  it("allows skipping Continue only when the current session page was served directly", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    const threeDsUrl = await app.bind();
+    expect((await send(threeDsUrl)).status).toBe(200);
+    const result = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["模擬 3DS 驗證（非綠界）", "完成驗證"],
+      },
+    );
+    expect(result).toEqual({
+      tappedContinue: false,
+      skippedContinue: true,
+      failedAt: "",
+      error: "",
+    });
+    await answer3ds(threeDsUrl, "完成驗證");
+    await control("mark/return_tap");
+    await app.payment.getMethods();
+    await control("mark/requery");
+    await app.payment.getMethods();
+    expect(
+      checkScenario("completed_without_card", service.events),
+    ).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+  });
+
+  it("fails when the App never launches the browser", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    await app.bind();
+    expect(await control("served/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    const result = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["正在確認付款資料..."],
+        maxWaitPolls: 3,
+      },
+    );
+    expect(result.failedAt).toBe("waitPrompt");
+    expect(result.tappedContinue).toBe(false);
+    expect(result.skippedContinue).toBe(false);
+    expect(
+      checkScenario("completed_without_card", service.events).problems,
+    ).toContain("missing: 3DS page opened in the payment browser");
+    const receipt = buildReceipt({
+      build: { commit: "a".repeat(40) },
+      ui: { completed_without_card: "failed" },
+      events: service.events,
+    });
+    expect(
+      receipt.scenarios.find(
+        (s: any) => s.scenario === "completed_without_card",
+      ),
+    ).toMatchObject({ screen: "failed", server: "failed", passed: false });
+  });
+
+  it("fails on wrong browser page even if its heading text matches", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    // 3DS scenario opens wrong path on 3ds host (404) and return page on web host
+    await control("scenario/completed_without_card");
+    await app.bind();
+    expect((await send(`https://${HOSTS.threeDs}/other`)).status).toBe(404);
+    expect(
+      (
+        await send(
+          `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`,
+        )
+      ).status,
+    ).toBe(200);
+    expect(await control("served/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    const spoofing3ds = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["模擬 3DS 驗證（非綠界）", "完成驗證"],
+      },
+    );
+    expect(spoofing3ds.failedAt).toBe("ifPage");
+    expect(spoofing3ds.error).toContain("assertTrue failed");
+    expect(
+      checkScenario("completed_without_card", service.events).problems,
+    ).toContain("missing: 3DS page opened in the payment browser");
+
+    // LINE scenario starts LINE login but opens Google page instead
+    await control("scenario/login_return");
+    await app.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    const google = await app.openGoogle();
+    expect(google.page.status).toBe(200);
+    expect(await control("served/login_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("login_return", "login_page"),
+          {
+            pollTexts: async () => ["模擬第三方登入", A_BUTTON],
+          },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    expect(checkScenario("login_return", service.events).problems).toContain(
+      "missing: sign-in page opened in the browser",
+    );
+
+    // Google scenario starts Google login but opens LINE page instead
+    await control("scenario/google_login_return");
+    await control("mark/google_signed_out");
+    await app.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    const line = await app.openLine();
+    expect(line.page.status).toBe(200);
+    expect(await control("served/google_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("google_login_return", "google_page"),
+          {
+            pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON],
+          },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    expect(
+      checkScenario("google_login_return", service.events).problems,
+    ).toContain("missing: simulated Google page opened in the browser");
+  });
+
+  it("rejects stale pages from earlier sessions in the same scenario", async () => {
+    const app = new AppUnderTest();
+    // 1) pending_dismissed: 1st bind's 3DS URL must not satisfy 2nd bind
+    await control("scenario/pending_dismissed");
+    await control("mark/signed_out");
+    await app.signIn();
+    const firstBind3ds = await app.bind();
+    await answer3ds(firstBind3ds, "取消驗證");
+    await control("mark/return_tap");
+    await app.payment.getMethods();
+    await control("mark/cold_start");
+    await app.openHome();
+    await control("mark/cold_start_seen");
+    await app.payment.getMethods();
+    await control("mark/dismiss_pending");
+    await app.bind(); // 2nd bind (binding #2)
+    expect((await send(firstBind3ds)).status).toBe(200); // stale binding #1
+    expect(await control("served/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("pending_dismissed", "three_ds_page", 1),
+          { pollTexts: async () => ["模擬 3DS 驗證（非綠界）", "完成驗證"] },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    // Only binding #1 appeared after binding #2, so server check must still fail
+    const pendingProblems = checkScenario(
+      "pending_dismissed",
+      service.events,
+    ).problems;
+    expect(pendingProblems).toContain(
+      "missing: 3DS page opened in the payment browser",
+    );
+
+    // 2) account_switch_pending: 1st LINE login URL must not satisfy 2nd login
+    const switchApp = new AppUnderTest();
+    await control("scenario/account_switch_pending");
+    await control("mark/signed_out");
+    const firstLine = await switchApp.openLine();
+    expect(firstLine.page.status).toBe(200);
+    await switchApp.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    }); // 2nd LINE oauthStart
+    expect((await send(firstLine.start.authUrl)).status).toBe(200); // stale login
+    expect(await control("served/login_page")).toEqual({ served: false });
+    expect(await control("wait/login_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("account_switch_pending", "login_page", 1),
+          { pollTexts: async () => ["模擬第三方登入", B_BUTTON] },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+
+    // 3) google_cancelled: 1st Google login URL must not satisfy 2nd login
+    const googleApp = new AppUnderTest();
+    await control("scenario/google_cancelled");
+    await control("mark/google_signed_out");
+    const firstGoogle = await googleApp.openGoogle();
+    await answerGoogle(firstGoogle.page, "取消登入");
+    await control("mark/google_cancel_shown");
+    await googleApp.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    }); // 2nd Google oauthStart
+    expect((await send(firstGoogle.start.authUrl)).status).toBe(200); // stale login
+    expect(await control("served/google_page")).toEqual({ served: false });
+    expect(await control("wait/google_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("google_cancelled", "google_page", 1),
+          {
+            pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON],
+          },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    expect(
+      checkScenario("google_cancelled", service.events).problems,
+    ).toContain("missing: simulated Google page opened in the browser");
+  });
+
+  it("fails on timeout both before Continue and after tapping Continue without retry", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    await app.bind();
+    let tapCount = 0;
+    const preTapTimeout = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["正在確認付款資料..."],
+        maxWaitPolls: 2,
+        onTapContinue: async () => {
+          tapCount += 1;
+        },
+      },
+    );
+    expect(preTapTimeout.failedAt).toBe("waitPrompt");
+    expect(tapCount).toBe(0);
+
+    const postTapTimeout = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () =>
+          tapCount === 0 ? ["Continue"] : ["正在載入..."],
+        onTapContinue: async () => {
+          tapCount += 1;
+        },
+      },
+    );
+    expect(postTapTimeout.failedAt).toBe("waitServer");
+    expect(postTapTimeout.error).toContain("assertTrue failed");
+    expect(tapCount).toBe(1);
+    expect(
+      checkScenario("completed_without_card", service.events).problems,
+    ).toContain("missing: 3DS page opened in the payment browser");
   });
 });

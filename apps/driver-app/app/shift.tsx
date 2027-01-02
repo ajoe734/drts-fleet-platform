@@ -15,6 +15,7 @@ import {
   assessPlatformHealth,
   getPlatformHealthSeverity,
 } from "@/components/platform-status-card";
+import type { HeartbeatSyncResult } from "@/lib/driver-location-heartbeat";
 import {
   formatDriverError,
   getDriverClient,
@@ -23,10 +24,12 @@ import {
   registerProtectedCacheClearHandler,
 } from "@/lib/api-client";
 import {
-  getActiveDriverHeartbeatWorkState,
-  stopDriverLocationHeartbeat,
-  syncDriverOnlineAvailableHeartbeat,
-} from "@/lib/driver-location-heartbeat";
+  findActiveDriverShift,
+  getDriverAvailabilityStateEpoch,
+  readActiveDriverHeartbeatSnapshotSync,
+  reconcileDriverTracking,
+  type DriverTrackingTaskLike,
+} from "@/lib/driver-availability-tracking";
 import {
   evaluateDriverOnlineGateNow,
   openDriverPermissionSettings,
@@ -278,6 +281,10 @@ export default function ShiftScreen() {
   // a manual edit. A ref, not state, so the AppState listener (registered
   // once) always reads the latest value.
   const locationIsManualRef = useRef(false);
+  const shiftMountedRef = useRef(true);
+  const shiftTrackingRetryTimerRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
   const [odometer, setOdometer] = useState("");
   const [shiftEnabled, setShiftEnabled] = useState<boolean | null>(null);
   const [screenError, setScreenError] = useState<
@@ -423,38 +430,75 @@ export default function ShiftScreen() {
     }
   };
 
-  // online_available continuous tracking (MOB-APP-001 / SA §6.2): an active
-  // shift means the driver is on duty and available for dispatch, so emit
-  // background location at the online_available cadence. An active trip owns its
-  // own tracking, so never override it here.
-  const syncShiftAvailabilityTracking = async (shift: ShiftRecord | null) => {
-    try {
-      const workState = getActiveDriverHeartbeatWorkState();
-      if (!shift) {
-        if (workState === "available") {
-          await stopDriverLocationHeartbeat();
-        }
-        return null;
-      }
-
-      if (workState && workState !== "available") {
-        return null;
-      }
-
-      return await syncDriverOnlineAvailableHeartbeat();
-    } catch {
-      // Best-effort: availability tracking must not block the shift UI.
-      return null;
+  const clearShiftTrackingRetry = () => {
+    if (shiftTrackingRetryTimerRef.current) {
+      clearTimeout(shiftTrackingRetryTimerRef.current);
+      shiftTrackingRetryTimerRef.current = null;
     }
   };
 
+  const resolveShiftListTasks = (
+    client: ReturnType<typeof getDriverClient>,
+  ): (() => Promise<readonly DriverTrackingTaskLike[]>) | undefined => {
+    const clientWithTasks = client as typeof client & {
+      listDriverTasks?: () => Promise<readonly DriverTrackingTaskLike[]>;
+    };
+    return typeof clientWithTasks.listDriverTasks === "function"
+      ? () => clientWithTasks.listDriverTasks!()
+      : undefined;
+  };
+
+  const scheduleShiftTrackingRetry = (
+    knownShift: ShiftRecord | null,
+    expectedAvailabilityEpoch: number,
+  ) => {
+    clearShiftTrackingRetry();
+    if (!shiftMountedRef.current || !isDriverIdentityProvisioned()) {
+      return;
+    }
+    shiftTrackingRetryTimerRef.current = setTimeout(() => {
+      shiftTrackingRetryTimerRef.current = null;
+      if (
+        !shiftMountedRef.current ||
+        !isDriverIdentityProvisioned() ||
+        getDriverAvailabilityStateEpoch() !== expectedAvailabilityEpoch
+      ) {
+        return;
+      }
+      const client = getDriverClient();
+      void reconcileDriverTracking({
+        trigger: "shift_refresh",
+        requestPermissions: false,
+        knownShift,
+        listTasks: resolveShiftListTasks(client),
+        expectedAvailabilityEpoch,
+        isProvisioned: isDriverIdentityProvisioned,
+        bestEffort: true,
+      }).then((retryResult) => {
+        if (
+          retryResult.shouldRetry &&
+          shiftMountedRef.current &&
+          getDriverAvailabilityStateEpoch() === expectedAvailabilityEpoch
+        ) {
+          scheduleShiftTrackingRetry(knownShift, expectedAvailabilityEpoch);
+        }
+      });
+    }, 3_000);
+  };
+
   useEffect(() => {
+    shiftMountedRef.current = true;
     const unregister = registerProtectedCacheClearHandler(() => {
+      clearShiftTrackingRetry();
       setActiveShift(null);
       setPresenceSummary(null);
       setPresenceError(null);
     });
-    return () => unregister();
+    return () => {
+      shiftMountedRef.current = false;
+      clearShiftTrackingRetry();
+      unregister();
+    };
   }, []);
 
   const loadShifts = async ({ manual = false }: { manual?: boolean } = {}) => {
@@ -472,6 +516,7 @@ export default function ShiftScreen() {
 
     const client = getDriverClient();
     const driverId = getDriverId();
+    const snapshotBeforeLoad = readActiveDriverHeartbeatSnapshotSync();
     try {
       const [shifts, platformPresenceResult] = await Promise.all([
         client.listShifts(driverId),
@@ -486,9 +531,20 @@ export default function ShiftScreen() {
             error: () => getErrorMessage(error, driverMessage("m0326")),
           })),
       ]);
-      const active = shifts.find((shift) => shift.status === "active");
-      setActiveShift(active ?? null);
-      void syncShiftAvailabilityTracking(active ?? null);
+      if (!isDriverIdentityProvisioned()) {
+        return;
+      }
+      const active = findActiveDriverShift(shifts);
+      setActiveShift(active);
+      void reconcileDriverTracking({
+        trigger: "shift_refresh",
+        knownShift: active,
+        listTasks: resolveShiftListTasks(client),
+        bestEffort: true,
+        expectedMutationEpoch: snapshotBeforeLoad.mutationEpoch,
+        expectedAvailabilityEpoch: snapshotBeforeLoad.availabilityEpoch,
+        isProvisioned: isDriverIdentityProvisioned,
+      });
       setPresenceSummary(platformPresenceResult.summary);
       setPresenceError(() => platformPresenceResult.error);
       setScreenError(null);
@@ -496,8 +552,8 @@ export default function ShiftScreen() {
     } catch (error: unknown) {
       setActiveShift(null);
       setPresenceSummary(null);
-      setScreenError(() => () =>
-        getErrorMessage(error, driverMessage("m1090")),
+      setScreenError(
+        () => () => getErrorMessage(error, driverMessage("m1090")),
       );
     } finally {
       setLoading(false);
@@ -577,6 +633,10 @@ export default function ShiftScreen() {
       return;
     }
 
+    if (!isDriverIdentityProvisioned()) {
+      return;
+    }
+
     const trimmedOdometer = odometer.trim();
     setSubmitting(true);
     setSubmissionError(null);
@@ -596,7 +656,46 @@ export default function ShiftScreen() {
       setActiveShift(result);
       setScreenError(null);
       setNow(Date.now());
-      const tracking = await syncShiftAvailabilityTracking(result);
+      clearShiftTrackingRetry();
+      let initialResolved = false;
+      let resolveInitial!: (trackingResult: HeartbeatSyncResult | null) => void;
+      const initialTrackingReady = new Promise<HeartbeatSyncResult | null>(
+        (resolve) => {
+          resolveInitial = (trackingResult) => {
+            if (initialResolved) {
+              return;
+            }
+            initialResolved = true;
+            resolve(trackingResult);
+          };
+        },
+      );
+      const reconciling = reconcileDriverTracking({
+        trigger: "clock_in",
+        knownShift: result,
+        listTasks: resolveShiftListTasks(client),
+        bestEffort: true,
+        isProvisioned: isDriverIdentityProvisioned,
+        onInitialTrackingSettled: resolveInitial,
+      });
+      const clockInEpoch = getDriverAvailabilityStateEpoch();
+      void reconciling
+        .then((reconciliation) => {
+          resolveInitial(reconciliation.trackingResult);
+          if (
+            reconciliation.shouldRetry &&
+            getDriverAvailabilityStateEpoch() === clockInEpoch
+          ) {
+            scheduleShiftTrackingRetry(result, clockInEpoch);
+          }
+        })
+        .finally(() => {
+          resolveInitial(null);
+        });
+      const tracking = await initialTrackingReady;
+      if (!isDriverIdentityProvisioned()) {
+        return;
+      }
       if (
         tracking?.status === "permission_denied" &&
         tracking.reason === "BACKGROUND_LOCATION_REQUIRED"
@@ -606,8 +705,8 @@ export default function ShiftScreen() {
         Alert.alert(driverMessage("m0615"), driverMessage("m0131"));
       }
     } catch (error: unknown) {
-      setSubmissionError(() => () =>
-        getErrorMessage(error, driverMessage("m0090")),
+      setSubmissionError(
+        () => () => getErrorMessage(error, driverMessage("m0090")),
       );
     } finally {
       setSubmitting(false);
@@ -617,6 +716,10 @@ export default function ShiftScreen() {
   const handleClockOut = async () => {
     if (odometerError) {
       Alert.alert(driverMessage("m1612"), odometerError);
+      return;
+    }
+
+    if (!isDriverIdentityProvisioned()) {
       return;
     }
 
@@ -636,11 +739,30 @@ export default function ShiftScreen() {
       setOdometer("");
       setActiveShift(null);
       setScreenError(null);
-      await syncShiftAvailabilityTracking(null);
+      clearShiftTrackingRetry();
+      const reconciling = reconcileDriverTracking({
+        trigger: "clock_out",
+        knownShift: null,
+        listTasks: resolveShiftListTasks(client),
+        bestEffort: true,
+        isProvisioned: isDriverIdentityProvisioned,
+      });
+      const clockOutEpoch = getDriverAvailabilityStateEpoch();
+      void reconciling.then((reconciliation) => {
+        if (
+          reconciliation.shouldRetry &&
+          getDriverAvailabilityStateEpoch() === clockOutEpoch
+        ) {
+          scheduleShiftTrackingRetry(null, clockOutEpoch);
+        }
+      });
+      if (!isDriverIdentityProvisioned()) {
+        return;
+      }
       Alert.alert(driverMessage("m0615"), driverMessage("m0132"));
     } catch (error: unknown) {
-      setSubmissionError(() => () =>
-        getErrorMessage(error, driverMessage("m0103")),
+      setSubmissionError(
+        () => () => getErrorMessage(error, driverMessage("m0103")),
       );
     } finally {
       setSubmitting(false);
@@ -804,7 +926,11 @@ export default function ShiftScreen() {
         {activeShift ? (
           <View style={styles.heroCard}>
             <View style={styles.heroStatusRow}>
-              <StatusChip label={driverMessage("m0083")} variant="success" dot />
+              <StatusChip
+                label={driverMessage("m0083")}
+                variant="success"
+                dot
+              />
             </View>
 
             <Text style={styles.heroValue}>

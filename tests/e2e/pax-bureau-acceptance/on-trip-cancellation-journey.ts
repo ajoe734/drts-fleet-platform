@@ -176,18 +176,16 @@ export async function onTripCancellationRejectionJourney(
           orderId: bookedOrderId,
           status: "cancelled",
         });
-        // The real trip screen loads on mount/manual refresh. Use the same
-        // normal refresh action as the original real acceptance-timeout case.
-        await previousDriver
-          .getByRole("button")
-          .filter({ hasText: "重新整理" })
-          .first()
-          .click({ timeout: 15_000 });
+        // The accept POST can finish before Driver A's trip readback. Refresh
+        // stays disabled during that read. Let the mounted screen's normal
+        // polling observe the reassignment without racing or restarting it.
         await expect(
-          previousDriver.getByTestId(`driver-trip-order-${bookedOrderId}`),
+          previousDriver.getByText("任務已取消", { exact: true }).first(),
         ).toBeVisible();
         await expect(
-          previousDriver.getByText(/已取消|平台取消/).first(),
+          previousDriver
+            .getByTestId(`driver-trip-task-${firstAssigned.taskId}`)
+            .getByTestId(`driver-trip-order-${bookedOrderId}`),
         ).toBeVisible();
         await expect(
           previousDriver.getByRole("button", {

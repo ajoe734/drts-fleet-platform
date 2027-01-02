@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { TenantUserRoleRecord } from "@drts/contracts";
+import { TenantPartnerRepository } from "../../src/modules/tenant-partner/tenant-partner.repository";
 import { DatabaseService } from "../../src/common/db";
 import {
   FLEET_INVITATION_ISSUER,
@@ -12,7 +14,8 @@ import { PartnerUserIdentityLinkRepository } from "../../src/modules/tenant-part
 // fails closed (Stage 1.5 §15.2) unless a pepper is configured. Test-only
 // value, not a real secret.
 const PRIOR_PEPPER_SECRETS_JSON = process.env.PASSWORD_PEPPER_SECRETS_JSON;
-const PRIOR_PEPPER_CURRENT_VERSION = process.env.PASSWORD_PEPPER_CURRENT_VERSION;
+const PRIOR_PEPPER_CURRENT_VERSION =
+  process.env.PASSWORD_PEPPER_CURRENT_VERSION;
 
 beforeAll(() => {
   process.env.PASSWORD_PEPPER_SECRETS_JSON = JSON.stringify({
@@ -46,6 +49,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
     const memberships: string[] = [];
     const fleetPartnerIds: string[] = [];
     const entrySlugs: string[] = [];
+    const tenantUsers: string[] = [];
 
     async function fixture(
       entrySlug = `fleet-pg-${randomUUID()}`,
@@ -96,6 +100,42 @@ describe.skipIf(!process.env.DATABASE_URL)(
       };
     }
 
+    async function tenantInvitation(f: Awaited<ReturnType<typeof fixture>>) {
+      const now = new Date().toISOString();
+      const user: TenantUserRoleRecord = {
+        userId: `tenant-user-${randomUUID()}`,
+        tenantId: `tenant-${randomUUID()}`,
+        email: f.email,
+        displayName: "Invited tenant viewer",
+        roleCode: "tenant_viewer",
+        status: "invited",
+        invitedAt: now,
+        updatedAt: now,
+        approvalNotificationOptOut: false,
+      };
+      tenantUsers.push(user.userId);
+      await new TenantPartnerRepository(f.database).persistChanges({
+        userRoles: [user],
+      });
+      const tenant = await f.repository.syncLegacyTenantUserRole(user);
+      principals.push(tenant.principal.principalId);
+      memberships.push(tenant.membership.membershipId);
+      const tokenHash = createHash("sha256").update(randomUUID()).digest("hex");
+      await f.repository.upsertInvitationRecord({
+        ...tenant.invitation!,
+        tokenHash,
+        deliveryStatus: "delivered",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      });
+      const proof = {
+        issuer: f.proof.issuer,
+        subject: f.proof.subject,
+        email: f.email,
+        tenantId: user.tenantId,
+      };
+      return { ...tenant, user, tokenHash, proof };
+    }
+
     afterEach(async () => {
       const database = databases[0];
       try {
@@ -132,12 +172,17 @@ describe.skipIf(!process.env.DATABASE_URL)(
             "DELETE FROM admin.phase1_fleet_partners WHERE fleet_partner_id = ANY($1::text[])",
             [fleetPartnerIds],
           );
+          await database.query(
+            "DELETE FROM admin.phase1_tenant_user_roles WHERE user_id = ANY($1::text[])",
+            [tenantUsers],
+          );
         }
       } finally {
         principals.length = 0;
         memberships.length = 0;
         fleetPartnerIds.length = 0;
         entrySlugs.length = 0;
+        tenantUsers.length = 0;
         await Promise.all(
           databases.splice(0).map((database) => database.onModuleDestroy()),
         );
@@ -332,6 +377,140 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
     });
 
+    it.each(["tenant first", "Fleet first", "concurrent"])(
+      "binds one verified Google account to independently invited tenant and Fleet users (%s)",
+      async (order) => {
+        const f = await fixture();
+        const tenant = await tenantInvitation(f);
+        const repo = f.repository;
+        const links = new PartnerUserIdentityLinkRepository(f.database);
+        const acceptTenant = () =>
+          repo.acceptTenantOidcInvitation(tenant.tokenHash, tenant.proof);
+        const acceptFleet = () =>
+          repo.acceptFleetStaffOidcInvitation(f.tokenHash, f.proof, links);
+        if (order === "tenant first") {
+          expect(await acceptTenant()).not.toBeNull();
+          expect(await links.find(f.entrySlug, f.proof.subject)).toBeNull();
+          expect(
+            await repo.acceptFleetStaffOidcInvitation(
+              f.tokenHash,
+              { ...f.proof, email: "different@example.org" },
+              links,
+            ),
+          ).toBeNull();
+          expect(
+            (await repo.findInvitationByTokenHash(f.tokenHash))?.acceptedAt,
+          ).toBeNull();
+          expect(await acceptFleet()).not.toBeNull();
+        } else if (order === "Fleet first") {
+          expect(await acceptFleet()).not.toBeNull();
+          expect(
+            await repo.findTenantUserByOidcSubject(tenant.proof),
+          ).toBeNull();
+          expect(await acceptTenant()).not.toBeNull();
+        } else {
+          const results = await Promise.all([acceptTenant(), acceptFleet()]);
+          for (const result of results) expect(result).not.toBeNull();
+        }
+        expect(await acceptTenant()).toBeNull();
+        expect(await acceptFleet()).toBeNull();
+        const fleetId = f.issued.principal.principalId;
+        const tenantId = tenant.principal.principalId;
+        expect(fleetId).not.toEqual(tenantId);
+        for (const principalId of [tenantId, fleetId]) {
+          expect(await repo.findPrincipalById(principalId)).toMatchObject({
+            principalId,
+            status: "active",
+            issuer: f.proof.issuer,
+            subject: f.proof.subject,
+            emailVerified: true,
+          });
+        }
+        expect(
+          await repo.findPrincipalBySubject(f.proof.issuer, f.proof.subject),
+        ).toBeNull();
+        expect(await links.find(f.entrySlug, f.proof.subject)).toMatchObject({
+          drtsPassengerId: fleetId,
+          consentScope: "fleet_staff_invitation",
+        });
+        expect(
+          await repo.findTenantUserByOidcSubject(tenant.proof),
+        ).toMatchObject({
+          userId: tenant.user.userId,
+          roleCode: "tenant_viewer",
+          status: "active",
+        });
+        expect(
+          (await repo.findMembershipsByPrincipalId(fleetId)).map(
+            (m) => m.realm,
+          ),
+        ).toEqual(["partner"]);
+        expect(
+          (await repo.findMembershipsByPrincipalId(tenantId)).map(
+            (m) => m.realm,
+          ),
+        ).toEqual(["tenant"]);
+        await repo.deactivateFleetStaffMembership(
+          f.entrySlug,
+          f.fleetPartnerId,
+          f.issued.membership.membershipId,
+          null,
+        );
+        expect(
+          await repo.findMembershipById(f.issued.membership.membershipId),
+        ).toMatchObject({ status: "disabled" });
+        expect(
+          await repo.findMembershipById(tenant.membership.membershipId),
+        ).toMatchObject({ principalId: tenantId, status: "active" });
+      },
+    );
+
+    it.each(["other provider", "agency", "unverified", "missing source"])(
+      "retains the identity conflict for %s and leaves the Fleet invitation pending",
+      async (kind) => {
+        const f = await fixture();
+        if (kind === "other provider")
+          f.proof.issuer = "https://id.example.org";
+        const id = `principal_${randomUUID()}`;
+        principals.push(id);
+        await f.repository.ensurePrincipalRecord({
+          ...f.issued.principal,
+          principalId: id,
+          sourceRef:
+            kind === "agency"
+              ? `agency:${id}:principal`
+              : kind === "missing source"
+                ? null
+                : `tenant_user_role:${id}:principal`,
+          issuer: f.proof.issuer,
+          subject: f.proof.subject,
+          emailVerified: kind !== "unverified",
+          status: "active",
+        });
+        const links = new PartnerUserIdentityLinkRepository(f.database);
+        expect(
+          await f.repository.acceptFleetStaffOidcInvitation(
+            f.tokenHash,
+            f.proof,
+            links,
+          ),
+        ).toBeNull();
+        expect(await links.find(f.entrySlug, f.proof.subject)).toBeNull();
+        expect(
+          (await f.repository.findInvitationByTokenHash(f.tokenHash))
+            ?.acceptedAt,
+        ).toBeNull();
+        expect(
+          (
+            await f.repository.findPrincipalBySubject(
+              f.proof.issuer,
+              f.proof.subject,
+            )
+          )?.principalId,
+        ).toBe(id);
+      },
+    );
+
     it("a conflicting issuer/sub rolls back invitation and activation without creating a link", async () => {
       const first = await fixture();
       const second = await fixture();
@@ -362,7 +541,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
           second.issued.membership.membershipId,
         ),
       ).toMatchObject({ status: "invited" });
-      const linkRow = await second.database.query<{ drts_passenger_id: string }>(
+      const linkRow = await second.database.query<{
+        drts_passenger_id: string;
+      }>(
         `SELECT drts_passenger_id FROM admin.phase1_partner_user_identity_links
           WHERE entry_slug = $1 AND partner_user_ref = $2`,
         [second.entrySlug, second.proof.subject],
@@ -412,7 +593,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
           WHERE entry_slug = $1 AND partner_user_ref = $2`,
         [f.entrySlug, f.proof.subject],
       );
-      expect(linkRow.rows[0]?.drts_passenger_id).toBe(existing!.drtsPassengerId);
+      expect(linkRow.rows[0]?.drts_passenger_id).toBe(
+        existing!.drtsPassengerId,
+      );
     });
 
     it("only one of a racing password acceptance and Google acceptance consumes the token, and the loser leaves no partial state", async () => {
@@ -431,9 +614,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
         second.acceptFleetStaffOidcInvitation(f.tokenHash, f.proof, link),
       ]);
 
-      expect(
-        results.filter((result) => result.status === "rejected"),
-      ).toEqual([]);
+      expect(results.filter((result) => result.status === "rejected")).toEqual(
+        [],
+      );
       const fulfilled = results.filter(
         (result): result is PromiseFulfilledResult<unknown> =>
           result.status === "fulfilled" && result.value !== null,
@@ -764,7 +947,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(reissued).not.toBeNull();
 
       const { hash, algo, pepperVersion } =
-        await new PasswordHashingService().hash("fleet-reinvited-password-value");
+        await new PasswordHashingService().hash(
+          "fleet-reinvited-password-value",
+        );
       const passwordAccepted =
         await second.acceptFleetStaffInvitationWithPassword(newTokenHash, {
           passwordHash: hash,

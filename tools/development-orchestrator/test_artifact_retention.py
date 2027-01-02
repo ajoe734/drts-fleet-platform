@@ -14,10 +14,12 @@ points at, and deleting the acceptance record a task's `done` was derived from.
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from control_plane.infra import artifact_retention
 
@@ -160,6 +162,31 @@ class ArtifactRetentionTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertIn("state_file", result["error"])
+
+    def test_release_prune_reports_what_went_and_what_failed(self) -> None:
+        payload = {"releases": [
+            {"release": "orchestrator-a", "eligible": True, "removed": True},
+            {"release": "orchestrator-b", "eligible": True, "removed": False, "error": "refused"},
+            {"release": "orchestrator-c", "eligible": False},
+        ]}
+        completed = subprocess.CompletedProcess([], 1, stdout=json.dumps(payload), stderr="ERROR: b: refused\n")
+        with mock.patch.object(artifact_retention.subprocess, "run", return_value=completed):
+            result = artifact_retention.prune_stale_releases(self.config)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["releases"], ["orchestrator-a"])
+        self.assertEqual(result["removed"], 1)
+        self.assertIn("refused", result["error"])
+
+    def test_release_prune_without_a_report_does_not_claim_that_nothing_went(self) -> None:
+        completed = subprocess.CompletedProcess([], 1, stdout="", stderr="Traceback\n" + "  File x\n" * 60 + "OSError: why\n")
+        with mock.patch.object(artifact_retention.subprocess, "run", return_value=completed):
+            result = artifact_retention.prune_stale_releases(self.config)
+
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["removed"])
+        self.assertNotIn("releases", result)
+        self.assertIn("OSError: why", result["error"])
 
     def test_release_prune_can_be_switched_off(self) -> None:
         self.assertFalse(

@@ -21,6 +21,10 @@ name: PAX PSP ECPay Stage sandbox evidence
 # deployer SA binding is principalSet .../attribute.repository/<repo>; no ref
 # restriction, so same-repository pull_request runs may authenticate. If the
 # live provider differs, the auth step fails and the run records that.
+#
+# SR-LIVE-FINANCE-001-DEV-4: the same run also records timeout, duplicate
+# callback and declined receipts (ecpay-stage-scenarios.spec.ts). Each is
+# uploaded even when another scenario fails, and any failure fails the job.
 
 on:
   workflow_dispatch:
@@ -215,15 +219,41 @@ jobs:
                   and acceptance.get("hosted_same_product_order_stage_binding_capture_and_ledger") is True
                   and env.get("SANDBOX_OUTCOME") == "success"
               ),
+              "scenarios": {},
           }
+          for scenario in ("timeout", "duplicate_callback", "declined"):
+              name = f"evidence-{scenario.replace('_', '-')}.json"
+              try:
+                  with open(os.path.join(env["PAX_PSP_SANDBOX_EVIDENCE_DIR"], name), encoding="utf-8") as fh:
+                      receipt = json.load(fh)
+              except (OSError, ValueError):
+                  receipt = {}
+              passed = (
+                  receipt.get("scenario") == scenario
+                  and receipt.get("candidateSha") == env["PAX_PSP_SANDBOX_CANDIDATE_SHA"]
+                  and receipt.get("runId") == env["GITHUB_RUN_ID"]
+                  and receipt.get("scenarioFailures") == []
+                  and (receipt.get("acceptance") or {}).get("scenario_checks_passed") is True
+              )
+              status["scenarios"][scenario] = {
+                  "receipt": name if receipt.get("scenario") == scenario else None,
+                  "checks_passed": passed,
+                  "failures": receipt.get("scenarioFailures"),
+                  "missing_fields": receipt.get("missingFields"),
+              }
+          status["scenarios_passed"] = env.get("SANDBOX_OUTCOME") == "success" and all(
+              entry["checks_passed"] for entry in status["scenarios"].values()
+          )
           with open(os.path.join(env["PAX_PSP_SANDBOX_EVIDENCE_DIR"], "run-status.json"), "w", encoding="utf-8") as fh:
               json.dump(status, fh, indent=2)
               fh.write("\n")
           print(json.dumps(status, indent=2))
           PY
-          if [[ -f "$PAX_PSP_SANDBOX_EVIDENCE_DIR/summary.md" ]]; then
-            cat "$PAX_PSP_SANDBOX_EVIDENCE_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          for name in summary summary-timeout summary-duplicate-callback summary-declined; do
+            if [[ -f "$PAX_PSP_SANDBOX_EVIDENCE_DIR/$name.md" ]]; then
+              cat "$PAX_PSP_SANDBOX_EVIDENCE_DIR/$name.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       # Only the masked evidence files; never Playwright's output directory.
       - name: Upload masked ECPay Stage evidence
@@ -236,8 +266,27 @@ jobs:
             .artifacts/pax-psp-sandbox/run-status.json
             .artifacts/pax-psp-sandbox/evidence.json
             .artifacts/pax-psp-sandbox/summary.md
+            .artifacts/pax-psp-sandbox/evidence-timeout.json
+            .artifacts/pax-psp-sandbox/evidence-duplicate-callback.json
+            .artifacts/pax-psp-sandbox/evidence-declined.json
+            .artifacts/pax-psp-sandbox/summary-timeout.md
+            .artifacts/pax-psp-sandbox/summary-duplicate-callback.md
+            .artifacts/pax-psp-sandbox/summary-declined.md
             .artifacts/pax-psp-sandbox/sdk-controls.json
             .artifacts/pax-psp-sandbox/three-d-controls.json
             .artifacts/pax-psp-sandbox/screenshots/*.png
           if-no-files-found: error
           retention-days: 30
+
+      # A passing test run must also have left three passing receipts behind.
+      - name: Require every scenario receipt
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          with open(os.path.join(os.environ["PAX_PSP_SANDBOX_EVIDENCE_DIR"], "run-status.json"), encoding="utf-8") as fh:
+              status = json.load(fh)
+          if status.get("scenarios_passed") is not True:
+              print("::error::declined, timeout and duplicate_callback receipts are not all present and passing; see run-status.json")
+              sys.exit(1)
+          PY
