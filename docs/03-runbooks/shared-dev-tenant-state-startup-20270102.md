@@ -27,7 +27,7 @@ WHERE tenant_id = '10000000-0000-0000-0000-000000000201'
 2. 每次取連線仍限 5 秒。啟動時只重試 pg-pool 的排隊或握手逾時，每次取連線最多 3 次。先取得 client 才執行 SQL，失敗的 statement 會歸還並淘汰該 client。交易只重試外層取得連線，不重送 SQL、交易 callback 或 COMMIT。啟動期間各模組等待的載入若最終取連線失敗，即使模組自行捕捉也會阻止啟動。這個上限不涵蓋已送出的 SQL 或整個啟動時間。一般請求沿用原本的單次取得和可重試 `503 SERVICE_DEGRADED / DATABASE_POOL_ACQUIRE_TIMEOUT`。
 3. [TenantPartnerRepository.loadState](../../apps/api/src/modules/tenant-partner/tenant-partner.repository.ts) 必須讀到角色表，該表的 42P01 不走選用資料表的空清單處理。[TenantPartnerService.onModuleInit](../../apps/api/src/modules/tenant-partner/tenant-partner.service.ts) 若載入或套用狀態失敗就拋出。成功讀取空表時保留既有初始化規則。就緒只反映持久化狀態載入，與任何單一帳號是否存在或啟用分開判斷。
 4. 在設定資料庫或 Cloud Run 有 `K_SERVICE` 的環境，未就緒就不開埠。`/health` 與 `/api/health` 都不能提前回成功。無資料庫的本機記憶體模式仍可使用，`tenantStateReady` 為 false。[deploy-dev.yml](../../.github/workflows/deploy-dev.yml) 的 `health-check` 保留原探測，新增 `Verify API tenant state`，要求 `/api/health` 回 HTTP 200、單一 API JSON、`status=ok`、本次完整 `candidateSha` 及布林 `tenantStateReady=true`。舊執行個體的 200 也不能通過。檢查失敗會擋住後續驗收，沒有自動回滾。
-5. 租戶角色以 `admin.phase1_tenant_user_roles` 為準。HTTP API 在 Nest 發出 `HttpAdapterHost.listen$` 後，才由 `syncIdentityTenantUserRoles` 逐筆呼叫 [IdentityRepository.syncLegacyTenantUserRole](../../apps/api/src/modules/identity/identity.repository.ts)，在 IAM 補上身分與角色。這批工作每次最多用一條連線，取連線仍限 5 秒。失敗會記錄並繼續下一位，不會把錯誤記進已結束的 `runStartup`。模組關閉後不取下一筆。沒有 HTTP 介面的獨立程序直接逐筆執行。原本須等待身分寫入的角色變更仍會等待並傳回錯誤。
+5. 租戶角色以 `admin.phase1_tenant_user_roles` 為準。HTTP API 在 Nest 發出 `HttpAdapterHost.listen$` 後，才由 `syncIdentityTenantUserRoles` 逐筆呼叫 [IdentityRepository.syncLegacyTenantUserRole](../../apps/api/src/modules/identity/identity.repository.ts)，在 IAM 補上身分與角色。這批工作每次最多用一條連線，取連線仍限 5 秒。失敗會記錄並繼續下一位，不會把錯誤記進已結束的 `runStartup`。模組關閉後不取下一筆。沒有 HTTP 介面的獨立程序在 `onModuleInit` 返回前等這批同步結束，啟動時間會隨人數和資料庫延遲增加。原本須等待身分寫入的角色變更仍會等待並傳回錯誤。
 
 ## 其他啟動載入
 
@@ -77,6 +77,17 @@ Claude2 在 `f85a97f17044eddf37e0f01c96a5da07ceca9b3d` 發現 `syncIdentityTenan
 - [單元測試](../../apps/api/tests/unit/shared-dev-tenant-state-startup-20270102.test.ts) 使用 Nest 的監聽事件與真正的兩個 repository。退修版在監聽前就呼叫 8 次同步。修正版在監聽前為 0 次，之後在 pg 邊界讓每筆取得連線都逾時，最高並行數 1。8 筆皆有錯誤紀錄，名單仍可讀。`rejected-unit.log` 退出 1。首版測試的巢狀錯誤比對過嚴，修正後逐筆驗證錯誤碼、原因與重試欄位，見 `fixed-unit.log`、`fixed-unit-match.log`。
 - `transient` 兩版各逾時 12 次，`79d86eba4a` 健康 200、登入 401，修正版登入 201、session 200，探針退出 1 → 0。見 `replay-79d86eba4a-transient.log`、`transient.log`。停用帳號仍回 401。租戶與帳務持續鎖定、缺角色表或 Cloud Run 缺 DB 設定均無法開埠。其餘五個原情境各退出 0，見同名紀錄。
 - `401.txt` 核對上列兩個工作與部署設定。建置、ESLint、Prettier、一般請求 5 秒與 503 檢查均退出 0。API 650 項、PG 權限 24 項、部署與身分 255 項均通過，見 `fixed-build.log`、`lint.log`、`format.log`、`bounded.log`、`api.log`、`pg.log`、`deploy.log`。交接候選的獨立審查、必要 CI 與合併 dev 仍待確認。
+
+### PR #5069 完整 CI 的邀請人查詢失敗
+
+Claude2 核准 `8f6fe2901a00abb551cef51ebd2867093acf64b2` 後，[API 分片 2/2](https://github.com/ajoe734/drts-fleet-platform/actions/runs/53273369370/job/164979488704) 在 [tenant-user-role-stale-write.pg.test.ts 第 607 行](../../apps/api/tests/unit/tenant-user-role-stale-write.pg.test.ts#L607) 讀取 `membership.principalId` 時取得空的 membership。該分片 2,112 項通過、11 項跳過、1 項失敗。工作 164980691251 與 164980785449 因前置檢查失敗而未通過。以下證據在專案主目錄 `.local/shared-dev-tenant-state-startup-20270102/ci-8f6fe2901/`，含 `ci.json`、`ci-time.txt`、`summary-jobs.json`、`commands.txt`、`results.txt`。
+
+`TenantPartnerRepository.loadState` 依 `updated_at DESC, invited_at DESC` 載入租戶使用者。測試的管理員時間設在一分鐘前。CI 完成 V0085 到該檔執行完只隔 56 秒，遷移的四人排在管理員前面。沒有 HTTP 介面時，原候選啟動逐筆同步就返回。測試的 `settle` 只等已送出的寫入，尚未輪到管理員時就可能結束。`findMembershipIdForLegacyTenantUser` 因而查不到已提交的紀錄。V0068 要求邀請人的 `issuer_principal_id` 指向 IAM 的 principal。
+
+修正 `bb96df5e6c4acf2504588a085f8ab677e38f4838` 讓首次建立與重新載入都等候 `syncIdentityTenantUserRoles` 回傳的工作。HTTP 啟動只登記監聽事件就返回，獨立程序才等整批。保留單筆錯誤處理、`bindTenantUserSubject` 的同步回傳契約和原有邀請驗證。未修改既有 PG 測試。
+
+- VM 同上，150 筆正式遷移。執行 `timeout -k 5 90 bash "$EV/repro.sh"`，`EV` 指向本輪證據目錄。每次複製本機測試資料庫，用編譯後的服務初始化預設資料，在副本重跑原始 V0085 後立刻跑上述 PG 測試。舊候選同一行失敗，8/9、退出 1。修正版 9/9、退出 0，涵蓋建立邀請、接受與變更角色。加參數 `aged` 保留已超過一分鐘的四筆資料，兩版都 9/9、退出 0。見 `before-warm-pg.log`、`fixed-warm-pg.log`、`before-aged-pg.log`、`fixed-aged-pg.log`。舊候選在未先初始化預設資料的空白環境也曾 9/9，見 `baseline-pg.log`。
+- 新增兩例直接在初始化後讀最後一人的 membership 與 principal。使用記憶體 IAM，重新載入案例在 pg 邊界提供名單。只加測試的 `26020e9038fb3aeeb470d37f23579ec11ef822ed` 兩例皆讀到空值，退出 1。修正版連同資料庫共 21 項通過，退出 0。見 `before-unit.log`、`fixed-unit.log` 與下方命令。
 
 ### 重跑方式
 
