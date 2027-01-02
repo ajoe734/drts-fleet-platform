@@ -699,6 +699,8 @@ export class RegulatoryRegistryService
 
   private latestDriverLocations = new Map<string, DriverLocationSnapshot>();
 
+  private dispatchListSupply: { reconciled: boolean } | undefined;
+
   private latestDriverHeartbeatUploads = new Map<
     string,
     Pick<
@@ -1118,7 +1120,7 @@ export class RegulatoryRegistryService
   private hasActiveDriverTransaction(): boolean {
     return Boolean(
       this.getActiveDriverTransactionToken() ??
-        this.regulatoryRegistryRepository?.hasActiveTransaction?.(),
+      this.regulatoryRegistryRepository?.hasActiveTransaction?.(),
     );
   }
 
@@ -3038,7 +3040,10 @@ export class RegulatoryRegistryService
             let committed: DriverRegistryRecord;
             if (persisted) {
               committed = persisted;
-            } else if (this.persistedDriversInitialized || callerInTransaction) {
+            } else if (
+              this.persistedDriversInitialized ||
+              callerInTransaction
+            ) {
               throw new ApiRequestError(
                 HttpStatus.NOT_FOUND,
                 "DRIVER_NOT_FOUND",
@@ -3094,7 +3099,13 @@ export class RegulatoryRegistryService
               licensesValid: driver.licensesValid,
             };
             await repository.saveDriverMasterWithExecutor(toPersist, client);
-            return { driver, previous, updated, profileOverride, refreshedProfile };
+            return {
+              driver,
+              previous,
+              updated,
+              profileOverride,
+              refreshedProfile,
+            };
           },
         );
         if (
@@ -5067,6 +5078,18 @@ export class RegulatoryRegistryService
     );
   }
 
+  // A list builds its snapshots synchronously, after all database reads.
+  // Share only the fleet lifecycle pass, never a candidate or ETA decision.
+  withDispatchListSupply<T>(read: () => T[]): T[] {
+    const previous = this.dispatchListSupply;
+    this.dispatchListSupply = { reconciled: false };
+    try {
+      return read();
+    } finally {
+      this.dispatchListSupply = previous;
+    }
+  }
+
   getEligibleCandidates(
     serviceBucket: Phase1ServiceBucket,
     destination?: EtaDestination | null,
@@ -5079,10 +5102,14 @@ export class RegulatoryRegistryService
       requestId?: string;
     },
   ) {
-    this.reconcileSupplyLifecycleForAll({
-      emitEvent: false,
-      persistContext: null,
-    });
+    const batch = this.dispatchListSupply;
+    if (!batch?.reconciled) {
+      this.reconcileSupplyLifecycleForAll({
+        emitEvent: false,
+        persistContext: null,
+      });
+      if (batch) batch.reconciled = true;
+    }
     const hasOperatorContext = Boolean(
       this.normalizeNullableText(operatorContext?.requestingOperatorId) ||
       this.normalizeNullableText(operatorContext?.operatingAuthorizationId),
