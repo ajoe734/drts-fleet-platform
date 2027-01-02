@@ -1,5 +1,9 @@
 import { PlatformNoticeBanner } from "../components/platform-notice-banner";
-import { loadDriverOrderSummaries } from "@/lib/task-order-summaries";
+import { getDriverJobsCacheScope } from "@/lib/driver-jobs-cache";
+import {
+  isTaskReadRateLimited,
+  loadDriverOrderSummaries,
+} from "@/lib/task-order-summaries";
 import {
   type ReactNode,
   useCallback,
@@ -730,6 +734,7 @@ function dedupeActions(actions: WorkspaceActionModel[]) {
 async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
   const client = getDriverClient();
   const driverId = getDriverId();
+  const requestScope = getDriverJobsCacheScope();
 
   const loadTaskViews = async (): Promise<{
     tasks: UnifiedDriverTaskView[];
@@ -770,6 +775,7 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
         fallbackMode: false,
       };
     } catch (unifiedError) {
+      if (isTaskReadRateLimited(unifiedError)) throw unifiedError;
       try {
         const clientWithLegacyMeta = client as typeof client & {
           listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
@@ -833,6 +839,7 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
     next.orderMap = await loadDriverOrderSummaries(
       client,
       tasksResult.value.tasks,
+      requestScope,
     );
   } else {
     next.taskLoadError = describeTaskLoadError(tasksResult.reason);
