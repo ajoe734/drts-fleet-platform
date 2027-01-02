@@ -1579,6 +1579,12 @@ export class ReportingFilingService
     if (!this.hasDurableReports()) {
       return this.listReportJobs(requestId, identity, tenantScopeId);
     }
+    const normalizedTenantScopeId = tenantScopeId?.trim() || null;
+    assertEvidenceAccess({
+      family: "report_artifact",
+      identity,
+      tenantId: normalizedTenantScopeId,
+    });
     let jobs: StoredReportJob[];
     try {
       jobs = (await this.reportingFilingRepository!.listReportJobs()).map(
@@ -1600,7 +1606,12 @@ export class ReportingFilingService
         "Report jobs could not be loaded.",
       );
     }
-    return this.listReportJobsFrom(jobs, requestId, identity, tenantScopeId);
+    return this.listReportJobsFrom(
+      jobs,
+      requestId,
+      identity,
+      normalizedTenantScopeId,
+    );
   }
 
   listReportJobs(
@@ -1662,15 +1673,64 @@ export class ReportingFilingService
     tenantScopeId?: string | null,
   ): Promise<ReportJobView> {
     const job = await this.readCommittedReportJob(jobId);
-    return this.getReportJobFrom(job, requestId, identity, tenantScopeId);
+    const access = this.resolveReportJobReadPolicy(
+      job,
+      identity,
+      tenantScopeId,
+    );
+    // Recover transient startup/outage governance state before synchronous
+    // projection. Genuine outages and unconfirmed writes still fail closed
+    // with 503 EVIDENCE_GOVERNANCE_UNAVAILABLE.
+    if (job.artifact) {
+      await this.auditNotificationService.recoverEvidenceGovernance?.({
+        context: "governance recovery",
+      });
+    }
+    return this.getReportJobFrom(job, requestId, identity, access);
   }
 
   private async readCommittedReportJob(
     jobId: string,
   ): Promise<StoredReportJob> {
-    return this.requireGenericReportRecord(
+    const job = this.requireGenericReportRecord(
       await this.readCommittedReportRecord(jobId),
     );
+    if (
+      job.artifact &&
+      (typeof job.artifact.manifestHash !== "string" ||
+        !job.artifact.manifestHash.trim() ||
+        !job.artifact.downloadMetadata ||
+        typeof job.artifact.downloadMetadata !== "object" ||
+        Array.isArray(job.artifact.downloadMetadata))
+    ) {
+      this.reportingFilingRepository?.reportPersistenceFailure(
+        new Error("Invalid persisted generic report job artifact metadata"),
+        "read report job",
+      );
+      throw new ApiRequestError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        "REPORT_READ_FAILED",
+        "Report job could not be loaded.",
+      );
+    }
+    return job;
+  }
+
+  private resolveReportJobReadPolicy(
+    job: StoredReportJob,
+    identity?: EvidenceAccessIdentity | null,
+    tenantScopeId?: string | null,
+  ) {
+    const normalizedTenantScopeId = tenantScopeId?.trim() || null;
+    if (normalizedTenantScopeId) {
+      this.assertReportJobTenantScope(job, normalizedTenantScopeId);
+    }
+    const policy = assertEvidenceAccess({
+      family: "report_artifact",
+      identity,
+      tenantId: normalizedTenantScopeId,
+    });
+    return { normalizedTenantScopeId, policy };
   }
 
   private async readCommittedReportRecord(
@@ -1717,24 +1777,22 @@ export class ReportingFilingService
     tenantScopeId?: string | null,
   ): ReportJobView {
     const job = this.requireGenericReportJob(jobId);
-    return this.getReportJobFrom(job, requestId, identity, tenantScopeId);
+    const access = this.resolveReportJobReadPolicy(
+      job,
+      identity,
+      tenantScopeId,
+    );
+    return this.getReportJobFrom(job, requestId, identity, access);
   }
 
   private getReportJobFrom(
     job: StoredReportJob,
     requestId?: string,
     identity?: EvidenceAccessIdentity | null,
-    tenantScopeId?: string | null,
+    access?: ReturnType<ReportingFilingService["resolveReportJobReadPolicy"]>,
   ): ReportJobView {
-    const normalizedTenantScopeId = tenantScopeId?.trim() || null;
-    if (normalizedTenantScopeId) {
-      this.assertReportJobTenantScope(job, normalizedTenantScopeId);
-    }
-    const policy = assertEvidenceAccess({
-      family: "report_artifact",
-      identity,
-      tenantId: normalizedTenantScopeId,
-    });
+    const { normalizedTenantScopeId, policy } =
+      access ?? this.resolveReportJobReadPolicy(job, identity, null);
     const reportJob = this.cloneReportJob(job);
     if (reportJob.artifact) {
       reportJob.evidenceGovernance =

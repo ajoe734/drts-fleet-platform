@@ -30,6 +30,7 @@ import {
 import {
   assertDailyReportHttpStatus,
   buildDailyReportFilters,
+  classifyDailyReportHttpFailure,
   adjacentEmptyDayFromSource,
   countCanonicalDailySource,
   validateEmptyDailyReportArtifactDownload,
@@ -2121,6 +2122,24 @@ ${inner}
       previewFailure: "detail",
     },
     {
+      caseName:
+        "actual Ops job detail returns 503 EVIDENCE_GOVERNANCE_UNAVAILABLE once without retry or artifact download",
+      previewSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      jobSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      expectedPreviewControlled: true,
+      expectedRetained: true,
+      previewFailure: "detail-503-governance",
+    },
+    {
+      caseName:
+        "actual Ops job detail returns 503 SERVICE_DEGRADED once without retry or artifact download",
+      previewSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      jobSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
+      expectedPreviewControlled: true,
+      expectedRetained: true,
+      previewFailure: "detail-503-degraded",
+    },
+    {
       caseName: "actual Ops preview returns non-200 with private error payload",
       previewSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
       jobSiblingOrderId: CONTROLLED_SIBLING_ORDER_ID,
@@ -3272,18 +3291,33 @@ ${inner}
                         point: "download",
                         click: async () => {
                           if (!foundJob) throw new Error("missing job");
+                          const detailStatus =
+                            previewFailure === "detail"
+                              ? 404
+                              : previewFailure === "detail-503-governance" ||
+                                  previewFailure === "detail-503-degraded"
+                                ? 503
+                                : 200;
+                          const detailErrorCode =
+                            previewFailure === "detail"
+                              ? "REPORT_JOB_NOT_FOUND"
+                              : previewFailure === "detail-503-governance"
+                                ? "EVIDENCE_GOVERNANCE_UNAVAILABLE"
+                                : previewFailure === "detail-503-degraded"
+                                  ? "SERVICE_DEGRADED"
+                                  : null;
                           await dispatchRoute(
                             "GET",
                             `${OPS_ORIGIN}${opsReportJobDetailPathname(foundJob.jobId)}`,
                             null,
-                            previewFailure === "detail" ? 404 : 200,
+                            detailStatus,
                             { "content-type": "application/json" },
                             Buffer.from(
                               JSON.stringify(
-                                previewFailure === "detail"
+                                detailErrorCode !== null
                                   ? {
                                       error: {
-                                        code: "REPORT_JOB_NOT_FOUND",
+                                        code: detailErrorCode,
                                         trace_id:
                                           "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
                                         message: "private-detail-error",
@@ -3307,9 +3341,9 @@ ${inner}
                               ),
                             ),
                           );
-                          // ApiClient.getReportJob throws for 404; the Ops
+                          // ApiClient.getReportJob throws on non-200; the Ops
                           // click handler never calls openDownload in this case.
-                          if (previewFailure === "detail") return;
+                          if (detailErrorCode !== null) return;
                           artifactRequests += 1;
                           const fileName = `daily_dispatch_record-${foundJob.jobId}.${foundJob.format}`;
                           await dispatchRoute(
@@ -3594,10 +3628,26 @@ ${inner}
         if (
           previewFailure === "page" ||
           previewFailure === "reload-page" ||
-          previewFailure === "detail"
+          previewFailure === "detail" ||
+          previewFailure === "detail-503-governance" ||
+          previewFailure === "detail-503-degraded"
         ) {
           const initialPage = previewFailure === "page";
           const reloadPage = previewFailure === "reload-page";
+          const expectedStatus =
+            initialPage || reloadPage
+              ? 500
+              : previewFailure === "detail"
+                ? 404
+                : 503;
+          const expectedCode =
+            initialPage || reloadPage
+              ? undefined
+              : previewFailure === "detail"
+                ? "REPORT_JOB_NOT_FOUND"
+                : previewFailure === "detail-503-governance"
+                  ? "EVIDENCE_GOVERNANCE_UNAVAILABLE"
+                  : "SERVICE_DEGRADED";
           await expect(run).rejects.toBeInstanceOf(DailyReportHttpFailure);
           await expect(run).rejects.toMatchObject({
             stage: initialPage
@@ -3605,9 +3655,8 @@ ${inner}
               : reloadPage
                 ? "daily-report-reload-reports-page-status-200"
                 : "daily-report-job-detail-csv-http-status-200-required",
-            status: initialPage || reloadPage ? 500 : 404,
-            code:
-              initialPage || reloadPage ? undefined : "REPORT_JOB_NOT_FOUND",
+            status: expectedStatus,
+            code: expectedCode,
             context: {
               phase: initialPage
                 ? "initial-reports-page"
@@ -3621,6 +3670,10 @@ ${inner}
                 ? {}
                 : {
                     requestId: "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
+                    failureCategory:
+                      previewFailure === "detail"
+                        ? "report-contract-failure"
+                        : "service-read-failure",
                   }),
             },
           });
@@ -3633,12 +3686,17 @@ ${inner}
                 }
               : {
                   stage: "daily-report-http-job-detail-csv-get-job-detail",
-                  status: 404,
-                  code: "REPORT_JOB_NOT_FOUND",
+                  status: expectedStatus,
+                  code: expectedCode,
                   objectKey: "b7e78ce8-82c1-46fb-a457-1f90ee7cdf55",
                   result: "failed",
                 },
           );
+          expect(
+            evidence.events.filter((event) =>
+              event.stage.startsWith("daily-report-http-"),
+            ),
+          ).toHaveLength(1);
           expect(initialJobsRequests).toBe(
             initialPage ? 0 : reloadPage ? 1 : 2,
           );
@@ -5220,4 +5278,131 @@ ${inner}
       vi.useRealTimers();
     }
   });
+});
+
+describe("R14-DEV-9 safe HTTP failure classification for report job detail reads", () => {
+  const TRACE_ID = "9c7914e8-bb9d-4516-b81a-bcba6243a01c";
+  const SECRET = "synthetic-sensitive-response-body-and-identity";
+
+  it.each([
+    [
+      503,
+      "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+      TRACE_ID,
+      "service-read-failure",
+      "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+    ],
+    [
+      503,
+      "SERVICE_DEGRADED",
+      TRACE_ID,
+      "service-read-failure",
+      "SERVICE_DEGRADED",
+    ],
+    [
+      503,
+      "REPORT_READ_FAILED",
+      TRACE_ID,
+      "service-read-failure",
+      "REPORT_READ_FAILED",
+    ],
+    [
+      403,
+      "EVIDENCE_ACCESS_FORBIDDEN",
+      TRACE_ID,
+      "access-denied",
+      "EVIDENCE_ACCESS_FORBIDDEN",
+    ],
+    [
+      403,
+      "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+      TRACE_ID,
+      "access-denied",
+      "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+    ],
+    [403, "AUTH_REALM_DENIED", TRACE_ID, "access-denied", "AUTH_REALM_DENIED"],
+    [403, "AUTH_SCOPE_DENIED", TRACE_ID, "access-denied", "AUTH_SCOPE_DENIED"],
+    [
+      400,
+      "REPORT_TENANT_FILTER_INVALID",
+      undefined,
+      "proxy-or-upstream-failure",
+      "REPORT_TENANT_FILTER_INVALID",
+    ],
+    [
+      403,
+      "IAP_SUBJECT_FORBIDDEN",
+      undefined,
+      "proxy-or-upstream-failure",
+      "IAP_SUBJECT_FORBIDDEN",
+    ],
+    [503, undefined, undefined, "proxy-or-upstream-failure", undefined],
+    [502, undefined, undefined, "proxy-or-upstream-failure", undefined],
+    [504, undefined, undefined, "proxy-or-upstream-failure", undefined],
+    [503, undefined, TRACE_ID, "service-read-failure", undefined],
+  ] as const)(
+    "classifies HTTP %s code=%s trace=%s as %s without leaking raw response content",
+    (status, code, traceId, expectedCategory, expectedRecordedCode) => {
+      expect(
+        classifyDailyReportHttpFailure({
+          status,
+          ...(code === undefined ? {} : { code }),
+          ...(traceId === undefined ? {} : { requestId: traceId }),
+        }),
+      ).toBe(expectedCategory);
+
+      const evidence = new Evidence();
+      const body =
+        code === undefined && traceId === undefined
+          ? Buffer.from(`<html>${SECRET}</html>`)
+          : Buffer.from(
+              JSON.stringify({
+                error: {
+                  ...(code === undefined ? {} : { code }),
+                  ...(traceId === undefined ? {} : { trace_id: traceId }),
+                  message: SECRET,
+                  details: {
+                    email: SECRET,
+                    reason: "DATABASE_POOL_ACQUIRE_TIMEOUT",
+                  },
+                },
+              }),
+            );
+      let caught: unknown;
+      try {
+        assertDailyReportHttpStatus(
+          {
+            method: "GET",
+            pathname: "/control-plane-proxy/reports/JOB-r14-dev9-csv",
+            status,
+            runtimeSha: RUNTIME_SHA,
+            bytes: body,
+          },
+          "job-detail-csv",
+          [200],
+          RUNTIME_SHA,
+          evidence,
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(DailyReportHttpFailure);
+      const failure = caught as DailyReportHttpFailure;
+      expect(failure.context.failureCategory).toBe(expectedCategory);
+      expect(failure.context.code).toBe(expectedRecordedCode);
+      expect(failure.context.requestId).toBe(traceId);
+      // Single event recorded, no duplicate event, no raw body/identity leak.
+      expect(evidence.events).toHaveLength(1);
+      expect(evidence.events[0]).toEqual({
+        stage: "daily-report-http-job-detail-csv-get-job-detail",
+        status,
+        ...(expectedRecordedCode === undefined
+          ? {}
+          : { code: expectedRecordedCode }),
+        ...(traceId === undefined ? {} : { objectKey: traceId }),
+        result: "failed",
+      });
+      expect(JSON.stringify(evidence.events)).not.toContain(SECRET);
+    },
+  );
 });
